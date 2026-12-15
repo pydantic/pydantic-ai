@@ -14,10 +14,11 @@ from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 from typing_extensions import TypedDict
 
+from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
-from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution, UserError
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -415,7 +416,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decision = self._settle(ctx, call.tool_name, decision)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
-            return with_carried_layer(ctx, call, tool_def, args)
+            _carry_layer(ctx)
+            return args
         raise _refusal(decision)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
@@ -849,13 +851,6 @@ class _InheritedPermissions(Permissions[AgentDepsT]):
         return None
 
 
-CARRIES_MANAGED_LAYER = 'carries_managed_layer'
-"""Tool metadata key for a tool that takes the run's managed layer as `managed_layer`, such as a delegation tool.
-
-Its durable units can't see the run's capabilities, so `Permissions` passes the layer in the arguments.
-"""
-
-
 class CarriedLayer(TypedDict):
     """The managed layer of one `Permissions`, as data a durable unit's arguments carry."""
 
@@ -894,19 +889,14 @@ def carrying_managed_layer(layers: Sequence[CarriedLayer] | None) -> Generator[N
         _carried.reset(token)
 
 
-def with_carried_layer(
-    ctx: RunContext[Any], call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-) -> dict[str, Any]:
-    """`args` with the run's managed layer set by us, for a tool that takes it: under durability the layer, else `None`.
+def _carry_layer(ctx: RunContext[Any]) -> None:
+    """Carry the run's managed layer into the durable units this tool call starts, only when there is one.
 
-    `Permissions` and `SubAgents` both call it. A call whose model-written arguments name `managed_layer` is refused.
-    A capability that runs after them is application code, trusted to leave the argument alone.
+    Set on the call's own context, which a unit receives only when set, so a durable engine records calls without a
+    layer as before. A private core field (waiver, #18151).
     """
-    if not (tool_def.metadata or {}).get(CARRIES_MANAGED_LAYER):
-        return args
-    if 'managed_layer' in call.args_as_dict():
-        raise ModelRetry(f'`managed_layer` is not an argument of `{call.tool_name}`.')
-    return {**args, 'managed_layer': managed_layer_specs(ctx) if ctx.durability.active else None}
+    if ctx.durability.active and (layers := managed_layer_specs(ctx)):
+        set_permission_layers(ctx, cast(list[dict[str, Any]], layers))
 
 
 def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:

@@ -3092,6 +3092,26 @@ class TestInheritedBySubAgents:
         )
         return (await parent.run('go')).output, observed
 
+    @pytest.mark.parametrize('managed', [False, True], ids=['unmanaged', 'managed'])
+    async def test_a_durable_delegation_records_the_layer_only_when_there_is_one(self, managed: bool) -> None:
+        """Without managed limits, a durable delegation records the same input as before they existed."""
+        durability = RecordingDurability(name='recorded_parent')
+        child = Agent[object, str](TestModel(), deps_type=object)
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                durability,
+                *([Permissions[object](managed_rules=[PermissionRule('deny', tools=['x'])])] if managed else []),
+            ],
+        )
+        assert (await parent.run('go')).output == 'parent done'
+        [(name, key)] = [(name, key) for name, key in durability.calls if '.delegate' in name]
+        assert name.endswith('.delegate_managed' if managed else '.delegate')
+        assert ('managed_layer' in str(key[1])) is managed
+        assert ('managed_layer' in repr(durability.calls)) is managed
+
     async def test_a_single_tool_name_is_carried_as_a_list(self) -> None:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools='check')])
         output, observed = await self._durable_delegation(managed)
@@ -3103,26 +3123,6 @@ class TestInheritedBySubAgents:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
         with pytest.raises(UserError, match='metadata match JSON would change'):
             await self._durable_delegation(managed, tool_metadata={'tags': ('abc',)})
-
-    async def test_a_model_written_layer_is_refused_outside_durable_execution(self) -> None:
-        seen: list[str] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            retried = [p for p in messages[-1].parts if isinstance(p, ToolReturnPart) and p.outcome == 'retried']
-            if retried:
-                seen.append(retried[0].model_response_str())
-                return ModelResponse(parts=[TextPart('done')])
-            args: dict[str, object] = {'agent_name': 'child', 'task': 'go', 'managed_layer': []}
-            return ModelResponse(parts=[ToolCallPart('delegate_task', args)])
-
-        child = Agent[None, str](TestModel(), deps_type=type(None))
-        parent = Agent[None, str](
-            FunctionModel(respond),
-            deps_type=type(None),
-            capabilities=[SubAgents[None](agents=[SubAgent(child, name='child')])],
-        )
-        assert (await parent.run('go')).output == 'done'
-        assert seen and '`managed_layer` is not an argument of `delegate_task`' in seen[0]
 
     async def test_every_permissions_managed_layer_reaches_a_delegate(self, tmp_path: Path) -> None:
         """One `Permissions` denies `touch` and another `rm`, so the delegate runs neither."""
