@@ -2040,20 +2040,21 @@ class Session(Generic[DepsT, OutputT]):
             ):
                 models = await self._models()
                 run_model, run_capabilities = self._bind(models)
-                await self._add_local_workspace(run_capabilities)
+                agent_override, _ = await self._add_local_workspace(run_capabilities)
                 run_capabilities.extend(capabilities)
-                result = await self.agent.compact_history(
-                    self._messages,
-                    focus=focus,
-                    reason=reason,
-                    conversation_id=self.summary.id,
-                    model=run_model,
-                    instructions=self._user_instructions if self.agent is self._base_agent else None,
-                    deps=self.deps,
-                    model_settings=self._run_settings(models),
-                    usage_limits=self.usage_limits,
-                    capabilities=run_capabilities,
-                )
+                with agent_override:
+                    result = await self.agent.compact_history(
+                        self._messages,
+                        focus=focus,
+                        reason=reason,
+                        conversation_id=self.summary.id,
+                        model=run_model,
+                        instructions=self._user_instructions if self.agent is self._base_agent else None,
+                        deps=self.deps,
+                        model_settings=self._run_settings(models),
+                        usage_limits=self.usage_limits,
+                        capabilities=run_capabilities,
+                    )
                 if result.compactions:
                     await self._persist_messages(result.all_messages())
                     committed = True

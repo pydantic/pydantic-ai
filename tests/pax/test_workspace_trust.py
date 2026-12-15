@@ -23,6 +23,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CombinedCapability,
+    CompactionRequest,
     LocalWorkspace,
     WrapperCapability,
 )
@@ -399,6 +400,24 @@ async def test_an_agents_wrapped_launch_workspace_gets_the_trust_answer_and_keep
         await shell.session.prompt('revoked')
         assert probe.seen == ['none', 'operator', 'none']
         assert own.authority == 'operator', "the agent's own instance is left alone"
+    finally:
+        await shell.close('exit')
+
+
+async def test_compaction_lowers_wrapped_launch_workspace(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    seen: list[Authority] = []
+
+    class CompactProbe(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    shell, _ = agent_shell(tmp_path, store, WrapperCapability[None](LocalWorkspace[None](tmp_path)))
+    try:
+        await shell.session.prompt('untrusted')
+        await shell.session.compact_history(capabilities=[CompactProbe()])
+        assert seen == ['none']
     finally:
         await shell.close('exit')
 
