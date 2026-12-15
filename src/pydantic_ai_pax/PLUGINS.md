@@ -1367,22 +1367,23 @@ which can retain globals removed from source; initialize plugin state explicitly
 
 A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
 have sent anything, is part of the instructions every request carries. One that loads once the
-conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live session's change) is
-bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group,
-`plugin_<name>`, that Pax loads from code on the next prompt: its instructions are appended to the
-conversation. On `--resume`, Pax restores the group from the saved load or, even before the next
-prompt, from the conversation's plugin modes in the same settings database.
-If a plugin was enabled elsewhere while this conversation was closed, Pax has no record of its
-load here. Resuming can then add its instructions to the standing prompt and change the cached prefix.
-The same applies to a fork whose history ends before the load.
-Reloading it appends what changed; disabling it appends a withdrawal note, which doesn't remove the
-earlier text from the history. Only a capability that contributes instructions alone joins the
-group; one returned as a function, deferred itself, with tools, declaring a class authority below operator, or
-overriding any hook stays bound as before, since a group member's hooks apply only while the group
-is loaded. An instance lowered via `with_authority` can join, but its instructions still arrive
-as framed data. Unloading or reloading a plugin loaded before the conversation began still changes the
-instructions. With `--agent`, an agent that has no on-demand capability gains the `load_capability`
-tool when the first such group is bound, which moves the prefix once.
+conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
+session's change) is bound as an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. On
+`--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
+conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
+this conversation was closed, Pax has no record of its load here. Resuming can then add its
+instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
+history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+note, which doesn't remove the earlier text from the history. Only a capability that contributes
+instructions alone joins the group; one returned as a function, deferred itself, with tools,
+declaring a class authority below operator, or overriding any hook stays bound as before, since a
+group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
+before the conversation began still changes the instructions. With `--agent`, an agent that has no
+on-demand capability gains the `load_capability` tool when the first such group is bound, which
+moves the prefix once.
 
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
