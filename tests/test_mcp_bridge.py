@@ -911,7 +911,11 @@ async def test_the_server_id_stays_out_of_the_bridge_tools_name_and_description(
 
 async def test_two_servers_whose_bridge_names_collide_raise_a_user_error_naming_both(monkeypatch: pytest.MonkeyPatch):
     """The hash is 32 bits of a SHA-256, so two ids can share it: that fails loudly rather than shadowing a bridge."""
-    monkeypatch.setattr(mcp_bridge, '_server_hash', lambda server: 'deadbeef')
+
+    def colliding(server: str) -> str:
+        return 'deadbeef'
+
+    monkeypatch.setattr(mcp_bridge, '_server_hash', colliding)
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE),
         capabilities=[
