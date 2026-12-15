@@ -453,7 +453,7 @@ async def test_an_idle_workspace_session_is_no_longer_followed(tmp_path: Path, r
         channel = made.service.channel(session)
         with made.service.hub.subscribe() as page:
             made.service.watch(page, [channel.id])
-            channel.send('fail')
+            await channel.send('fail')
             await published(page.queue, TurnEnded)
             made.service.unwatch(page)
         assert 'Last turn:' not in await tools.session_read(workspace)
@@ -471,7 +471,7 @@ async def test_a_switched_conversation_keeps_no_earlier_turn(tmp_path: Path, rep
         with made.service.hub.subscribe() as page:
             made.service.watch(page, [channel.id])
             for text in ('/new', 'fail', 'fail'):
-                channel.send(text)
+                await channel.send(text)
             for _ in range(2):
                 await published(page.queue, TurnEnded)
             made.service.unwatch(page)
