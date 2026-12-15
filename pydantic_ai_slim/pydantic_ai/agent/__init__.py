@@ -132,7 +132,6 @@ from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
-from ..durable_exec._patches import replay_patched
 from ..in_flight import InFlightRegistry
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
@@ -6111,6 +6110,11 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
     """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
     patch_ids = [patch_id for leaf in leaves for patch_id in leaf.durable_traits().replay_patches]
+    if not patch_ids:
+        return
+    # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
+    from ..durable_exec._patches import replay_patched
+
     for patch_id in dict.fromkeys(patch_ids):
         await replay_patched(ctx, patch_id)
 

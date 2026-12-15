@@ -1720,7 +1720,7 @@ A capability tells durable execution engines what they need to know about it by 
 - `runs_concurrent_work`: the capability runs durable work alongside the run's own, as a parallel input guard or `DynamicWorkflow` does. Engines that need to prepare for it, such as DBOS registering its unit workflow, do so only for agents that have one.
 - `operations_need_id`: set it to `False` when an id-less instance should bind no [durable operations](#durable-capability-operations); the capability must then refuse its own id-less runs inside a durable workflow or flow.
 - `safe_at_runtime`: set it to `True` when the capability only observes the run, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], so it can be passed to `agent.run(capabilities=[...])` inside a durable workflow or flow, whatever it overrides.
-- `replay_patches`: not read yet.
+- `replay_patches`: the replay patch IDs the capability's `for_run` asks about. The run asks each once, in a fixed order, before any capability's `for_run`, so a durable engine records the answer at the same point every time. List only patches first asked at the start of a run, or new ones.
 
 ```python {title="observer_capability.py"}
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits

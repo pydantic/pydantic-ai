@@ -1449,7 +1449,7 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     assert deferred.id == 'docs'
 
 
-def _in_a_bundle(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+def _in_a_bundle(capability: AbstractCapability[object]) -> AbstractCapability[object]:
     return CombinedCapability([capability])
 
 
@@ -1468,7 +1468,7 @@ async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
     run_text: str,
     bundled: bool,
     expected: str,
-    wrap: Callable[[AbstractCapability[Any]], AbstractCapability[Any]],
+    wrap: Callable[[AbstractCapability[object]], AbstractCapability[object]],
 ) -> None:
     """A default a run-level bundle adds doesn't replace what the agent configured under its `id`.
 
@@ -1477,7 +1477,7 @@ async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
     """
 
     @dataclass
-    class Hint(AbstractCapability[Any]):
+    class Hint(AbstractCapability[object]):
         text: str = ''
 
         _: KW_ONLY
