@@ -70,6 +70,7 @@ from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
 from tests.harness._authority import untrusted
+from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 
@@ -519,19 +520,22 @@ def _write_sized_skill(library: Path, name: str, size: int) -> None:
     (library / name / 'SKILL.md').write_bytes(head + b'x' * (size - len(head)))
 
 
-async def test_coder_bundled_skills_look_at_100_skill_directories(tmp_path: Path) -> None:
-    for index in range(101):
-        _write_skill(tmp_path / '.agents' / 'skills', f'skill-{index:03}', 'A skill.')
+async def test_coder_bundled_skills_look_at_a_limited_number_of_skill_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shrink_bundled_skills_budget(monkeypatch, skill_directories=2)
+    for name in ('a', 'b', 'c'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
     _write_skill(tmp_path / '.claude' / 'skills', 'other', 'A skill.')
     [bundled] = _bound_skills(Coder[None]())
 
     catalog = await bundled.load(LocalWorkspaceBackend(tmp_path))
 
-    assert len(catalog.skills) == 100
+    assert [skill.name for skill in catalog.skills] == ['a', 'b']
     assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
         (
             'invalid',
-            f'Skipping the rest of {tmp_path}/{library}: bundled discovery looks at 100 skill directories at most.',
+            f'Skipping the rest of {tmp_path}/{library}: bundled discovery looks at 2 skill directories at most.',
         )
         for library in ('.agents/skills', '.claude/skills')
     ]
@@ -551,38 +555,43 @@ async def test_coder_bundled_skills_read_a_duplicate_name_once(tmp_path: Path) -
 
 
 @pytest.mark.parametrize('sizes', [True, False], ids=['sized', 'sizeless'])
-async def test_coder_bundled_skills_read_at_most_8_mib(tmp_path: Path, sizes: bool) -> None:
+async def test_coder_bundled_skills_cap_total_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sizes: bool
+) -> None:
     """Every byte read counts, a rejected oversized file included; a file of unknown size is checked once read."""
+    shrink_bundled_skills_budget(monkeypatch, total_bytes=350, skill_bytes=120)
     library = tmp_path / '.agents' / 'skills'
-    _write_sized_skill(library, 'a-huge', 1024 * 1024 + 1)
-    for index in range(9):
-        _write_sized_skill(library, f's{index}', 1_000_000)
+    _write_sized_skill(library, 'a-huge', 121)
+    for index in range(4):
+        _write_sized_skill(library, f's{index}', 100)
     [bundled] = _bound_skills(Coder[None]())
     backend = _ReadRecordingBackend(tmp_path, sizes=sizes)
 
     catalog = await bundled.load(backend)
 
-    total = 'reading it would pass the 8,388,608-byte limit on all skills.'
     if sizes:
-        # Sizes are known before reading: the huge file is never read, so eight others fit.
-        assert [skill.name for skill in catalog.skills] == [f's{index}' for index in range(8)]
-        skipped, unread = ['a-huge', 's8'], ['a-huge', 's8']
+        # Sizes are known before reading: the oversized file is never read, so three others fit.
+        assert [skill.name for skill in catalog.skills] == ['s0', 's1', 's2']
+        skipped, unread = ['a-huge', 's3'], ['a-huge', 's3']
     else:
-        # The huge file is read and counted, so the eighth other file passes the total once read, and the ninth is not read.
-        assert [skill.name for skill in catalog.skills] == [f's{index}' for index in range(7)]
-        skipped, unread = ['a-huge', 's7', 's8'], ['s8']
+        # The oversized file is read and counted, so `s2` passes the total once read, and `s3` is not read.
+        assert [skill.name for skill in catalog.skills] == ['s0', 's1']
+        skipped, unread = ['a-huge', 's2', 's3'], ['s3']
     paths = {name: f'{library}/{name}/SKILL.md' for name in skipped}
-    assert [entry.message for entry in catalog.skipped] == [
-        f'Skipping {paths["a-huge"]}: {paths["a-huge"]} is 1,048,577 bytes, over the 1,048,576-byte limit.',
-        *(f'Skipping {paths[name]}: {total}' for name in skipped[1:]),
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        ('invalid', f'Skipping {paths["a-huge"]}: {paths["a-huge"]} is 121 bytes, over the 120-byte limit.'),
+        *(
+            ('invalid', f'Skipping {paths[name]}: reading it would pass the 350-byte limit on all skills.')
+            for name in skipped[1:]
+        ),
     ]
-    assert {entry.reason for entry in catalog.skipped} == {'invalid'}
     assert not {f'{library}/{name}/SKILL.md' for name in unread} & set(backend.read_paths)
 
 
-async def test_coder_bundled_skills_skip_oversized_frontmatter(tmp_path: Path) -> None:
+async def test_coder_bundled_skills_skip_oversized_frontmatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shrink_bundled_skills_budget(monkeypatch, frontmatter_bytes=64)
     _write_skill(tmp_path / '.agents' / 'skills', 'short', 'A skill.')
-    _write_skill(tmp_path / '.agents' / 'skills', 'wordy', 'x' * 70_000)
+    _write_skill(tmp_path / '.agents' / 'skills', 'wordy', 'x' * 100)
     [bundled] = _bound_skills(Coder[None]())
 
     catalog = await bundled.load(LocalWorkspaceBackend(tmp_path))
@@ -590,7 +599,7 @@ async def test_coder_bundled_skills_skip_oversized_frontmatter(tmp_path: Path) -
     wordy = f'{tmp_path}/.agents/skills/wordy/SKILL.md'
     assert [skill.name for skill in catalog.skills] == ['short']
     assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
-        ('invalid', f'Skipping {wordy}: {wordy} has 70,013 bytes of frontmatter, over the 65,536-byte limit.')
+        ('invalid', f'Skipping {wordy}: {wordy} has 113 bytes of frontmatter, over the 64-byte limit.')
     ]
 
 

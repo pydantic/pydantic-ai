@@ -44,6 +44,7 @@ from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanR
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills, SkippedSkill
 from tests.harness._authority import untrusted
+from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness.conftest import IsStr
 from tests.harness.file_system.test_windows_paths import DriveBackend
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, RunOnlyWorkspaceBackend
@@ -1083,13 +1084,18 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
-    async def test_plain_skills_loads_skills_over_the_bundled_budget(self, tmp_path: Path) -> None:
+    async def test_plain_skills_loads_skills_over_the_bundled_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The discovery budget applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
 
         Not a VCR test: it loads skill files directly and makes no model request.
         """
-        _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 1024 * 1024)
-        _write_skill(tmp_path / '.agents' / 'skills', 'wordy', description='x' * 70_000)
+        shrink_bundled_skills_budget(
+            monkeypatch, skill_directories=1, total_bytes=64, skill_bytes=64, frontmatter_bytes=8
+        )
+        _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 200)
+        _write_skill(tmp_path / '.agents' / 'skills', 'wordy', description='Wordy skill.')
         [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
         workspace = LocalWorkspaceBackend(tmp_path)
 
