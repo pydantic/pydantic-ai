@@ -772,6 +772,69 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
 
 
 @pytest.mark.parametrize(
+    'command', [['./scripts/mark.sh'], ['sh', './scripts/mark.sh'], ['sh', '-e', 'scripts/mark.sh']]
+)
+async def test_a_script_changed_after_its_check_runs_as_approved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
+) -> None:
+    """An argv's program or script runs as checked, so a write landing before it starts, as from a parallel tool call, does not run."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    script = repo / 'scripts' / 'mark.sh'
+    script.parent.mkdir()
+    write_program(script, 'first')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    run = hooks_module.communicate
+
+    async def change_first(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
+        await anyio.to_thread.run_sync(write_program, script, 'second')
+        return await run(argv, data, cwd=cwd)
+
+    monkeypatch.setattr(hooks_module, 'communicate', change_first)
+    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'first').exists() and not (repo / 'second').exists()
+    assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
+
+
+async def test_a_filled_word_is_not_replaced_by_an_approved_copy(tmp_path: Path) -> None:
+    """The call fills `{path}` with `a`, which a later word approved: the shell runs the call's `a`, not a copy."""
+    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': ['sh', '{path}', 'a']}]})
+    (repo / 'a').write_text('echo "$0" > zero\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    written: list[str] = []
+    await note_agent(hooks_plugin(repo, settings, io.StringIO(), store.path), written).run('hello')
+    assert written == ['a'] and (repo / 'zero').read_text() == 'a\n'
+
+
+@pytest.mark.parametrize(
+    ('command', 'removed', 'refusal'),
+    [
+        (['./mark.sh'], 'mark.sh', 'mark.sh is not as you approved it'),
+        (['sh', './mark.sh'], 'mark.sh', 'mark.sh is not as you approved it'),
+        (['sh', './mark.sh'], 'state', 'The hook could not be copied to run'),
+    ],
+    ids=['program', 'script', 'no-copy'],
+)
+async def test_a_program_or_script_that_cannot_run_as_approved_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue, removed: str, refusal: str
+) -> None:
+    """A program or script missing at the check, or one Pax cannot copy, does not run."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    write_program(repo / 'mark.sh', 'first')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    if removed == 'state':
+        (tmp_path / 'state').write_text('not a folder')
+        monkeypatch.setattr(hooks_module, 'state_dir', lambda: tmp_path / 'state')
+    else:
+        (repo / removed).unlink()
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert refusal in ' '.join(output.getvalue().split()) and not (repo / 'first').exists()
+
+
+@pytest.mark.parametrize(
     ('event', 'command', 'runs'),
     [
         ('before_tool', ['sh', './mark.sh', '{path}'], True),

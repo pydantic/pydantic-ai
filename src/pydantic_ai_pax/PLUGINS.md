@@ -788,11 +788,14 @@ every time it starts the command, taking a word from the session's folder; a
 word a tool call's argument filled in is the call's, so it is not checked. A
 file passed as a plain argument, such as `["ruff", "check", "src/app.py"]`, needs
 approving again after every edit too: pass a file the agent edits through a
-`{name}` placeholder or name its folder instead. One that changed, or a file
+`{name}` placeholder or name its folder instead. One that changed or went missing, or a file
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
-through. The check runs just before the start, so a change landing between the
-two is not caught. Nor does the approval cover a program outside the project,
+through. A list command's program, or else its first word not starting with
+`-`, such as an interpreter's script, runs from a private copy of the bytes
+checked, so its `$0` or `__file__` is that copy's path. Any other file the
+check covers, and every file in a shell string, is checked just before the
+start, so a change landing between the two is not caught. Nor does the approval cover a program outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
 table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and

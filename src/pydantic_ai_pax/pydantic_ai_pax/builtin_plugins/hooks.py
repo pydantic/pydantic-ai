@@ -6,16 +6,20 @@ project's `.pax/settings.json` (or `.clai/settings.json` fallback) declares, onc
 
 import asyncio
 import errno
+import hashlib
 import ntpath
 import re
+import shutil
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from subprocess import DEVNULL
 from typing import IO, Literal
+from uuid import uuid4
 
 import anyio
 from opentelemetry.trace import INVALID_SPAN, Span, StatusCode
@@ -36,7 +40,8 @@ from pydantic_ai_pax.config.hooks import (
     project_program,
 )
 from pydantic_ai_pax.config.project_settings import load_project_settings
-from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
+from pydantic_ai_pax.config.settings_store import SettingsStore, read_regular_file
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.runtime.processes import kill_process_tree, program_executable
@@ -217,20 +222,36 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             else nullcontext(INVALID_SPAN)
         )
         with span_context as span:
-            done = await self._refusal(command, argv, args=args or {}, event=event) or await self._spawn(
-                argv, payload, cwd=workspace, timeout=command.timeout, event=event
-            )
+            copies = None if self.root is None else state_dir() / 'hooks' / uuid4().hex
+            try:
+                checked = await self._checked(command, argv, copies, args=args or {}, event=event)
+                done = (
+                    checked
+                    if isinstance(checked, HookRun)
+                    else await self._spawn(checked, payload, cwd=workspace, timeout=command.timeout, event=event)
+                )
+            finally:
+                if copies is not None:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(partial(shutil.rmtree, copies, ignore_errors=True))
             self._report(span, event, shown, done, tool=tool, timeout=command.timeout, content=content)
         return done
 
-    async def _refusal(
-        self, command: HookCommand, argv: str | list[str], *, args: Mapping[str, object], event: HookEvent
-    ) -> HookRun | None:
-        """The refusal of a command that does not run as filled, or `None` to run it.
+    async def _checked(
+        self,
+        command: HookCommand,
+        argv: str | list[str],
+        copies: Path | None,
+        *,
+        args: Mapping[str, object],
+        event: HookEvent,
+    ) -> HookRun | str | list[str]:
+        """The refusal of a command that does not run as filled, or what to run.
 
         On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
         matches whole. A project file the command runs, by `command_files`, runs only with the bytes
         `/plugins enable` approved. The approval is read each time, so `/plugins enable` takes effect at once.
+        An argv's project program or script runs from a private copy of the bytes checked, made in `copies`.
         Like an argument the OS cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
@@ -245,28 +266,67 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
                         stderr=f'The hook cannot take these arguments: {argv[0]} takes only ASCII letters, digits,'
                         f' spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
                     )
-        if self.root is None:
-            return None
-        changed = await anyio.to_thread.run_sync(self._changed, command, argv, self.root)
-        if changed is None:
-            return None
+        if self.root is None or copies is None:
+            return argv
+        try:
+            checked = await anyio.to_thread.run_sync(self._verified, command, argv, self.root, copies)
+        except OSError as exc:
+            return HookRun(outcome=refused, stderr=f'The hook could not be copied to run: {exc}')
+        if not isinstance(checked, Path):
+            return checked
         return HookRun(
             outcome=refused,
-            stderr=f'{changed} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
+            stderr=f'{checked} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
         )
 
-    def _changed(self, command: HookCommand, argv: str | list[str], root: Path) -> Path | None:
+    def _verified(
+        self, command: HookCommand, argv: str | list[str], root: Path, copies: Path
+    ) -> Path | str | list[str]:
         """The first project file `command`, run as `argv`, runs without the contents `/plugins enable` approved.
 
-        A word the tool call filled is the call's, such as a file it edits, so only words left as written count.
+        Else what to run, by `_pinned`. A word the tool call filled is the call's, such as a file it edits, so only
+        words left as written count.
         """
         configured = command.command
         if isinstance(configured, list):
             configured = [configured[0], *(word for word, run in zip(configured[1:], argv[1:]) if word == run)]
+        approved: dict[Path, bytes] = {}
         for path in command_files(configured, root, self.host.directory):
-            if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != file_sha256(path):
+            try:
+                contents = read_regular_file(path)
+            except OSError:
                 return path
-        return None
+            digest = hashlib.sha256(contents).hexdigest()
+            if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != digest:
+                return path
+            approved[path] = contents
+        return argv if isinstance(argv, str) else self._pinned(command, argv, approved, copies)
+
+    def _pinned(
+        self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], copies: Path
+    ) -> Path | list[str]:
+        """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
+
+        The script is the first word as written not starting with `-`, such as an interpreter's, and the copy goes in
+        the new folder `copies`. A script whose approved file was missing at the check is returned to refuse.
+        """
+        written = command.command[1:]
+        script = next((i for i, word in enumerate(written, 1) if not word.startswith('-')), 0)
+        if Path(argv[0]) in approved:
+            index, path = 0, Path(argv[0])
+        elif script and written[script - 1] == argv[script]:
+            index, path = script, self.host.directory / argv[script]
+        else:
+            return argv
+        if path not in approved:
+            if self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None:
+                return path
+            return argv
+        copies.mkdir(mode=0o700, parents=True)
+        copy = copies / path.name
+        copy.write_bytes(approved[path])
+        copy.chmod(0o700)
+        return [*argv[:index], str(copy), *argv[index + 1 :]]
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.
