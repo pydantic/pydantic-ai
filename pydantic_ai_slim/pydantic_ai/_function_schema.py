@@ -713,7 +713,11 @@ def _stock_secret_leaves(schema: Any) -> set[str] | None:
 
 
 def _is_secret_function(function: Any) -> bool:
-    """Whether `function` is one that Pydantic's schema for `SecretBytes` or `Secret[T]` validates with."""
+    """Whether `function` is one that Pydantic's schema for `SecretBytes` or `Secret[T]` validates with.
+
+    `Secret[T]`'s is private, so it is matched by name: if a Pydantic release renames it, no `Secret[T]` is stock, and
+    their parameters keep `main`'s raw bytes.
+    """
     if isinstance(function, type):
         return issubclass(function, SecretBytes | Secret)
     return getattr(function, '__qualname__', '').startswith('Secret.__get_pydantic_core_schema__')

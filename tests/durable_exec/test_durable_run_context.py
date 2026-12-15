@@ -2110,3 +2110,55 @@ async def test_dump_json_function_args_decides_a_mode_for_each_parameter():
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
     assert dumped == {'first': {'key': 'dGV4dA=='}, 'second': {'key': b'text'}}
+
+
+def use_base64(keys: Base64Keys) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def use_hex(keys: HexKeys) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,mode,arguments,sent',
+    [
+        pytest.param(
+            use_base64,
+            'base64',
+            {'keys': {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01'), 'plain': b'\xfd\x02'}},
+            {'keys': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI='}},
+            id='base64',
+        ),
+        pytest.param(
+            use_hex,
+            'hex',
+            {'keys': {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01')}},
+            {'keys': {'key': 'ff00', 'generic': 'fe01'}},
+            id='hex',
+        ),
+    ],
+)
+async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_model_argument(
+    function: Callable[..., str], mode: str, arguments: dict[str, Any], sent: dict[str, Any]
+):
+    """A tool with one model argument, the shape of the issue's report, finds its mode under the argument's own name.
+
+    A single model-like argument reaches the dump through the validator's `function-wrap` rather than a `TypedDict`
+    field. The original bytes come back through `JSON_CODEC` and the worker's revalidation. Not a VCR test: no model
+    request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    function_schema = toolset.tools[function.__name__].function_schema
+    assert function_schema.secret_bytes_modes == {'keys': mode}
+    validated = tool.args_validator.validate_python(arguments)
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == sent
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
