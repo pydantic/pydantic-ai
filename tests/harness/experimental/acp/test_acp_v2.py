@@ -1226,7 +1226,8 @@ class TestV2ApprovalsAndCancellation:
         async def slow_tool() -> str:
             started.set()
             await release.wait()
-            return 'done'  # pragma: no cover - cancelled before returning
+            # Cancelled before returning.
+            return 'done'  # pragma: no cover
 
         adapter = PydanticAIACPv2Agent(agent)
         client = V2WireClient()
