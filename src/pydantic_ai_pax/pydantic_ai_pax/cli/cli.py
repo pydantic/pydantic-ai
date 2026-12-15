@@ -168,6 +168,24 @@ def _send_to_live_session(arguments: list[str]) -> None:
         raise SystemExit(terminal_text(str(exc), keep='')) from exc
 
 
+def _compact_sessions(arguments: list[str]) -> None:
+    """`pax sessions compact`: store each message of step checkpoints saved before v2.58 once, as newer ones are."""
+    from pydantic_ai_harness.step_persistence import SqliteStepStore
+    from pydantic_ai_pax.paths import config_dir
+
+    argparse.ArgumentParser(
+        prog='pax sessions compact',
+        description='Shrink the step checkpoints Pax saved in sessions.db before v2.58. Sessions keep running meanwhile.',
+    ).parse_args(arguments)
+    database = config_dir() / 'sessions.db'
+    store = SqliteStepStore(database=database, media_store=None)
+    compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
+    print(
+        f'Compacted {compacted} step checkpoints. To return the freed space to the disk, close every Pax '
+        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
+    )
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -308,7 +326,9 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
-        if args.arguments:
+        if args.arguments[:1] == ['compact']:
+            _compact_sessions(args.arguments[1:])
+        elif args.arguments:
             _send_to_live_session(args.arguments[1:])
         else:
             _list_live_sessions()
@@ -1081,7 +1101,7 @@ def _resume_source(args: argparse.Namespace) -> None:
 
 def _validate_session_listing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.command == 'sessions' and (
-        args.arguments[:1] not in ([], ['send'])
+        args.arguments[:1] not in ([], ['send'], ['compact'])
         or args.model is not None
         or args.prompt is not None
         or args.request_limit is not None
@@ -1090,7 +1110,7 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         or args.port is not None
         or args.token_file is not None
     ):
-        parser.error('`sessions` takes only `send` and no chat or settings options')
+        parser.error('`sessions` takes only `send` or `compact` and no chat or settings options')
 
 
 def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

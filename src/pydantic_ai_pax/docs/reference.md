@@ -100,6 +100,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before v2.58; see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -4047,6 +4048,10 @@ Deleting sessions frees space inside `sessions.db` but does not shrink the file.
 it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
 that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
 and can need free disk of up to twice the file's size.
+
+Step checkpoints saved before v2.58 each hold their whole conversation. `pax sessions compact`
+stores those messages once, as newer checkpoints do, while sessions keep running; run `VACUUM`
+afterwards to shrink the file.
 
 ### Forking a conversation: `/fork`
 

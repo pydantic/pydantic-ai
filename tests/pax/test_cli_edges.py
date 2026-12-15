@@ -17,10 +17,12 @@ import pytest
 import pydantic_ai_pax.ui.rendering.splash
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai_harness.step_persistence import SqliteStepStore
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.cli import cli, self_update
 from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -154,7 +156,25 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '`sessions` takes only `send` and no chat or settings options' in result.stderr
+    assert '`sessions` takes only `send` or `compact` and no chat or settings options' in result.stderr
+
+
+def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner) -> None:
+    assert 'Compacted 0 step checkpoints' in run_cli('sessions', 'compact').stdout
+    database = config_dir() / 'sessions.db'
+    asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
+    with closing(sqlite3.connect(database)) as conn, conn:
+        # A checkpoint as Pax saved it before v2.58, with its history inline.
+        conn.execute(
+            'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+            ('r1', 0, '2026-01-01T00:00:00+00:00', '[]'),
+        )
+
+    result = run_cli('sessions', 'compact')
+    assert result.returncode == 0
+    assert result.stdout.startswith('Compacted 1 step checkpoints.')
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -986,6 +986,39 @@ class TestSqliteStoresEachMessageOnce:
             assert snap.messages == history
             assert [s.messages for s in await store.list_snapshots(run_id=run_id)] == [history]
 
+    async def test_compact_inline_snapshots_stores_their_messages_once(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        first, second = growing_histories(2)
+        await store.save_snapshot(ContinuableSnapshot(run_id='r0', step_index=0, messages=second))
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            # Rows releases before messages were stored once wrote, one of them unreadable.
+            conn.executemany(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                [
+                    (run_id, 0, '2026-01-01T00:00:00+00:00', ModelMessagesTypeAdapter.dump_json(history).decode())
+                    for run_id, history in (('r1', first), ('r2', second))
+                ]
+                + [('r3', 0, '2026-01-01T00:00:00+00:00', 'not json')],
+            )
+
+        assert await store.compact_inline_snapshots() == 2
+        assert await store.compact_inline_snapshots() == 0
+
+        with closing(sqlite3.connect(db)) as conn:
+            rows = dict(conn.execute('SELECT run_id, messages FROM snapshots').fetchall())
+        assert rows == {
+            'r0': json.dumps({'stored_messages': len(second)}),
+            'r1': json.dumps({'stored_messages': len(first)}),
+            'r2': json.dumps({'stored_messages': len(second)}),
+            'r3': 'not json',
+        }
+        assert _count(db, 'snapshot_messages') == len(second)
+        for run_id, history in (('r0', second), ('r1', first), ('r2', second)):
+            snap = await store.latest_snapshot(run_id=run_id)
+            assert snap is not None
+            assert snap.messages == history
+
     async def test_externalized_media_round_trips(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db)
