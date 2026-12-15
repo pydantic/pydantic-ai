@@ -77,6 +77,7 @@ class KeyTest:
 
     def frame(self, *, width: int, height: int) -> tuple[str, ...]:
         """Wrap the calibration report to fit the terminal frame."""
+        width = max(1, width)
         return tuple(self.report[start : start + width] for start in range(0, len(self.report), width))[
             : max(1, height - 2)
         ]

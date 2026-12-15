@@ -3,7 +3,7 @@
 The terminal shell stays in the directory it started in, except that resuming a Claude Code or Codex
 session moves it into that session's. Under `pax --web`, a session that moves
 records its new directory as its workspace, then loads its plugins again there: the coding tools,
-`repo_context`, skills, and MCP project files read it through `PluginHost.workspace`. The process's
+`repo_context`, skills, and MCP project files read it through `PluginHost.directory`. The process's
 working directory stays where Pax started, as other live sessions work in other directories.
 """
 

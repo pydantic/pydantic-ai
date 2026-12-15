@@ -185,7 +185,7 @@ class ServerForm:
         self._update('on-demand loading', defer_loading=False if self.on_demand else None)
 
     def set_description(self, text: str) -> None:
-        """Write the catalog description; empty text removes it, so the server's own one is used."""
+        """Write the catalog description; empty text removes it, so the catalog names the server."""
         self._update('description', description=text.strip() or None)
 
     def _field(self, key: str) -> JsonValue:
@@ -231,6 +231,7 @@ class ServerForm:
         if self.editing and self.original and name != self.original:
             self.store.delete(self.original)
             TokenStore(self.original).forget()  # Tokens belong to the old name; the renamed server signs in again.
+            self.store.forget_log(self.original)
         self.name = name
         return True
 
@@ -302,7 +303,7 @@ class ServerForm:
             rows.append(Option(value=OAUTH, label=f'OAuth sign-in: {"on" if self.oauth else "off"}'))
         rows.append(Option(value=ON_DEMAND, label=f'On demand: {"on" if self.on_demand else "off"}'))
         if self.on_demand:
-            rows.append(Option(value=DESCRIPTION, label=f'Description: {self.description or "(from the server)"}'))
+            rows.append(Option(value=DESCRIPTION, label=f'Description: {self.description or "(server name)"}'))
         return [
             *rows,
             Option(value=CONFIG, label=f'JSON Configuration ({"INVALID" if self.problem() else "valid"})'),
@@ -393,7 +394,7 @@ async def _edit_row(form: ServerForm, row: str, dialogs: Dialogs, editor: Editor
         description = await dialogs.text(
             title='Description',
             label='Description',
-            placeholder="what it is for; empty uses the server's own",
+            placeholder='what it is for; empty names the server',
             initial=form.description,
         )
         if description is not None:

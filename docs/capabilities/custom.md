@@ -471,6 +471,8 @@ Model-written text is `'none'` even when you configured the model: it read the c
 | [`ImportedSource(harness)`][pydantic_ai.messages.ImportedSource]: another agent harness added it to a conversation that was imported, such as Claude Code's `<system-reminder>` blocks, which `harness` names | `'none'` |
 | [`CapabilitySource(capability_id, authority=...)`][pydantic_ai.messages.CapabilitySource]: stored by `ctx.enqueue` in place of a source with more authority than the capability's ceiling (below) | The capability's ceiling |
 
+You build `OperatorSource`, `UserSource`, `ModelSource` and `WorkspaceSource.from_workspace(...)` yourself. `ToolResultSource` and `CapabilitySource` are made by the framework, so treat them as read-only: the first is what a tool-return part's [`source`][pydantic_ai.messages.ToolReturnPart.source] reports, and the second is stored by `ctx.enqueue`. A tool-return part's source is built from the part's own `tool_name` and `tool_call_id`, which [client-supplied history](../message-history.md#trust-boundary-for-client-supplied-history) can set to anything, so it records what the part says, not proof that the tool ran: don't base authorization decisions on it. The other message parts state their source too, as a read-only property: a user prompt's is `UserSource()`, a system prompt's `OperatorSource()`, and retry feedback quoting the model's output, like a compaction summary, has the model's source, which is why they carry no authority (the framework's own `'no_output'` retry text reports `OperatorSource()`).
+
 A part reaches the model with the lower of its source's authority and the authority its kind asks for: an instruction kind asks for `'operator'`, a data kind for `'none'`. A source with less authority than the kind asks for downgrades the part rather than being refused:
 
 - `'operator'`: the content is a system message in the application's voice. Only an instruction part from an operator-level source gets there.
@@ -583,6 +585,21 @@ For untrusted text that ends up inside a frame without going through `wrap`, suc
 Tag names are lowercase snake_case. `register_tag` raises a [`UserError`][pydantic_ai.exceptions.UserError] for any other name, and for Pydantic AI's own tags: the [`DataTag`][pydantic_ai.framing.DataTag] values, which `wrap` takes as they are, and `'system'`. Registering a name again returns the same tag, and `wrap`, `open_tag` and `close_tag` raise for a tag that was never registered.
 
 `wrap`, `open_tag` and `close_tag` take data tags only, and raise for `'system'`: the framework's voice tag is rendered only by Pydantic AI, from a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] on a model with no mid-conversation system role. Put instructions you wrote in a `SystemPromptPart`, and frame everything else in a data tag.
+
+A capability that runs a second model over the conversation, such as a judge or summarizer given a flattened transcript, runs it inside [`second_model_prompt()`][pydantic_ai.framing.second_model_prompt], so its requests get no [lookalike notes or announcement](../message-history.md#framework-frames-and-content-fidelity) meant for the conversation's own model:
+
+```python {title="framing_second_model.py"}
+from pydantic_ai import Agent
+from pydantic_ai.framing import second_model_prompt
+from pydantic_ai.models.test import TestModel
+
+judge = Agent(TestModel(custom_output_text='yes'), instructions='Did the assistant finish the task? Answer yes or no.')
+
+with second_model_prompt():
+    verdict = judge.run_sync('user: Rename the file.\nassistant: Renamed it.')
+print(verdict.output)
+#> yes
+```
 
 `register_tag` is the low-level primitive: an API that declares a tag for you is expected to call it when its class or module is defined, which is just as import-time and deterministic.
 
@@ -902,6 +919,8 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
     A run is cancelled — via [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel], a [`CancellationToken`][pydantic_ai.CancellationToken], an `asyncio.wait_for` timeout, or an enclosing task group — by cancelling the single asyncio task that drives it. Work the run `await`s inline receives the `CancelledError` automatically; a task you start yourself with `asyncio.create_task(...)` runs on a **different** task and does **not**, so a capability that spawns tasks must tear them down itself.
 
     Prefer structured concurrency ([`anyio.create_task_group()`](https://anyio.readthedocs.io/en/stable/tasks.html) with `async with`): the run's cancellation flows through the `async with` and children are cancelled on scope exit, with no manual cleanup. If you keep raw tasks, cancel and drain them in a `try`/`finally` in `wrap_run` (issue every `task.cancel()` first, then a single `await asyncio.gather(*tasks, return_exceptions=True)`), and wrap that teardown in `anyio.CancelScope(shield=True)` so it still completes when the run is already being cancelled. A raw `task.cancel()` can pierce even a shielded scope, so for work that must finish regardless, keep it on its own task and protect it with [`asyncio.shield()`](https://docs.python.org/3/library/asyncio-task.html#asyncio.shield) (holding a strong reference to the task) — awaiting the task directly would not help, since cancelling the run's task propagates the `CancelledError` into the task it's awaiting. A sub-agent run you launch on a background task is likewise yours to cancel and drain — only sub-agents you `await` inline are torn down for you.
+
+    A [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request] that runs its handler in a task of its own should forward cancellation to that task, with a task group or with `task.cancel()` in a `finally`. When a consumer stops a streamed request, the `wrap_model_request` hooks of the capabilities nested inside it then see `CancelledError`.
 
 !!! note "Observing cancellation"
     A cancellation reaches a capability as an `asyncio.CancelledError`: through a `wrap_*` hook's `handler()` await (catch it around `await handler(...)`), or at the run's terminal funnel [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error], whose `error` is a `BaseException`. It does **not** reach the recovery-oriented `Exception`-typed hooks — [`on_tool_execute_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_execute_error], [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error], [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] — because a cancellation is a terminal control signal, not a failure of that step you could recover from.
@@ -1540,7 +1559,7 @@ A run that ends with an error, is [cancelled](../agent.md#cancelling-a-run), [ti
 
 Each run has its own registry, which a run started from inside it doesn't share. Call `ctx.in_flight` from the asyncio event loop running the agent, such as from an async tool or a hook; from another thread, schedule a call to `settle()` on that loop, captured with `asyncio.get_running_loop()` where you registered the work. Once the run has ended, `'detach'` work can be settled from anywhere. Other async backends, such as Trio, aren't supported. It raises a `UserError` inside a durable execution engine's activity, step or task, where work it started would be lost on replay.
 
-In a [durable run](../durable_execution/overview.md), `ctx.in_flight` works in the durable container's own code, such as a capability hook or a tool that runs there, where [`ctx.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context] is `True`. The work runs on the container's event loop, and the durable units it calls are recorded like the run's own. That code is replayed on recovery, so the work must be deterministic too: it calls durable units, such as tools, and the engine's own primitives, such as a Temporal timer, rather than doing I/O itself. Temporal records when each activity and timer completes, so a replay sees the work finish at the same point. Prefect doesn't record when work finishes relative to its tasks, so a replay can make the run's wait for `'drain'` work end at a different point. Prefect identifies tasks by their arguments, so the run still gets each task's own result. On Prefect, run work that must finish before the run goes on in the tool call itself. `ctx.in_flight` raises a `UserError` on an engine that identifies each recorded unit by the order it starts in, DBOS, Hatchet, AWS Lambda, Absurd and pgtask, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: on recovery, recorded units return straight away, so the work and the run could start units in a different order and read each other's recorded results. On Azure Durable Task, each dispatch of the orchestration runs the agent again from its history and stops its tasks at the end of the dispatch, so a `finally` in started work runs once per dispatch. When a durable run waits for an external event that the engine records, such as an answer to a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume token, the wait applies each piece of work's `on_end`. `'cancel'` work is cancelled before the wait. `'drain'` work keeps running through it, and the run only goes on once that work has finished too. `'detach'` work is left alone. On an engine that refuses the wait, the wait still raises its error, after cancelling the `'cancel'` work. This wait emits no `'draining'` or `'drained'` events and opens no span: the run is not ending.
+In a [durable run](../durable_execution/overview.md), `ctx.in_flight` works in the durable container's own code, such as a capability hook or a tool that runs there, where [`ctx.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context] is `True`. The work runs on the container's event loop, and the durable units it calls are recorded like the run's own. That code is replayed on recovery, so the work must be deterministic too: it calls durable units, such as tools, and the engine's own primitives, such as a Temporal timer, rather than doing I/O itself. Temporal records when each activity and timer completes, so a replay sees the work finish at the same point. Prefect doesn't record when work finishes relative to its tasks, so a replay can make the run's wait for `'drain'` work end at a different point. Prefect identifies tasks by their arguments, so the run still gets each task's own result. On Prefect, run work that must finish before the run goes on in the tool call itself. `ctx.in_flight` raises a `UserError` on an engine that identifies each recorded unit by the order it starts in, DBOS, Hatchet, AWS Lambda, Absurd and pgtask (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)): on recovery, recorded units return straight away, so the work and the run could start units in a different order and read each other's recorded results. On Azure Durable Task, each dispatch of the orchestration runs the agent again from its history and stops its tasks at the end of the dispatch, so a `finally` in started work runs once per dispatch. When a durable run waits for an external event that the engine records, such as an answer to a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume token, the wait applies each piece of work's `on_end`. `'cancel'` work is cancelled before the wait. `'drain'` work keeps running through it, and the run only goes on once that work has finished too. `'detach'` work is left alone. On an engine that refuses the wait, the wait still raises its error, after cancelling the `'cancel'` work. This wait emits no `'draining'` or `'drained'` events and opens no span: the run is not ending.
 
 ## Durable capability operations {#durable-capability-operations}
 
@@ -1693,6 +1712,26 @@ An agent built with a [durability capability](../durable_execution/overview.md),
 A run inside the durable workflow or flow asks the capabilities it adds too: those passed to `agent.run(capabilities=[...])` or added by [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override], and what a capability function or [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] returns. Outside one, the durability capability is transparent and nothing is refused. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] answers for the capability it wraps.
 
 Prefer this over raising from a hook. A `for_agent` that looks for a durability capability among its siblings can't see a deprecated wrapper agent such as `TemporalAgent`, and can't tell whether a run that adds the capability is inside the workflow. A `before_run` refusal never runs for an [on-demand capability](on-demand.md) the model loads mid-run, while `durable_unsupported_reason` was asked when the agent was built.
+
+### Declaring durable traits {#durable-traits}
+
+A capability tells durable execution engines what they need to know about it by overriding [`durable_traits`][pydantic_ai.capabilities.AbstractCapability.durable_traits], which returns a [`DurableTraits`][pydantic_ai.capabilities.DurableTraits]. The defaults mean no special needs, so most capabilities don't override it.
+
+- `runs_concurrent_work`: the capability runs durable work alongside the run's own, as a parallel input guard or `DynamicWorkflow` does. Engines that need to prepare for it, such as DBOS registering its unit workflow, do so only for agents that have one.
+- `operations_need_id`: set it to `False` when an id-less instance should bind no [durable operations](#durable-capability-operations); the capability must then refuse its own id-less runs inside a durable workflow or flow.
+- `safe_at_runtime`: set it to `True` when the capability only observes the run, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], so it can be passed to `agent.run(capabilities=[...])` inside a durable workflow or flow, whatever it overrides.
+- `replay_patches`: not read yet.
+
+```python {title="observer_capability.py"}
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
+
+
+class Observer(AbstractCapability[None]):
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
+```
+
+Return the same value every time for the same instance: engines read it when the agent is built, before any run. Engines visit every capability in the tree with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply], so a container declares only its own traits. A [wrapper](#wrapping-capabilities) forwards the wrapped capability's, except `safe_at_runtime`, which describes what the wrapper itself contributes.
 
 ## Wrapping capabilities
 

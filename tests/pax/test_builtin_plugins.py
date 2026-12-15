@@ -2,7 +2,9 @@
 
 import asyncio
 import io
+import sqlite3
 from collections.abc import AsyncIterator, Coroutine, Sequence
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -51,8 +53,11 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'current_time',
     'label_cross_model_history',
     'refinement',
+    'advisor',
+    'memory',
     'system_one',
     'detect_loops',
     'plugin_loading',
@@ -78,14 +83,17 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'pydantic_ai_docs',
     'browser',
     'macroscope',
     'web',
     'web_search',
-    'sandbox',
-    'workspaces',
+    'workspace',
+    'spend_limits',
+    'worktrees',
 }
 OPT_IN = {
+    'advisor',
     'aoe',
     'browser',
     'cdp_browser',
@@ -96,15 +104,18 @@ OPT_IN = {
     'linear',
     'logfire_mcp',
     'macroscope',
+    'memory',
     'notion',
     'ordinal',
     'planning',
     'posthog',
+    'pydantic_ai_docs',
     'pylon',
     'slack',
+    'spend_limits',
     'web',
     'web_search',
-    'workspaces',
+    'worktrees',
 }
 
 
@@ -572,6 +583,29 @@ async def test_legacy_logfire_add_replaces_observability_without_duplicate_hosts
         assert len(plugins.capabilities()) == 1
         assert await plugins.command(['disable', 'logfire']) == 'Disabled observability.'
         assert not plugins.capabilities()
+    finally:
+        await plugins.close('exit')
+
+
+async def test_old_sandbox_and_workspaces_ids_reach_workspace_and_worktrees(tmp_path: Path) -> None:
+    """Rows saved under the old ids load as the new plugins and stay stored there. Local settings: no VCR."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    renamed = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id in ('workspace', 'worktrees'))
+    sandbox = next(plugin for plugin in renamed if plugin.id == 'workspace')
+    store.save_plugin(sandbox.model_copy(update={'id': 'sandbox', 'enabled': False}))
+    plugins = _loader(store, renamed)
+    try:
+        await plugins.load_all()
+        assert {entry.name: entry.loaded is not None for entry in plugins.entries()} == {
+            'workspace': False,
+            'worktrees': False,
+        }
+        assert await plugins.command(['enable', 'sandbox']) == 'Enabled workspace.'
+        assert (await plugins.command(['enable', 'workspaces'])).startswith('Enabled worktrees.')
+        assert [entry.name for entry in plugins.entries()] == ['workspace', 'worktrees']
+        with closing(sqlite3.connect(store.path)) as connection:
+            stored = {row[0] for row in connection.execute('SELECT id FROM plugins')}
+        assert stored == {'sandbox', 'workspaces'}, 'stored under the old ids, which older builds read'
     finally:
         await plugins.close('exit')
 
