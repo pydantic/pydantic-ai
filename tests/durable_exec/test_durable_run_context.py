@@ -22,6 +22,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    GetCoreSchemaHandler,
     Json,
     RootModel,
     Secret,
@@ -1799,9 +1800,35 @@ class Reordered(BaseModel):
         return dict(reversed(keys.items()))
 
 
+class StrippedSecret(SecretBytes):
+    """A `SecretBytes` whose schema reads the bytes with a validator of its own."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+        secret: Any = super().__get_pydantic_core_schema__(source, handler)
+        inner = core_schema.no_info_after_validator_function(
+            cls, core_schema.no_info_before_validator_function(bytes.strip, core_schema.bytes_schema())
+        )
+        stripped: Any = {
+            **secret,
+            'lax_schema': {**secret['lax_schema'], 'json_schema': inner, 'python_schema': inner},
+            'strict_schema': {**secret['strict_schema'], 'json_schema': inner, 'python_schema': inner},
+        }
+        return stripped
+
+
+class OwnSchema(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: StrippedSecret
+
+
 class Base64Pointer(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: SecretBytes
+
+
+def secret_subclass_with_its_own_schema(own: OwnSchema) -> str:
+    return 'ok'  # pragma: no cover
 
 
 def union_with_an_ordered_dict(item: Upload | OrderedDict[str, SecretBytes]) -> str:
@@ -1854,6 +1881,12 @@ SHARED_KEY = SecretBytes(b'text')
 @pytest.mark.parametrize(
     'function,arguments,sent',
     [
+        pytest.param(
+            secret_subclass_with_its_own_schema,
+            {'own': {'key': b' text '}},
+            {'own': {'key': b'text'}},
+            id='secret-subclass-with-its-own-schema',
+        ),
         pytest.param(
             union_with_an_ordered_dict,
             {'item': {'key': b'text'}},
