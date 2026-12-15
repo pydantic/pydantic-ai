@@ -27,7 +27,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, Tool
-from pydantic_ai.capabilities import SetToolMetadata
+from pydantic_ai.capabilities import DynamicCapability, SetToolMetadata
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -669,6 +669,45 @@ async def test_the_managed_layer_reaches_a_child_workflow_delegate(client: Clien
             ManagedChildWorkflowWorkflow.run,
             'Delegate it',
             id='test_subagents_temporal_managed_child_workflow',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'A managed permission rule denied this command' in output
+
+
+dynamic_managed_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='dynamic_managed_agent',
+    deps_type=type(None),
+    capabilities=[
+        DynamicCapability[None](lambda ctx: SubAgents[None](agents=[SubAgent(managed_worker)]), id='team'),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DynamicManagedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        managed = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
+        return (await dynamic_managed_agent.run(prompt, capabilities=[managed])).output
+
+
+async def test_the_managed_layer_reaches_a_delegate_a_dynamic_capability_builds(client: Client) -> None:
+    """The delegate tool comes from a factory resolved only inside the activity, so it can't be recognized at dispatch:
+    the layer, added per run so the activity can't read it from the agent, is carried anyway."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DynamicManagedWorkflow],
+        plugins=[AgentPlugin(dynamic_managed_agent), AgentPlugin(managed_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            DynamicManagedWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_dynamic_managed',
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=60),
         )
