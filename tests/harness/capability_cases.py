@@ -944,6 +944,7 @@ CASES: dict[str, CapabilityCase] = {
     '_ChildToolCallBudget': CapabilityCase(
         Anonymous('`SubAgents` attaches one to each managed child run with its own `tool_calls_limit`')
     ),
+    '_ChildToolCallOutcome': CapabilityCase(Anonymous('`SubAgents` attaches one with each `_ChildToolCallBudget`')),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),

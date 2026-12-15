@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt, WrapToolExecuteHandler
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, SkipToolExecution
 from pydantic_ai.messages import (
@@ -2026,6 +2026,19 @@ class _SkipTools(AbstractCapability[object]):
         raise SkipToolExecution('skipped')
 
 
+class _SkipToolsInWrap(AbstractCapability[object]):
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        raise SkipToolExecution('skipped')
+
+
 class _RetryAfterFirstRun(AbstractCapability[object]):
     async def after_tool_execute(
         self,
@@ -2058,6 +2071,7 @@ class _RecoverErrors(AbstractCapability[object]):
     ('capability', 'outcome', 'runs'),
     [
         pytest.param(_SkipTools(), 'budget', 0, id='skipped'),
+        pytest.param(_SkipToolsInWrap(), 'budget', 0, id='skipped-without-calling-handler'),
         pytest.param(_RetryAfterFirstRun(), 'budget', 1, id='hook-failed-after-it-ran'),
         pytest.param(_RecoverErrors(), 'ok', 2, id='error-recovered'),
     ],

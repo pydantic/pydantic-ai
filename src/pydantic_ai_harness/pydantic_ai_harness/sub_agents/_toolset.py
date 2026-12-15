@@ -19,7 +19,13 @@ import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError, WrapToolExecuteHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityOrdering,
+    HookTimeoutError,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -1740,14 +1746,14 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _child_budget(
         self, ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT], *, managed: bool
-    ) -> tuple[bool, RunUsage | None, UsageLimits | None, list[_ChildToolCallBudget]]:
+    ) -> tuple[bool, RunUsage | None, UsageLimits | None, list[AbstractCapability[AgentDepsT]]]:
         """Whether the child has its own budget, the usage it counts into (`None`: the parent's), and its limits.
 
-        Also the capability holding a managed child to its own `tool_calls_limit`, if any.
+        Also the capabilities holding a managed child to its own `tool_calls_limit`, if any.
         `managed` applies an owner's usage rules.
         """
         usage_limits: UsageLimits | None
-        budget: list[_ChildToolCallBudget] = []
+        budget: list[AbstractCapability[AgentDepsT]] = []
         if sub_agent.usage_limits is not None:
             # Isolated accounting so the per-child budget counts only this child.
             own_budget = True
@@ -1760,7 +1766,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 usage_limits = _managed_limits(
                     ctx.usage, parent=ctx.usage_limits, child=replace(sub_agent.usage_limits, tool_calls_limit=None)
                 )
-                budget = [] if tool_calls_limit is None else [_ChildToolCallBudget(tool_calls_limit)]
+                if tool_calls_limit is not None:
+                    budget = [child_budget := _ChildToolCallBudget(tool_calls_limit), child_budget.outcome]
         else:
             own_budget = False
             child_usage = None if self._forward_usage else RunUsage()
@@ -2130,18 +2137,58 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
 
 
 @dataclass
+class _ChildToolCallOutcome(AbstractCapability[Any]):
+    """Note which of a managed child's calls core counted for `_ChildToolCallBudget`.
+
+    Innermost, so it sees a tool's outcome before any other capability recovers or fails it: core counts a call
+    whose tool returned, even if a later hook fails, but not one whose error a hook recovered.
+    """
+
+    ran: set[str] = dataclass_field(default_factory=set[str])
+    failed: set[str] = dataclass_field(default_factory=set[str])
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost')
+
+    def counted(self, call: ToolCallPart) -> bool:
+        return call.tool_call_id in self.ran and call.tool_call_id not in self.failed
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        error: Exception,
+    ) -> Any:
+        self.failed.add(call.tool_call_id)
+        try:
+            raise error
+        finally:
+            del error
+
+    async def after_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        self.ran.add(call.tool_call_id)
+        return result
+
+
+@dataclass
 class _ChildToolCallBudget(AbstractCapability[Any]):
     """Hold a managed child sharing its parent's usage to its own `tool_calls_limit`, counting only its own calls.
 
     A call counts from when it starts, as the shared limit counts calls in flight, and is refunded unless core
-    counted it: core counts a call a hook skipped, and one whose tool returned, even if a later hook fails, but not
-    one whose error a hook recovered. Being the child's last capability, its hooks see the tool's outcome first.
+    counted it. Outermost, so it also keeps a call any other capability skipped, which core counts.
     """
 
     limit: int
     calls: int = 0
-    ran: set[str] = dataclass_field(default_factory=set[str])
-    failed: set[str] = dataclass_field(default_factory=set[str])
+    outcome: _ChildToolCallOutcome = dataclass_field(default_factory=_ChildToolCallOutcome)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
 
     async def wrap_tool_execute(
         self,
@@ -2165,29 +2212,8 @@ class _ChildToolCallBudget(AbstractCapability[Any]):
         return result
 
     def _refund_unless_counted(self, call: ToolCallPart) -> None:
-        if call.tool_call_id not in self.ran or call.tool_call_id in self.failed:
+        if not self.outcome.counted(call):
             self.calls -= 1
-
-    async def on_tool_execute_error(
-        self,
-        ctx: RunContext[Any],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        error: Exception,
-    ) -> Any:
-        self.failed.add(call.tool_call_id)
-        try:
-            raise error
-        finally:
-            del error
-
-    async def after_tool_execute(
-        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
-    ) -> Any:
-        self.ran.add(call.tool_call_id)
-        return result
 
 
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:
