@@ -64,6 +64,7 @@ from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, scripted_model
+from ._context import bounded_until
 
 
 def _env_toolset(
@@ -831,14 +832,14 @@ class TestSameRunConcurrentCwd:
         async def run_a() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-a; while [ ! -f release-a ]; do sleep 0.01; done; cd subdir'
+                    ctx, f'touch started-a; {bounded_until("[ -f release-a ]")}; cd subdir'
                 )
             )
 
         async def run_b() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-b; while [ ! -f started-a ]; do sleep 0.01; done; cd other'
+                    ctx, f'touch started-b; {bounded_until("[ -f started-a ]")}; cd other'
                 )
             )
             b_finished.set()
