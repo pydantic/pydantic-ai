@@ -17,10 +17,16 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    UnavailableWorkspace,
+    Workspace,
+    WorkspaceUnavailableError,
+)
 
 from .conftest import Instrumented, try_import
-from .workspace_fakes import RunOnlyWorkspaceBackend
+from .workspace_fakes import FakeWorkspace, RunOnlyWorkspaceBackend
 
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the slim install.
@@ -69,6 +75,7 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
         await ctx.workspace.make_dir('docs')
         await ctx.workspace.write_text('docs/notes.txt', 'hello')
         text = await ctx.workspace.read_text('docs/notes.txt')
+        await ctx.workspace.stat('docs/notes.txt')
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
         await ctx.workspace.move('docs/copy.txt', 'docs/moved.txt')
         await ctx.workspace.list_dir('docs')
@@ -90,8 +97,7 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
     expected = {True: snapshot([
         {'name': 'workspace make_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
-        {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
-        {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
+        {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5}, {'name': 'workspace stat', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'}, {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
         {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/docs/copy.txt'},
         {'name': 'workspace list_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs'},
@@ -102,8 +108,7 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
     ]), False: snapshot([
         {'name': 'workspace make_dir', 'status': 'UNSET'},
         {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.size': 5},
-        {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 5},
-        {'name': 'workspace copy', 'status': 'UNSET'},
+        {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 5}, {'name': 'workspace stat', 'status': 'UNSET'}, {'name': 'workspace copy', 'status': 'UNSET'},
         {'name': 'workspace move', 'status': 'UNSET'},
         {'name': 'workspace list_dir', 'status': 'UNSET'},
         {'name': 'workspace realpath', 'status': 'UNSET'},
@@ -122,6 +127,43 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
         for span in exporter.get_finished_spans()
         if span.name.startswith('workspace ')
     } == {('local', str(tmp_path))}
+
+
+async def test_a_ref_made_by_the_call_is_recorded(instrumented: Instrumented) -> None:
+    """A backend that creates its environment, and gets its ref, on its first call names it on that call's span."""
+    instrumentation, exporter = instrumented(False)
+    backend = FakeWorkspace('lazy')
+    agent = Agent(TestModel(call_tools=['look']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def look(ctx: RunContext[object]) -> bool:
+        return await ctx.workspace.exists('notes.txt')
+
+    await agent.run('go', workspace=backend)
+
+    assert backend.create_calls == 1
+    assert [
+        (span.name, dict(span.attributes or {}))
+        for span in exporter.get_finished_spans()
+        if span.name.startswith('workspace ')
+    ] == snapshot(
+        [('workspace exists', {'pydantic_ai.workspace.provider': 'fake', 'pydantic_ai.workspace.id': 'fake-lazy'})]
+    )
+
+
+async def test_an_unavailable_workspace_records_nothing(instrumented: Instrumented) -> None:
+    instrumentation, exporter = instrumented(False)
+    agent = Agent(TestModel(call_tools=['look']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def look(ctx: RunContext[object]) -> str:
+        with pytest.raises(WorkspaceUnavailableError):
+            await ctx.workspace.exists('notes.txt')
+        return 'done'
+
+    await agent.run('go', workspace=UnavailableWorkspace('no workspace here'))
+
+    assert [span.name for span in exporter.get_finished_spans() if span.name.startswith('workspace ')] == []
 
 
 async def test_wrappers_and_shell_commands_add_no_spans(tmp_path: Path, instrumented: Instrumented) -> None:
