@@ -44,6 +44,7 @@ from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import Orchestrator
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    DialogClosed,
     DialogOpened,
     Item,
     ItemAdded,
@@ -915,10 +916,16 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
         assert view.dialogs == {}
 
         # A bare command that opens a menu in the page is no input for a session.
+        client = LocalClient(service, made.sessions_in((await tools.workspaces().get(workspace)).path)[0].id)
         with pytest.raises(ValueError, match='/set opens a menu in the page'):
-            await LocalClient(service, made.sessions_in((await tools.workspaces().get(workspace)).path)[0].id).send(
-                '/set'
-            )
+            await client.send('/set')
+
+        # Nor does a dialog reach it.
+        async with client.messages() as messages:
+            assert isinstance(await anext(messages), Snapshot)
+            service.hub.publish(DialogClosed(id='settings'))
+            service.hub.publish(SessionsChanged())
+            assert isinstance(await anext(messages), SessionsChanged)
 
 
 async def test_without_the_workspaces_plugin(tmp_path: Path) -> None:
