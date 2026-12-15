@@ -861,17 +861,14 @@ _STANDALONE_CODE_MODE = _StandaloneCodeMode()
 
 
 def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
+    """`ctx` attributed to a stand-in in this toolset's namespace, so `ctx.instrumentation` accepts its keys.
 
-    A `CodeModeToolset` used without a registered `CodeMode`, such as one registered directly in
-    `Agent(toolsets=[...])` or called directly, has no owning capability, so it records for a stand-in in the
-    same namespace. A durable unit's context records without a capability already.
+    Always the stand-in, not the capability that owns the call: a `CodeModeToolset` can be registered directly in
+    `Agent(toolsets=[...])` with no owner, or returned from any capability's `get_toolset()`, whose namespace
+    isn't this one. The toolset only annotates the tool call span, which records no capability. A durable unit's
+    context records without a capability already.
     """
-    if (
-        isinstance(ctx, DurableRunContext)
-        or ctx._own_capability() is not None  # pyright: ignore[reportPrivateUsage]
-        or ctx._calling_capability_id() is not None  # pyright: ignore[reportPrivateUsage]
-    ):
+    if isinstance(ctx, DurableRunContext):
         return ctx
     return ctx._attributed_to(_STANDALONE_CODE_MODE)  # pyright: ignore[reportPrivateUsage]
 

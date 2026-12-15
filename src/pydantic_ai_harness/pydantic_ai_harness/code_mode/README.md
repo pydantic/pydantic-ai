@@ -955,8 +955,9 @@ statement of it that failed is not the call's outcome.
 
 Monty has no typed marker for a resource limit, so the limit is read from its error, backed by a
 structural signal where one exists (a duration stop has no traceback). A nested tool's error is
-recorded as a limit only when its `MemoryError` carries Monty's `memory limit exceeded` wording, or
-its `RuntimeError` reads exactly `suspension limit N exceeded`.
+recorded as a limit only when its `MemoryError` carries Monty's `memory limit exceeded` wording, its
+`RuntimeError` reads exactly `suspension limit N exceeded`, or its `RecursionError` carries
+`maximum recursion depth exceeded`.
 
 ## Recognizing `run_code` calls
 

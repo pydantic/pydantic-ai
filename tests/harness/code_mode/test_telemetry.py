@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
@@ -374,3 +374,29 @@ class TestRunCodeFailureTelemetry:
             sync_code='None',
             capability=CodeMode[None](eager=True),
         ) == [{'pydantic_ai.code_mode.budget_exhausted': False}]
+
+
+@dataclass
+class ContributesCodeModeToolset(AbstractCapability[object]):
+    """A user's capability that returns a `CodeModeToolset` from `get_toolset()`, so it owns `run_code`."""
+
+    def get_toolset(self) -> CodeModeToolset[object]:
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        return CodeModeToolset(FunctionToolset[object](tools=[add]))
+
+
+async def test_a_toolset_from_another_capability_still_records(instrumented: Instrumented) -> None:
+    """The owning capability has no `code_mode` namespace, so the call records for the stand-in and doesn't fail."""
+    instrumentation, exporter = instrumented(False)
+    agent = Agent(
+        run_code_snippets('1 / 0', 'await add(a=1, b=2)'),
+        capabilities=[ContributesCodeModeToolset(), instrumentation],
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert code_mode_attributes(exporter) == [run_code_span(error_kind='runtime'), run_code_span()]
+

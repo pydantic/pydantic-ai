@@ -1043,6 +1043,14 @@ CASES: dict[str, CapabilityCase] = {
             'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
         )
     ),
+    '_StandaloneCodeMode': CapabilityCase(
+        Anonymous('the hookless stand-in a `CodeModeToolset` call records its span attributes for; never configured')
+    ),
+    '_StandaloneDynamicWorkflow': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a `DynamicWorkflowToolset` call records its span attributes for; never configured'
+        )
+    ),
     '_CompleteSummary': CapabilityCase(
         Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),
