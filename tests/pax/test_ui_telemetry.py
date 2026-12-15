@@ -22,8 +22,9 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
-from termflow.tui.menu import MenuResult
-from termflow.tui.textinput import TextInputResult
+from termflow.tui import MenuItem
+from termflow.tui.menu import Menu, MenuResult
+from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
@@ -39,7 +40,7 @@ from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, run_flow_async
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -128,30 +129,51 @@ class Paint:
         return f'Reset {row.key}.'
 
 
-async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMemorySpanExporter) -> None:
-    fields = FieldMenu(Paint())
+def scripted(picks: list[str | None], choices: list[str], typed: list[str]) -> Runners:
+    """Pick field rows by key (`None` closes the list), choose values, and type text, in order."""
 
-    def edit() -> list[str]:
-        color, note = fields.rows
-        return [fields.apply(color, 'blue'), fields.apply(note, 'my private note')]
+    def run_list(menu: Menu) -> MenuResult:
+        key = picks.pop(0)
+        return MenuResult(cancelled=True) if key is None else MenuResult(item=MenuItem(key, value=key))
+
+    def run_choice(menu: Menu) -> MenuResult:
+        choice = choices.pop(0)
+        return MenuResult(item=MenuItem(choice, value=choice))
+
+    def run_text(widget: TextInput) -> TextInputResult:
+        return TextInputResult(value=typed.pop(0))
+
+    return Runners(run_list=run_list, run_choice=run_choice, run_text=run_text)
+
+
+async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMemorySpanExporter) -> None:
+    source = Paint()
+    runners = scripted(['color', 'note', None], ['blue'], ['my private note'])
 
     async def paint(args: list[str]) -> str:
-        return '\n'.join(await run_worker(edit))
+        return '\n'.join(await run_flow_async(FieldMenu(source), runners))
 
     commands = Commands()
     commands.register(Command(name='paint', description='Paint', handler=paint))
     assert await commands.execute_async('/paint the fence') == 'Saved color.\nSaved note.'
-    menu = 'tests.pax.test_ui_telemetry:test_a_command_its_menu_and_the_fields_it_changes_nest.edit'
+    step, edit = 'ui.menus.field_menu:_next_step', 'ui.menus.field_menu:_edit'
+    picked = (f'menu {step}', {'menu': step, 'result': 'tuple'})
+    edited = (f'menu {edit}', {'menu': edit, 'result': 'str'})
     assert recorded(exporter) == [
+        picked,
         ('Paint field color set', {'menu': 'Paint', 'field': 'color', 'choice': 'blue'}),
+        edited,
+        picked,
         ('Paint field note set', {'menu': 'Paint', 'field': 'note'}),
-        (f'menu {menu}', {'menu': menu, 'result': 'list'}),
+        edited,
+        (f'menu {step}', {'menu': step, 'result': 'NoneType'}),
         ('command /paint', {'command': 'paint', 'arguments': 2}),
     ]
-    color, note, opened, command = exporter.get_finished_spans()
-    assert all(span.parent is not None for span in (color, note, opened))
-    assert color.parent == note.parent == opened.context
-    assert opened.parent == command.context
+    *widgets, command = exporter.get_finished_spans()
+    _, color, color_edit, _, note, note_edit, _ = widgets
+    assert color.parent == color_edit.context and note.parent == note_edit.context
+    menus = [span for span in widgets if span not in (color, note)]
+    assert all(span.parent == command.context for span in menus)
     assert all(
         span.instrumentation_scope and span.instrumentation_scope.name == 'pax'
         for span in exporter.get_finished_spans()
