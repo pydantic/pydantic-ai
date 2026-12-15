@@ -221,7 +221,8 @@ _executing_tool_call: ContextVar[str | None] = ContextVar('_executing_tool_call'
 def _unit_key(kind: str, run_id: str | None, *parts: object) -> str:
     """A `dispatch_concurrent_unit` key naming a unit of `kind` in a run, with `parts` naming it within the run.
 
-    The run ID is length-prefixed, so no two runs' keys collide; only the last part may contain `-`.
+    The run ID is length-prefixed, so it separates `kind` from `parts` and no two runs' keys collide. `kind` and the
+    parts may contain `-`.
     """
     run = run_id or ''
     return '-'.join([kind, f'{len(run)}:{run}', *map(str, parts)])
