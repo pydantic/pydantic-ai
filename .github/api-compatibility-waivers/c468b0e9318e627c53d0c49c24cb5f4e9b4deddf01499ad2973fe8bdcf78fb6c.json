@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Adds the `webrtc_attach_applies_instructions` and `context_reaches_tool_result_reply` flags to `DEFAULT_REALTIME_PROFILE`, both defaulting to `True`, so a profile that doesn't set them behaves as before. Additive: no entry is removed or changed.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16530"
+}
