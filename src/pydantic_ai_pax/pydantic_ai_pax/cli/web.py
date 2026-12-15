@@ -16,7 +16,7 @@ from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, opened_project
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT, SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -99,19 +99,24 @@ async def run_web(
     # Sessions opened from the browser name the input they drop here, as no terminal shows them.
     shell.process.live.shown_console = console
     with open(os.devnull, 'w', encoding='utf-8') as sink:
-        # Sessions opened from the browser log nothing: their output would interleave with this one's.
-        shell.process.live.build = lambda directory: _web_session(
-            settings_for=settings_for,
-            project=with_current_approvals(launch_project, store=store)
-            if directory in (None, launched_in)
-            else load_project_settings(directory, store=store),
-            console=Console(file=sink, force_terminal=False),
-            workspace=directory or launched_in,
-            agent=agent,
-            deps=deps,
-            process=shell.process,
-            agent_folder=agent_folder,
-        )
+
+        def build(directory: Path | None) -> SessionRuntime[object, object]:
+            workspace, project = opened_project(
+                directory, launched_in=launched_in, launch_project=launch_project, store=store
+            )
+            # Sessions opened from the browser log nothing: their output would interleave with this one's.
+            return _web_session(
+                settings_for=settings_for,
+                project=project,
+                console=Console(file=sink, force_terminal=False),
+                workspace=workspace,
+                agent=agent,
+                deps=deps,
+                process=shell.process,
+                agent_folder=agent_folder,
+            )
+
+        shell.process.live.build = build
         await _serve_web(
             shell,
             console=console,
@@ -206,25 +211,17 @@ async def _serve_web(
             async with create_task_group() as workers:
                 workers.start_soon(shell.process.namer.run)
                 try:
-                    notice = ''
-                    if resume is not None or session_id is not None:
-                        notice = await shell.sessions.start(
-                            resume=resume,
-                            resume_from=resume_from,
-                            session_id=session_id,
-                            fork=fork_session,
-                            defer_notify=True,
-                        )
-                    await shell.loader.load_all()
-                    if _loaded_web(shell.loader) is None:
-                        with shell.loader.starting():
-                            await shell.loader.load(WEB, reason='startup')
-                    web = _loaded_web(shell.loader)
-                    assert web is not None, 'a failed load raises'
-                    # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
-                    web.own_agent = own_agent
-                    # Now that observability has subscribed and plugins have loaded.
-                    await shell.sessions.finish_start()
+                    async with shell.sessions.launching(
+                        resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                    ) as notice:
+                        await shell.loader.load_all()
+                        if _loaded_web(shell.loader) is None:
+                            with shell.loader.starting():
+                                await shell.loader.load(WEB, reason='startup')
+                        web = _loaded_web(shell.loader)
+                        assert web is not None, 'a failed load raises'
+                        # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
+                        web.own_agent = own_agent
                     if notice:
                         console.print(notice, markup=False)
                     # Before the page is reachable, so a browser opening a session at once finds Pax serving them.

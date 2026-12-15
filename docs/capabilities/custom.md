@@ -36,7 +36,7 @@ State you *derive* from those fields is the exception, and `cached_property` is 
 
 Whatever your `combine` returns, the result never has more [authority](#where-the-content-came-from) than the least trusted capability it merged: if one was lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], the combined capability is lowered to match.
 
-**A capability supplied for a run** overrides its agent-level namesake outright — `agent.run(capabilities=[Thinking(effort='high')])` replaces the agent's `Thinking` rather than merging with it. A run states what *this* run does, so merging would let an agent-level setting the run meant to replace survive, and let an agent-level allow-list widen a restriction the run was passed to impose. `combine` is not consulted across layers.
+**A capability supplied for a run** overrides its agent-level namesake outright — `agent.run(capabilities=[Thinking(effort='high')])` replaces the agent's `Thinking` rather than merging with it. A run states what *this* run does, so merging would let an agent-level setting the run meant to replace survive, and let an agent-level allow-list widen a restriction the run was passed to impose. `combine` is not consulted across layers. A capability whose [`is_bundled_default`][pydantic_ai.capabilities.AbstractCapability.is_bundled_default] returns `True`, such as the workspace `Skills` a run-level harness `Coder` bundles, is the exception: an agent-level namesake that isn't itself a bundled default wins over it.
 Unrelated capability classes cannot share an `id` across layers. A transparent wrapper that retains its wrapped capability's `id`, such as `prefix_tools()`, can replace that capability across layers; this does not allow different wrapper classes to merge within one layer.
 
 To keep two rather than resolving them, pass a distinct `id` to each, or `id=None` to opt back into the derived-and-disambiguated ids. An `id` you pass to a capability that declares no default is a name you chose, so passing the same one twice is reported as a collision rather than merged.
@@ -1720,7 +1720,7 @@ A capability tells durable execution engines what they need to know about it by 
 - `runs_concurrent_work`: the capability runs durable work alongside the run's own, as a parallel input guard or `DynamicWorkflow` does. Engines that need to prepare for it, such as DBOS registering its unit workflow, do so only for agents that have one.
 - `operations_need_id`: set it to `False` when an id-less instance should bind no [durable operations](#durable-capability-operations); the capability must then refuse its own id-less runs inside a durable workflow or flow.
 - `safe_at_runtime`: set it to `True` when the capability only observes the run, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], so it can be passed to `agent.run(capabilities=[...])` inside a durable workflow or flow, whatever it overrides.
-- `replay_patches`: not read yet.
+- `replay_patches`: the replay patch IDs the capability's `for_run` asks about. The run asks each once, in a fixed order, before any capability's `for_run`, so a durable engine records the answer at the same point every time. List only patches first asked at the start of a run, or new ones.
 
 ```python {title="observer_capability.py"}
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits

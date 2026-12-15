@@ -13,9 +13,9 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.meta import _is_muse_model  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import (
-    _GPT_6_3_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _GPT_6_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _RESPONSES_AUDIO_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     OpenAIJsonSchemaTransformer,
     OpenAIModelProfile,
     # Keep the provider-specific specialization private; the provider only selects it.
@@ -162,7 +162,7 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # On Responses, only GPT-6.3 Astra takes `input_audio` (live-verified 2026-12-12; GPT-6.2 and GPT-5.6
                 # answer "Audio input is not supported by this model").
                 # https://developers.openai.com/api/docs/guides/audio-understanding
-                openai_responses_supports_audio_input=model_name.startswith(_GPT_6_3_MODEL_PREFIXES),
+                openai_responses_supports_audio_input=model_name.startswith(_RESPONSES_AUDIO_INPUT_MODEL_PREFIXES),
                 # Measured live: every model from `gpt-4o-mini` through `gpt-5.5` rejects a `tool_choice` naming a tool
                 # that only an `additional_tools` item declares, and GPT-5.6 and GPT-6 accept it. Those are the models
                 # with explicit cache breakpoints. Set here with `tool_addition_mode`, since the item is first-party.
