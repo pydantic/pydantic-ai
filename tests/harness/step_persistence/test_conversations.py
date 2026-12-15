@@ -409,6 +409,34 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(
     assert await store.prune_runs(finished_before=cutoff) == 0
 
 
+async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A chain deeper than the recursion limit prunes, each batch below the runs of the next."""
+    batches: list[list[str]] = []
+    delete_runs = conversations_module._delete_runs  # pyright: ignore[reportPrivateUsage]
+
+    def record(conn: sqlite3.Connection, runs: list[tuple[str]]) -> int:
+        batches.append([run_id for (run_id,) in runs])
+        return delete_runs(conn, runs)
+
+    monkeypatch.setattr(conversations_module, '_delete_runs', record)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = SqliteStepStore(database=store.database)
+    await steps.register_run(RunRecord(run_id='0'))
+    depth = sys.getrecursionlimit() + 10
+    old = (datetime.now(UTC) - timedelta(days=40)).isoformat()
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO runs (run_id, parent_run_id, metadata, started_at) VALUES (?, ?, '{}', ?)",
+            [(str(i), str(i - 1), old) for i in range(1, depth)],
+        )
+        conn.executemany(
+            "INSERT INTO events (run_id, kind, step_index, timestamp, metadata) VALUES (?, 'run_completed', 0, ?, '{}')",
+            [(str(i), old) for i in range(depth)],
+        )
+    assert await store.prune_runs(finished_before=datetime.now(UTC)) == depth
+    assert [int(run_id) for batch in batches for run_id in batch] == list(reversed(range(depth)))
+
+
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])

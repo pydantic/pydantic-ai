@@ -672,21 +672,15 @@ class SqliteSessionStore:
                     "WHERE json_extract(metadata, '$.outcome') IN ('running', 'failed', 'cancelled')"
                 )
             }
-            children: dict[str, list[str]] = {}
-            for run_id, parent in conn.execute(
-                'SELECT run_id, parent_run_id FROM runs WHERE parent_run_id IS NOT NULL'
-            ):
-                children.setdefault(parent, []).append(run_id)
-        prunable: dict[str, bool] = {}
-
-        def whole(run_id: str) -> bool:
-            """Whether `run_id` and every run below it may go."""
-            if run_id not in prunable:
-                prunable[run_id] = False  # A cycle keeps its runs.
-                prunable[run_id] = run_id in finished and all(whole(child) for child in children.get(run_id, ()))
-            return prunable[run_id]
-
-        runs = [(run_id,) for run_id in sorted(finished) if whole(run_id)]
+            parents: dict[str, str | None] = dict(conn.execute('SELECT run_id, parent_run_id FROM runs'))
+        for kept in parents.keys() - finished:
+            # A kept run keeps the runs above it, so deleting the conversation later still finds it.
+            above = parents[kept]
+            while above is not None and above in finished:
+                finished.discard(above)
+                above = parents.get(above)
+        # Deepest first, so a prune stopped between batches never leaves a run whose parent is gone.
+        runs = [(run_id,) for run_id in sorted(finished, key=lambda run_id: _depth(parents, run_id), reverse=True)]
         deleted = 0
         for start in range(0, len(runs), _PRUNE_BATCH):
             with self._connection() as conn:
@@ -696,6 +690,16 @@ class SqliteSessionStore:
 
 _PRUNE_BATCH = 100
 """Runs `prune_runs` deletes per transaction."""
+
+
+def _depth(parents: dict[str, str | None], run_id: str) -> int:
+    """How many runs are above `run_id`; a cycle counts once."""
+    seen = {run_id}
+    above = parents.get(run_id)
+    while above is not None and above not in seen:
+        seen.add(above)
+        above = parents.get(above)
+    return len(seen)
 
 
 def _tables(conn: sqlite3.Connection) -> set[str]:
