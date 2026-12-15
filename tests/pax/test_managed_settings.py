@@ -142,9 +142,9 @@ def context(store: SettingsStore, managed: LoadedManaged | None, **settings: Jso
 @pytest.mark.parametrize(
     ('platform', 'expected'),
     [
-        ('linux', '/etc/pax/managed-settings.json'),
-        ('freebsd14', '/etc/pax/managed-settings.json'),
-        ('darwin', '/Library/Application Support/Pax/managed-settings.json'),
+        ('linux', str(Path('/etc/pax') / 'managed-settings.json')),
+        ('freebsd14', str(Path('/etc/pax') / 'managed-settings.json')),
+        ('darwin', str(Path('/Library/Application Support/Pax') / 'managed-settings.json')),
         ('win32', str(Path('/programs') / 'Pax' / 'managed-settings.json')),
     ],
 )
