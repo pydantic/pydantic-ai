@@ -151,6 +151,8 @@ class BaseGoogleProvider(Provider[Client], ABC):
 class GoogleProvider(BaseGoogleProvider):
     """Provider for the Gemini API (formerly Google AI Studio / Google GLA)."""
 
+    credential_env_vars = ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
+
     @property
     def name(self) -> str:
         # Must not change: persisted in ModelMessage.provider_name and checked during history replay.
@@ -203,7 +205,7 @@ class GoogleProvider(BaseGoogleProvider):
             return
 
         # NOTE: We are keeping GEMINI_API_KEY for backwards compatibility.
-        api_key = api_key or os.getenv('GOOGLE_API_KEY') or os.getenv('GEMINI_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if api_key is None:
             raise missing_api_key_error(
                 'Set the `GOOGLE_API_KEY` environment variable or pass it via `GoogleProvider(api_key=...)`'
