@@ -99,7 +99,8 @@ async def open_configured_stock_agent(
                 path_authority = global_files_authority(
                     active_global_file_paths(loader.loaded_plugins()), working_dir=root
                 )
-                if (local := local_workspace(bound, root, path_authority=path_authority)) is not None:
+                # A fallback: a `pax acp --stock` session supplies its folder through a per-run capability function.
+                if (local := local_workspace(bound, root, path_authority=path_authority, defer=True)) is not None:
                     bound.append(local)
                 agent = template.with_plugins(
                     [

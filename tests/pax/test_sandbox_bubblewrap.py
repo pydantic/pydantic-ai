@@ -387,13 +387,13 @@ async def test_shell_lines_run_in_bubblewrap(
     assert f'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n{folder}\nDone (' in text
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
-    assert saved_prompts(shell) == [
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ pwd -P',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ touch made',
-    ]
+    assert saved_prompts(shell) == [], 'no unframed preamble'
     outputs = saved_shell_outputs(shell)
+    assert [part.command for part in outputs] == [
+        'pwd -P',
+        'echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
+        'touch made',
+    ]
     assert all(part.source.authority == 'none' for part in outputs)
     assert [part.content for part in outputs] == [
         f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',

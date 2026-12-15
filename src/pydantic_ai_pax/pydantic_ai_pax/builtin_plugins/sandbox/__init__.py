@@ -24,7 +24,6 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -39,7 +38,15 @@ from rich.console import RenderableType
 from pydantic_ai import AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, InstructionPart, ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import (
+    Authority,
+    DataCapabilityPart,
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    UserSource,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -91,7 +98,6 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.runtime.imported_history import imported_context
 from pydantic_ai_pax.runtime.session import (
     ConversationWorkspace,
     LocalWrapper,
@@ -103,7 +109,17 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-__all__ = ('SandboxPlugin', 'SandboxSettings')
+__all__ = ('SandboxCommandPart', 'SandboxPlugin', 'SandboxSettings')
+
+
+@dataclass(kw_only=True)
+class SandboxCommandPart(
+    DataCapabilityPart[str],
+    namespace='pax',
+    tag='pax_command',
+    note='The accompanying {frame} names a Pax command the user ran, not a message to answer.',
+):
+    """`/workspace PROVIDER` or `/computer-use on|off`, saved where it changed the conversation's sandbox."""
 
 
 class SandboxSettings(BaseModel):
@@ -737,10 +753,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     async def _record_computer_use(self, sandbox: _Sandbox, *, on: bool) -> None:
         """Save `/computer-use on|off` as an exchange, as `/workspace` saves its own."""
-        state = 'on' if on else 'off'
-        request = imported_context(
-            f'The user ran /computer-use {state}.', source='clai', kind=f'computer-use-{state}', at=datetime.now(UTC)
-        )
+        request = SandboxCommandPart(content=f'/computer-use {"on" if on else "off"}', source=UserSource())
         messages = self.host.conversation.messages
         # The trust the sandbox is held to goes with this response too, since a `/compact` can keep it and drop every
         # response that recorded the trust.
@@ -783,9 +796,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             # typed, so `/rewind` cannot cut the history back to before it. The response only names the sandbox:
             # it is empty, so providers send nothing for it, and the run's instructions say where the tools run.
             # It records the trust of the folder the sandbox copies, which is saved before anything can resume it.
-            request = imported_context(
-                f'The user ran /workspace {provider.name}.', source='clai', kind='sandbox', at=datetime.now(UTC)
-            )
+            request = SandboxCommandPart(content=f'/workspace {provider.name}', source=UserSource())
             metadata = {
                 SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority()),
                 **({COMPUTER_USE: True} if desktop else {}),

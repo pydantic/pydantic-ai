@@ -42,7 +42,7 @@ class FakeGh:
         (self.state / host).write_text(token)
 
     def next_login(self, mode: str) -> None:
-        """`ok`, `fail`, `hang` (after the code), `silent` (before it), `early`, `no-token`, or `stall-token` (then `auth token` hangs)."""
+        """`ok`, `fail`, `hang` (after the code), `stubborn` (`hang`, ignoring SIGTERM), `silent` (before it), `early`, `no-token`, `stall-token` (then `auth token` hangs), or `daemon` (`ok`, leaving a child holding the output open; its PID is in `daemon`)."""
         (self.state / 'login').write_text(mode)
 
     def hang_on_token(self) -> None:
