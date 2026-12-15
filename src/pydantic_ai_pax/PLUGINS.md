@@ -879,8 +879,9 @@ Content flags do not suppress all metadata: tool names and definitions may still
 be recorded. Logfire's usual scrubbing is enabled. Set `httpx` to `true` to
 instrument `httpx` and `httpx2` requests process-wide while this plugin is loaded.
 With `include_content=true`, Logfire captures HTTP headers and request and response
-bodies too; with it off, those are not captured. HTTP instrumentation is removed
-on unload unless it was already installed by another owner.
+bodies too; with it off, those are not captured, and a failed request's exception
+keeps only its type, unless HTTPX was already instrumented by another owner. HTTP
+instrumentation is removed on unload unless it was already installed by another owner.
 
 `base_url` is the Logfire to send to: any address [Which Logfire](#which-logfire)
 accepts, saved as its https origin. Unset, the SDK uses `LOGFIRE_BASE_URL`, else
@@ -1762,7 +1763,8 @@ whose run the fork kept, copied when the session shows the fork (`on_session_sta
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
 the fork's copied messages carry, since no plugin moment reports a fork. The session deletes a
 conversation's log whatever the strategy, also with `compaction` off. A saved `reset` is tagged `compaction-reset` (only that value, so a
-build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
+build without it keeps the others). `sliding_window` is saved as `truncation`, its earlier name,
+which every build reads. With `summarization` and `native` on (the default, tagged
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
@@ -2313,9 +2315,11 @@ chat** starts over; the workspaces stay.
 Each workspace gets one session, a live session of this Pax started in its checkout, which the
 sidebar lists under its repository with the others; you can open it and type there too. The
 orchestrator follows it in-process as a page would, through `web.local_client.LocalClient`, which
-has `WebClient`'s methods, so the same `SessionView` drives it. A session it is following that
-closes, idle or from the sidebar, opens again from its saved state on the next tool call, and one
-you switch with `/new` or `/resume` is followed into its new conversation. A tool
+has `WebClient`'s methods, so the same `SessionView` drives it. It follows a workspace's session only
+while a tool call uses it or a turn it sent runs, so an idle one can close or be archived; **New chat**
+stops following them all. A session that closed, idle or from the sidebar, opens again from its saved
+state on the next tool call, and one you switch with `/new` or `/resume` is followed into its new
+conversation. A tool
 card that names a workspace has an **Open** button that shows that session in the main pane.
 
 `session_start` and `session_send` track the session's work on the run's `ctx.in_flight` as detached
