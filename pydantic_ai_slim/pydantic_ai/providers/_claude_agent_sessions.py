@@ -127,13 +127,16 @@ _MAX_FORK_POINTS = 256
 """Finished answers a provider remembers the transcript entry of, so a new session can fork from one."""
 
 _ENV = {
-    # Claude Code prefers an API key, proxy or cloud provider from the environment over the user's login. Those are
-    # usually set for other providers, and would bill the API, or send the login's token to the proxy, instead.
+    # Claude Code prefers an API key, a replacement for the Anthropic API or a cloud provider from the environment over
+    # the user's login. Those are usually set for other providers, and would bill the API, or send the login's token to
+    # the replacement, instead. Network proxies (`HTTPS_PROXY` and the like) are used as by any other program.
     **dict.fromkeys(
         (
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
             'ANTHROPIC_BASE_URL',
+            # Headers set for another Anthropic API client, which may carry its credentials.
+            'ANTHROPIC_CUSTOM_HEADERS',
             # A Unix socket Claude Code would send its API traffic through instead of the network.
             'ANTHROPIC_UNIX_SOCKET',
             'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',

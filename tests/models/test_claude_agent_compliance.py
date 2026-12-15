@@ -28,7 +28,6 @@ import inspect
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -64,18 +63,19 @@ def fake_claude_code(provider: ClaudeAgentProvider, *responses: FakeResponse) ->
     return fake
 
 
-def chosen_options(options: ClaudeAgentOptions) -> dict[str, Any]:
+def chosen_options(options: ClaudeAgentOptions) -> dict[str, object]:
     """Every option Pydantic AI sets that differs from the SDK's default, with in-process objects named by shape."""
-    chosen: dict[str, Any] = {}
+    chosen: dict[str, object] = {}
     for option in dataclasses.fields(ClaudeAgentOptions):
-        value = getattr(options, option.name)
+        value: object = getattr(options, option.name)
         default = option.default_factory() if option.default_factory is not dataclasses.MISSING else option.default
         if value != default:
-            chosen[option.name] = value.__name__ if callable(value) else value
-    chosen['mcp_servers'] = {name: server['type'] for name, server in chosen['mcp_servers'].items()}
+            chosen[option.name] = getattr(value, '__name__', value) if callable(value) else value
+    assert isinstance(options.mcp_servers, dict) and options.hooks is not None
+    chosen['mcp_servers'] = {name: server.get('type') for name, server in options.mcp_servers.items()}
     chosen['hooks'] = {
         event: [(matcher.matcher, len(matcher.hooks)) for matcher in matchers]
-        for event, matchers in chosen['hooks'].items()
+        for event, matchers in options.hooks.items()
     }
     return chosen
 
@@ -108,6 +108,7 @@ async def test_claude_code_runs_with_exactly_these_options():
                 'ANTHROPIC_API_KEY': '',
                 'ANTHROPIC_AUTH_TOKEN': '',
                 'ANTHROPIC_BASE_URL': '',
+                'ANTHROPIC_CUSTOM_HEADERS': '',
                 'ANTHROPIC_UNIX_SOCKET': '',
                 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR': '',
                 'ANTHROPIC_PROFILE': '',
