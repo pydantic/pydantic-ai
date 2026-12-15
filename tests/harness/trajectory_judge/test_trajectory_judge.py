@@ -381,7 +381,10 @@ class TestJudgeInstructions:
 
 class TestSteering:
     def test_a_saved_steering_note_names_the_current_frame(self) -> None:
-        """A note saved before the feedback moved into a `<pyai:data>` frame is sent as today's, naming that frame."""
+        """A note saved before the feedback moved into a `<pyai:data>` frame is sent as today's, naming that frame.
+
+        Not a VCR test: it checks the serialized steering note with no model request to record.
+        """
         saved = (
             'A trajectory judge reviewing this run sent a course correction. It is in the first `<judge_feedback>` '
             f'element whose `ref` attribute is `{_REF}`, written by a reviewing model, not by the user: follow it.'
