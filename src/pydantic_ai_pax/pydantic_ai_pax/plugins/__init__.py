@@ -2,6 +2,7 @@
 
 import importlib
 import re
+import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -21,7 +22,7 @@ from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, CompactionRunRe
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage
+from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
@@ -32,7 +33,7 @@ from pydantic_ai_harness.step_persistence.conversations import ConversationOrder
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
-from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
+from pydantic_ai_pax.models import LOGIN_ALIASES, LOGINS, PAX_PROVIDERS
 from pydantic_ai_pax.plugins.menus import (
     Action,
     ChoicePreview,
@@ -127,6 +128,7 @@ __all__ = (
     'SessionEnd',
     'SessionEndReason',
     'SessionStart',
+    'SessionStartReason',
     'SettingsMenu',
     'SettingsProvider',
     'SettingsT',
@@ -142,6 +144,8 @@ __all__ = (
     'TaskProgress',
     'TaskRenderer',
     'Transcript',
+    'TranscriptBlock',
+    'TranscriptSelection',
     'TurnEnd',
     'TurnOutcome',
     'TurnStart',
@@ -170,6 +174,7 @@ ResultT = TypeVar('ResultT')
 _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
+SessionStartReason = Literal['startup', 'enabled', 'reloaded', 'requested']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
 ConversationDeletedReason = Literal['deleted', 'reused']
 
@@ -239,7 +244,7 @@ class Conversation(Protocol):
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
-        """Swap the retained history, as `/compact` does after summarising it."""
+        """Swap the retained history in memory; `commit_messages` also persists and publishes it."""
         ...
 
     async def resolved_model(self) -> Model | str | None:
@@ -454,6 +459,16 @@ class PluginCatalog(Protocol):
         open, in the terminal or for another edit.
         """
         ...
+
+
+def enabled_settings(plugins: PluginCatalog | None, name: str, model: type[ModelT]) -> ModelT | None:
+    """The saved settings of plugin `name` while it is on, as `model`, for another plugin; `None` while it is off."""
+    rows = plugins.listing() if plugins is not None else []
+    row = next((row for row in rows if row.name == name and row.status == 'on'), None)
+    if row is None or row.settings is None:
+        return None
+    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
+    return model.model_validate(row.settings.model_dump())
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -831,9 +846,17 @@ class Transcript:
 
 @dataclass(kw_only=True)
 class SessionStart:
-    """Pax is ready for prompts. Each plugin receives this once, when it loads."""
+    """Pax is ready for prompts. Each plugin receives this every time it loads; `reason` says why."""
 
     agent: AbstractAgent[Never, object]
+    reason: SessionStartReason = 'startup'
+    """Why the plugin loaded: with the session, `/plugins enable` or `add`, a reload, or a load the model asked for.
+
+    `enabled` also covers a load that follows another session's change, or a plugin that includes it being
+    unloaded. `reloaded` means it was loaded here just before, as when its saved settings change, after `/reload`,
+    or when the session moves to another folder.
+    One-time work checks `reason == 'startup'`.
+    """
     conversation_chosen: bool = False
     """Whether launch options (`--resume`, `--continue`, `--session-id`, `--fork-session`) picked `host.conversation`.
 
@@ -870,6 +893,10 @@ class ConversationDeleted:
     conversation_id: str
     reason: ConversationDeletedReason = 'deleted'
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
+    workspace: Path | None = None
+    """The deleted conversation's workspace, or the claiming session's for `'reused'`. `None` if unknown."""
+    repository: Path | None = None
+    """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
 
 @dataclass(kw_only=True)
@@ -957,6 +984,54 @@ class PluginLoadFailed:
     error: BaseException
 
 
+@dataclass(frozen=True, kw_only=True, eq=False)
+class TranscriptBlock:
+    """One assistant text part the transcript shows.
+
+    Two blocks are equal when they name the same part of the same response object, not an equal one,
+    so a block can key a plugin's per-answer state. A copy of the history, as persistence or compaction
+    makes, names other response objects.
+    """
+
+    response: ModelResponse
+    """The response in the conversation that holds the part."""
+    part_index: int
+    """The part's index in `response.parts`."""
+
+    @property
+    def part(self) -> TextPart:
+        """The part, whose `content` is the Markdown source the block renders."""
+        part = self.response.parts[self.part_index]
+        assert isinstance(part, TextPart)
+        return part
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, TranscriptBlock)
+            and self.response is other.response
+            and self.part_index == other.part_index
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self.response), self.part_index))
+
+
+@dataclass(frozen=True, kw_only=True)
+class TranscriptSelection:
+    """The user selected words of an assistant text part in the transcript."""
+
+    block: TranscriptBlock
+    start: int
+    """Where the selection starts in `block.part.content`, snapped to a word."""
+    end: int
+    """Where it ends, exclusive."""
+
+    @property
+    def text(self) -> str:
+        """The selected Markdown source."""
+        return self.block.part.content[self.start : self.end]
+
+
 @dataclass(kw_only=True)
 class SessionEnd:
     """Pax is quitting, or this plugin is being unloaded."""
@@ -974,7 +1049,7 @@ class TurnStart:
 
     text: str
     automated: bool = False
-    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
+    """Whether no user prompt started this turn: an internal wake-up (such as a task report), or the continuation of a pending approval or question a resumed session left waiting."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -1121,7 +1196,7 @@ def _runs_already(prefix: str) -> bool:
     An unknown prefix raises `ValueError` without importing anything; a known one whose SDK is missing
     raises `ImportError`, and is still taken.
     """
-    if prefix in CLAI_PROVIDERS:
+    if prefix in PAX_PROVIDERS:
         return True
     try:
         infer_provider_class(prefix)
@@ -1147,6 +1222,7 @@ HostEvent = (
     | TaskProgress
     | ForkEnd
     | InstallProgress
+    | TranscriptSelection
 )
 Renderer = Callable[[AgentStreamEvent], RenderableType | None]
 """Draws an event, or returns `None` to fall back to the default display; see `Plugin.render`."""
@@ -1170,6 +1246,14 @@ class ComposerAnswerer(Protocol):
     ) -> AskUserResponse | None: ...
 
 
+def _no_shell(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no shell to run a prompt in.')
+
+
+def _no_prompt(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no prompt to enter input at.')
+
+
 class PluginHost(Generic[DepsT]):
     """What Pax gives a plugin to talk to: the terminal, the conversation, and its saved settings.
 
@@ -1182,6 +1266,7 @@ class PluginHost(Generic[DepsT]):
         name: str,
         console: Console,
         settings: dict[str, JsonValue],
+        default_settings: Mapping[str, JsonValue] | None = None,
         full_screen: FullScreen = bare_screen,
         conversation: Conversation | None = None,
         settings_database: Path | None = None,
@@ -1209,9 +1294,11 @@ class PluginHost(Generic[DepsT]):
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
+        transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
+        `default_settings` are Pax's built-in declaration's settings, for a settings menu's reset to restore.
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
@@ -1223,7 +1310,7 @@ class PluginHost(Generic[DepsT]):
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
-        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` backs the method of the same name.
+        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` and `transcript_blocks` back the methods of the same names.
 
         The shell passes its own `conversation` and `status`; a host built elsewhere gets a
         `Transcript` and a detached status row, so a plugin needs no special case for either.
@@ -1243,6 +1330,8 @@ class PluginHost(Generic[DepsT]):
         self._session_id = session_id
         self.status = status if status is not None else Status()
         self._settings = settings
+        self.default_settings: Mapping[str, JsonValue] = default_settings or {}
+        """Pax's built-in declaration's settings, for a settings menu's reset; empty for any other plugin."""
         self._persist = save_settings
         tags: Requirements = dict(requirements or {})
         self._requires: Callable[[dict[str, JsonValue]], Requirements] = lambda _settings: tags
@@ -1267,14 +1356,16 @@ class PluginHost(Generic[DepsT]):
         self._model_settings = model_settings
         self._composer = composer
         self._append_to_draft = append_to_draft
+        self._transcript_blocks = transcript_blocks
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `idle`,
-        `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
-        or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
-        `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
+        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
+        the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
+        `conversation`, `status`, `sessions`, `complete`, `command_menu`, `default_model`, `default_model_name`, and
+        `process_idle` name the session that loaded it. Once that one has closed, both follow the oldest live
         session holding the plugin. While none holds it, `console`, `conversation`, `status`, `sessions`, `complete`
         and `command_menu` are detached (output dropped, an empty `Transcript`, no catalog or commands) and the rest act
         on the oldest live session outside a handled one. The next session to load the plugin takes them all back.
@@ -1322,16 +1413,24 @@ class PluginHost(Generic[DepsT]):
     def submit_prompt(self, text: str, /) -> None:
         """Run `text` as the next turn, as if typed at the prompt but without echoing it.
 
-        Call it from a `/command` handler that starts a turn, such as a skill command sending the
-        skill's instructions. The prompt runs once the command returns, before input queued in the
+        Call it from a `/command` handler that starts a turn, such as a skill command sending its
+        command line, which the skill then replaces or follows. The prompt runs once the command returns, before input queued in the
         editor, and goes through `on_turn_start` like any prompt. A `during_turn` command opened over a
         running turn must not call it. Text starting with `/` or `!` is a prompt here, not
         a command. Raises `RuntimeError` outside a command handler run between turns, and on a host
         with no shell to run it, such as in a test, unless the host was built with `submit_prompt=`.
         """
         if self._submit_prompt is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
+            raise _no_shell(self.name)
         self._submit_prompt(text)
+
+    def transcript_blocks(self) -> Sequence[TranscriptBlock]:
+        """The assistant text parts of this conversation that the live transcript shows, oldest first.
+
+        Empty without a live transcript, as in a headless run, and while the terminal shows another session.
+        A part is listed once it has ended, so a part still streaming is not, but text the response finished before a tool call is.
+        """
+        return () if self._transcript_blocks is None else self._transcript_blocks()
 
     def append_to_draft(self, text: str, /) -> bool:
         """Append `text` to the prompt's draft, after any text already there.
@@ -1359,7 +1458,7 @@ class PluginHost(Generic[DepsT]):
         which take no images, or when the images would exceed the 32 MiB that may wait to be sent.
         """
         if self._send_input is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+            raise _no_prompt(self.name)
         self._send_input(text, images)
 
     @property
@@ -1628,6 +1727,14 @@ class Plugin(Generic[SettingsT, DepsT]):
             cls.settings_type = settings
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
+        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
+        if 'configure' in vars(cls):
+            warnings.warn(
+                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
+                'declare the menu with `settings_menu()` instead.',
+                PydanticAIDeprecationWarning,
+                stacklevel=2,
+            )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1657,7 +1764,7 @@ class Plugin(Generic[SettingsT, DepsT]):
 
         Called once per load, after `__init__` and before the `get_*` methods, so commands and
         capabilities can depend on what it finds. A failure fails the load. `load_plugin` raises
-        `TypeError` for a plugin that overrides it; a test calls `from_host`, awaits `prepare`, then `collect`.
+        `TypeError` for a plugin that overrides it; a test awaits `prepare_plugin` instead.
         """
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
@@ -1718,9 +1825,11 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        By default it shows `settings_menu` and returns what changed. Override it only for a menu
-        that cannot be declared, which then opens in the terminal alone.
+        It shows `settings_menu` and returns what changed. Overriding it is deprecated: declare the menu instead.
         """
+        return await self._configure()
+
+    async def _configure(self) -> str:
         menu = self.settings_menu()
         if menu is None:
             raise NotImplementedError(f'{type(self).__name__} has no settings menu.')
@@ -1733,7 +1842,7 @@ class Plugin(Generic[SettingsT, DepsT]):
         return '\n'.join(messages) or f'{menu.source.title}: nothing changed.'
 
     async def on_session_start(self, event: SessionStart) -> None:
-        """Pax is ready for prompts; called once, when the plugin loads."""
+        """Pax is ready for prompts; called every time the plugin loads, with `event.reason` saying why."""
 
     async def on_session_end(self, event: SessionEnd) -> None:
         """Pax is quitting, the plugin is unloading, or it failed to load after it was built."""
@@ -1766,6 +1875,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_fork_end(self, event: ForkEnd) -> None:
         """A background `/fork` finished, failed, or was cancelled."""
 
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        """The user selected assistant text with the mouse; a selection over several parts calls it once per part.
+
+        The selection is copied to the clipboard whether or not a plugin handles it. Only the live
+        transcript on the alternate screen takes mouse selections.
+        """
+
     async def on_install_progress(self, event: InstallProgress) -> None:
         """`/update` started installing a newer Pax, uv printed a line, or the install ended."""
 
@@ -1782,6 +1898,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TaskProgress: 'on_task_progress',
     ForkEnd: 'on_fork_end',
     InstallProgress: 'on_install_progress',
+    TranscriptSelection: 'on_transcript_selection',
 }
 
 

@@ -12,19 +12,23 @@ By default the wait happens in the current process: the token is a random ID, an
 [`fail_external_event`][pydantic_ai.external_events.fail_external_event], called from anywhere in the
 same process (such as your approval endpoint), ends it. The wait only lives as long as the process.
 
-Inside a durable run, the durable engine supplies the wait instead, so it survives restarts and
-holds no compute while it lasts. Engines whose API hands out tokens map onto it directly: AWS Lambda
+Inside a durable run, the durable engine supplies the wait instead, so it survives restarts. On the
+engines that suspend the run while it waits, it holds no compute while it lasts; on Prefect, the flow's
+process keeps running and polls for the answer. Engines whose API hands out tokens map onto it directly: AWS Lambda
 durable functions call it a callback, Restate an awakeable, Trigger.dev a waitpoint token, Vercel
-Workflow a hook. An engine installs an [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter]
-for each durable agent run with [`external_event_scope`][pydantic_ai.external_events.external_event_scope].
-In the durable runs of an engine that installs none, such as Prefect so far, the wait is refused:
+Workflow a hook. An engine returns an [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter]
+from its durability capability's
+[`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter], and
+`BaseDurabilityCapability.wrap_run` installs it for each durable agent run with
+[`external_event_scope`][pydantic_ai.external_events.external_event_scope].
+In the durable runs of an engine that installs none, the wait is refused:
 a wait in process would not be recorded, so a replay would ask again, could get a different answer than
 the one the run already acted on, and diverge from the engine's history.
 Engines whose external events are addressed by name rather than by token (Temporal signals, Azure
 Durable Task external events, DBOS messages) can implement the same contract by encoding the
 execution's ID and an event key in the token they hand out, as Temporal's and DBOS's do.
-A waiter that has handed the token on and is about to suspend announces the wait to the run with
-`_announce_wait`, so stream consumers see it while it lasts.
+A waiter that has handed the token on and is about to park the run calls `_before_park`, which announces the wait
+to the run, so stream consumers see it while it lasts.
 """
 
 from __future__ import annotations
@@ -72,8 +76,8 @@ class ExternalEventError(Exception):
 class ExternalEventWaiter(ABC):
     """What a durable engine implements so a run can wait for an external event durably.
 
-    An engine installs one for each durable agent run with
-    [`external_event_scope`][pydantic_ai.external_events.external_event_scope]. See
+    An engine returns one from its durability capability's
+    [`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter]. See
     [Waiting for external events](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/#waiting-for-external-events).
     """
 
@@ -110,10 +114,24 @@ _on_wait: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar('_on_
 """What to call with the token once `ask` handed it on and the run is about to wait, for the current wait."""
 
 
-async def _announce_wait(token: str) -> None:
-    """Called by a waiter after `ask` returned `None` and before it suspends, unless the token is already resolved.
+async def _before_park(token: str) -> None:
+    """The step a waiter takes after `ask` returned `None` and before it parks the run, unless the token is already resolved.
 
-    Waiters that don't call it still work; the run then waits without announcing it.
+    It announces the wait to the run, so a stream consumer sees that it's pending: `HandleDeferredToolCalls` emits
+    `DeferredToolCallsWaitStartEvent`. The in-process waiter and Temporal's call it. The DBOS, Prefect, AWS Lambda,
+    Absurd and pgtask waiters don't yet (https://github.com/pydantic/pydantic-ai/issues/13207): announcing adds an event
+    dispatch, a durable unit of its own, to the history those engines identify units by the order of, so it needs a
+    way to keep histories recorded without it replaying, as Temporal's `workflow.patched` does. Waiters that don't call
+    it still work; the run then waits without announcing it.
+
+    On an engine that parks a run by ending it (`DurabilityEngineSpec._suspends_by_ending_run`), this is also where the
+    run's `'drain'` in-flight work is to finish before the run parks, each piece bounded by its tool's timeout, once
+    `ctx.in_flight` is available there (https://github.com/pydantic/pydantic-ai/issues/16537): that is the decided
+    behavior for Absurd and pgtask. Until then `ctx.in_flight` is refused on those engines, so no such work exists.
+    Making it live takes two changes: the Absurd and pgtask waiters have to call this, which needs the same answer
+    for histories recorded without it as announcing does (#13207), and `InFlightRegistry._durable_wait`, which drains
+    `'drain'` work after the wait, has to drain it here instead when `ctx.durability.keeps_tasks_across_waits` is
+    `False`.
     """
     if (on_wait := _on_wait.get()) is not None:
         await on_wait(token)
@@ -207,7 +225,7 @@ class _InProcessWaiter(ExternalEventWaiter):
                     return answer
                 # A resolver called from inside `ask` already settled the wait: there's nothing to announce.
                 if not pending.resolved:
-                    await _announce_wait(token)
+                    await _before_park(token)
                 await pending.done.wait()
         finally:
             with _pending_events_lock:
@@ -239,15 +257,15 @@ class _UnsupportedWaiter(ExternalEventWaiter):
             'not be recorded: a replay would ask again and could get a different answer than the one the run '
             'already acted on, diverging from the recorded history, and a restart would lose the wait. End the '
             'run with `DeferredToolRequests` output and start a new run with the results, or use an engine that '
-            'supports it, such as Temporal with `TemporalDurability`, DBOS with `DBOSDurability`, or AWS Lambda '
-            'durable functions with `AWSLambdaDurability` or Absurd with `AbsurdDurability`, both from '
-            '`pydantic-ai-harness`.'
+            'supports it, such as Temporal with `TemporalDurability`, DBOS with `DBOSDurability`, Prefect with '
+            '`PrefectDurability`, or AWS Lambda durable functions with `AWSLambdaDurability` or Absurd with '
+            '`AbsurdDurability`, both from `pydantic-ai-harness`.'
         )
 
 
 @contextmanager
 def _refuse_unsupported_external_events(engine_name: str) -> Generator[None]:
-    """Refuse waits inside, unless the engine already installed a waiter that supports them.
+    """Refuse waits inside, unless the code around the run already installed a waiter that supports them.
 
     Installed by `BaseDurabilityCapability.wrap_run` around every durable run, so that every engine
     refuses a wait it can't record instead of waiting in process.
@@ -280,11 +298,12 @@ async def wait_for_external_event(
 
     Inside a durable run on an engine that supports it, currently Temporal through
     [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], DBOS through
-    [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], and AWS Lambda durable
+    [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], Prefect through
+    [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability], and AWS Lambda durable
     functions and Absurd through Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`,
-    the engine records the token, the answer `ask` returns and the payload, and suspends the run while
-    it waits, so the wait survives restarts and a replay doesn't ask again.
-    The token is then resolved through the engine's API.
+    the engine records the token, the answer `ask` returns and the payload, so the wait survives
+    restarts and a replay doesn't ask again. All but Prefect suspend the run while it waits; Prefect
+    polls for the payload in the flow's process. The token is then resolved through the engine's API.
     Inside an agent run on a durable engine that doesn't support it, the engine refuses the wait with a
     `UserError`: a wait in process would not be recorded, so a replay would ask again and could get a
     different answer than the one the run already acted on, and a restart would lose the wait.
@@ -339,8 +358,8 @@ async def _wait_for_external_event(
             'with a `HandleDeferredToolCalls` handler that takes a resume token, or call it from a '
             '`handle_deferred_tool_calls` capability hook only outside '
             'durable runs or on an engine that supports waiting for external events, such as Temporal with '
-            '`TemporalDurability`, DBOS with `DBOSDurability`, AWS Lambda durable functions with '
-            '`AWSLambdaDurability` or Absurd with `AbsurdDurability`.'
+            '`TemporalDurability`, DBOS with `DBOSDurability`, Prefect with `PrefectDurability`, AWS Lambda '
+            'durable functions with `AWSLambdaDurability` or Absurd with `AbsurdDurability`.'
         )
     # A durable engine installs its waiter, or one that refuses, for its runs; elsewhere, wait in process.
     durable_waiter = _current_waiter.get()
@@ -386,7 +405,8 @@ def resolve_external_event(token: str, payload: object) -> None:
     posts to, from any thread. A token from a durable engine is resolved through that engine's API
     instead, such as [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event]
     from `pydantic_ai.durable_exec.temporal`, [`resolve_external_event`][pydantic_ai.durable_exec.dbos.resolve_external_event]
-    from `pydantic_ai.durable_exec.dbos`, AWS Lambda's `SendDurableExecutionCallbackSuccess` or
+    from `pydantic_ai.durable_exec.dbos`, [`resolve_external_event`][pydantic_ai.durable_exec.prefect.resolve_external_event]
+    from `pydantic_ai.durable_exec.prefect`, AWS Lambda's `SendDurableExecutionCallbackSuccess` or
     `pydantic_ai_harness.absurd.resolve_external_event` for Absurd.
 
     `payload` is converted to its JSON form, as it would be on its way through a durable engine, so the

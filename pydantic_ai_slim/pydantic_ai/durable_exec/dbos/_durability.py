@@ -46,7 +46,6 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
@@ -60,6 +59,7 @@ from ._function_toolset import (
     ToolInstanceDefaultsGateToolset,
     dispatches_wrapped_capability_operations,
     patch_child_workflow_usage,
+    patch_taken,
     patch_wrapped_capability_operations,
     patched_replay_stable_workspace_token,
     refuses_output_while_pending,
@@ -291,6 +291,12 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
+
+    async def _patched(self, patch_id: str) -> bool:
+        # `RunDurability._patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the
+        # marker would take: in a workflow recorded before the patch another step is there, so it answers `False`
+        # and records nothing. The workflow's runs share the answer, as with Temporal's `workflow.patched`.
+        return await patch_taken(patch_id)
 
     @property
     def in_durable_unit(self) -> bool:
@@ -574,7 +580,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, and make external-event waits durable in workflows."""
+        """Apply the configured parallel-execution mode to every run."""
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
@@ -593,14 +599,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         try:
             if self._child_workflow_toolsets and self.in_durable_context:
                 await patch_child_workflow_usage()
-            with (
-                agent.parallel_tool_call_execution_mode(mode),
-                external_event_scope(DBOSExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext(),
-            ):
+            with agent.parallel_tool_call_execution_mode(mode):
                 return await super().wrap_run(ctx, handler=handler)
         finally:
             if reserve_events:
                 self._event_step_reservations.pop(key)
+
+    def external_event_waiter(self) -> DBOSExternalEventWaiter:
+        """Wait for external events durably, with a DBOS message the workflow receives with `DBOS.recv_async`."""
+        return DBOSExternalEventWaiter(self.name)
 
 
 _child_workflow_config_adapter = TypeAdapter(ChildWorkflowConfig)

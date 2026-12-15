@@ -110,11 +110,11 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             source=source, actions={'key': partial(_pick_key, source=source), URL: partial(_pick_url, source=source)}
         )
 
-    async def configure(self) -> str:
+    async def _configure(self) -> str:
         # Only the terminal menu has a moment it opens, so only it switches to the Logfire last set up; see `_seed`.
         source = LogfireMCPSource(self.host)
         seeded = await anyio.to_thread.run_sync(_seed, source) if self.host.console.is_terminal else None
-        shown = await super().configure()
+        shown = await super()._configure()
         if seeded is None:
             return shown
         return seeded if shown == f'{source.title}: nothing changed.' else f'{seeded}\n{shown}'
@@ -133,8 +133,14 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     async def _for_run(self, ctx: RunContext[None]) -> LogfireMCP[None] | None:
         capability = self.capability
         if capability is not None and capability.client is not None:
-            # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
-            return capability if await is_signed_in(_sign_in(self.settings)) else None
+            if not await anyio.to_thread.run_sync(_key_available, abandon_on_cancel=True):
+                # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
+                return capability if await is_signed_in(_sign_in(self.settings)) else None
+            # A key saved since the session started takes precedence for this run; deleting it goes back to the
+            # browser sign-in.
+            capability, _ = await anyio.to_thread.run_sync(
+                partial(_capability, settings=self.settings), abandon_on_cancel=True
+            )
         if capability is None or not isinstance(capability.auth, SavedKey):
             return capability
         # Resolved here, not by `LogfireMCP`: a run would not set up its per-run toolset nested in this factory's.
@@ -172,6 +178,11 @@ def _capability(*, settings: LogfireMCPSettings) -> tuple[LogfireMCP[None], str 
     # Resolved on every run, so saving the key in /keys connects without a reload.
     name = settings.key.name if settings.key is not None else KEY_NAME
     return build(auth=SavedKey(name=name, setup=SETUP)), None if name in saved else name
+
+
+def _key_available() -> bool:
+    """Whether `LOGFIRE_API_KEY` is set or saved in `/keys`, which `_capability` prefers to the browser sign-in."""
+    return bool(os.environ.get(KEY_NAME)) or KEY_NAME in load_keys()
 
 
 def _oauth_client(*, settings: LogfireMCPSettings) -> Client[StreamableHttpTransport]:

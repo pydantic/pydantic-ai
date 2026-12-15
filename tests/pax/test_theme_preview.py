@@ -81,6 +81,8 @@ def test_roles_support_raw_terminal_surfaces(name: str, truecolor: bool, monkeyp
             theme.THINKING,
             theme.SUGAR,
             theme.LIGHT_PURPLE,
+            theme.DARK_PURPLE,
+            theme.ELEMENT_PURPLE,
         ):
             escape = theme.sgr(role)
             assert escape.startswith('\x1b[') and escape.endswith('m')
@@ -273,6 +275,7 @@ async def test_default_theme_reads_on_a_light_background(background: str, monkey
         theme.MUTED,
         theme.THINKING,
         theme.SUGAR,
+        theme.LIGHT_PURPLE,
     )
     monkeypatch.setenv('COLORTERM', 'truecolor')
     with theme.use(lambda: 'default', background=background):

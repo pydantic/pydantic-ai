@@ -23,6 +23,7 @@ import httpx
 import pytest
 from packaging.requirements import Requirement
 from rich.console import Console
+from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, _display as display, _version_check as version_check
@@ -72,6 +73,7 @@ from pydantic_ai_pax.ui.menus import dialogs, update_menu as update_menu_module
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from pydantic_ai_pax.ui.menus.update_menu import ABOUT_MAX_AGE, VERSION, AboutSource, update_menu
+from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from tests.pax.dialog_script import Back, Confirm, ScriptedDialogs
 from tests.pax.menu_script import Script, make_context, pick
 from tests.pax.test_app_edges import inputs
@@ -160,6 +162,8 @@ def version_check_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path
     monkeypatch.delenv('DO_NOT_TRACK', raising=False)
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'cache'))
+    # A fresh process, which hasn't shown the announcement.
+    monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     return tmp_path / 'cache' / 'pydantic-ai' / 'version-check.json'
 
 
@@ -1294,7 +1298,7 @@ async def test_shell_relaunches_after_an_install(tmp_path: Path, monkeypatch: py
         return factory()
 
     # `/reload` rebuilds the shell, which keeps the conversation the launch options chose.
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     reloaded = await _relaunch_after(
         monkeypatch, tmp_path, ['/reload'], session_id='0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
     )
@@ -2061,3 +2065,85 @@ def test_help_lists_update(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     text = ' '.join(capsys.readouterr().out.split())
     assert 'acp, config, plugins, sessions, and update are subcommands' in text
     assert '--update' in text
+
+
+def _welcome() -> str:
+    output = StringIO()
+    print_welcome(ProjectSettings(), Console(file=output, width=300))
+    return output.getvalue()
+
+
+def test_first_launch_announces_the_version_check(monkeypatch: pytest.MonkeyPatch, version_check_cache: Path) -> None:
+    """Not a VCR test: what's pinned is the launch banner and when the update status asks the endpoint, across launches."""
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return _registry(request)
+
+    transport = httpx.MockTransport(respond)
+    # Before any banner announced it, the check is never made.
+    assert checked_latest(transport=transport) is None
+
+    assert _welcome().count(version_check.ANNOUNCEMENT) == 1
+    assert json.loads(version_check_cache.read_text(encoding='utf-8')) == {'checked_at': None, 'latest': {}}
+    # `/clear` shows the welcome again, without the announcement, and the launch that announced never checks.
+    assert version_check.ANNOUNCEMENT not in _welcome()
+    assert checked_latest(transport=transport) is None
+    assert seen == []
+
+    # The next launch makes the check, and doesn't announce it again.
+    monkeypatch.setattr(version_check, '_announced_here', threading.Event())
+    assert version_check.ANNOUNCEMENT not in _welcome()
+    assert checked_latest(transport=transport) == '1.0.0'
+    assert seen == [VERSION_CHECK_URL]
+
+
+@pytest.mark.parametrize('variable', ['PYDANTIC_AI_NO_VERSION_CHECK', 'DO_NOT_TRACK'])
+def test_version_check_opt_outs_suppress_the_announcement(
+    monkeypatch: pytest.MonkeyPatch, version_check_cache: Path, variable: str
+) -> None:
+    """Not a VCR test: what's pinned is that nothing is announced, written or requested from Pydantic."""
+    monkeypatch.setenv(variable, '1')
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
+
+    assert version_check.ANNOUNCEMENT not in _welcome()
+    assert not version_check_cache.exists()
+    assert checked_latest(transport=transport) is None
+
+
+def test_announcement_shows_even_when_it_cannot_be_remembered(
+    monkeypatch: pytest.MonkeyPatch, version_check_cache: Path
+) -> None:
+    """Not a VCR test: an unwritable cache can't be recorded, so the check it announces is never made."""
+    monkeypatch.setattr(version_check, '_write_cache', Mock(side_effect=OSError('read-only')))
+    assert version_check.ANNOUNCEMENT in _welcome()
+    assert not version_check_cache.exists()
+    # Shown once per process, not again on `/clear`.
+    assert version_check.ANNOUNCEMENT not in _welcome()
+
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
+    assert checked_latest(transport=transport) is None
+    # Nor does a later launch: with nothing remembered, no banner has announced the check.
+    monkeypatch.setattr(version_check, '_announced_here', threading.Event())
+    assert checked_latest(transport=transport) is None
+
+
+def test_the_about_menu_waits_for_the_check_only_when_it_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cycling the channel starts a new check; the menu must not stall on it again."""
+    context, _ = make_context(tmp_path)
+    updates = Updates(channel=lambda: context.settings.update_channel, current=TOOL, spawn=lambda check: None)
+    waits: list[float] = []
+    check = updates.check
+
+    def recorded(*, wait: float = 0.0, max_age: float = ABOUT_MAX_AGE) -> UpdateCheck | None:
+        waits.append(wait)
+        return check(wait=0.0, max_age=max_age)
+
+    monkeypatch.setattr(updates, 'check', recorded)
+    menu = FieldMenu(AboutSource(context, updates))
+    built = menu.build()
+    for _ in range(2):
+        menu.cycle(built, MenuItem('Update channel', value=menu.rows[1].key))
+    assert context.settings.update_channel == 'stable'
+    assert waits == [update_menu_module.CHECK_WAIT, 0.0, 0.0, 0.0]

@@ -8,7 +8,7 @@ launch shares it without module state.
 import os
 from collections.abc import Callable
 
-CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
+CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
 
 

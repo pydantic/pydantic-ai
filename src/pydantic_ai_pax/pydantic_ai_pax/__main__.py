@@ -54,8 +54,7 @@ def main() -> None:
 
     os.environ['PYDANTIC_AI_NO_BANNER'] = '1'
     enabled = len(sys.argv) == 1 and not (os.getenv('PAX_NO_SPLASH') or os.getenv('CLAI_NO_SPLASH'))
-    database = config_dir() / 'config.db'
-    if enabled and database.exists():
+    if enabled and (database := config_dir() / 'config.db').exists():
         try:
             connection = sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True)
             try:
