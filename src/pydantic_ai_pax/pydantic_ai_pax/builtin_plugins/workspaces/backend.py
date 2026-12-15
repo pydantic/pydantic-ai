@@ -133,7 +133,8 @@ def _prune(clone: Path) -> None:
 def _clone_lock(clone: Path) -> Generator[None]:
     """Keep other Pax processes from adding a worktree to `clone` or deleting it; `ValueError` when it stays busy."""
     try:
-        with file_lock(clone.with_name(f'{clone.name}.lock')):
+        # Beside the clones, not among them, and kept: a process may be waiting on it when the clone goes.
+        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
             yield
     except sqlite3.OperationalError:
         raise ValueError(f'Another Pax is using {clone}. Try again.') from None

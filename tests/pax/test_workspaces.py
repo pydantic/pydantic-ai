@@ -139,8 +139,8 @@ def loaded(
 
 
 def clones(directory: Path) -> list[Path]:
-    """The clones Pax keeps, without their lock files."""
-    return [path for path in (directory / 'clones').iterdir() if path.is_dir()]
+    """The clones Pax keeps, without their locks."""
+    return [path for path in (directory / 'clones').iterdir() if path.name != '.locks']
 
 
 async def run(plugin: LoadedPlugin[None], text: str) -> str:
@@ -539,7 +539,7 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     assert (clone / '.git').is_dir(), 'a stash no remote has'
     git(clone, 'stash', 'drop')
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
-    assert not clone.exists()
+    assert [path.name for path in (directory / 'clones').iterdir()] == ['.locks']
 
 
 async def test_a_clone_another_pax_is_using_is_kept(
