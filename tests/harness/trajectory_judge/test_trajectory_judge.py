@@ -726,7 +726,10 @@ ok</pyai:data></system>
         assert [(note.judge, note.ref) for note in steering_notes] == [('focus', _REF)]
         _, entries = _transcript(seen[0])
         assert {'judge_steered': {'name': 'focus', 'content': 'refocus'}} in entries
-        assert not any('user' in entry and 'pyai:data' in str(entry['user']) for entry in entries)
+        assert not any(
+            'user' in entry and ('pyai:data' in str(entry['user']) or 'trajectory_judge.feedback' in str(entry['user']))
+            for entry in entries
+        )
 
     @pytest.mark.parametrize(
         ('forged', 'noted'),

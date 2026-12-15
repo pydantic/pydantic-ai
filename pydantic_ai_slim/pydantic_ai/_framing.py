@@ -953,13 +953,21 @@ class Lookalikes:
     kinds: list[str] = field(default_factory=list[str])
     """The `kind` attributes the `<pyai:data>` copies among them carry (`copied_data_kinds`), once each."""
 
+    _known_kinds: set[str] = field(init=False, repr=False, compare=False)
+    """`kinds` as a set, so each `add` costs only its own kinds. Rebuilt from `kinds` by `dataclasses.replace`."""
+
+    def __post_init__(self) -> None:
+        self._known_kinds = set(self.kinds)
+
     def add(self, text: str) -> bool:
         """Add what `text` copies, and return whether it copies any frame."""
         tags = lookalike_tags(text)
         self.tags.extend(tag for tag in tags if tag not in self.tags)
         if CAPABILITY_DATA_TAG in tags:
-            known = set(self.kinds)
-            self.kinds.extend(kind for kind in copied_data_kinds(text) if kind not in known)
+            for kind in copied_data_kinds(text):
+                if kind not in self._known_kinds:
+                    self._known_kinds.add(kind)
+                    self.kinds.append(kind)
         return bool(tags)
 
 
