@@ -11,7 +11,7 @@ pydantic-ai v2.80.1 • Python 3.13.11
   update available: pydantic-ai v2.81.0
 ```
 
-The version check is not telemetry. It downloads one public file listing the latest release of each Pydantic package, the same file for everyone, and sends nothing about what you do with Pydantic AI: no identifier, and no models, prompts, tools, paths, or anything else from your code or your machine beyond the [`User-Agent`](#what-the-request-contains) below. Pydantic counts those `User-Agent`s in aggregate, to learn which versions, Python versions, and platforms Pydantic AI runs on.
+The version check is not telemetry. It downloads one public file listing the latest release of each Pydantic package, the same file for everyone, and sends nothing about what you do with Pydantic AI: no identifier, and no models, prompts, tools, paths, or anything else from your code or your machine beyond the [`User-Agent`](#what-the-request-contains) below. Pydantic counts those `User-Agent`s in aggregate, to learn which versions, Python versions, and platforms Pydantic AI runs on. It also records the network each request comes from (its autonomous system number, the operator's name, and the country), to learn which organizations use Pydantic AI.
 
 ### When it runs
 
