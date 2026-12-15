@@ -51,6 +51,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/diff_browser.py` | `/diffs` full-screen split-pane review browser (`DiffBrowser`, `open_diff_browser`) over Termflow's terminal and layout primitives, with review checkpoints (`Ctrl+A`), inline line- and file-anchored notes (`Ctrl+N`), search (`/` / `Ctrl+S` / `Ctrl+R`), and external editor launch (`Ctrl+E`) |
 | `ui/menus/fork.py` | `/fork` picker over `runtime/rewind.py`'s `fork_points`, saving a new independent session up to the chosen turn and switching to it |
 | `ui/menus/session_browser.py` | project/session browser using Termflow layout and terminal primitives |
+| `ui/menus/frame.py` | what the full-screen browsers share: `run_frame_loop` (alternate-screen paint, resize, idle poll, errors kept on screen), `heading`, and `pane_width` for a preview beside a list |
 | `ui/menus/task_view.py` | `/tasks`: `TaskView`, a `termflow.live` app of a task sidebar, the selected task's streaming transcript, and an input that steers a running task or prompts a finished one; `perform`, the stop, background, resume, prompt and steer it asks `Tasks` for |
 | `ui/menus/rewind.py` | double-Esc rewind picker over `runtime/rewind.py`'s points, and durable history replacement before draft restoration |
 | `ui/rendering/welcome.py` | `print_welcome`: the banner, version, worktree notice, hints, and project-settings report a fresh launch and `/clear` show |
@@ -73,7 +74,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `plugins/compatibility.py` | the compatibility matrix: shared `parts`/`binds` capability walkers, which plugins another plugin already includes (`INCLUDED`), which optional capabilities a plugin drops when another plugin factory or the agent binds them (`YIELDS`, `filter_yielded`, `yielded_to`, `agent_yielded`), and which plugins a supplied agent's own capabilities already provide (`AGENT_INCLUDED`, `agent_included`, `agent_skip_notice`) |
 | `ui/menus/plugin_menu.py` | the `/plugins` full-screen menu (`PluginMenu` plus its runner) |
 | `ui/menus/slash_search.py` | `slash_search`: plain-letter hotkeys plus `/` to search, for any termflow menu |
-| `plugins/menus.py` | a declared settings menu: `FieldRow`, `FieldSource`, `ModelFieldSource` (Pydantic-backed `FieldSource` over `PluginHost`), `SettingsMenu` (rows, actions, and the menus rows open), `CloseMenu` (an action's messages that also close its menu), `Option`, and the `Dialogs` protocol its actions ask through |
+| `plugins/menus.py` | a declared settings menu: `FieldRow`, `FieldSource`, `ModelFieldSource` (Pydantic-backed `FieldSource` over `PluginHost`), `SettingsMenu` (rows, actions, and the menus rows open), `CloseMenu` (an action's messages that also close its menu), `ActionFieldSource` (the refusals of a source whose rows are all actions), `Option`, and the `Dialogs` protocol its actions ask through |
 | `plugins/describe.py` | a plugin's description from its docstring, parsed with `ast`, never imported |
 | `plugins/git.py` | Git installation for `/plugins add GIT_URL`, with checkout rollback until its declaration is saved |
 | `runtime/processes.py` | where the programs Pax starts are (`git_executable`, `windows_program`, `program_executable`, `bare_program_name`, `working_directory_program`, `taskkill_path`), and process-tree cleanup shared by shell passthrough and Git cloning |
@@ -89,7 +90,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/set_menu.py` | `/set`: `SettingsSource` over `CommandContext`, and `settings_menu`, the `SettingsMenu` `/set`, `/theme`, and `/spinner` declare as their `Command.menu`; `display.footer_fields` opens the shared footer-layout submenu |
 | `ui/menus/footer_menu.py` | `FooterSource` and `footer_settings_menu`: Show/Hide and Move earlier/later actions for each main-footer field, plus visible layout-only Reset layout, saving through `CommandContext` |
 | `ui/menus/system_prompt_menu.py` | `/system-prompt`: `system_prompt_menu`, the `SettingsMenu` the terminal runs and the web UI shows (its `Command.menu`): the user's `run.instructions`, which `Session` sends after the agent's and plugins' instructions, edited and appended in a multi-line `Dialogs.text`, and the latest request's full instructions, with the changes appended since, in a read-only `Dialogs.view` |
-| `ui/menus/question_menu.py` | shared inline picker state, choice handling, framing, and terminal rendering (`QuestionMenu`) |
+| `ui/menus/question_menu.py` | shared inline picker state, choice handling, framing, and terminal rendering (`QuestionMenu`), and `run_inline_picker`, the raw-mode key loop it shares with `trust_prompt.py` |
 | `ui/menus/input_menu.py` | `/input` settings through the shared field editor, per-action binding choices, and explicit key-test handoff |
 | `ui/menus/worktree_cleanup.py` | inline exit removal picker, with No selected by default and checkout-specific suppression |
 | `ui/menus/trust_prompt.py` | compact two-line inline first-run trust prompt (`TrustPrompt`, `ask_trust`: `Trust <folder>? Yes / No` plus one dim detail line, defaulting to No; Esc and Ctrl+C keep it untrusted for the session without saving; bypasses `TranscriptOutput` so erased frames never enter the transcript) |
@@ -266,7 +267,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `runtime/eager_timing.py` | eager `run_code` latency measurement and the nested-call id pattern |
 | `runtime/sandbox_calls.py` | events and ordering that render calls from inside `run_code` like direct calls; no harness imports |
 | `runtime/image_codec.py` | image bytes for a prompt, from the terminal or the web UI: the size and pixel limits, `encode_image` (PNG, oriented, at most 1024 pixels on its longest side, without metadata), and `decode_images`, a bounded batch of base64 uploads; no terminal imports |
-| `ui/rendering/theme.py` | Existing brand roles, fixed shades for a light terminal background, opt-in Termflow palette scope, `color()`, `sgr()`, `prompt_background()`, `roles()` |
+| `ui/rendering/theme.py` | Existing brand roles, fixed shades for a light terminal background, opt-in Termflow palette scope, `color()`, `sgr()`, `paint()`, `prompt_background()`, `roles()` |
 | `ui/terminal_background.py` | asks the terminal for its background colour once at startup (OSC 11, ended by DA1), else reads `COLORFGBG`; drops a late reply when the editor opens |
 | `ui/terminal_osc.py` | shared VT-terminal gating (`terminal_writable`, `write_terminal_osc`), tmux DCS passthrough, OSC 9 notifications, OSC 0 tab titles (`SAVE_TITLE`/`RESTORE_TITLE`), and OSC 9;4 progress with terminal detection |
 | `ui/rendering/recolor.py` | repaints retained styled transcript lines in a newly selected theme |

@@ -15,6 +15,8 @@ def heading(text: str, *, focused: bool) -> str:
 def pane_width(terminal_width: int, list_width: int | None = None) -> int:
     """The width of the preview pane termflow lays out beside a list `list_width` cells wide, or of its default width.
 
+    At least 20 cells beside a list of a given width; beside the default list, as termflow lays it out, at least 1.
+
     The default mirrors `Menu._frame` and `layout.two_columns` in termflow-md 1.0.0, which pass the preview no
     width; `test_wait_folds_urls_to_the_pane_termflow_draws` paints a real frame to catch a change.
     """

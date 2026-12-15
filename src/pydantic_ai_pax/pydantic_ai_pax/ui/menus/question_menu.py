@@ -177,11 +177,11 @@ class QuestionMenu:
                 # Details can outgrow the pinned rows; keep them scrollable before confirmation.
                 console.print(Text(self.details, style=theme.color(theme.MUTED)))
             return run_inline_picker(
-                surface,
-                console,
-                lambda: self.frame(width=console.width, height=console.height),
-                key_source,
-                self.choose,
+                surface=surface,
+                console=console,
+                rows=lambda: self.frame(width=console.width, height=console.height),
+                key_source=key_source,
+                choose=self.choose,
                 cancels=lambda key: key == 'ctrl-c' or (key == 'escape' and not self.editing_custom),
             )
         finally:
@@ -195,12 +195,12 @@ class QuestionMenu:
 
 
 def run_inline_picker(
+    *,
     surface: PromptSurface,
     console: Console,
     rows: Callable[[], tuple[str, ...]],
     key_source: Callable[[], QuestionKey],
     choose: Callable[[str | Paste], ResultT | None],
-    *,
     cancels: Callable[[str | Paste], bool],
 ) -> ResultT | None:
     """Pin `rows()` in raw mode until `choose` answers a key, or `None` once `cancels` one.

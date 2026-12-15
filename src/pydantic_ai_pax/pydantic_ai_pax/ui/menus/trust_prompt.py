@@ -79,11 +79,11 @@ class TrustPrompt:
         surface = PromptSurface(output=output, size=lambda: console.size)
         try:
             return run_inline_picker(
-                surface,
-                console,
-                lambda: self.frame(width=console.width),
-                key_source,
-                self.choose,
+                surface=surface,
+                console=console,
+                rows=lambda: self.frame(width=console.width),
+                key_source=key_source,
+                choose=self.choose,
                 cancels=lambda key: key in ('escape', 'ctrl-c'),
             )
         finally:

@@ -4285,6 +4285,9 @@ Additional keys: **Tab** switches between the file list and diff pane, **Up**/**
 **Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
 and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
+The note and search inputs edit like the prompt (see [Word deletion](#word-deletion) and
+[Undo and redo](#undo-and-redo)), except that **Up**/**Down** and **Ctrl+R** stay the browser's.
+
 ### Sandboxes: `/workspace`
 
 <span id="sandboxes-sandbox"></span>
