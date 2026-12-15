@@ -2953,6 +2953,10 @@ async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_p
     save()
     await harness.loader.command(['remove', 'shipped'])
     assert not any(map(saved, ACCOUNTS)), 'a built-in that is off is imported to read them'
+    harness.store.save_plugin(builtin.model_copy(update={'settings': {'configured': True}}))
+    save()
+    await harness.loader.command(['remove', 'shipped'])
+    assert not any(map(saved, ACCOUNTS)), 'so is one whose settings were changed'
     assert not OwnSignIn().signed_in()
 
     save()
@@ -2965,7 +2969,7 @@ async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_p
     assert [saved(account) for account in ACCOUNTS] == [False, True, False, False], 'another loaded plugin lists one'
     await harness.loader.command(['disable', 'sharer'])
     assert await harness.loader.command(['remove', 'sharer']) == 'Removed sharer.'
-    assert saved(SHARED_SLOT.storage_account), 'a plugin that is not loaded is not imported to read them'
+    assert not saved(SHARED_SLOT.storage_account), 'a module declaration that is off is imported to read them'
 
 
 async def test_remove_across_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

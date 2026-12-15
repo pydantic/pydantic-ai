@@ -48,7 +48,13 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ConversationDeleted, LoadedPlugin, PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import (
+    ConversationDeleted,
+    LoadedPlugin,
+    PluginHost,
+    SessionStart,
+    load_plugin,
+)
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -58,6 +64,7 @@ from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from .test_plugin_loader import Catalog
 
 REUSED_ID = '0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
 
@@ -112,7 +119,7 @@ class Script:
 class Shell:
     """A saved session with the `planning` plugin loaded, drawing what the plugin renders."""
 
-    def __init__(self, tmp_path: Path, script: Script, *, settings_database: Path | None) -> None:
+    def __init__(self, tmp_path: Path, script: Script, *, settings_database: Path | None, saved: bool = True) -> None:
         self.output = io.StringIO()
         self.console = Console(file=self.output, width=60, color_system=None)
         self.session = Session(
@@ -128,6 +135,7 @@ class Shell:
             settings={},
             conversation=self.session,
             settings_database=settings_database,
+            sessions=Catalog() if saved else None,
         )
         self.plugin: LoadedPlugin[None] = load_plugin(PlanningPlugin, host)
         self.session.plugins = self.plugin.capabilities
@@ -744,3 +752,23 @@ async def test_a_sweep_that_fails_still_loads_planning(tmp_path: Path, monkeypat
     await second.start()
     await second.session.prompt('read')
     assert 'No plan yet.' in script.results[-1], 'the plan tools are there'
+
+
+async def test_a_host_that_saves_no_conversations_keeps_every_plan(tmp_path: Path) -> None:
+    """Not a VCR test: local SQLite session and plan stores, with no model request."""
+    script = Script()
+    settings_database = tmp_path / 'config.db'
+    first = Shell(tmp_path, script, settings_database=settings_database)
+    await first.start()
+    await first.session.prompt('plan')
+    unsaved = 'not-saved'
+    database = str(tmp_path / PLAN_DATABASE)
+    await SqlitePlanStore(database, session=unsaved).set_items([PlanItem(id='a', content='Keep')])
+
+    await Shell(tmp_path, script, settings_database=settings_database, saved=False).start()
+    assert len(await SqlitePlanStore(database, session=unsaved).get_items()) == 1, 'it may be a live unsaved one'
+    second = Shell(tmp_path, script, settings_database=settings_database)
+    await second.plugin.dispatch(SessionStart(agent=Agent(TestModel()), reason='reloaded'))
+    assert len(await SqlitePlanStore(database, session=unsaved).get_items()) == 1, 'only a startup sweeps'
+    await second.start()
+    assert await SqlitePlanStore(database, session=unsaved).get_items() == []

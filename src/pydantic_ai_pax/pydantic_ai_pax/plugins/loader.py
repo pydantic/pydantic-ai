@@ -1194,12 +1194,19 @@ class SessionPlugins(Generic[DepsT]):
         return bool(forgotten)
 
     def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod]:
-        """The `Plugin.credentials` remove forgets: a loaded plugin's, or a built-in's; nothing else is imported."""
+        """The `Plugin.credentials` remove forgets: a loaded plugin's, or one a module declaration names.
+
+        A drop-in file, a Git checkout or a project's declaration that is not loaded is not imported.
+        """
         if entry.loaded is not None:
             return type(entry.loaded.plugin).credentials
-        if not entry.builtin:
+        if entry.path is not None or entry.project:
             return ()
-        return credentials(self._process.import_module(entry.name, entry.declaration, fresh=False), entry.declaration)
+        try:
+            module = self._process.import_module(entry.name, entry.declaration, fresh=False)
+            return credentials(module, entry.declaration)
+        except Exception:  # noqa: BLE001 -- a declaration that no longer imports keeps nothing and still goes.
+            return ()
 
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""

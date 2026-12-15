@@ -140,10 +140,10 @@ def _create_private(path: Path) -> None:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
 
 
-async def _clear_deleted(database: Path) -> None:
+async def _clear_deleted(database: Path, *, keep: str) -> None:
     """Clear the plans of conversations deleted from `sessions.db` beside `database` while planning was off."""
     sessions = database.with_name('sessions.db')
-    planned = await to_thread.run_sync(_planned, database)
+    planned = await to_thread.run_sync(_planned, database) - {keep}
     if not planned or not await to_thread.run_sync(sessions.exists):
         return
     store = SqliteSessionStore(database=sessions)
@@ -186,11 +186,13 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         return (self._planning, self._panels)
 
     async def on_session_start(self, event: SessionStart) -> None:
-        del event
-        if self._database is not None:
-            await to_thread.run_sync(_create_private, self._database)
+        if self._database is None:
+            return
+        await to_thread.run_sync(_create_private, self._database)
+        # Only a session that saves its conversations: an unsaved one's plan would look deleted.
+        if event.reason == 'startup' and self.host.sessions is not None:
             try:
-                await _clear_deleted(self._database)
+                await _clear_deleted(self._database, keep=self.host.conversation.conversation_id)
             except (sqlite3.Error, ValueError):  # Housekeeping: a busy or unreadable database is tried next start.
                 _LOGGER.warning('Could not clear the plans of deleted conversations.', exc_info=True)
 
