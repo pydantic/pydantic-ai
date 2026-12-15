@@ -309,12 +309,7 @@ async def durable_wait_scope() -> AsyncGenerator[None]:
         yield
         return
     registry, ctx = waiting
-    from .durable_exec._patches import replay_patched
-
-    # A run recorded before the wait stopped waiting for `'drain'` work keeps waiting for it on replay, so its next
-    # model request is scheduled where its history has it.
-    drain_after = not await replay_patched(ctx, _NO_DRAIN_AFTER_DURABLE_WAIT_PATCH)
-    async with registry._durable_wait(drain_after=drain_after):  # pyright: ignore[reportPrivateUsage]
+    async with registry._durable_wait(ctx):  # pyright: ignore[reportPrivateUsage]
         yield
 
 
@@ -673,8 +668,8 @@ class InFlightRegistry:
         return result
 
     @asynccontextmanager
-    async def _durable_wait(self, *, drain_after: bool = False) -> AsyncGenerator[None]:
-        """Cancel `'cancel'` work before a durable wait, and, with `drain_after`, wait for `'drain'` work after it.
+    async def _durable_wait(self, ctx: RunContext[Any]) -> AsyncGenerator[None]:
+        """Cancel `'cancel'` work before a durable wait, and, for a run recorded before, wait for `'drain'` work after it.
 
         On an engine that keeps the run's tasks across a wait (`RunDurability.keeps_tasks_across_waits`), `'drain'`
         work goes on alongside the wait, and the run continues once the wait has its answer, without waiting for that
@@ -685,9 +680,10 @@ class InFlightRegistry:
         rule then handles the work as it would after any other step. Unlike the wait to end the run, this wait emits
         no events and opens no span.
 
-        `drain_after` is for a run the engine recorded before the wait stopped waiting for `'drain'` work: replaying
-        it, the run goes on only once that work has finished too, where its history has it. Work in this wait itself
-        isn't waited for, since it would wait for itself.
+        A run the engine recorded before the wait stopped waiting for `'drain'` work goes on, replayed, only once that
+        work has finished too, where its history has it. The engine is asked through a replay patch, and only when
+        there is such work: without it both ways are the same, and a run's history gets no patch it doesn't need.
+        Work in this wait itself isn't waited for, since it would wait for itself.
         """
         # Work that reaches the wait itself, from its own task or one it started, like a call it makes that needs
         # approval, isn't cancelled: the wait is its own. That includes the work that started it.
@@ -696,6 +692,12 @@ class InFlightRegistry:
         chain = _current_work.get()
         self._in_wait.extend(chain)
         try:
+            # Asked as the wait begins, so at the same point on replay.
+            drain_after = False
+            if any(not self._is_in_wait(work) for work in self._draining()):
+                from .durable_exec._patches import replay_patched
+
+                drain_after = not await replay_patched(ctx, _NO_DRAIN_AFTER_DURABLE_WAIT_PATCH)
             cancelling = [
                 work for work in self._live.values() if work.on_end == 'cancel' and not self._is_in_wait(work)
             ]
