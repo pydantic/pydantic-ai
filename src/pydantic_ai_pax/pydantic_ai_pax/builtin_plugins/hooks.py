@@ -56,20 +56,11 @@ SHOWN_CHARS = 1000
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
-_INTERPRETERS = [
-    (re.compile(r'(?:(?:ba|da|k|z)?sh|fish)(?:\.exe)?', re.IGNORECASE), re.compile(r'-\w*c\w*|--command')),
-    (re.compile(r'(?:pythonw?[\d.]*|py)(?:\.exe)?', re.IGNORECASE), re.compile(r'-\w*[cm]\w*')),
-    (re.compile(r'(?:node|bun|deno)(?:\.exe)?', re.IGNORECASE), re.compile(r'-[ep]|--eval|--print')),
-    (re.compile(r'(?:ruby|perl)(?:\.exe)?', re.IGNORECASE), re.compile(r'-\w*[eE]\w*')),
-    (re.compile(r'php(?:\.exe)?', re.IGNORECASE), re.compile(r'-[rBRE]')),
-    (
-        re.compile(r'(?:pwsh|powershell)(?:\.exe)?', re.IGNORECASE),
-        re.compile(r'-(?:c|command|e|ec|encodedcommand)', re.IGNORECASE),
-    ),
-    (re.compile(r'lua(?:\.exe)?', re.IGNORECASE), re.compile(r'-e')),
-]
-"""Programs that run a script they are given, which a pinned project hook runs from a copy, each with the options
-after which no word is a script, as they take inline code or a module, as with `sh -c` or `python -m`."""
+_INTERPRETER = re.compile(
+    r'(?:(?:ba|da|k|z)?sh|fish|pythonw?[\d.]*|py|node|bun|deno|ruby|perl|php|pwsh|powershell|lua)(?:\.exe)?',
+    re.IGNORECASE,
+)
+"""A program that runs the script given right after it, which a pinned project hook runs from a copy."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -370,16 +361,20 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
     ) -> Path | list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
-        The script is an `_INTERPRETERS` program's first word as written naming an approved file, before an option
-        taking inline code, and `_copy` puts the copy in the new folder `copies`. A script whose approved file was
-        missing at the check is returned to refuse; with nothing to pin, or a symlink, `_Unpinned` is raised.
+        The script is the word as written right after an `_INTERPRETER` program, and `_copy` puts the copy in the new
+        folder `copies`. A script whose approved file was missing at the check is returned to refuse; with nothing to
+        pin, or a symlink, `_Unpinned` is raised.
         """
+        script = self.host.directory / argv[1] if len(argv) > 1 and command.command[1] == argv[1] else None
         if Path(argv[0]) in approved:
             index, path = 0, Path(argv[0])
-        elif index := self._script(command.command[1:], argv):
-            path = self.host.directory / argv[index]
+        elif script and _INTERPRETER.fullmatch(ntpath.basename(argv[0])) and self._known(script):
+            index, path = 1, script
         else:
-            raise _Unpinned('it runs no project program or script Pax can copy')
+            raise _Unpinned(
+                'nothing in it can be copied: pin runs a project program, or the project script right after an'
+                ' interpreter such as sh or python'
+            )
         if path not in approved:
             return path
         if path.is_symlink():
@@ -387,19 +382,9 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             raise _Unpinned(f'{path} is a symlink: pin the file it points to')
         return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
 
-    def _script(self, written: Sequence[str], argv: list[str]) -> int:
-        """The index in `argv` of the approved script its `_INTERPRETERS` program runs, as `_pinned` says; else 0."""
-        name = ntpath.basename(argv[0])
-        inline = next((inline for program, inline in _INTERPRETERS if program.fullmatch(name)), None)
-        if inline is None:
-            return 0
-        for index, (word, run) in enumerate(zip(written, argv[1:]), 1):
-            if inline.fullmatch(word):
-                return 0
-            path = self.host.directory / word
-            if word == run and self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None:
-                return index
-        return 0
+    def _known(self, path: Path) -> bool:
+        """Whether `/plugins enable` approved `path`'s contents."""
+        return self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.

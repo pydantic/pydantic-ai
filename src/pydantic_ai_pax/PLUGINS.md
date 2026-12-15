@@ -795,11 +795,13 @@ that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. The check runs just before the start, so a change landing between the
 two is not caught, unless a list command sets `"pin": true`. Its program, or
-else the approved script a shell, Python, Node, Ruby, Perl, PHP, PowerShell or
-Lua program runs (none after that program's inline-code or module option, such
-as `sh -c`, `node -e` or `python -m`), then runs from a private copy of the
-bytes checked, made with the rest of its folder unless that is the project's
-top folder. A pinned command with no such program or script, one that is a
+else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
+PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
+private copy of the bytes checked, made with the rest of its folder and its
+subfolders (keep a pinned script in a small folder of its own) unless that is
+the project's top folder. Pinning holds or refuses: a pinned command with no
+such program or script, such as one with an option before its script
+(`["bash", "-e", "guard.sh"]`; use `set -e` inside instead), one that is a
 symlink, or one in your own `hooks` table, does not run: it is refused like a
 changed file. Its `$0` or `__file__` is
 that copy's path, so a script that finds the project or a top-level sibling

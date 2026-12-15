@@ -776,8 +776,7 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
     [
         ['./scripts/mark.sh'],
         ['sh', './scripts/mark.sh'],
-        ['bash', '-e', 'scripts/mark.sh'],
-        ['bash', '-xe', '-o', 'pipefail', 'scripts/mark.sh'],
+        ['bash', 'scripts/mark.sh'],
     ],
 )
 async def test_a_script_changed_after_its_check_runs_as_approved(
@@ -831,18 +830,20 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
 @pytest.mark.parametrize(
     ('command', 'refusal'),
     [
-        (['rm', '-f', 'generated.txt'], 'it runs no project program or script'),
-        (['uv', 'run', 'scripts/rm.sh'], 'it runs no project program or script'),
-        (['sh', '-c', 'rm generated.txt'], 'it runs no project program or script'),
-        (['sh', '-ec', 'rm generated.txt'], 'it runs no project program or script'),
-        (['sh', '../outside.sh'], 'it runs no project program or script'),
+        (['rm', '-f', 'generated.txt'], 'nothing in it can be copied'),
+        (['uv', 'run', 'scripts/rm.sh'], 'nothing in it can be copied'),
+        (['sh', '-c', 'rm generated.txt'], 'nothing in it can be copied'),
+        (['bash', '-e', 'scripts/rm.sh'], 'nothing in it can be copied'),
+        (['node', '--require', './scripts/rm.sh', 'scripts/rm.sh'], 'nothing in it can be copied'),
+        (['sh', '../outside.sh'], 'nothing in it can be copied'),
+        (['sh', '{path}'], 'nothing in it can be copied'),
         (['sh', 'scripts/link.sh'], 'link.sh is a symlink: pin the file it points to'),
     ],
 )
 async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
     tmp_path: Path, command: JsonValue, refusal: str
 ) -> None:
-    """Pinning holds or refuses: inline code naming a project file is not taken for a script, nor is a link copied."""
+    """Pinning holds or refuses: only the script right after an interpreter is copied, and never a link."""
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     (repo / 'generated.txt').write_text('old')
     (repo / 'rm generated.txt').write_text('rm generated.txt\n')
@@ -866,21 +867,51 @@ async def test_pin_needs_a_project_table_and_an_argv(tmp_path: Path) -> None:
     assert "pin works only in a project's hooks table" in output.getvalue() and not (tmp_path / 'ran').exists()
 
 
+@pytest.mark.parametrize('script', ['scripts/where.py', 'where.py'])
 @pytest.mark.parametrize('name', ['py', 'node.exe'])
-async def test_a_pinned_script_after_options_runs_from_a_copy(tmp_path: Path, name: str) -> None:
-    """`-E` and an option's value are not inline code, so the script after them is copied; `.exe` names count too."""
-    python = tmp_path / 'bin' / name  # A stand-in that notes the script it was given.
-    python.parent.mkdir()
-    python.write_text('#!/bin/sh\necho "$4" > zero\n')
-    python.chmod(0o755)
-    command: JsonValue = [str(python), '-E', '-W', 'ignore', 'scripts/where.py']
-    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+async def test_a_pinned_script_runs_from_a_copy_of_its_approved_bytes(tmp_path: Path, name: str, script: str) -> None:
+    """`.exe` names count too; a script in the project's top folder is copied alone."""
+    interpreter = tmp_path / 'bin' / name  # A stand-in that keeps the script it was given.
+    interpreter.parent.mkdir()
+    interpreter.write_text('#!/bin/sh\ncp "$1" copied\necho "$1" > zero\n')
+    interpreter.chmod(0o755)
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': [str(interpreter), script], 'pin': True}]})
     (repo / 'scripts').mkdir()
-    (repo / 'scripts' / 'where.py').write_text('pass\n')
+    (repo / script).write_text('approved\n')
+    (repo / 'scripts' / 'sibling.py').write_text('')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
     await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
-    assert Path((repo / 'zero').read_text().strip()).is_relative_to(hooks_module.state_dir() / 'hooks')
+    copy = Path((repo / 'zero').read_text().strip())
+    [folder] = copy.relative_to(hooks_module.state_dir() / 'hooks').parts[:1]
+    assert (repo / 'copied').read_text() == 'approved\n'
+    assert copy.relative_to(hooks_module.state_dir() / 'hooks' / folder).as_posix() == script
+
+
+@pytest.mark.parametrize('command', [['./scripts/wait.sh'], ['sh', 'scripts/wait.sh']])
+async def test_a_cancelled_pinned_hook_leaves_no_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
+) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    write_program(repo / 'scripts' / 'wait.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    copies = hooks_module.state_dir() / 'hooks'
+
+    with anyio.CancelScope() as scope:
+
+        async def cancel_once_copied(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
+            assert await anyio.to_thread.run_sync(lambda: list(copies.iterdir())), 'the copy is there while it runs'
+            scope.cancel()
+            await anyio.sleep_forever()
+            return 0, b''  # pragma: no cover
+
+        monkeypatch.setattr(hooks_module, 'communicate', cancel_once_copied)
+        await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(
+            TurnEnd(text='hello', outcome='completed')
+        )
+    assert scope.cancelled_caught and list(copies.iterdir()) == []
 
 
 async def test_an_unpinned_script_runs_where_it_is(tmp_path: Path) -> None:
@@ -893,15 +924,15 @@ async def test_an_unpinned_script_runs_where_it_is(tmp_path: Path) -> None:
     assert (repo / 'zero').read_text() == 'scripts/where.sh\n'
 
 
-async def test_a_filled_word_is_not_replaced_by_an_approved_copy(tmp_path: Path) -> None:
-    """The call fills `{path}` with `a`, which a later word approved: the shell runs the call's `a`, not a copy."""
-    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': ['sh', '{path}', 'a'], 'pin': True}]})
-    (repo / 'a').write_text('echo "$0" > zero\n')
+async def test_a_pinned_script_a_tool_call_fills_is_refused(tmp_path: Path) -> None:
+    """The call chooses the script, so there is no approved script to copy: the call is blocked."""
+    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': ['sh', '{path}'], 'pin': True}]})
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
+    (repo / 'a').write_text('touch ran\n')
     written: list[str] = []
     await note_agent(hooks_plugin(repo, settings, io.StringIO(), store.path), written).run('hello')
-    assert written == ['a'] and (repo / 'zero').read_text() == 'a\n'
+    assert written == [] and not (repo / 'ran').exists()
 
 
 @pytest.mark.parametrize(
