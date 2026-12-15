@@ -770,13 +770,19 @@ class ProcessPlugins(Generic[DepsT]):
         `again` loads it again where it stays loaded, as after new settings or a reload.
         """
         async with self.changing:
-            try:
-                result = await apply()
-            except Exception:
-                await self.follow(name, origin=origin, again=again)
-                raise
+            return await self.followed(name, apply, origin=origin, again=again)
+
+    async def followed(
+        self, name: str, apply: Callable[[], Awaitable[T]], *, origin: 'SessionPlugins[DepsT]', again: bool
+    ) -> T:
+        """`change`, for a caller already holding the change lock."""
+        try:
+            result = await apply()
+        except Exception:
             await self.follow(name, origin=origin, again=again)
-            return result
+            raise
+        await self.follow(name, origin=origin, again=again)
+        return result
 
     async def follow(self, name: str, *, origin: 'SessionPlugins[DepsT]', again: bool) -> None:
         """Have every live session but `origin` catch up with a change `origin` made to `name`."""
@@ -804,10 +810,10 @@ class ProcessPlugins(Generic[DepsT]):
             self._bound.pop(name, None)
 
     async def share(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
-        """Join a process-scoped plugin `origin` just loaded to every other live session."""
+        """Join a process-scoped plugin `origin` just loaded to every other live session that can take it."""
         for session in list(self._sessions):
             if session is not origin:
-                await session.attach(name, loaded)
+                await session.join_shared(name, loaded)
 
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
