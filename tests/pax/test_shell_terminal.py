@@ -1,25 +1,27 @@
 """`!command` on Pax's terminal runs on a pseudo-terminal and hands the terminal to full-screen programs."""
 
 import asyncio
+import errno
 import io
 import os
 import signal
 import struct
 import sys
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 
 import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai.messages import ModelRequestPart, ToolResultSource, UserPromptPart
+from pydantic_ai.messages import ModelRequestPart, ToolResultSource
 from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, MODES_OFF
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Windows has no pseudo-terminal')
@@ -68,26 +70,22 @@ async def _console_shows(console: io.StringIO, needle: str) -> None:
 
 
 def _assert_captured(parts: list[ModelRequestPart], command: str, status: str, stdout: str, stderr: str) -> None:
-    assert len(parts) == 2
-    assert isinstance(parts[0], UserPromptPart)
-    assert parts[0].content == f'The user ran a local shell command (not an agent tool call):\n$ {command}'
-    assert isinstance(parts[1], ShellOutputPart)
-    assert parts[1].source == ToolResultSource(tool_name='user_shell')
-    assert parts[1].content == f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
+    [part] = parts
+    assert isinstance(part, ShellOutputPart)
+    assert (part.command, part.source) == (command, ToolResultSource(tool_name='user_shell'))
+    assert part.content == f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
 
 
 def _assert_interactive(parts: list[ModelRequestPart], command: str, status: str) -> None:
-    assert len(parts) == 1
-    assert isinstance(parts[0], UserPromptPart)
-    assert parts[0].content == (
-        'The user ran an interactive local shell command in the terminal (not an agent tool call); '
-        f'its output was not captured:\n$ {command}\n{status}'
-    )
+    [part] = parts
+    assert isinstance(part, ShellOutputPart) and part.command == command
+    assert part.content == f'{status}\n\nThe command had the terminal, so its output was not captured.'
 
 
 def _output_text(parts: list[ModelRequestPart]) -> str:
-    assert len(parts) == 2 and isinstance(parts[1], ShellOutputPart)
-    return parts[1].content
+    [part] = parts
+    assert isinstance(part, ShellOutputPart)
+    return part.content
 
 
 @contextmanager
@@ -188,6 +186,7 @@ async def test_full_screen_program_gets_the_terminal(user: int) -> None:
         while data := os.read(user, 65536):
             screen.extend(data)  # pragma: lax no cover
     assert events == ['hold leave_screen=True', 'release']
+    assert screen.count(b'\x1b[?1049l') == 1  # The program left the alternate screen itself.
     assert b'oops' in screen
     assert b'got:typed\x03' in screen
     _assert_interactive(parts, command, 'Exit code 3')
@@ -219,6 +218,46 @@ async def test_cancelling_a_full_screen_program_restores_the_terminal(
         with anyio.fail_after(5), pytest.raises(asyncio.CancelledError):
             await task
     assert events == ['hold leave_screen=True', 'release']
+
+
+async def test_a_killed_full_screen_program_does_not_leave_the_terminal_on_its_screen(user: int) -> None:
+    """A program killed on the alternate screen cannot leave it or turn off its modes, so Pax does."""
+    parts = await run_shell_command(
+        "printf '\\033[?1049h\\033[?1000hFULL'; kill -9 $$",
+        console=Console(file=io.StringIO()),
+        interrupts=Interrupts(),
+        cwd=Path.cwd(),
+    )
+    assert len(parts) == 1
+    screen = bytearray()
+    await _screen_shows(user, b'FULL', screen)
+    with suppress(BlockingIOError):
+        while data := os.read(user, 65536):
+            screen.extend(data)  # pragma: lax no cover
+    assert screen.partition(b'FULL')[2] == (MODES_OFF + LEAVE).encode()
+
+
+async def test_a_screen_switch_split_across_reads_is_seen(terminal: tuple[int, int]) -> None:
+    """A program that left the alternate screen in two writes gets no reset of its own."""
+    user, clai = terminal
+    run = PtyRun(terminal=Terminal(input=clai, output=clai), capture=lambda _: None, interrupt=lambda: None)
+    command = os.open(os.ttyname(run.follower), os.O_RDWR | os.O_NOCTTY)
+    run.start()
+    screen = bytearray()
+    try:
+        # Each write is relayed before the next, so each arrives as a read of its own.
+        written = b''
+        for write in (b'\x1b[?1049h', b'\x1b[?10', b'49lDONE'):
+            os.write(command, write)
+            written += write
+            await _screen_shows(user, written, screen)
+        run.close()
+    finally:
+        os.close(command)
+    # Whatever `close` wrote reaches the screen before this.
+    os.write(clai, b'END')
+    await _screen_shows(user, b'END', screen)
+    assert screen.endswith(b'\x1b[?1049lDONEEND')
 
 
 async def test_resizing_reaches_the_command(user: int, tmp_path: Path) -> None:
@@ -293,6 +332,34 @@ def test_terminal_text_holds_split_sequences() -> None:
     assert text.feed(b'\x1b[' + b'1' * 5000) == b'[' + b'1' * 5000  # Too long to be a sequence.
 
 
+async def test_a_resize_after_close_leaves_a_reused_descriptor_alone(terminal: tuple[int, int]) -> None:
+    """A resize the signal scheduled before `close` must not reach what reuses the pseudo-terminal's descriptor."""
+    _, clai = terminal
+    run = PtyRun(terminal=Terminal(input=clai, output=clai), capture=lambda _: None, interrupt=lambda: None)
+    run.start()
+    leader = run.leader
+    os.kill(os.getpid(), signal.SIGWINCH)
+    run.close()
+    other, follower = os.openpty()
+    os.dup2(other, leader)
+    try:
+        _set_size(follower, 10, 20)
+        await asyncio.sleep(0)
+        assert os.get_terminal_size(follower) == os.terminal_size((20, 10))
+    finally:
+        for fd in {leader, other, follower}:
+            os.close(fd)
+
+
+def test_terminal_text_holds_a_string_split_inside_its_terminator() -> None:
+    text = TerminalText()
+    assert text.feed(b'a\x1b]0;my title\x1b') == b'a'
+    assert text.feed(b'\\b\x1bPdata\x1b') == b'b'
+    assert text.feed(b'\\c') == b'c'
+    # Only a string's introducer holds back what follows it.
+    assert TerminalText().feed(b'a\x1b[3\x1b') == b'a[3'
+
+
 @pytest.mark.parametrize(
     ('platform', 'tty', 'expected'), [('linux', True, Terminal()), ('linux', False, None), ('win32', True, None)]
 )
@@ -325,3 +392,50 @@ async def test_only_ctrl_c_interrupts_while_keys_are_read_as_keys(
         os.write(user, b'\x03')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await interrupted.wait()
+
+
+@contextmanager
+def _pty_run(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[None]:
+    run = PtyRun(terminal=terminal, capture=lambda _: None, interrupt=interrupt)
+    run.start()
+    try:
+        yield
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize('relay', [ctrl_c_as_key, _pty_run])
+@pytest.mark.parametrize(
+    'end', [b'', OSError(errno.EIO, 'hung up'), BlockingIOError()], ids=['eof', 'hangup', 'spurious-wakeup']
+)
+async def test_input_stops_being_read_once_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: Callable[[Terminal, Callable[[], object]], AbstractContextManager[None]],
+    end: bytes | OSError,
+) -> None:
+    """Input at its end, or hung up, stops being read rather than waking the event loop on every turn.
+
+    A spurious wakeup leaves it read. Terminal input exchanges nothing with a provider, so VCR has nothing to record.
+    """
+    write, fd = os.openpty()
+    os.write(write, b'x')
+    ended = anyio.Event()
+    read = os.read
+
+    def reading(source: int, size: int) -> bytes:
+        if source != fd:
+            return read(source, size)
+        ended.set()
+        if isinstance(end, OSError):
+            raise end
+        return end
+
+    monkeypatch.setattr(os, 'read', reading)
+    try:
+        with relay(Terminal(input=fd, output=fd), lambda: None):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await ended.wait()
+            assert asyncio.get_running_loop().remove_reader(fd) is isinstance(end, BlockingIOError)
+    finally:
+        os.close(fd)
+        os.close(write)

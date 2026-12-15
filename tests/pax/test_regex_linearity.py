@@ -33,6 +33,8 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'cli/shell_terminal.py::FULL_SCREEN': ('bytes pattern (not modeled by `StepCounter`)',),
     'cli/shell_terminal.py::_ESCAPE': ('bytes pattern (not modeled by `StepCounter`)',),
     'cli/shell_terminal.py::_LINE_END': ('bytes pattern (not modeled by `StepCounter`)',),
+    'cli/shell_terminal.py::_SCREEN': ('bytes pattern (not modeled by `StepCounter`)',),
+    'cli/shell_terminal.py::_STRING': ('bytes pattern (not modeled by `StepCounter`)',),
     'config/api_keys.py::normalize_name': ('`KEY_NAME` imported from `models.profiles`',),
     'models/github_copilot.py::default_model': ('each family pattern in `_PREFERRED`',),
     'runtime/git_diff.py::_GIT_ESCAPE_RE': ('bytes pattern (not modeled by `StepCounter`)',),

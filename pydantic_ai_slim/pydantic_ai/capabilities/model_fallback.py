@@ -3,16 +3,16 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any
 
-from pydantic_ai import exceptions
 from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
+    SPEC_FALLBACK_ERRORS,
     TRANSIENT_MODEL_ERRORS,
     FallbackChain,
     FallbackOn,
     FallbackPredicates,
-    SpecModelError,
+    SpecFallbackError,
     jittered_backoff,
     spec_exception_types,
     spec_list,
@@ -26,7 +26,6 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     OutputTokenLimitExceeded,
     RetryModelRequest,
-    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
@@ -44,14 +43,6 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 __all__ = ('ModelFallback',)
-
-_SpecFallbackError = Literal[SpecModelError, 'UnsupportedSettingWarning']
-"""The exceptions an agent spec can name in `ModelFallback`'s `fallback_on`: those `RetryOnModelErrors` takes, and
-`UnsupportedSettingWarning`."""
-
-_SPEC_FALLBACK_ERRORS: dict[
-    str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded | UnsupportedSettingWarning]
-] = {name: getattr(exceptions, name) for name in get_args(_SpecFallbackError)}
 
 
 def _is_transient(error: BaseException) -> bool:
@@ -311,7 +302,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         # `SelectModel`'s, outranks it rather than being overridden by it.
         return True
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ModelFallback[AgentDepsT]:
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return a fresh copy so each run tracks its own chain position."""
         # The agent's model as the run sees it: since this capability was attached, the agent may have inferred it
         # from a name, or it may have been reassigned.
@@ -547,7 +538,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         cls,
         models: KnownModelName | str | Sequence[KnownModelName | str],
         *,
-        fallback_on: _SpecFallbackError | Sequence[_SpecFallbackError] = (
+        fallback_on: SpecFallbackError | Sequence[SpecFallbackError] = (
             'ModelAPIError',
             'ModelEmptyResponseError',
             'ContentFilterError',
@@ -586,7 +577,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             invalid = [model for model in given_models if not isinstance(model, str)]
             raise UserError(f'`ModelFallback` in an agent spec takes model names, got {invalid!r}.')
         error_types = spec_exception_types(
-            fallback_on, _SPEC_FALLBACK_ERRORS, owner='ModelFallback', param='fallback_on'
+            fallback_on, SPEC_FALLBACK_ERRORS, owner='ModelFallback', param='fallback_on'
         )
         return cls(
             *model_names,
