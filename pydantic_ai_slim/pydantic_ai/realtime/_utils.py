@@ -71,7 +71,7 @@ from ..settings import FramingAnnouncement, ToolChoice
 from ..tools import ToolDefinition
 from .codec import TextContext
 from .profiles import RealtimeModelProfile
-from .settings import ReconnectPolicy
+from .settings import RealtimeModelSettings, ReconnectPolicy
 
 if TYPE_CHECKING:
     from websockets.exceptions import InvalidStatus
@@ -305,6 +305,35 @@ def announce_seeded_notes(
     )
     messages[index] = replace(first_request, parts=[*parts[:at], announcement, *parts[at:]])
     return messages, True
+
+
+def announce_realtime_seed(
+    messages: Sequence[ModelMessage],
+    *,
+    profile: RealtimeModelProfile,
+    model_settings: RealtimeModelSettings | None,
+    instructions: str | None,
+    webrtc: bool,
+) -> tuple[list[ModelMessage], bool]:
+    """What a realtime connection is seeded with, and whether it opens with the announcement of what notes mean.
+
+    It does when the history gets any notes, unless the instructions carry it under `framing_announcement='always'`.
+    They can't on a WebRTC call whose attached session doesn't apply them, so there the offer and the session attached
+    to it are both seeded with it, as GPT-Live compares the history they're given.
+    """
+    framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+    in_instructions = (
+        framing_announcement == 'always'
+        and instructions is not None
+        and not (webrtc and not profile.get('webrtc_attach_applies_instructions', True))
+    )
+    if in_instructions:
+        return list(messages), False
+    return announce_seeded_notes(
+        messages,
+        framing_announcement=framing_announcement,
+        system_role=profile.get('supports_system_messages', False),
+    )
 
 
 def wrap_seeded_system_prompts(messages: Sequence[ModelMessage], *, system_role: bool = False) -> list[ModelMessage]:

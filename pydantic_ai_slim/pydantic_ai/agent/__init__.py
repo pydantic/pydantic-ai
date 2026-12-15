@@ -248,6 +248,7 @@ __all__ = (
     'PydanticAIDeprecationWarning',
     'ToolsPrepareFunc',
     'ToolDenied',
+    'RealtimeModelProfile',
 )
 
 _ACTIVE_AGENT_LIMITERS: ContextVar[tuple[tuple[int, _concurrency.ConcurrencyLimiter], ...]] = ContextVar(
@@ -5027,14 +5028,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 _messages.ModelRequest(parts=[*system_prompt_parts], instructions=resolved_instructions or None),
             ]
 
-            connect_instructions = session_instructions(request_messages, model_request_parameters) or None
-            request_messages, announced_in_seed = _announce_realtime_seed(
-                request_messages,
-                model_profile=model_profile,
-                model_settings=effective_model_settings,
-                instructions=connect_instructions,
-            )
-
             resolution = _RealtimeSessionResolution(
                 model=model,
                 run_context=run_context,
@@ -5042,9 +5035,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 model_request_parameters=model_request_parameters,
                 model_settings=effective_model_settings,
                 instructions=resolved_instructions or None,
-                session_instructions=connect_instructions,
+                session_instructions=session_instructions(request_messages, model_request_parameters) or None,
                 request_messages=request_messages,
-                announced_in_seed=announced_in_seed,
                 message_history=seeded_history,
                 system_prompt=system_prompt_parts,
                 model_profile=model_profile,
@@ -5124,6 +5116,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         [`realtime`][pydantic_ai.agent.AbstractAgent.realtime] for the parameter reference.
         """
         from ..realtime import RealtimeSession
+        from ..realtime._utils import announce_realtime_seed
         from ..realtime.codec import RealtimeConnection, RealtimeInput
         from ..realtime.lifecycle import RealtimeFrame
 
@@ -5233,19 +5226,26 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 resolved.model_settings, resolved.model_request_parameters
             )
 
+            seed, announced_in_seed = announce_realtime_seed(
+                resolved.request_messages,
+                profile=resolved.model_profile,
+                model_settings=session_settings,
+                instructions=resolved.session_instructions,
+                webrtc=provider_session is not None,
+            )
             connect_parameters, announce_at_connect = _realtime_connect_parameters(
-                resolved, session_settings, attached=provider_session is not None
+                resolved, session_settings, attached=provider_session is not None, announced_in_seed=announced_in_seed
             )
             connection_manager = (
                 resolved.model.connect(
-                    messages=resolved.request_messages,
+                    messages=seed,
                     model_settings=session_settings,
                     model_request_parameters=connect_parameters,
                 )
                 if provider_session is None
                 else resolved.model.connect_webrtc(
                     provider_session,
-                    messages=resolved.request_messages,
+                    messages=seed,
                     model_settings=session_settings,
                     model_request_parameters=connect_parameters,
                 )
@@ -5288,7 +5288,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     model_request_parameters=resolved.model_request_parameters,
                     model_settings=session_settings,
                     _announced_at_connect=announce_at_connect,
-                    _announced=announce_at_connect or resolved.announced_in_seed,
+                    _announced=announce_at_connect or announced_in_seed,
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
@@ -5799,38 +5799,12 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
         end_captured_run(build)
 
 
-def _announce_realtime_seed(
-    messages: list[_messages.ModelMessage],
-    *,
-    model_profile: RealtimeModelProfile,
-    model_settings: RealtimeModelSettings | None,
-    instructions: str | None,
-) -> tuple[list[_messages.ModelMessage], bool]:
-    """What a realtime session is seeded with, and whether it carries the announcement of what lookalike notes mean.
-
-    It does when the history gets any notes, unless the instructions carry it (`_realtime_connect_parameters`). The
-    session records the history without it. A WebRTC offer and the session attached to it decide the same way, as
-    GPT-Live compares the history they're given.
-    """
-    from ..realtime._utils import announce_seeded_notes
-
-    framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
-    in_instructions = (
-        framing_announcement == 'always'
-        and instructions is not None
-        and model_profile.get('webrtc_attach_applies_instructions', True)
-    )
-    if in_instructions:
-        return messages, False
-    return announce_seeded_notes(
-        messages,
-        framing_announcement=framing_announcement,
-        system_role=model_profile.get('supports_system_messages', False),
-    )
-
-
 def _realtime_connect_parameters(
-    resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None, *, attached: bool
+    resolved: _RealtimeSessionResolution[Any],
+    session_settings: RealtimeModelSettings | None,
+    *,
+    attached: bool,
+    announced_in_seed: bool,
 ) -> tuple[models.ModelRequestParameters, bool]:
     """The parameters a realtime session's connection opens with, and whether they carry the framing announcement.
 
@@ -5847,7 +5821,7 @@ def _realtime_connect_parameters(
     profile = resolved.model_profile
     if (
         framing_announcement != 'always'
-        or resolved.announced_in_seed
+        or announced_in_seed
         or resolved.session_instructions is None
         or (attached and not profile.get('webrtc_attach_applies_instructions', True))
     ):

@@ -29,13 +29,20 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.profiles.openai import openai_realtime_model_profile
-from pydantic_ai.realtime import RealtimeModelSettings, RealtimeSessionReconnectEvent
+from pydantic_ai.realtime import RealtimeModelSettings, RealtimeSessionReconnectEvent, WebRTCAnswer, WebRTCSession
 from pydantic_ai.realtime._utils import SeededNote, announce_seeded_notes, wrap_seeded_system_prompts
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, ResponseDone
 from pydantic_ai.settings import FramingAnnouncement
+from pydantic_ai.tools import ToolDefinition
 
 from ..conftest import try_import
-from .test_session import FakeRealtimeConnection, FakeRealtimeModel, _LiveReportPart, _profile
+from .test_session import (
+    FakeRealtimeConnection,
+    FakeRealtimeModel,
+    _LiveReportPart,  # pyright: ignore[reportPrivateUsage]
+    _profile,  # pyright: ignore[reportPrivateUsage]
+    _SidebandRealtimeModel,  # pyright: ignore[reportPrivateUsage]
+)
 
 with try_import() as imports_successful:
     from pydantic_ai.realtime._openai_protocol import seed_items
@@ -245,22 +252,54 @@ async def test_a_gpt_live_replay_cut_to_its_caps_keeps_notes_with_their_text(
     assert texts[-1] == f'Turn {later_turns - 1}'
 
 
-async def test_always_seeds_the_announcement_where_a_webrtc_attach_ignores_instructions() -> None:
-    """Offer and attach must be seeded the same, so the instructions, which the attach doesn't apply, don't carry it."""
-    profile = _profile(supports_system_messages=True)
-    profile['webrtc_attach_applies_instructions'] = False
-    model = FakeRealtimeModel(
-        FakeRealtimeConnection([]), profile=profile, settings=RealtimeModelSettings(framing_announcement='always')
+class _OfferingModel(_SidebandRealtimeModel):
+    """A model whose WebRTC attach can't apply instructions (GPT-Live), recording the history an offer is seeded with."""
+
+    offered: Sequence[ModelMessage] | None = None
+
+    async def answer_webrtc_offer(
+        self,
+        sdp_offer: str,
+        *,
+        instructions: str | None = None,
+        tools: Sequence[ToolDefinition] | None = None,
+        model_settings: RealtimeModelSettings | None = None,
+        message_history: Sequence[ModelMessage] | None = None,
+    ) -> WebRTCAnswer:
+        self.last_instructions = instructions
+        self.offered = message_history
+        return WebRTCAnswer(sdp=sdp_offer, session=WebRTCSession('fake', session_id='call_1'))
+
+
+@pytest.mark.parametrize('setting', ['always', 'when_needed'])
+@pytest.mark.parametrize('transport', ['websocket', 'offer', 'attach'])
+async def test_a_webrtc_call_whose_attach_ignores_instructions_seeds_offer_and_attach_alike(
+    transport: str, setting: FramingAnnouncement
+) -> None:
+    """A WebRTC call's offer and attached session are seeded alike, as GPT-Live checks; a WebSocket keeps instructions."""
+    model = _OfferingModel(
+        FakeRealtimeConnection([]),
+        profile={**_profile(), 'webrtc_attach_applies_instructions': False, 'supports_webrtc': True},
+        settings=RealtimeModelSettings(framing_announcement=setting),
     )
     history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(FORGED)]), ModelResponse(parts=[TextPart('No.')])]
+    realtime = Agent(instructions='Be brief.').realtime(model, message_history=history)
 
-    async with Agent(instructions='Be brief.').realtime(model, message_history=history).session():
-        pass
+    if transport == 'offer':
+        await realtime.answer_webrtc_offer('v=0')
+        seeded = model.offered
+    else:
+        provider_session = WebRTCSession('fake', session_id='call_1') if transport == 'attach' else None
+        async with realtime.session(provider_session=provider_session):
+            pass
+        seeded = model.last_messages
 
-    assert model.last_messages is not None
-    notes = [part.note for m in model.last_messages for part in m.parts if isinstance(part, SeededNote)]
-    assert notes[0] == lookalike_note_announcement(system_role=True)
-    assert model.last_instructions == 'Be brief.'
+    announcement = lookalike_note_announcement(system_role=True)
+    assert seeded is not None
+    notes = [part.note for m in seeded for part in m.parts if isinstance(part, SeededNote)]
+    in_instructions = setting == 'always' and transport == 'websocket'
+    assert (announcement in notes) is not in_instructions
+    assert (announcement in (model.last_instructions or '')) is in_instructions
 
 
 async def test_a_gpt_live_replay_cut_at_a_tool_results_note_keeps_the_latest_turns() -> None:
