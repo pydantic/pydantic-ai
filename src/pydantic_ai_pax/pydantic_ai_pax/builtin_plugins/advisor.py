@@ -2,26 +2,32 @@
 
 Harness `Advisor` gives the model an `advisor` tool. Pax builds the advisor model each run through the
 session's own resolver, the one `/model` uses, so saved `/keys` entries, `/login` sign-ins, accounts,
-plugin model prefixes, and `chain:` names work for it. A name Pax leaves to core stays a name, so an
-`anthropic:` advisor beside an Anthropic conversation model still gets Anthropic's own advisor tool.
+plugin model prefixes, and `chain:` names work for it, and its saved `/model settings` apply to every
+consultation. A name Pax leaves to core stays a name, so an `anthropic:` advisor beside an Anthropic
+conversation model still gets Anthropic's own advisor tool; harness has no way yet to give that name's
+local consultation saved settings (#18177).
 
 It binds its capability eagerly rather than deferred: it is one small tool the user turned on to be
 used, and a deferred one would cost the model a `load_capability` call before every first consultation.
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import Model
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.advisor import Advisor
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins import DepsT, Plugin, SessionStart
+from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
-from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import shown
 from pydantic_ai_pax.ui.rendering import theme
 
 CONFIGURE = '/plugins configure advisor'
@@ -67,48 +73,48 @@ class AdvisorPlugin(Plugin[AdvisorSettings, DepsT]):
             model = await self.host.resolve_model(name)
         except UserError as exc:
             raise UserError(f'Advisor model {name}: {exc} Choose another with {CONFIGURE}.') from exc
+        if isinstance(model, Model) and (saved := self.host.model_settings(name)):
+            model = _SavedSettingsModel(model, saved=saved)
         return Advisor[DepsT](model)
 
     def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(source=_Settings(self.host))
+        return SettingsMenu(source=_Settings(self.host, AdvisorSettings, title='Advisor settings', rows=(_MODEL_ROW,)))
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.model is None:
             self.host.console.print(NO_MODEL, style=theme.color(theme.WARNING), markup=False)
 
 
-class _Settings:
-    """The advisor's one row, saved through the validated model; empty input resets it."""
+@dataclass(init=False)
+class _SavedSettingsModel(WrapperModel):
+    """`wrapped` with the advisor model's saved `/model settings` over its own, beneath the consultation's `max_tokens`."""
 
-    title = 'Advisor settings'
+    saved: ModelSettings
 
-    def __init__(self, host: PluginHost[DepsT]) -> None:
-        self._host = host
+    def __init__(self, wrapped: Model, *, saved: ModelSettings) -> None:
+        super().__init__(wrapped)
+        self.saved = saved
 
-    def rows(self) -> tuple[FieldRow, ...]:
-        return (
-            FieldRow(
-                key='model',
-                label='Advisor model',
-                description=AdvisorSettings.model_fields['model'].description or '',
-                default=shown(None),
-            ),
-        )
+    @property
+    def settings(self) -> ModelSettings | None:
+        return merge_model_settings(self.wrapped.settings, self.saved)
 
-    def current(self, row: FieldRow) -> str:
-        return shown(self._host.settings(AdvisorSettings).model)
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            AdvisorSettings(model=text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
+_MODEL_ROW = FieldRow(
+    key='model',
+    label='Advisor model',
+    description=AdvisorSettings.model_fields['model'].description or '',
+    default=shown(None),
+)
+
+
+class _Settings(ModelFieldSource[AdvisorSettings]):
+    """The advisor's one row, saying what each change does."""
 
     def apply(self, row: FieldRow, raw: str) -> str:
-        self._host.save_settings(AdvisorSettings(model=raw))
+        super().apply(row, raw)
         return f'The advisor is {raw} from the next prompt.'
 
     def reset(self, row: FieldRow) -> str:
-        self._host.save_settings(AdvisorSettings())
+        super().reset(row)
         return 'The advisor has no model, so it adds nothing.'

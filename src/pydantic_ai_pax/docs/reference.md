@@ -4814,7 +4814,8 @@ The built-in `memory` plugin, off until `/plugins enable memory`, lets the model
 later sessions in the same project recall; see [Memory across sessions](#memory-across-sessions).
 The disabled built-in `advisor` gives the model an `advisor` tool to consult a second model you
 choose, usually a stronger one. `/plugins enable advisor` opens its settings menu, where you name the
-model as in `/model`; Pax builds it each prompt from your saved keys, sign-ins, accounts, and chains.
+model as in `/model`; Pax builds it each prompt from your saved keys, sign-ins, accounts, and chains,
+with its saved `/model settings`.
 The advisor usually sees only the question the model writes for it, which goes to the advisor
 model's provider. Its requests count toward `run.request_limit` but not toward `/cost`; see
 [`advisor`](../PLUGINS.md#advisor-consult-a-second-model).

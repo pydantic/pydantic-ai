@@ -2983,7 +2983,11 @@ Until a model is set, the plugin adds no tool and loading it prints a line namin
 Pax builds the advisor model at the start of every prompt the way `/model` builds a model, so
 a `/keys` entry saved for it in `/model settings`, a `/login` sign-in, an account (`@work`), a
 plugin's model prefix, or a saved chain all work, and a change to any of them applies to the next
-prompt. A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an
+prompt. What `/model settings` saved for that model, such as its effort, temperature, or a
+`custom_params` entry like `store: false`, applies to every consultation, beneath the advisor's own
+`max_tokens`. An `anthropic:` or `openrouter:` advisor with no key, endpoint, or account saved for
+it is the exception: Pax leaves that name to core, so the provider's own advisor tool can run, and
+when it is consulted as a separate request instead, its saved settings don't apply yet (#18177). A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an
 error that names the model and `/plugins configure advisor`. `/plugins add` with
 `pydantic_ai_harness.advisor:Advisor` would instead build the model from environment variables
 alone.

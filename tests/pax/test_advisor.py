@@ -1,4 +1,7 @@
-"""The `advisor` built-in: harness `Advisor` on a model Pax resolves through its own model services."""
+"""The `advisor` built-in: harness `Advisor` on a model Pax resolves through its own model services.
+
+Not VCR tests: every model is a `FunctionModel` or `TestModel`, so nothing reaches a provider.
+"""
 
 import io
 from pathlib import Path
@@ -22,6 +25,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.advisor import NO_MODEL, AdvisorPlugin, AdvisorSettings
@@ -39,7 +43,7 @@ def loader(store: SettingsStore, console: Console, *, resolve_model: ModelResolv
         store=store,
         console=console,
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=[DECLARATION],
         resolve_model=resolve_model.resolve if resolve_model is not None else None,
     )
@@ -121,6 +125,32 @@ async def test_the_model_consults_an_advisor_built_by_pax(tmp_path: Path) -> Non
     assert advised == ['Rewrite or patch?'], 'the advisor sees the prompt the model wrote, not the conversation'
     usage = result.usage
     assert (usage.requests, usage.input_tokens, usage.output_tokens) == (3, 1020, 710)
+
+
+async def test_the_advisor_model_s_saved_settings_reach_each_consultation() -> None:
+    """What `/model settings` saved for the advisor model, such as a `store: false` opt-out, applies to its requests."""
+    seen: list[object] = []
+
+    def advise(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('Patch it.')])
+
+    async def resolve(name: str) -> Model | str:
+        return FunctionModel(advise, settings={'temperature': 0.9, 'timeout': 30})
+
+    saved: ModelSettings = {'temperature': 0.2, 'extra_body': {'store': False}}
+    settings: dict[str, JsonValue] = {'model': 'fixture:wise'}
+    host = PluginHost[None](
+        name='advisor',
+        console=Console(file=io.StringIO()),
+        settings=settings,
+        resolve_model=resolve,
+        model_settings=lambda name: saved if name == 'fixture:wise' else None,
+    )
+    capabilities = list(load_plugin(AdvisorPlugin, host).capabilities)
+    await Agent(FunctionModel(consulting), deps_type=type(None), capabilities=capabilities).run('Fix the bug')
+
+    assert seen == [{'temperature': 0.2, 'timeout': 30, 'extra_body': {'store': False}}]
 
 
 async def test_a_name_pax_leaves_to_core_stays_a_name() -> None:
