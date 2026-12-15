@@ -16,7 +16,8 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
-from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
+from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -414,7 +415,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decision = self._settle(ctx, call.tool_name, decision)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
-            return with_carried_layer(ctx, tool_def, args)
+            return with_carried_layer(ctx, call, tool_def, args)
         raise _refusal(decision)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
@@ -899,14 +900,19 @@ def carrying_managed_layer(layers: Sequence[CarriedLayer] | None) -> Generator[N
         _carried.reset(token)
 
 
-def with_carried_layer(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
-    """`args` with the run's managed layer, replacing any the model gave, for a tool that takes it under durability.
+def with_carried_layer(
+    ctx: RunContext[Any], call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+) -> dict[str, Any]:
+    """`args` with the run's managed layer set by us, for a tool that takes it: under durability the layer, else `None`.
 
-    `Permissions` and `SubAgents` both call it, so a layer the model wrote is replaced whenever either is on the run.
+    `Permissions` and `SubAgents` both call it. A call whose model-written arguments name `managed_layer` is refused.
+    A capability that runs after them is application code, trusted to leave the argument alone.
     """
-    if not (ctx.durability.active and (tool_def.metadata or {}).get(CARRIES_MANAGED_LAYER)):
+    if not (tool_def.metadata or {}).get(CARRIES_MANAGED_LAYER):
         return args
-    return {**args, 'managed_layer': managed_layer_specs(ctx)}
+    if 'managed_layer' in call.args_as_dict():
+        raise ModelRetry(f'`managed_layer` is not an argument of `{call.tool_name}`.')
+    return {**args, 'managed_layer': managed_layer_specs(ctx) if ctx.durability.active else None}
 
 
 def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
@@ -939,16 +945,18 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
     delegate's run context.
 
     Inside a durable unit, whose context carries the agent but not the run's capabilities, the layer the delegating
-    call carried in its arguments is read: the delegating run read it, the agent's own `Permissions` included.
-    Without one, the agent's own capabilities are.
+    call carried in its arguments is added to the agent's own, each its own `Permissions`, so what was carried can
+    only narrow the agent's current limits. A `max_mode` function the unit's context can't answer reads as
+    `'read-only'`.
     """
     capabilities, in_unit = _run_capabilities(ctx)
-    carried = _carried.get() if in_unit else None
-    if carried is not None:
-        return [_InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried]
-    return [
-        layer for permissions in _permissions(capabilities) if (layer := _managed_layer(permissions, ctx)) is not None
+    own = [
+        layer
+        for permissions in _permissions(capabilities)
+        if (layer := _managed_layer(permissions, ctx, in_unit=in_unit)) is not None
     ]
+    carried = _carried.get() if in_unit else None
+    return [*(_InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried or ()), *own]
 
 
 def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iterator[Permissions[AgentDepsT]]:
@@ -960,20 +968,33 @@ def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iter
 
 
 def _run_capabilities(ctx: RunContext[AgentDepsT]) -> tuple[Iterable[AbstractCapability[AgentDepsT]], bool]:
-    """The run's capabilities, or inside a durable unit that doesn't carry them, the agent's own; and which."""
-    try:
-        return ctx.capabilities.values(), False
-    except UserError:
-        # Every durable engine's unit carries the live context or one rebuilt with its agent, except the deprecated
-        # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`: there, nothing can be carried.
-        return (() if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)), True
+    """The run's capabilities, or inside a durable unit, the agent's own; and which.
+
+    A rebuilt `DurableRunContext` is a unit even when an engine subclass gives it a `capabilities` mapping.
+    """
+    if not isinstance(ctx, DurableRunContext):
+        try:
+            return ctx.capabilities.values(), False
+        except UserError:
+            pass
+    # Every durable engine's unit carries the live context or one rebuilt with its agent, except the deprecated
+    # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`: there, nothing can be carried.
+    return (() if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)), True
 
 
 def _managed_layer(
-    permissions: Permissions[AgentDepsT], ctx: RunContext[AgentDepsT]
+    permissions: Permissions[AgentDepsT], ctx: RunContext[AgentDepsT], *, in_unit: bool = False
 ) -> _InheritedPermissions[AgentDepsT] | None:
-    """The managed layer of `permissions`, with its `max_mode` read for `ctx`'s run, or `None` when it has none."""
-    max_mode = _read(permissions.max_mode, ctx)
+    """The managed layer of `permissions`, with its `max_mode` read for `ctx`'s run, or `None` when it has none.
+
+    In a durable unit, a `max_mode` function that reads a field the unit's context doesn't carry reads as `'read-only'`.
+    """
+    try:
+        max_mode = _read(permissions.max_mode, ctx)
+    except UserError:
+        if not in_unit:
+            raise
+        max_mode = 'read-only'
     if max_mode == 'full' and not permissions.managed_rules:
         return None
     return _InheritedPermissions[AgentDepsT](

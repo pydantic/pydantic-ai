@@ -85,7 +85,7 @@ export interface Dialog {
 /** A tool call `/permissions` holds until the user approves it. */
 export interface ApprovalInfo {
   tool: string
-  action: 'command' | 'write' | 'tool'
+  action: 'command' | 'write' | 'tool' | (string & {})
   /** The command, the path the call writes, or the tool call and its arguments. */
   subject: string
   /** Why the session's permission mode asks. */
@@ -289,6 +289,8 @@ export interface LiveEntry {
   busy: boolean
   title: string | null
   workspace: string
+  /** The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle. */
+  kept: boolean
 }
 
 /** A prompt can steer the running turn; a `/command` or `!` shell line, queued from the terminal, cannot. */

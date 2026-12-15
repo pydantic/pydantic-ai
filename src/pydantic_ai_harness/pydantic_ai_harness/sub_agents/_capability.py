@@ -625,7 +625,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
         """Give a delegation tool the run's managed layer under durable execution, replacing any the model wrote."""
-        return with_carried_layer(ctx, tool_def, args)
+        return with_carried_layer(ctx, call, tool_def, args)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Run the parent agent, then drop this run's delegation counts so they don't accumulate.

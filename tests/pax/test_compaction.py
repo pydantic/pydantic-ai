@@ -113,6 +113,7 @@ from tests.pax.decision_models import (
     BrokenDecisionModel,
     StubDecisionModel,
     decision_host,
+    http_judge,
     load_prepared,
 )
 from tests.pax.menu_script import Script, pick, typed
@@ -764,6 +765,7 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
 
     transcript.conversation_id = 'shown'
     await deleted(loaded, ConversationDeleted(conversation_id='started'))
+    assert 'started' not in logs._task_stores  # pyright: ignore[reportPrivateUsage]
     await logs.append('task-1', work_log_record('2'))
     assert not tasks.exists()
     assert [entry['key'] for entry in await logs.read('task-1')] == ['2']
@@ -771,6 +773,25 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
     await deleted(loaded, ConversationDeleted(conversation_id='started', reason='reused'))
     await logs.append('task-1', work_log_record('3'))
     assert tasks.is_dir()
+
+
+async def test_deleting_a_conversation_keeps_nothing_of_its_work_log(tmp_path: Path) -> None:
+    """Not a VCR test: it makes no model request, only pins the store's state after a delete."""
+    loaded = make_plugin(Transcript(conversation_id='c'), tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    await logs.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationDeleted(conversation_id='c'))
+    kept = (logs._starters, logs._task_stores, logs._checked, logs._deleted)  # pyright: ignore[reportPrivateUsage]
+    assert kept == ({}, {}, set(), set())
+
+
+async def test_deleting_a_conversation_frees_its_work_log_in_memory() -> None:
+    """Not a VCR test: it makes no model request, only reads the in-memory log after a delete."""
+    loaded = make_plugin(Transcript(conversation_id='c'), strategy='reset')
+    logs = session_work_logs(loaded)
+    await logs.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationDeleted(conversation_id='c'))
+    assert await logs.read('c') == []
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
@@ -2157,6 +2178,26 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
     assert relevance.model is judge and relevance.keep_tokens == 9000
     assert (relevance.summarizer is not None) == (strategy == 'summarization')
     assert (relevance.target_fraction, relevance.target_tokens) == (0.425, None), 'half the threshold'
+
+
+async def test_the_decision_models_client_closes_at_session_end() -> None:
+    """Even when closing the chain fails.
+
+    Not a VCR test: a cassette records requests, not whether the decision model's client is closed.
+    """
+    judge = http_judge()
+    loaded = await load_prepared(CompactionPlugin, decision_host('compaction', decision_model=NAME, judge=judge))
+    compaction = loaded.plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert not judge.client.is_closed
+
+    async def fail() -> None:
+        raise RuntimeError('chain close failed')
+
+    compaction.chain.aclose = fail
+    with pytest.raises(RuntimeError, match='chain close failed'):
+        await loaded.dispatch(SessionEnd(reason='exit'))
+    assert judge.client.is_closed
 
 
 async def test_relevance_compaction_triggers_at_the_token_count_too() -> None:

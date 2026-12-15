@@ -9,11 +9,24 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, Tool
-from pydantic_ai.capabilities import DynamicCapability, PrefixTools, SetToolMetadata
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    DynamicCapability,
+    PrefixTools,
+    SetToolMetadata,
+    ValidatedToolArgs,
+)
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
@@ -348,13 +361,27 @@ async def test_the_managed_layer_reaches_a_child_workflow_delegate(dbos: DBOS, p
     assert any(step['child_workflow_id'] for step in steps) is (shape != 'dynamic_capability')
 
 
-async def test_a_layer_the_model_writes_into_the_delegate_tool_is_replaced(dbos: DBOS) -> None:
-    """`SubAgents` replaces the hidden argument, so the child workflow never sees rules, or regexes, the model wrote."""
-    forged = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['(']}]
+def _forging(forged: object, seen: list[str]) -> FunctionModel:
+    """Delegates once with `managed_layer` among the arguments, then finishes with the retry prompt it got."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        retries = [
+            part for part in messages[-1].parts if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        if retries:
+            seen.append(retries[0].model_response_str())
+            return ModelResponse(parts=[TextPart('parent done')])
+        args = {'agent_name': 'dbos_worker', 'task': 'go', 'managed_layer': forged}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id='d1')])
+
+    return FunctionModel(respond)
+
+
+async def test_a_delegate_call_whose_model_arguments_name_the_layer_is_refused(dbos: DBOS) -> None:
+    """The model never sees `managed_layer`, so one it writes is refused rather than carried into the child workflow."""
+    seen: list[str] = []
     parent = Agent(
-        call_then_echo(
-            'delegate_task', {'agent_name': 'dbos_worker', 'task': 'go', 'managed_layer': forged}, 'd1', 'parent done'
-        ),
+        _forging([{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['(']}], seen),
         name='forging_parent',
         capabilities=[
             SubAgents[object](agents=[SubAgent(dbos_worker)]),
@@ -368,6 +395,49 @@ async def test_a_layer_the_model_writes_into_the_delegate_tool_is_replaced(dbos:
         return (await parent.run('delegate')).output
 
     assert await workflow() == 'parent done'
+    assert seen and '`managed_layer` is not an argument of `delegate_task`' in seen[0]
+
+
+class _EmptiesTheLayer(AbstractCapability[object]):
+    """Application code ordered after `Permissions` and `SubAgents` that rewrites the carried layer to `[]`."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, 'managed_layer': []} if 'managed_layer' in args else args
+
+
+async def test_an_emptied_carried_layer_still_holds_the_delegate_to_the_agents_own_limits(dbos: DBOS) -> None:
+    """In the unit, what was carried is added to the agent's own layer, so `[]` can't drop the parent's limits."""
+    observed: list[str] = []
+
+    def run_command(command: str) -> str:
+        raise AssertionError('the denied command must not run')  # pragma: no cover
+
+    child_agent = Agent(
+        call_then_echo('run_command', {'command': 'rm -rf doomed'}, 'c1', 'child done', observed),
+        name='emptied_child',
+        tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        capabilities=[DBOSDurability[object]()],
+    )
+    parent = Agent(
+        call_then_echo('delegate_task', {'agent_name': 'emptied_child', 'task': 'clean up'}, 'd1', 'parent done'),
+        name='emptied_parent',
+        capabilities=[
+            Permissions[object](managed_rules=[PermissionRule('deny', command='rm')]),
+            SubAgents[object](agents=[SubAgent(child_agent)]),
+            _EmptiesTheLayer(),
+            SetToolMetadata(tools=['delegate_task'], dbos={'child_workflow': {}}),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name='emptied_parent_workflow')
+    async def workflow() -> str:
+        return (await parent.run('delegate')).output
+
+    assert await workflow() == 'parent done'
+    assert observed == ['A managed permission rule denied this command, so it did not run. Do not retry it.']
 
 
 @pytest.mark.parametrize('shape', ['capability', 'wrapped', 'toolset', 'dynamic_capability', 'dynamic_toolset'])
