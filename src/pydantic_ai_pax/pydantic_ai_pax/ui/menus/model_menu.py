@@ -281,7 +281,7 @@ class ModelMenu:
         return (
             MenuBuilder('Models')
             .style(markdown_style())
-            .items(self.items())
+            .items(self.items() or [MenuItem('No models for this provider.', disabled=True)])
             .searchable()
             .initial_index(min(initial, max(len(self.models) - 1, 0)))
             .preview(self.details)
@@ -292,9 +292,9 @@ class ModelMenu:
             .build()
         )
 
-    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult:
-        """Tab: hand the model back to the loop tagged for its settings editor."""
-        return MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
+    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult | None:
+        """Tab: hand the model back to the loop tagged for its settings editor; a placeholder row has none."""
+        return None if item.disabled else MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
 
     def choose(self, name: str) -> str:
         """Make `name` the model for the next prompt."""
@@ -603,11 +603,15 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
         .list_width(40)
         .initial_index(names.index(current) if current in names else 0)
         .preview(
-            lambda item: model_settings_summary(
-                store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+            lambda item: (
+                ''
+                if item.disabled
+                else model_settings_summary(
+                    store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+                )
             )
         )
-        .footer_hint('type filter - Enter configure - Esc exit')
+        .footer_hint('type to filter - Enter configure - Esc close')
         .key_source(menu_key)
         .build()
     )
