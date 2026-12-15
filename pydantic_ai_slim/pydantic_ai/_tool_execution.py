@@ -13,7 +13,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
@@ -32,6 +32,7 @@ from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
+from ._tool_call_reservations import ToolCallReservation, reserved_tool_calls
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -766,6 +767,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # The validated calls whose tool deferred them as questions, so an answer given during the run
     # passes the tool's result hooks, as it did when the tool waited for the answer itself.
     question_calls: dict[str, ValidatedToolCall[DepsT]] = dataclasses.field(init=False)
+    # The function calls approved against `tool_calls_limit` that are still running or yet to run.
+    tool_call_reservation: ToolCallReservation | None = dataclasses.field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.final_result_was_set_externally = self.final_result is not None
@@ -845,19 +848,28 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def is_executable_function(self, index: int) -> bool:
         return self.call_kinds[index] in self.executable_function_kinds and self._is_resume_eligible(index)
 
-    def _check_tool_calls_limit(self, count: int) -> None:
-        """Raise if running `count` more tool calls would exceed `tool_calls_limit`, before any of them runs."""
-        if self.ctx.deps.usage_limits.tool_calls_limit is None or not count:
+    def _reserve_tool_calls(self, calls: Sequence[_messages.ToolCallPart]) -> None:
+        """Raise if running `calls` would exceed `tool_calls_limit`, before any of them runs, else reserve them.
+
+        The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
+        this one) have reserved but not finished.
+        """
+        if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
             return
-        projected_usage = deepcopy(self.ctx.state.usage)
+        usage = self.ctx.state.usage
+        if self.tool_call_reservation is None:
+            self.tool_call_reservation = ToolCallReservation(usage)
+        self.tool_call_reservation.release_calls(calls)
+        projected_usage = deepcopy(usage)
         # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-        projected_usage.tool_calls += count
+        projected_usage.tool_calls += reserved_tool_calls(usage) + len(calls)
         self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        self.tool_call_reservation.hold(calls)
 
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""
         # Check tool-call usage limits up front for the full count of function-kind calls.
-        self._check_tool_calls_limit(len(self.function_indices))
+        self._reserve_tool_calls([self.tool_calls[i] for i in self.function_indices])
 
         try:
             async with aclosing(self._run_strategy()) as events:
@@ -882,6 +894,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             await self._refuse_output_while_pending()
             self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:
+            if self.tool_call_reservation is not None:
+                self.tool_call_reservation.release_all()
             # Each submission is taken by the call that made it. Drop any a call made without settling
             # (it raised, or a sibling did), so a later step can't mistake them for its own. Not done
             # up front: Code Mode's eager execution submits while the response is still streaming.
@@ -1095,6 +1109,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         ):
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
+    def _release_unrun_call(self, call: _messages.ToolCallPart) -> None:
+        """Release `call`'s reservation once it's settled without running, so other runs sharing the usage stop counting it."""
+        if self.tool_call_reservation is not None:
+            self.tool_call_reservation.release(call.tool_call_id)
+
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
 
@@ -1102,6 +1121,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         `_record_output_part` does for a skipped output tool, so event-stream consumers (e.g. UI adapters)
         see the same result the message history records.
         """
+        self._release_unrun_call(call)
         part = _messages.ToolReturnPart(
             tool_name=call.tool_name,
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
@@ -1238,6 +1258,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         else:
             validated = None
             call = tool_call
+        if not isinstance(tool_call_result, ToolApproved | None):
+            self._release_unrun_call(call)
 
         tool_result: Any
         try:
@@ -1787,8 +1809,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     async def _execute_tool_call(self, validated: ValidatedToolCall[DepsT]) -> Any:
         """Execute a validated call, remembering it when its tool defers it as a question."""
+        reservation = self.tool_call_reservation
         try:
-            return await self.tool_manager.execute_tool_call(validated)
+            with reservation.running(validated.call) if reservation is not None else nullcontext():
+                return await self.tool_manager.execute_tool_call(validated)
         except exceptions.CallDeferred as e:
             if e.kind == 'question':
                 self.question_calls[validated.call.tool_call_id] = validated
@@ -1904,8 +1928,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
         # The calls the handler approved run now, so they count against `tool_calls_limit` up front, as they do
         # when approved on resume.
-        self._check_tool_calls_limit(
-            sum(isinstance(handler_tool_call_results[call.tool_call_id], ToolApproved) for call in resolved_calls)
+        self._reserve_tool_calls(
+            [call for call in resolved_calls if isinstance(handler_tool_call_results[call.tool_call_id], ToolApproved)]
         )
 
         async with aclosing(

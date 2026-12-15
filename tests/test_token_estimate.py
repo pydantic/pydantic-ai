@@ -25,6 +25,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._context_size import mark_compacted_size, unmark_compacted_size
 from pydantic_ai._token_estimate import (
     estimate_context_tokens,
     estimate_message_tokens,
@@ -151,3 +152,50 @@ def test_tool_return_attachment_text_counts_toward_the_estimate():
         ),
     )
     assert attached - estimate() == 2000
+
+
+def test_a_reloaded_compaction_counts_what_its_run_never_sent():
+    """The compacting run's responses measured the compacted history; a later run's measured what it reloaded.
+
+    Synthetic, not VCR: it pins the replay-contract values for histories no provider recording produces.
+    """
+    holder = ModelRequest(parts=[CompactionPart(content=TEXTS['short'])], run_id='2')
+    last = ModelRequest(parts=[UserPromptPart(TEXTS['json'])], run_id='2')
+    compacted: list[ModelMessage] = [holder, last]
+    mark_compacted_size(last, estimate_token_count(compacted))
+    reloaded: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(TEXTS['prose'])], run_id='1'),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=30), run_id='1'),
+        *compacted,
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=40), run_id='2'),
+        ModelRequest(parts=[UserPromptPart(TEXTS['digits'])], run_id='3'),
+    ]
+    measured_by_a_later_run = [
+        *reloaded,
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100), run_id='3'),
+        ModelRequest(parts=[UserPromptPart(TEXTS['short'])], run_id='4'),
+    ]
+    assert {
+        'reloaded': estimate_context_tokens(reloaded),
+        'measured_by_a_later_run': estimate_context_tokens(measured_by_a_later_run),
+        'reloaded_counted_in_characters': estimate_context_tokens(reloaded, len),
+    } == snapshot({'reloaded': 93, 'measured_by_a_later_run': 104, 'reloaded_counted_in_characters': 172})
+
+
+def test_a_discarded_compaction_leaves_the_request_metadata_as_it_was():
+    """Unmarking removes only the record, keeping the request's other metadata. Not VCR: no request is made."""
+    plain = ModelRequest(parts=[UserPromptPart('hi')])
+    mark_compacted_size(plain, 1)
+    unmark_compacted_size(plain)
+    tagged = ModelRequest(parts=[UserPromptPart('hi')], metadata={'mine': 1, '__pydantic_ai__': {'other': 2}})
+    mark_compacted_size(tagged, 2)
+    unmark_compacted_size(tagged)
+    replaced = ModelRequest(parts=[UserPromptPart('hi')])
+    mark_compacted_size(replaced, 1)
+    replaced.metadata = {'__pydantic_ai__': {'other': 3}}  # As a hook could, before the attempt is discarded.
+    unmark_compacted_size(replaced)
+    assert (plain.metadata, tagged.metadata, replaced.metadata) == (
+        None,
+        {'mine': 1, '__pydantic_ai__': {'other': 2}},
+        {'__pydantic_ai__': {'other': 3}},
+    )

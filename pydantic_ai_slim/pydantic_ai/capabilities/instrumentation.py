@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MethodType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
 from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
@@ -74,6 +74,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from .abstract import (
     AbstractCapability,
     CapabilityOrdering,
+    DurableTraits,
     RawToolArgs,
     ValidatedToolArgs,
     WrapModelRequestHandler,
@@ -187,11 +188,8 @@ class Instrumentation(AbstractCapability[Any]):
     request parts are merged into one message), not into the message history.
     """
 
-    _safe_at_runtime: ClassVar[bool] = True
-    """Workflow-side only — no toolsets, native tools, or model wrapping introduced — so safe
-    to attach per-run even when a durability capability is bound. Internal flag read by the
-    bundled durable-execution integrations.
-    """
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     settings: InstrumentationSettings = field(default_factory=lambda: _default_settings())
     """OTel/Logfire instrumentation settings. Defaults to `InstrumentationSettings()`,

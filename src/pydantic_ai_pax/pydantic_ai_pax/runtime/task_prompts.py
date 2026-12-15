@@ -18,7 +18,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.sub_agents import SubAgents
 
-TASK_PROMPT = 'clai2_task_prompt'
+TASK_PROMPT = 'pax_task_prompt'
 """Run metadata marking a run that prompts a task for the user, so observers can tell it from a turn."""
 
 

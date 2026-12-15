@@ -21,8 +21,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.cdp_browser import EgressPolicy, EgressRequest
+from pydantic_ai_pax.builtin_plugins.cdp_browser import DomainsFieldSource
 from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.plugins import DepsT, Plugin
+from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 
 CAPABILITY_ID = 'playwright_browser'
@@ -128,8 +130,53 @@ class _BrowserEgressPolicy(EgressPolicy):
         return plain.needs_resolution(request)
 
 
+def _description(key: str) -> str:
+    return BrowserSettings.model_fields[key].description or ''
+
+
+_ROWS = (
+    FieldRow(
+        key='headless',
+        label='Headless',
+        description=_description('headless'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'headless', 'false': 'visible window'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='chromium_sandbox',
+        label='Renderer sandbox',
+        description=_description('chromium_sandbox'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'on', 'false': 'off'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='allowed_domains',
+        label='Allowed domains',
+        description='Comma-separated domains, with their subdomains, that navigation and page data requests may '
+        'reach; subresources are not limited. Reset to allow every public host.',
+        default='',
+    ),
+    FieldRow(
+        key='block_private_addresses',
+        label='Block private addresses',
+        description=_description('block_private_addresses'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'blocked', 'false': 'allowed'},
+        allow_custom=False,
+    ),
+)
+
+
 class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
     """Harness `PlaywrightBrowser`, headless and refusing private addresses by default, deferred until loaded."""
+
+    def settings_menu(self) -> SettingsMenu:
+        return SettingsMenu(source=DomainsFieldSource(self.host, BrowserSettings, title='Browser', rows=_ROWS))
 
     def _permission_mode(self) -> str:
         return host_permission_mode(self.host.setting)

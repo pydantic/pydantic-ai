@@ -437,14 +437,16 @@ To use the provider's search where there is one and Exa's elsewhere, either:
   Exa's `web_search` instead, so the filter still holds: on Gemini, whose
   native search takes no domain filters, setting either list means Exa
   searches.
-- Or pass Exa's search as the fallback of core `WebSearch`, to configure the
-  native search with `WebSearch`'s own options:
+- Or pass Exa's search and page reader as the fallbacks of core `WebSearch` and
+  `WebFetch`, to configure the native tools with their own options; the model
+  then sees `web_search` and `web_fetch` on every model:
 
   ```python
-  from pydantic_ai.capabilities import WebSearch
+  from pydantic_ai.capabilities import WebFetch, WebSearch
   from pydantic_ai_harness.exa import ExaSearch
 
-  WebSearch(local=ExaSearch(max_results=10).web_search_tool())
+  search = ExaSearch(max_results=10)
+  capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
   ```
 
 Don't combine `WebSearch()` with the default `ExaSearch()` on native-search
