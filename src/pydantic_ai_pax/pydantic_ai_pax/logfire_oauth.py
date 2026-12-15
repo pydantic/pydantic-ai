@@ -34,6 +34,7 @@ from pydantic import (
 )
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.browser_login import pkce_pair
 from pydantic_ai_pax.config.credential_store import (
     credential_lock,
     delete_credentials,
@@ -42,7 +43,7 @@ from pydantic_ai_pax.config.credential_store import (
 )
 from pydantic_ai_pax.mcp.client import EitherAuth, RequestT
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
-from pydantic_ai_pax.ui.browser import open_browser, pkce_pair
+from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 ACCOUNT = 'logfire-oauth'

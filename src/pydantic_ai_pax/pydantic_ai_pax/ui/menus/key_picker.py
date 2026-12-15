@@ -2,11 +2,13 @@
 
 import asyncio
 from collections.abc import Callable
-from functools import partial
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from anyio import to_thread
+from pydantic import SecretStr
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.api_keys import KeyExistsError, KeyReference, load_keys, save_key
 from pydantic_ai_pax.pkce import finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
@@ -17,17 +19,36 @@ _NONE = 'none'
 """The picker's "type a new one" and "no key" choices; saved key names are upper case, so none can be these."""
 
 
-async def pick_key(
+@dataclass(frozen=True)
+class TypedKey:
+    """A typed key that is not in `/keys` yet; `save` puts it there under `name`."""
+
+    name: str
+    value: SecretStr
+    replace: bool
+    """Whether the user agreed to replace a key already saved as `name`."""
+
+    def save(self) -> KeyReference:
+        """Save it, failing with `UserError` if another session saved `name` since the user was asked. Blocking."""
+        try:
+            save_key(name=self.name, value=self.value.get_secret_value(), replace=self.replace)
+        except KeyExistsError:
+            raise UserError(f'Another session saved {self.name} in /keys meanwhile. Connect again to choose.') from None
+        return KeyReference(name=self.name)
+
+
+async def ask_new_key(
     *,
     name: str,
     label: str,
     dialogs: Dialogs,
     check: Callable[[str], None] = lambda value: None,
     optional: bool = False,
-) -> KeyReference | Literal[''] | None:
-    """`choose_key`, also offering no key when `optional`; `''` is that answer, or an empty typed value.
+) -> KeyReference | TypedKey | Literal[''] | None:
+    """A saved key, or a typed one to save as `name` later; `''` is "No API key" or an empty typed value.
 
-    `check` runs in a worker thread: it may build a provider, which can read files or import an SDK.
+    Replacing a saved `name` is confirmed here, but nothing is saved, so a caller can save only once the key has
+    worked. `check` runs in a worker thread: it may build a provider, which can read files or import an SDK.
     """
     # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
     with telemetry.span('key prompt', key_name=name) as span:
@@ -43,19 +64,39 @@ async def pick_key(
         return choice
     await to_thread.run_sync(check, choice, abandon_on_cancel=True)
     replace = name in keys
-    while True:
-        if replace and not await dialogs.confirm(
-            title=f'{name} is already in /keys',
-            yes=f'Replace {name} for every plugin and connection that uses it',
-            no='Keep the saved token',
-        ):
-            return None
+    if replace and not await _replace(name, dialogs):
+        return None
+    return TypedKey(name=name, value=SecretStr(choice), replace=replace)
+
+
+async def pick_key(
+    *,
+    name: str,
+    label: str,
+    dialogs: Dialogs,
+    check: Callable[[str], None] = lambda value: None,
+    optional: bool = False,
+) -> KeyReference | Literal[''] | None:
+    """`ask_new_key`, saving a typed key in `/keys` at once."""
+    key = await ask_new_key(name=name, label=label, dialogs=dialogs, check=check, optional=optional)
+    while isinstance(key, TypedKey):
         try:
-            await finish_write(asyncio.to_thread(partial(save_key, name=name, value=choice, replace=replace)))
-        except KeyExistsError:  # Another session saved `name` since `keys` was read: ask before replacing it.
-            replace = True
+            await finish_write(asyncio.to_thread(key.save))
+        except UserError:  # Another session saved `name` since `keys` was read: ask before replacing it.
+            if not await _replace(name, dialogs):
+                return None
+            key = replace(key, replace=True)
         else:
             return KeyReference(name=name)
+    return key
+
+
+async def _replace(name: str, dialogs: Dialogs) -> bool:
+    return await dialogs.confirm(
+        title=f'{name} is already in /keys',
+        yes=f'Replace {name} for every plugin and connection that uses it',
+        no='Keep the saved token',
+    )
 
 
 async def ask_key(

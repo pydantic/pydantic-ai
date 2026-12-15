@@ -10,9 +10,10 @@ from pydantic import SecretStr
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import credentials_path, save_credentials
+from pydantic_ai_pax.config.credential_store import credentials_path, load_credentials, save_credentials
 from pydantic_ai_pax.models import compatible, openrouter
 from pydantic_ai_pax.ui.menus import set_menu
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey
 from tests.pax.dialog_script import Answer, Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
@@ -165,19 +166,41 @@ async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str
 @pytest.mark.parametrize(
     ('provider', 'name'), [('openai-compatible', 'OPENAI_COMPATIBLE'), ('openrouter', 'OPENROUTER')]
 )
-async def test_provider_typed_key_is_saved_in_keys(monkeypatch: pytest.MonkeyPatch, provider: str, name: str) -> None:
-    """A typed key lands in /keys under the connection name. Not a VCR test: no provider request runs; the claim is local key storage."""
+async def test_provider_typed_key_is_saved_with_the_connection(
+    monkeypatch: pytest.MonkeyPatch, provider: str, name: str
+) -> None:
+    """A typed key reaches /keys, under the connection name, only when the connection is saved.
+
+    Not a VCR test: no provider request runs; the claim is local key storage.
+    """
     script_command_dialogs(monkeypatch, [Type(text=' typed-secret ')])
     if provider == 'openai-compatible':
         monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
-        connection = await compatible.prompt_connection()
+        server = await compatible.prompt_connection()
+        assert server is not None
+        assert api_keys.load_keys() == {}, 'nothing is saved before a model is chosen'
+        compatible.save_connection(server)
+        saved = compatible.Connection.model_validate_json(load_credentials(account=provider) or '').token
     else:
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
-        connection = await openrouter.prompt_connection(console=QUIET)
-    assert connection is not None
-    assert connection.token == api_keys.KeyReference(name=name)
+        router = await openrouter.prompt_connection(console=QUIET)
+        assert router is not None
+        assert api_keys.load_keys() == {}, 'nothing is saved before a model is chosen'
+        openrouter.save_connection(router)
+        saved = openrouter.Connection.model_validate_json(load_credentials(account=provider) or '').token
+    assert saved == api_keys.KeyReference(name=name)
     assert api_keys.load_keys()[name].get_secret_value() == 'typed-secret'
+
+
+def test_a_typed_key_another_session_saved_meanwhile_is_not_overwritten() -> None:
+    """Not a VCR test: no provider request runs; the claim is the local save race."""
+    pending = TypedKey(name='OPENROUTER', value=SecretStr('mine'), replace=False)
+    api_keys.save_key(name='OPENROUTER', value='theirs')
+    with pytest.raises(UserError, match='Another session saved OPENROUTER in /keys meanwhile'):
+        openrouter.save_connection(openrouter.Connection(token=pending.value, pending_key=pending))
+    assert api_keys.load_keys()['OPENROUTER'].get_secret_value() == 'theirs'
+    assert load_credentials(account='openrouter') is None
 
 
 @pytest.mark.parametrize('saved', [True, False])

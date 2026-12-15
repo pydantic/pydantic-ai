@@ -96,6 +96,8 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     result = await compatible.connect(context, 'openai-compatible')
     assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
     assert [asked.secret for asked in dialogs.asked] == ([] if outcome == 'eof' else [True])
+    if outcome != 'ok':
+        assert api_keys.load_keys() == {}, 'a typed token is saved only with a chosen model'
     if outcome == 'ok':
         assert context.settings.model == 'openai-compatible:my/model'
         assert api_keys.load_keys()['OPENAI_COMPATIBLE'].get_secret_value() == 'secret'

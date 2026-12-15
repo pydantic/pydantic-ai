@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import TypeVar
 from urllib.parse import parse_qs, urlparse
 
 import anyio
@@ -22,6 +21,7 @@ from pydantic_ai.providers.openai_codex import (
     OpenAICodexOAuthFlow,
     OpenAICodexProvider,
 )
+from pydantic_ai_pax.browser_login import callback_or_paste
 from pydantic_ai_pax.config.credential_store import (
     has_credentials,
     load_credentials,
@@ -54,40 +54,6 @@ _NOT_CONNECTED = (
 
 ReadLine = Callable[[str], Awaitable[str | None]]
 """Read one line after showing a prompt; `None` when the user cancels."""
-
-_T = TypeVar('_T')
-
-
-async def callback_or_paste(callback: Awaitable[_T], paste: Awaitable[_T], *, console: Console) -> _T:
-    """Race a browser login's localhost callback against a pasted answer; the first to succeed wins.
-
-    A listener that cannot bind its port (another login, or a second Pax) loses the race
-    instead of ending it: the paste path exists for exactly that case. Anything else either
-    reports, such as a denial in the browser or a cancelled paste, is a real outcome and ends the login.
-    """
-    received = asyncio.ensure_future(callback)
-    pasted = asyncio.ensure_future(paste)
-    pending = {received, pasted}
-    try:
-        while True:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if task.exception() is None:
-                    return task.result()
-            failed = pasted if pasted in done else received
-            if failed is received and isinstance(error := received.exception(), OSError):
-                console.print(
-                    f'The local callback is unavailable ({error}). Paste the URL instead.',
-                    style=theme.color(theme.WARNING),
-                    markup=False,
-                    highlight=False,
-                )
-                continue
-            return failed.result()
-    finally:
-        received.cancel()
-        pasted.cancel()
-        await asyncio.gather(received, pasted, return_exceptions=True)
 
 
 async def login_command(

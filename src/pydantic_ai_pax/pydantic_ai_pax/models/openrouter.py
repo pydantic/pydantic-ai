@@ -20,7 +20,7 @@ from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models.profiles import key_name, parse_model
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
-from pydantic_ai_pax.ui.menus.key_picker import pick_key
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey, ask_new_key
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
@@ -30,6 +30,8 @@ class Connection(BaseModel):
     """Saved connection with a named-key reference or a legacy inline credential."""
 
     token: Annotated[SecretStr, Field(min_length=1)] | KeyReference
+    pending_key: TypedKey | None = Field(default=None, exclude=True, repr=False)
+    """A key typed at `prompt_connection`, saved in `/keys` by `save_connection` once a model is chosen."""
 
 
 class ServedModel(BaseModel):
@@ -66,7 +68,9 @@ async def discover(connection: Connection, *, transport: httpx.AsyncBaseTranspor
 
 
 def save_connection(connection: Connection, *, account: str = 'openrouter') -> None:
-    """Keep credentials out of command history and SQLite; `account` is `openrouter@PROFILE` for a profile."""
+    """Keep credentials out of command history and SQLite, saving a typed key in `/keys` first; `account` is `openrouter@PROFILE` for a profile."""
+    if connection.pending_key is not None:
+        connection = connection.model_copy(update={'token': connection.pending_key.save(), 'pending_key': None})
     value = connection.model_dump(mode='json')
     if isinstance(connection.token, SecretStr):
         value['token'] = connection.token.get_secret_value()
@@ -123,7 +127,7 @@ async def connect(context: CommandContext, args: list[str], *, console: Console)
 
 
 async def prompt_connection(*, console: Console, account: str = 'openrouter') -> Connection | None:
-    """Collect connection details without recording them in history; a typed key is saved in `/keys` for `account`.
+    """Collect connection details without recording them in history; a typed key is kept for `save_connection`.
 
     A browser sign-in prints its URL through `console`, the shell's, so it lands in the transcript above
     the paste prompt instead of over the live editor.
@@ -133,12 +137,14 @@ async def prompt_connection(*, console: Console, account: str = 'openrouter') ->
         return None
     if method.item.value == 'browser':
         return Connection(token=await OpenRouterAuth(console=console).login())
-    token = await pick_key(
+    key = await ask_new_key(
         name=key_name(account), label='OpenRouter API key (https://openrouter.ai/keys)', dialogs=command_dialogs()
     )
-    if token == '':
+    if key == '':
         raise ValueError('An OpenRouter API key is required.')
-    return None if token is None else Connection(token=token)
+    if isinstance(key, TypedKey):
+        return Connection(token=key.value, pending_key=key)
+    return None if key is None else Connection(token=key)
 
 
 def connection_action() -> str | None:  # pragma: no cover -- real terminal.

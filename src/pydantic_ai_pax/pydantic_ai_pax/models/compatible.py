@@ -37,7 +37,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS
 from pydantic_ai_pax.models.profiles import key_name, parse_model
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
-from pydantic_ai_pax.ui.menus.key_picker import pick_key
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey, ask_new_key
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 
@@ -90,6 +90,8 @@ class Connection(BaseModel):
 
     url: str
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
+    pending_key: TypedKey | None = Field(default=None, exclude=True, repr=False)
+    """A key typed at `prompt_connection`, saved in `/keys` by `save_connection` once a model is chosen."""
 
 
 class ServedModel(BaseModel):
@@ -166,7 +168,9 @@ async def discover(
 
 
 def save_connection(connection: Connection, *, account: str = OPENAI) -> None:
-    """Keep credentials out of command history and SQLite; `account` is `PROVIDER@PROFILE` for a profile."""
+    """Keep credentials out of command history and SQLite, saving a typed key in `/keys` first; `account` is `PROVIDER@PROFILE` for a profile."""
+    if connection.pending_key is not None:
+        connection = connection.model_copy(update={'token': connection.pending_key.save(), 'pending_key': None})
     value = connection.model_dump(mode='json')
     if isinstance(connection.token, SecretStr):
         value['token'] = connection.token.get_secret_value()
@@ -273,21 +277,23 @@ def default_context_window(store: SettingsStore, model: str, window: int) -> Non
 
 
 async def prompt_connection(provider: str = OPENAI, *, account: str | None = None) -> Connection | None:
-    """Collect the URL without recording it in history, then an optional token, picked or saved in `/keys`.
+    """Collect the URL without recording it in history, then an optional token from `/keys` or typed.
 
-    A typed token is saved under `account`'s key name, which defaults to `provider`'s.
+    A typed token is kept for `save_connection`, which saves it under `account`'s key name (`provider`'s by default).
     """
     prompt: PromptSession[str] = PromptSession()
     try:
         url = api_url(await prompt.prompt_async(f'{provider} server URL: '))
     except (EOFError, KeyboardInterrupt):
         return None
-    token = await pick_key(
+    key = await ask_new_key(
         name=key_name(account or provider), label='Token (optional)', dialogs=command_dialogs(), optional=True
     )
-    if token is None:
+    if key is None:
         return None
-    return Connection(url=url, token=token) if token else Connection(url=url)
+    if isinstance(key, TypedKey):
+        return Connection(url=url, token=key.value, pending_key=key)
+    return Connection(url=url, token=key) if key else Connection(url=url)
 
 
 def connection_action(provider: str) -> str | None:  # pragma: no cover -- real terminal.

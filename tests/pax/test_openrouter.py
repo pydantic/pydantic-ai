@@ -9,9 +9,10 @@ from pydantic import SecretStr
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.models import openrouter
 from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
-from tests.pax.dialog_script import Answer, Back, Type, script_command_dialogs
+from tests.pax.dialog_script import Answer, Back, Confirm, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -73,6 +74,36 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
         if outcome == 'ok':
             assert context.settings.model == 'openrouter:my/model'
             assert openrouter.model('openrouter:my/model').client.api_key == 'secret'
+
+
+@pytest.mark.parametrize('existing', [None, 'old-key'])
+async def test_a_typed_key_is_not_saved_when_no_model_is_chosen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: str | None
+) -> None:
+    """Not a VCR test: discovery is stubbed; the claim is that `/keys` is unchanged when the model choice is cancelled."""
+    context, _ = make_context(tmp_path)
+    if existing is None:
+        answers: list[Answer] = [Type(text='typo-key')]
+    else:
+        save_key(name='OPENROUTER', value=existing)
+        answers = [Pick(value='enter'), Type(text='typo-key'), Confirm(yes=True)]
+    script_command_dialogs(monkeypatch, answers)
+    keys = iter(['down', 'enter'])
+    monkeypatch.setattr(openrouter, 'menu_key', lambda: next(keys))
+
+    async def discovery(connection: openrouter.Connection) -> list[str]:
+        return ['my/model']
+
+    monkeypatch.setattr(openrouter, 'discover', discovery)
+
+    def no_choice(names: list[str]) -> str | None:
+        return None
+
+    monkeypatch.setattr(openrouter, 'choose', no_choice)
+    assert await openrouter.connect(context, [], console=QUIET) == 'Connection cancelled.'
+    assert {name: key.get_secret_value() for name, key in load_keys().items()} == (
+        {} if existing is None else {'OPENROUTER': existing}
+    )
 
 
 @pytest.mark.parametrize('action', ['browse', 'configure', None])
