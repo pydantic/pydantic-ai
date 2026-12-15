@@ -138,6 +138,7 @@ from ..models import (
 )
 from ..native_tools import SUPPORTED_NATIVE_TOOLS
 from ..run import AgentRunResult
+from ..settings import FramingAnnouncement
 from ..tool_manager import ToolManager
 from ..toolsets._tool_search import parse_discovered_tools
 from ..usage import RequestUsage, RunUsage, UsageLimits
@@ -961,7 +962,9 @@ class RealtimeSession:
         # Whether the model has been told what lookalike notes mean (see `_announcement`): `'always'` puts it in the
         # instructions the agent opens the connection with, if it has any, and otherwise it's sent with the first note
         # or frame.
-        self._framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+        self._framing_announcement: FramingAnnouncement = (model_settings or {}).get(
+            'framing_announcement', 'when_needed'
+        )
         self._announced_at_connect = _announced_at_connect
         self._announced = _announced
         # Whether the history last handed to the connection to replay opened with the announcement.

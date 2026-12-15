@@ -642,10 +642,10 @@ async def replay_input_items(messages: Sequence[ModelMessage], *, provider_name:
         # Nothing to cut to the caps: the redial needn't wait for the tokenizer to load (seconds, on first use).
         return []
     encoding = await _utils.run_in_executor(tiktoken.get_encoding, _CONTEXT_ENCODING)
-    announcement = [_seed_item('developer', lookalike_note_announcement(system_role=True))]
-    pinned = announcement if announcement in units else []
+    announcement = _seed_item('developer', lookalike_note_announcement(system_role=True))
+    pinned = [announcement] if announcement is not None and [announcement] in units else []
     recent = _most_recent_within_caps(
-        [unit for unit in units if unit != announcement],
+        [unit for unit in units if unit != pinned],
         encoding,
         item_limit=_SEED_ITEM_LIMIT - len(pinned),
         token_limit=_SEED_TOKEN_LIMIT - sum(_seed_item_tokens(item, encoding) for item in pinned),

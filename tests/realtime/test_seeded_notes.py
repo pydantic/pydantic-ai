@@ -46,7 +46,7 @@ from .test_session import (
 
 with try_import() as imports_successful:
     from pydantic_ai.realtime._openai_protocol import seed_items
-    from pydantic_ai.realtime.google import _seed_turns
+    from pydantic_ai.realtime.google import _seed_turns  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.realtime.openai_live import replay_input_items, seed_input_items
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai or google-genai not installed')
@@ -146,7 +146,7 @@ async def test_gemini_seeds_notes_as_system_tagged_user_text(function_parts: boo
         _announced(_history(), system_role=False), profile={}, provider_name='google', function_parts=function_parts
     )
     parts = [(turn.role, part) for turn in turns for part in turn.parts or ()]
-    notes = [part.text for role, part in parts if role == 'user' and (part.text or '').startswith('<system>')]
+    notes = [part.text for role, part in parts if role == 'user' and part.text and part.text.startswith('<system>')]
 
     assert [note[:60] for note in notes] == snapshot(
         [
