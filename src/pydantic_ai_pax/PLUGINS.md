@@ -1374,6 +1374,7 @@ conversation. On `--resume`, Pax restores the group from the saved load or, even
 prompt, from the conversation's plugin modes in the same settings database.
 If a plugin was enabled elsewhere while this conversation was closed, Pax has no record of its
 load here. Resuming can then add its instructions to the standing prompt and change the cached prefix.
+The same applies to a fork whose history ends before the load.
 Reloading it appends what changed; disabling it appends a withdrawal note, which doesn't remove the
 earlier text from the history. Only a capability that contributes instructions alone joins the
 group; one returned as a function, deferred itself, with tools, declaring a class authority below operator, or

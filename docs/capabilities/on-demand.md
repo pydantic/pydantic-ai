@@ -33,8 +33,6 @@ agent = Agent(
 )
 ```
 
-Adding the first deferred capability to an agent mid-conversation adds `load_capability`, which changes the prompt prefix once.
-
 On the first turn, the refund workflow is collapsed to a catalog entry. The model sees its base instructions, the framework-managed `load_capability` tool, and the catalog appended to the instructions:
 
 ```text
@@ -199,6 +197,8 @@ Calling the `load_capability` tool reveals capability behavior between requests.
 | Function tools without provider-native reveal-item support (`tool_addition_mode=None`, such as OpenAI Chat Completions) | **Breaks once per load** — the loaded tools are added to `tools[]`, which comes before the messages already sent, so the prefix moves on the request after the load and holds from then on. |
 | Native tools | **Always breaks the prefix on load** — native tool definitions are part of the request prefix on every provider. |
 | Function tools that appear without a load (a capability's dynamic toolset or MCP server adding a tool mid-run) | **Stable on first-party OpenAI Responses and on Anthropic models with tool search**, including the models that add a one-time preamble with a run's first deferred tool, as long as the run has a deferred capability with tools: [it declares a placeholder deferred tool](../models/anthropic.md#deferred-tools-and-the-cache-prefix) from the first request. Elsewhere the tool is added to `tools[]`. The change is recorded as an availability delta; see [Tools that appear mid-run](../tools-advanced.md#mid-run-tool-additions). |
+
+If the agent does not already expose `load_capability`, passing the first deferred capability via `capabilities=` on a later run adds that tool and changes the prompt prefix once.
 
 On OpenAI Responses models before GPT-5.6, a request whose `tool_choice` names a revealed tool declares it in `tools` and misses the cache; see [Prompt caching implications](../tools-advanced.md#tool-choice-caching). With `openai_previous_response_id` or `openai_conversation_id` set, the tool stays out of `tools` and the API rejects the request; see [Tool Choice](../tools-advanced.md#tool-choice).
 
