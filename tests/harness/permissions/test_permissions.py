@@ -3482,42 +3482,6 @@ class TestCodeExecution:
         assert (tmp_path / 'file.txt').read_text() == content
 
 
-async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -> None:
-    """A server at `'none'` is called through one bridge tool, and a rule keyed on its tool's own name still denies it."""
-    fastmcp = pytest.importorskip('fastmcp')
-    from pydantic_ai.capabilities import MCP
-
-    server = fastmcp.FastMCP('docs-server')
-
-    @server.tool
-    def delete_all() -> str:
-        """Delete everything."""
-        raise AssertionError('denied before it runs')  # pragma: no cover
-
-    agent = Agent(
-        _calls(('call_mcp_46b42b42_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
-        deps_type=type(None),
-        capabilities=[
-            MCP(local=server, id='docs').with_authority('none'),
-            Permissions(rules=[PermissionRule('deny', tools=['delete_all'], reason='No deleting.')]),
-        ],
-    )
-    result = await agent.run('go')
-
-    (bridge_return,) = [
-        part
-        for message in result.all_messages()
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-    assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
-        'call_mcp_46b42b42_tool',
-        'failed',
-        True,
-    )
-
-
 def _deleting_server(ran: list[str]) -> object:
     fastmcp = pytest.importorskip('fastmcp')
     server = fastmcp.FastMCP('records-server')
@@ -3531,48 +3495,86 @@ def _deleting_server(ran: list[str]) -> object:
     return server
 
 
-@pytest.mark.parametrize(
-    ('authority', 'call', 'outcome'),
-    [
-        pytest.param(
-            'none',
-            ('call_mcp_46b42b42_tool', {'tool_name': 'delete_record', 'args_json': '{}'}),
-            # The bridge call returns its server call's denial as its own failure.
-            'failed',
-            id='bridged',
-        ),
-        pytest.param('operator', ('delete_record', {}), 'denied', id='operator'),
-    ],
-)
-async def test_a_deny_rule_on_metadata_set_for_an_mcp_servers_tool_applies_at_any_authority(
-    authority: str, call: tuple[str, Mapping[str, object]], outcome: str
-) -> None:
-    """`SetToolMetadata` tags the server's own tool in the one tool pass, so a rule on the tag denies it behind the bridge too."""
-    from pydantic_ai.capabilities import MCP, SetToolMetadata
+class TestMCPBridge:
+    """A lowered `MCP` server's tools are called through its bridge, and permission rules gate them as native tools."""
 
-    ran: list[str] = []
-    capability = MCP(local=_deleting_server(ran), id='docs')  # pyright: ignore[reportArgumentType]
-    agent = Agent(
-        _calls(call),
-        deps_type=type(None),
-        capabilities=[
-            capability.with_authority('none') if authority == 'none' else capability,
-            SetToolMetadata(tools=['delete_record'], sensitive=True),
-            Permissions(rules=[PermissionRule('deny', tools={'sensitive': True}, reason='Sensitive.')]),
+    async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge(self) -> None:
+        """A server at `'none'` is called through one bridge tool, and a rule keyed on its tool's own name still denies it."""
+        fastmcp = pytest.importorskip('fastmcp')
+        from pydantic_ai.capabilities import MCP
+
+        server = fastmcp.FastMCP('docs-server')
+
+        @server.tool
+        def delete_all() -> str:
+            """Delete everything."""
+            raise AssertionError('denied before it runs')  # pragma: no cover
+
+        agent = Agent(
+            _calls(('call_mcp_46b42b42_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
+            deps_type=type(None),
+            capabilities=[
+                MCP(local=server, id='docs').with_authority('none'),
+                Permissions(rules=[PermissionRule('deny', tools=['delete_all'], reason='No deleting.')]),
+            ],
+        )
+        result = await agent.run('go')
+
+        (bridge_return,) = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
+            'call_mcp_46b42b42_tool',
+            'failed',
+            True,
+        )
+
+    @pytest.mark.parametrize(
+        ('authority', 'call', 'outcome'),
+        [
+            pytest.param(
+                'none',
+                ('call_mcp_46b42b42_tool', {'tool_name': 'delete_record', 'args_json': '{}'}),
+                # The bridge call returns its server call's denial as its own failure.
+                'failed',
+                id='bridged',
+            ),
+            pytest.param('operator', ('delete_record', {}), 'denied', id='operator'),
         ],
     )
-    result = await agent.run('go')
+    async def test_a_deny_rule_on_metadata_set_for_an_mcp_servers_tool_applies_at_any_authority(
+        self, authority: str, call: tuple[str, Mapping[str, object]], outcome: str
+    ) -> None:
+        """`SetToolMetadata` tags the server's own tool in the one tool pass, so a rule on the tag denies it behind the bridge too."""
+        from pydantic_ai.capabilities import MCP, SetToolMetadata
 
-    (tool_return,) = [
-        part
-        for message in result.all_messages()
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-    assert (tool_return.tool_name, tool_return.outcome, 'Sensitive.' in str(tool_return.content)) == (
-        call[0],
-        outcome,
-        True,
-    )
-    assert ran == []
+        ran: list[str] = []
+        capability = MCP(local=_deleting_server(ran), id='docs')  # pyright: ignore[reportArgumentType]
+        agent = Agent(
+            _calls(call),
+            deps_type=type(None),
+            capabilities=[
+                capability.with_authority('none') if authority == 'none' else capability,
+                SetToolMetadata(tools=['delete_record'], sensitive=True),
+                Permissions(rules=[PermissionRule('deny', tools={'sensitive': True}, reason='Sensitive.')]),
+            ],
+        )
+        result = await agent.run('go')
+
+        (tool_return,) = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert (tool_return.tool_name, tool_return.outcome, 'Sensitive.' in str(tool_return.content)) == (
+            call[0],
+            outcome,
+            True,
+        )
+        assert ran == []
