@@ -369,6 +369,7 @@ class SessionPlugins(Generic[DepsT]):
             tuple[list[AgentCapability[DepsT]], list[AbstractCapability[DepsT]], CombinedCapability[DepsT] | None],
         ] = {}
         self._loads = PluginLoads[DepsT]()
+        # A per-step capability keeps load_capability available even when the last group is disabled.
         self._keep_loader = DynamicCapability[DepsT](lambda ctx: None, per_run_step=True)
         # The mode a plugin being loaded again keeps, so an unchanged reload leaves the prefix as it was.
         self._carried: dict[str, bool] = {}

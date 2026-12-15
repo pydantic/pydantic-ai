@@ -1336,8 +1336,7 @@ async def test_model_loaded_instructions_use_only_the_deferred_group(tmp_path: P
     assert len(set(script.instructions)) == 1
     assert 'capability:plugin_greeter"' in str(script.requests[-1].parts)
     group, _ = drop_ins(loader)
+    assert not callable(group)
     assert isinstance(group, CombinedCapability)
-    assert not any(
-        isinstance(member, AppendedInstructions) for member in cast(CombinedCapability[None], group).capabilities
-    )
+    assert not any(isinstance(member, AppendedInstructions) for member in group.capabilities)
     await loader.close('exit')

@@ -13,7 +13,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from inspect import isfunction
 from pathlib import Path
-from typing import cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -583,8 +582,9 @@ class Greeter(Plugin[NoSettings, None]):
     *eager, grouped = session.loader.capabilities()
     *bound, group, loads = session.loader.run_capabilities()
     assert bound == eager
+    assert not callable(group)
     assert isinstance(group, CombinedCapability)
-    assert cast(CombinedCapability[None], group).capabilities == [grouped]
+    assert group.capabilities == [grouped]
     assert isinstance(loads, PluginLoads)
     await session.loader.close('exit')
 
