@@ -702,8 +702,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
     ) -> RunContext[RunContextAgentDepsT]:
         """Use a request's model and already-merged effective settings, sharing all other run state.
 
-        A durable route carries its registered model ID. Otherwise the same underlying model keeps its ID
-        and a different model has none. Durable workflows must register non-default models before use.
+        If a hook or fallback selects a registered model, a durable worker rebuilds that model by ID
+        instead of using the run's initial model. Otherwise the same underlying model keeps its ID
+        and a different model has none. Register non-default models before using them in a workflow.
         """
         from .durable_exec._utils import DurableModel
         from .models.wrapper import WrapperModel

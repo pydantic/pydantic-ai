@@ -1713,11 +1713,13 @@ A run inside the durable workflow or flow asks the capabilities it adds too: tho
 
 Prefer this over raising from a hook. A `for_agent` that looks for a durability capability among its siblings can't see a deprecated wrapper agent such as `TemporalAgent`, and can't tell whether a run that adds the capability is inside the workflow. A `before_run` refusal never runs for an [on-demand capability](on-demand.md) the model loads mid-run, while `durable_unsupported_reason` was asked when the agent was built.
 
+### Running a nested capability's operations
+
+A capability that holds another capability, such as a tiered compactor holding a summarizer, may need to record the nested work itself. Check whether the child [declares durable operations][pydantic_ai.durable_exec.declares_durable_operations] and whether the parent [has operations bound for this run][pydantic_ai.durable_exec.has_bound_durable_operations]. If a fallback changed the request model, use [`ctx.for_model_request()`][pydantic_ai.tools.RunContext.for_model_request] with the effective settings so the worker uses the same model.
+
+When adding a recorded operation, use [`await ctx.durability.replay_patched(patch_id)`][pydantic_ai.tools.RunDurability.replay_patched] to keep the old path on replay. Check only where the recording changes, before starting concurrent work, and keep the first check in the same place across releases.
+
 ### Declaring durable traits {#durable-traits}
-
-Use `pydantic_ai.durable_exec.declares_durable_operations(capability)` to check for declared operations and `has_bound_durable_operations(capability, ctx)` to check whether this run dispatches them. For a routed request, `ctx.for_model_request(model=model, model_settings=settings)` carries the selected model ID and already-merged settings while sharing the rest of the run state.
-
-When changing recorded operations, use `await ctx.durability.replay_patched(patch_id)` to keep the original path on older recordings. Ask only where the recording changes, before starting concurrent work, and keep the first check in the same place across releases.
 
 A capability tells durable execution engines what they need to know about it by overriding [`durable_traits`][pydantic_ai.capabilities.AbstractCapability.durable_traits], which returns a [`DurableTraits`][pydantic_ai.capabilities.DurableTraits]. The defaults mean no special needs, so most capabilities don't override it.
 

@@ -1,4 +1,4 @@
-"""Replay patches for code that changes what a durable run records."""
+"""Internal adapter for existing callers. New code uses `ctx.durability.replay_patched(patch_id)`."""
 
 from __future__ import annotations
 

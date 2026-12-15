@@ -1043,7 +1043,9 @@ runs in workflow code and adds no durable unit.
 A composite that holds a strategy with durable operations needs a stable `id=` under durable
 execution; without one, the run raises `UserError` before its first request. Keep the `id`, and the
 order of the strategies, fixed while workflows are live. Outside durable execution, and for a
-composite without such a strategy, no `id` is needed.
+composite without such a strategy or operations of its own, no `id` is needed.
+
+If you subclass either composite and add your own durable operations, set `operations_need_id=True` in `durable_traits()` and pass a stable `id=` so the engine binds them.
 
 An exception that `fallback_on` handles (on the composite or an outer `FallbackCompaction`) comes
 back from the operation as data -- keeping only the class names, `status_code` and `model_name`,

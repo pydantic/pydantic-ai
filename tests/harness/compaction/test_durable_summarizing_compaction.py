@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DurableTraits,
     ModelFallback,
     ResolveModelId,
     WrapperCapability,
@@ -1143,6 +1144,9 @@ async def test_per_run_cheap_tiers(dbos: DBOS) -> None:
 
 
 class _ExtraOperation(TieredCompaction[None]):
+    def durable_traits(self) -> DurableTraits:
+        return replace(super().durable_traits(), operations_need_id=True)
+
     @durable_operation('extra')
     async def extra(self, ctx: RunContext[None]) -> str:
         return 'extra'
