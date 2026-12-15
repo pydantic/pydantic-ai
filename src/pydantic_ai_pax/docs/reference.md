@@ -4702,6 +4702,12 @@ default, and opens its settings menu (`/plugins configure linear` reopens it). T
 key is picked from `/keys` by name (a new one is saved there as `LINEAR_API_KEY`),
 or choose browser sign-in. See [PLUGINS.md](../PLUGINS.md#linear-issues-and-projects).
 
+`/plugins enable pydantic_ai_docs` gives the agent a `read_pyai_docs` tool that returns
+a Pydantic AI docs page on demand, for writing Pydantic AI code. In a Pydantic AI
+checkout, a repository whose root `docs/` has every page the tool serves, it reads
+that `docs/`; elsewhere it fetches the page from GitHub at the installed release's
+tag. See [PLUGINS.md](../PLUGINS.md#pydantic_ai_docs-pydantic-ai-docs-on-demand).
+
 `/plugins enable web_search` gives the agent web search and page reading through
 [Keenable](https://keenable.ai), with no key or install. It is off by default
 because every search query and every page address the model reads is sent to
@@ -4841,7 +4847,7 @@ memory, one set per live session, so it offers `run` and `conversation` windows 
 task is not charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
+`web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 

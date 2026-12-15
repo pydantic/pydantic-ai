@@ -45,6 +45,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='posthog', factory='pydantic_ai_pax.builtin_plugins.posthog', enabled=False),
     PluginSettings(id='grain', factory='pydantic_ai_pax.builtin_plugins.grain', enabled=False),
     PluginSettings(id='linear', factory='pydantic_ai_pax.builtin_plugins.linear', enabled=False),
+    PluginSettings(id='pydantic_ai_docs', factory='pydantic_ai_pax.builtin_plugins.pydantic_ai_docs', enabled=False),
     PluginSettings(id='web_search', factory='pydantic_ai_pax.builtin_plugins.web_search', enabled=False),
     PluginSettings(id='browser', factory='pydantic_ai_pax.builtin_plugins.browser', enabled=False),
     PluginSettings(id='macroscope', factory='pydantic_ai_pax.builtin_plugins.macroscope', enabled=False),

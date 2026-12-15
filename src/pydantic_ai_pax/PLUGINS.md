@@ -1443,6 +1443,7 @@ settings using the former import paths are redirected to the new modules.
 | `posthog` (off until enabled) | `pydantic_ai_pax.builtin_plugins.posthog` | `{}` | PostHog analytics tools; see [below](#posthog-posthog-analytics-signed-in-for-pax) |
 | `grain` (off until enabled) | `pydantic_ai_pax.builtin_plugins.grain` | `{}` | Grain meeting tools; see [below](#grain-meetings-with-a-saved-sign-in) |
 | `linear` (off until enabled) | `pydantic_ai_pax.builtin_plugins.linear` | `{}` | Linear's hosted MCP tools; see [Linear](#linear-issues-and-projects) |
+| `pydantic_ai_docs` (off until enabled) | `pydantic_ai_pax.builtin_plugins.pydantic_ai_docs` | `{}` | the `read_pyai_docs` tool: a Pydantic AI docs page on demand, from the repository's own `docs/` in a Pydantic AI checkout; see [below](#pydantic_ai_docs-pydantic-ai-docs-on-demand) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
 | `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
@@ -1461,8 +1462,9 @@ loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
 [`web_search`](#web_search-keyless-web-search-through-keenable),
-[`browser`](#browser-a-headless-chromium-the-model-drives), and
-[`macroscope`](#macroscope-local-code-review-through-macroscope) are deferred
+[`browser`](#browser-a-headless-chromium-the-model-drives),
+[`macroscope`](#macroscope-local-code-review-through-macroscope), and
+[`pydantic_ai_docs`](#pydantic_ai_docs-pydantic-ai-docs-on-demand) are deferred
 the same way.
 
 ### Other harness capabilities
@@ -3262,6 +3264,45 @@ is exact either way. With no
 budgets the plugin adds nothing to the row. The row's own [`cost`](docs/reference.md#usage-and-cost) figure is
 the retained history's price, which a rewind or compaction changes; these totals count every
 billed response and never go down.
+
+### `pydantic_ai_docs`: Pydantic AI docs on demand
+
+`pydantic_ai_docs` (`pydantic_ai_pax.builtin_plugins.pydantic_ai_docs`) gives the agent harness's
+[`PydanticAIDocs`](../pydantic_ai_harness/pydantic_ai_harness/pydantic_ai_docs/README.md)
+capability: a `read_pyai_docs` tool that returns one Pydantic AI docs page
+(capabilities, hooks, tools, advanced tools, toolsets, or the agent) as markdown,
+for writing or changing Pydantic AI code without relying on what the model
+remembers. It starts disabled; `/plugins enable pydantic_ai_docs` turns it on for
+the next prompt. Once enabled, the model sees one catalog line and loads the tool
+with `load_capability` when it needs it.
+
+Where the pages come from is decided at the start of each run:
+
+- When the repository the session works in has a `docs/` folder at its root (the
+  folder with `.git`, or the session's folder outside a repository) holding every
+  page the tool serves, as a Pydantic AI checkout does, the pages are read from
+  it, so they match the code you are working on. A `docs/` with only some of
+  them, such as a project's own `docs/agent.md`, does not count.
+- Otherwise the capability's defaults apply: the checkout the
+  `PYDANTIC_AI_HARNESS_DOCS_PATH` environment variable names, else the page on
+  GitHub at the tag of the installed `pydantic_ai` release, which needs network
+  access.
+
+A page the local `docs/` lacks, or that a [sandbox](docs/reference.md#sandboxes-workspace)
+conversation cannot see, is fetched from GitHub the same way. Pages reach the
+model as tool output, the same as a file `read_file` returns, whether or not you
+[trust the folder](docs/reference.md#folder-trust); the tool's instructions are
+fixed text, and nothing from the repository goes into them.
+
+The plugin has no settings. To read another Git ref of the GitHub docs, such as
+`main`, declare `PydanticAIDocs` under the same id, which takes the built-in's place:
+
+```text
+/plugins add pydantic_ai_docs pydantic_ai_harness.pydantic_ai_docs:PydanticAIDocs '{"remote_ref": "main"}'
+```
+
+That declaration is not deferred: its tool is in every request.
+`/plugins remove pydantic_ai_docs` brings the built-in back.
 
 ## Managing plugins
 

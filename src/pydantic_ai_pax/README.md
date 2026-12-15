@@ -227,8 +227,9 @@ same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfi
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
 `browser` (a headless Chromium the model drives; it needs the `playwright` extra),
 `macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
-a run or a conversation spends, and `advisor`, which lets the model consult a second model you
-choose.
+a run or a conversation spends, `advisor`, which lets the model consult a second model you
+choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
+you work on Pydantic AI itself).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
