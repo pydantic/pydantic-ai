@@ -969,6 +969,28 @@ class TestMCPToolsetIntegration:
         assert seen == [result.run_id if sees_the_run else None]
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_handlers_do_not_inherit_the_opening_runs_user(self):
+        """A nested run started by a kept-alive stdio handler inherits no run's `user_id`, not the opening run's."""
+        nested_user_ids: list[str | None] = []
+        nested_agent = Agent(TestModel())
+
+        @nested_agent.instructions
+        def record_user_id(ctx: RunContext[None]) -> str:
+            nested_user_ids.append(ctx.user_id)
+            return ''
+
+        async def log_handler(message: mcp_types.LoggingMessageNotificationParams) -> None:
+            await nested_agent.run('Hello')
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        toolset = MCPToolset(transport, log_handler=log_handler, init_timeout=READINESS_WAIT_TIMEOUT)
+        agent = Agent(TestModel(call_tools=['log_text']), toolsets=[toolset])
+        await agent.run('Hello', user_id='alice')
+        await agent.run('Hello', user_id='bob')
+        await transport.close()
+        assert nested_user_ids == [None, None]
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
     @pytest.mark.parametrize('second_run', [False, True], ids=['first-run', 'second-run'])
     async def test_kept_alive_stdio_sampling_refuses_the_agents_limiter(self, second_run: bool):
         """Sampling on a kept-alive stdio connection runs in the run that opened the session.
