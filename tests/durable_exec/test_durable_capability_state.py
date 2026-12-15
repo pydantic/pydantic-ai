@@ -9,22 +9,22 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import anyio
 import pytest
 from pydantic import ValidationError
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWrite
 from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import JSON_CODEC
-from pydantic_ai.durable_exec._toolset import CallToolResult, wrap_tool_call_result
+from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -32,7 +32,7 @@ from .test_durable_unit_side_effects import JournalDurability
 
 
 @dataclass
-class Ledger(AbstractCapability[Any]):
+class Ledger(AbstractCapability[None]):
     """Tools record what they did in `entries`; a hook reports it when the run ends."""
 
     reports: list[list[str]] = field(default_factory=list[list[str]])
@@ -49,7 +49,7 @@ class Ledger(AbstractCapability[Any]):
     notes: ClassVar[CapabilityState[Notes]] = CapabilityState(Notes, tool_access='copy')
     hook_only: ClassVar[CapabilityState[Entries]] = CapabilityState(Entries)
 
-    async def after_run(self, ctx: RunContext[Any], *, result: Any) -> Any:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         self.reports.append(list(self.entries(ctx).items))
         return result
 
@@ -237,12 +237,12 @@ def test_side_effects_without_state_changes_keep_their_payload_shape():
 
 
 @dataclass
-class _RecoverErrors(AbstractCapability[Any]):
+class _RecoverErrors(AbstractCapability[None]):
     """Turns a tool's unexpected error into its result, so the run goes on after it."""
 
     async def on_tool_execute_error(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[None],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
@@ -263,7 +263,7 @@ async def test_a_tool_that_raises_after_changing_copy_state(durable: bool, error
     tool_runs: list[str] = []
 
     def build(ledger: Ledger) -> Agent[None, str]:
-        capabilities: list[AbstractCapability[Any]] = [ledger, _RecoverErrors()]
+        capabilities: list[AbstractCapability[None]] = [ledger, _RecoverErrors()]
         if durable:
             capabilities.append(JournalDurability(journal))
         agent = Agent(
@@ -298,9 +298,8 @@ async def test_a_tool_that_raises_after_changing_copy_state(durable: bool, error
     assert replayed.reports == first.reports
 
 
-async def test_a_unit_records_exactly_the_outcomes_whose_state_changes_are_kept():
-    """A durable unit carries a change back only in a recorded result, so these must match the in-process rule."""
-    outcomes = [
+def _tool_call_outcomes() -> list[Exception]:
+    return [
         ApprovalRequired(),
         CallDeferred(),
         ModelRetry('Again.'),
@@ -308,15 +307,62 @@ async def test_a_unit_records_exactly_the_outcomes_whose_state_changes_are_kept(
         RunCancelled('Cancelled.'),
         ValidationError.from_exception_data('Tool', []),
     ]
-    assert {type(outcome) for outcome in outcomes} == set(TOOL_CALL_OUTCOMES)
 
-    async def raising(error: Exception) -> None:
-        raise error
 
-    for outcome in outcomes:
-        await wrap_tool_call_result(raising(outcome))
-    with pytest.raises(RuntimeError):
-        await wrap_tool_call_result(raising(RuntimeError('boom')))
+def test_every_tool_call_outcome_is_covered_below():
+    assert {type(outcome) for outcome in _tool_call_outcomes()} == set(TOOL_CALL_OUTCOMES)
+
+
+@pytest.mark.parametrize('outcome', _tool_call_outcomes(), ids=lambda outcome: type(outcome).__name__)
+async def test_a_unit_that_ends_with_an_outcome_records_the_state_it_changed(outcome: Exception):
+    """A durable unit carries a change back only in a recorded result, so it must hold one for each of these."""
+    journal: dict[tuple[str, int], object] = {}
+    ledger = Ledger()
+    agent = Agent(
+        FunctionModel(_sequential_calls('change')),
+        name='ledger',
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[ledger, JournalDurability(journal)],
+    )
+
+    @agent.tool
+    def change(ctx: RunContext[None]) -> str:
+        ledger.entries(ctx).items.append('changed')
+        raise outcome
+
+    try:
+        await agent.run('Go')
+    except RunCancelled:
+        pass  # The run ends with the cancellation; what matters is what the unit recorded.
+
+    [payload] = [payload for (name, _), payload in journal.items() if 'call_tool' in name]
+    effects = JSON_CODEC.load(CallToolResult, payload).side_effects
+    assert effects is not None
+    assert effects.capability_state == {
+        'Ledger.entries': CapabilityStateWrite(base={'items': []}, value={'items': ['changed']})
+    }
+
+
+async def test_a_unit_that_fails_with_any_other_exception_records_nothing():
+    journal: dict[tuple[str, int], object] = {}
+    ledger = Ledger()
+    agent = Agent(
+        FunctionModel(_sequential_calls('change')),
+        name='ledger',
+        deps_type=type(None),
+        capabilities=[ledger, JournalDurability(journal)],
+    )
+
+    @agent.tool
+    def change(ctx: RunContext[None]) -> str:
+        ledger.entries(ctx).items.append('changed')
+        raise RuntimeError('boom')
+
+    with pytest.raises(RuntimeError, match='boom'):
+        await agent.run('Go')
+
+    assert [payload for (name, _), payload in journal.items() if 'call_tool' in name] == []
 
 
 async def test_a_unit_change_to_state_two_capabilities_hold_under_one_key_raises():

@@ -121,7 +121,7 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
 
 
 @dataclass
-class _Counted(AbstractCapability[Any]):
+class _Counted(AbstractCapability[None]):
     @dataclass
     class Counts:
         calls: int = 0
@@ -145,7 +145,7 @@ async def test_restore_refuses_capability_state():
     agent = Agent(TestModel(), name='example', capabilities=[counted])
 
     @agent.tool
-    def capture(ctx: RunContext[Any]) -> str:
+    def capture(ctx: RunContext[None]) -> str:
         counted.counts(ctx).calls += 1
         payloads.append(_round_trip(ctx))
         return 'ok'
@@ -168,7 +168,7 @@ async def test_guarded_run_context_refuses_capability_state():
     agent = Agent(TestModel(), name='example', capabilities=[counted])
 
     @agent.tool
-    def capture(ctx: RunContext[Any]) -> str:
+    def capture(ctx: RunContext[None]) -> str:
         counted.counts(ctx).calls += 1
         guarded.append(guard_run_context(ctx, unit_noun='step', container_noun='workflow'))
         return 'ok'
@@ -187,7 +187,7 @@ async def test_restore_carries_copy_state_into_the_unit_and_records_its_change()
     agent = Agent(TestModel(), name='example', capabilities=[counted])
 
     @agent.tool
-    def capture(ctx: RunContext[Any]) -> str:
+    def capture(ctx: RunContext[None]) -> str:
         counted.copy_counts(ctx).calls += 1
         payloads.append(_round_trip(ctx))
         return 'ok'

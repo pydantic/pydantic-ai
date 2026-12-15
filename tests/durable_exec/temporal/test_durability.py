@@ -4002,7 +4002,7 @@ async def test_durability_activation_hooks_fire_at_the_same_points_when_the_work
 # --- Capability state stays in workflow code ---
 
 
-class _CountedRequests(AbstractCapability[Any]):
+class _CountedRequests(AbstractCapability[None]):
     """Counts model requests in a workflow-side hook, and exposes a tool that (wrongly) reads the count in its activity."""
 
     id = 'counted_requests'
@@ -4014,16 +4014,16 @@ class _CountedRequests(AbstractCapability[Any]):
     counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.counts(ctx).requests += 1
         return request_context
 
-    def get_toolset(self) -> FunctionToolset[Any]:
-        toolset = FunctionToolset[Any](id=self.id)
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=self.id)
 
         @toolset.tool
-        def requests_so_far(ctx: RunContext[Any]) -> int:
+        def requests_so_far(ctx: RunContext[None]) -> int:
             return self.counts(ctx).requests
 
         return toolset
@@ -4068,7 +4068,7 @@ async def test_durability_capability_state_is_refused_inside_an_activity(client:
             )
 
 
-class _CopyCalls(AbstractCapability[Any]):
+class _CopyCalls(AbstractCapability[None]):
     """A tool counts its calls in `tool_access='copy'` state, from inside its activity."""
 
     id = 'copy_calls'
@@ -4079,11 +4079,11 @@ class _CopyCalls(AbstractCapability[Any]):
 
     counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
 
-    def get_toolset(self) -> FunctionToolset[Any]:
-        toolset = FunctionToolset[Any](id=self.id)
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=self.id)
 
         @toolset.tool
-        def count_call(ctx: RunContext[Any]) -> int:
+        def count_call(ctx: RunContext[None]) -> int:
             counts = self.counts(ctx)
             counts.calls += 1
             return counts.calls
