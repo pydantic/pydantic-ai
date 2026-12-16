@@ -153,7 +153,7 @@ async def test_native_compaction_compacts_with_the_model_and_keeps_the_turn():
                 usage=RequestUsage(input_tokens=1000, output_tokens=50),
                 model_name='primary',
                 timestamp=IsDatetime(),
-                metadata={'__pydantic_ai__': {'context_input_tokens': 0}},
+                metadata={'__pydantic_ai__': {'context_input_tokens': 0, 'compaction_replaced_requests': 1}},
             ),
             ModelRequest(
                 parts=[UserPromptPart(content='What is my name?', timestamp=IsDatetime())],

@@ -346,7 +346,36 @@ class RunContext(Generic[RunContextAgentDepsT]):
     For output validation, this is the maximum output validation retries.
     """
     run_step: int = 0
-    """The current step in the run."""
+    """The current step in the run: the number of model requests this run has made, including the current one.
+
+    It starts again at 1 in every run, including a run that continues a conversation or restarts it from its message
+    history. So model-visible content built from it, like instructions, can differ between the original run and a
+    restart from the same history: use [`conversation_step`][pydantic_ai.tools.RunContext.conversation_step] for that.
+    `run_step` is the right key for per-run mechanics, like idempotency keys.
+    """
+    conversation_step: int = 0
+    """The current step in the conversation: the number of model requests the conversation has made, including the current one.
+
+    Unlike [`run_step`][pydantic_ai.tools.RunContext.run_step], it counts across runs. It's derived from the message
+    history: the [`ModelResponse`][pydantic_ai.messages.ModelResponse]s before the current request, plus one. So a run
+    that continues a conversation, or restarts it from any point in its history, gets the value the original run had at
+    that point. Build model-visible content that depends on the step, like instructions, system prompts or model
+    settings, from this rather than `run_step`.
+
+    - Before the run's first request, it's the number of requests the history shows, as `run_step` is 0 then.
+    - While a response is processed, as when its tool calls run, it's the step of the request that response answers.
+      That includes a response a run resumes with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults].
+    - A request that's attempted more than once within a step, by a fallback model or a retry on a model error, leaves
+      one response, so it counts once. So does a turn the provider paused that the run resumes. A retry of the model's
+      output is a new request, and counts.
+    - Merging consecutive requests in the history doesn't change it, as only responses are counted.
+    - A [compaction](../capabilities/compaction.md) records in the compacted history how many requests it replaced,
+      so the count carries on past it. A response that holds only a compaction, like the one a provider's compaction
+      call returns, stands in for the history it replaced, so it isn't counted. History that's rewritten another way, by a history processor, a capability's
+      hook or by hand, is counted as it is: dropping responses from it makes the count go back.
+    - A fork or rewind continues from the point the history was cut at.
+    - It's 0 during a realtime session.
+    """
     tool_call_approved: bool = False
     """Whether a tool call that required approval has now been approved."""
     tool_call_metadata: Any = None

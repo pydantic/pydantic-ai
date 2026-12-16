@@ -104,6 +104,11 @@ Useful `RunContext` fields include:
 - `ctx.usage`
 - `ctx.messages`
 - `ctx.retry`
+- `ctx.run_step` — the model requests of this run so far; starts again at 1 in every run, so key per-run
+  mechanics (idempotency keys) on it
+- `ctx.conversation_step` — the model requests of the whole conversation so far, derived from the message
+  history; build instructions, system prompts or model settings from it, so a run restarted from the history
+  shows the model the same content
 - `ctx.realtime` — whether the run is a realtime session
 - `ctx.realtime_session` — the live `RealtimeSession` in tools and `on_event` hooks (`None` in
   classic runs, setup hooks, and throughout `wrap_run`, whose context copy predates the connection)

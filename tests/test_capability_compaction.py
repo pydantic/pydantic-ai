@@ -1285,7 +1285,9 @@ async def test_resumed_request_stays_out_of_new_messages():
     [record] = result.compactions
     assert (record.messages_before, record.messages_after) == (3, 2)
     summary, resumed, response = result.all_messages()
-    assert summary == ModelRequest(parts=[CompactionPart(content='summary')])
+    assert summary == ModelRequest(
+        parts=[CompactionPart(content='summary')], metadata={'__pydantic_ai__': {'compaction_replaced_requests': 1}}
+    )
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
     assert result.new_messages() == [result.all_messages()[-1]]
@@ -1354,7 +1356,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
         [
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1, 'compaction_replaced_requests': 1}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],

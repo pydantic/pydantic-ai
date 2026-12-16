@@ -47,7 +47,7 @@ from pydantic_ai_harness import AdaptiveReasoning
 
 
 def by_step(ctx: RunContext[object]) -> ThinkingLevel | None:
-    return 'high' if ctx.run_step <= 2 else 'low'
+    return 'high' if ctx.conversation_step <= 2 else 'low'
 
 
 agent = Agent('openai:gpt-6-astra', capabilities=[AdaptiveReasoning(select=by_step)])

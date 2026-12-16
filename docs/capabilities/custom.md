@@ -393,7 +393,7 @@ class Reviewer(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if ctx.run_step > 1 and not any(  # (2)!
+        if ctx.conversation_step > 1 and not any(  # (2)!
             isinstance(part, ReviewFeedbackPart)
             for message in ctx.messages
             if isinstance(message, ModelRequest)
@@ -627,7 +627,7 @@ class ThinkingOnRetry(AbstractCapability):
 
     def get_model_settings(self):
         def resolve(ctx: RunContext) -> ModelSettings:
-            if ctx.run_step > 1:
+            if ctx.conversation_step > 1:
                 return ModelSettings(thinking='high')
             return ModelSettings()
 

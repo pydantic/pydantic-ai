@@ -708,6 +708,33 @@ Pydantic AI passes the top-level `conversation_id` to inner runs in a Python con
 
 The attribute only ever holds a `conversation_id` your application passed to a run. For as long as a run lasts, Pydantic AI removes `pydantic_ai.root_conversation_id` from the incoming OpenTelemetry baggage, so a client can't set it on the run's spans by sending a `baggage` header. Spans outside an agent run don't get this protection. Logfire copies every baggage key onto each span by default, so if clients you don't trust call your app and you add up cost by span attributes, stop reading incoming trace context with `logfire.configure(distributed_tracing=False)`, or drop the `baggage` header before it reaches your app.
 
+### Counting steps with `run_step` and `conversation_step`
+
+[`RunContext.run_step`][pydantic_ai.tools.RunContext.run_step] counts the model requests of the current run. It starts again at 1 in every run, including a run that continues a conversation or restarts it from its message history. [`RunContext.conversation_step`][pydantic_ai.tools.RunContext.conversation_step] counts the model requests of the whole conversation. It's derived from the message history, so a run that continues the conversation, or restarts it from any point in its history, gets the value the original run had at that point.
+
+Build anything the model sees from `conversation_step` when it depends on the step: instructions, system prompts, reminders and model settings. Then a restart from the history shows the model what the original run did. Keep `run_step` for per-run mechanics, like an idempotency key for a tool's side effect, together with `run_id`.
+
+```python {title="conversation_step carries on across runs"}
+from pydantic_ai import Agent, ModelRequest, RunContext
+
+agent = Agent('test')
+
+
+@agent.instructions
+def step(ctx: RunContext) -> str:
+    return f'This is step {ctx.conversation_step} of the conversation.'
+
+
+result1 = agent.run_sync('Tell me a joke.')
+result2 = agent.run_sync('Explain?', message_history=result1.all_messages())
+request = result2.new_messages()[0]
+assert isinstance(request, ModelRequest)
+print(request.instructions)
+#> This is step 2 of the conversation.
+```
+
+The count is the number of [`ModelResponse`][pydantic_ai.messages.ModelResponse]s in the history before the current request, plus one. So merging consecutive requests doesn't change it, and neither does a request that's attempted again within a step, by a [fallback model](models/overview.md#fallback-model) or a retry on a model error. A [compaction](capabilities/compaction.md) records in the compacted history how many requests it replaced, so the count carries on past it. A history processor or hook that drops responses from the history in another way makes the count go back, and so does editing the history by hand.
+
 ### Which model answered
 
 Each `ModelResponse` the agent gets from a model request records the model it sent the request to as [`model_id`][pydantic_ai.messages.ModelResponse.model_id]: the string the model was selected by, like `'{{ openai:medium }}'` or an alias a capability resolved, or otherwise the model's own [`model_id`][pydantic_ai.models.Model.model_id]. That's the model as you configured it, while [`model_name`][pydantic_ai.messages.ModelResponse.model_name] is what the provider reported, often a dated version, and the same for two configurations of one model. When a capability moves a request to another model, such as a [`ModelFallback`](capabilities/model-fallback.md) candidate, the response records that model, so a later run continuing the history can tell which of your models answered and send a request back to it.

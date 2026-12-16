@@ -85,6 +85,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
+from .._conversation_step import conversation_requests
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
@@ -2231,6 +2232,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage=usage,
             output_retries_used=0,
             run_step=0,
+            conversation_step=conversation_requests(message_history or ()),
             run_id=resolved_run_id,
             conversation_id=_agent_graph.resolve_conversation_id(
                 conversation_id,
@@ -2337,6 +2339,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             prompt=user_prompt,
             messages=state.message_history,
             run_step=0,
+            conversation_step=state.conversation_step,
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
@@ -3309,6 +3312,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             messages=messages,
             model_settings=model_settings,
             run_step=1,
+            conversation_step=conversation_requests(messages) + 1,
         )
         return await _system_prompt.resolve_system_prompts(
             self._system_prompts, self._system_prompt_functions, run_context
