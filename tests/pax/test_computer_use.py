@@ -15,6 +15,7 @@ from rich.console import Console
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -49,9 +50,10 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, Display, SupportsDisplay
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.sandbox import SandboxCommandPart, SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
+    computer_use_state,
     format_action,
     format_actions,
     render_computer_event,
@@ -64,11 +66,12 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import ConversationChanged, SessionEnd, SessionStart, Transcript, TurnStart
 from pydantic_ai_pax.ui.rendering.status import StatusLink
 
-# `checkout`, `isolated_git_config`, `provider`, and `upstream` are fixtures shared with `/sandbox`'s tests.
+# `checkout`, `isolated_git_config`, `provider`, and `upstream` are fixtures shared with `/workspace`'s tests.
 from tests.pax.test_sandbox import (
     FakeDisplay,
     FakeProvider,
     checkout,
+    computer_use,
     isolated_git_config,
     load,
     on_screen,
@@ -109,6 +112,15 @@ def render_plain(renderable: object) -> str:
 # ---------------------------------------------------------------------------
 # Action formatting & terminal rendering
 # ---------------------------------------------------------------------------
+
+
+def test_computer_use_state_reads_the_former_metadata_key() -> None:
+    """Saved history from before the `pax_` keys still says whether the sandbox has a desktop; no model request."""
+    assert computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True})]) is True
+    assert (
+        computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True, COMPUTER_USE: False})])
+        is False
+    )
 
 
 def test_action_formatting_and_rendering() -> None:
@@ -180,7 +192,16 @@ def test_action_formatting_and_rendering() -> None:
 
 
 # ---------------------------------------------------------------------------
-# End-to-end `/computer-use` toggle, resume & `/sandbox delete`
+def recorded_command(messages: list[ModelMessage]) -> str:
+    """The command the latest exchange in `messages` records, which must be a `SandboxCommandPart` alone."""
+    request = messages[-2]
+    assert isinstance(request, ModelRequest)
+    [part] = request.parts
+    assert isinstance(part, SandboxCommandPart)
+    return part.content
+
+
+# End-to-end `/computer-use` toggle, resume & `/workspace delete`
 # ---------------------------------------------------------------------------
 
 
@@ -212,9 +233,9 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     await session.prompt('local turn')
     assert 'computer' not in seen_tools[-1]
 
-    # Arm `/computer-use`, then start `/sandbox fake`: `/sandbox` creates it with `desktop=True`.
+    # Arm `/computer-use`, then start `/workspace fake`: `/workspace` creates it with `desktop=True`.
     session.replace_messages([])
-    armed = await plugin.computer_use_command([])
+    armed = await computer_use(plugin, [])
     assert 'Computer use is on' in armed
     assert [segment() for segment in plugin.get_status_segments()] == ['computer-use', '']
 
@@ -232,7 +253,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     result = await session.prompt('click and type')
     assert 'computer' in seen_tools[-1]
     assert result.response.workspace_ref == ref
-    assert result.response.metadata == {'clai2_computer_use': True}
+    assert result.response.metadata == {'pax_computer_use': True, 'pax_sandbox_authority': 'operator'}
     assert display.actions == [Click(x=120, y=240), TypeText(text='hi')]
     [first_req] = [m for m in result.new_messages() if isinstance(m, ModelRequest)][:1]
     assert 'also has a desktop' in (first_req.instructions or '')
@@ -241,8 +262,9 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     assert rendered is not None and render_plain(rendered) == '  ⎿ 2 actions · screenshot'
 
     # Toggling `/computer-use` off disables the `computer` tool while keeping the sandbox running, and survives resume and compaction.
-    disabled = await plugin.computer_use_command([])
+    disabled = await computer_use(plugin, [])
     assert 'Computer use is off' in disabled
+    assert recorded_command(plugin.host.conversation.messages) == '/computer-use off'
     assert [segment() for segment in plugin.get_status_segments()] == ['fake sandbox', '']
     await session.prompt('without desktop')
     assert 'computer' not in seen_tools[-1]
@@ -261,8 +283,9 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     await resumed_off.on_session_end(SessionEnd(reason='exit'))
 
     # Toggling `/computer-use` back on re-enables immediately without recreating the sandbox.
-    re_enabled = await plugin.computer_use_command([])
+    re_enabled = await computer_use(plugin, [])
     assert 'Computer use is on' in re_enabled
+    assert recorded_command(plugin.host.conversation.messages) == '/computer-use on'
     assert len(provider.created) == 1
     await session.prompt('back with desktop')
     assert 'computer' in seen_tools[-1]
@@ -277,7 +300,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     unrelated = plugin_of(load(work, Transcript(messages=[])))
     assert unrelated.sandbox(ref, session.messages).desktop is True
 
-    # `/sandbox delete` is the single delete command, and closes cleanly.
+    # `/workspace delete` is the single delete command, and closes cleanly.
     deleted = await plugin.command(['delete'])
     assert 'Deleted Fake sandbox sbx-1' in deleted
     assert provider.deleted == [ref]
@@ -290,26 +313,26 @@ async def test_computer_use_toggle_upgrade_and_errors(
 ) -> None:
     work = checkout
     plugin = plugin_of(load(work))
-    computer_use = next(command for command in plugin.get_commands() if command.name == 'computer-use')
-    assert computer_use.complete is not None
-    assert list(computer_use.complete([])) == ['on', 'off']
-    assert list(computer_use.complete(['on', ''])) == []
+    toggle = next(command for command in plugin.get_commands() if command.name == 'computer-use')
+    assert toggle.complete is not None
+    assert list(toggle.complete([])) == ['on', 'off']
+    assert list(toggle.complete(['on', ''])) == []
 
     with pytest.raises(ValueError, match=r'^Usage: /computer-use \[on \| off\]$'):
-        await plugin.computer_use_command(['unknown'])
+        await computer_use(plugin, ['unknown'])
 
     # Local conversation arm/disarm and automatic disarm when switching to another conversation.
-    assert await plugin.computer_use_command(['off']) == 'Computer use is off.'
-    assert 'Computer use is on' in await plugin.computer_use_command(['on'])
-    assert 'Computer use is off' in await plugin.computer_use_command(['off'])
-    await plugin.computer_use_command(['on'])
+    assert await computer_use(plugin, ['off']) == 'Computer use is off.'
+    assert 'Computer use is on' in await computer_use(plugin, ['on'])
+    assert 'Computer use is off' in await computer_use(plugin, ['off'])
+    await computer_use(plugin, ['on'])
     assert [segment() for segment in plugin.get_status_segments()] == ['computer-use', '']
     plugin.host.conversation = Transcript(conversation_id='c-2')
     assert [segment() for segment in plugin.get_status_segments()] == ['', '']
     # A conversation that has run here can never get a sandbox, so arming it is refused.
     plugin.host.conversation = Transcript(conversation_id='c-3', messages=[ModelRequest.user_text_prompt('ran a turn')])
     with pytest.raises(ValueError, match=r'already run on this machine\. Run /new, then /computer-use'):
-        await plugin.computer_use_command(['on'])
+        await computer_use(plugin, ['on'])
     assert [segment() for segment in plugin.get_status_segments()] == ['', '']
     plugin.host.conversation = Transcript(conversation_id='c-2')
 
@@ -318,15 +341,15 @@ async def test_computer_use_toggle_upgrade_and_errors(
     # A provider missing what a desktop needs says so.
     provider.requirement = 'Fake needs a display package.'
     with pytest.raises(ValueError, match='Fake needs a display package'):
-        await plugin.computer_use_command(['on'])
+        await computer_use(plugin, ['on'])
     provider.requirement = None
     await plugin.host.conversation.commit_messages(
         [*plugin.host.conversation.messages, ModelRequest.user_text_prompt('ran a turn')]
     )
-    assert 'already off' in await plugin.computer_use_command(['off'])
-    enabled = await plugin.computer_use_command(['on'])
+    assert 'already off' in await computer_use(plugin, ['off'])
+    enabled = await computer_use(plugin, ['on'])
     assert 'Computer use is on' in enabled
-    assert 'already on' in await plugin.computer_use_command(['on'])
+    assert 'already on' in await computer_use(plugin, ['on'])
     assert 'computer use on' in await plugin.command([])
     assert screen(plugin) is display
     retro_resumed = plugin_of(load(work, Transcript(messages=plugin.host.conversation.messages)))
@@ -337,29 +360,32 @@ async def test_computer_use_toggle_upgrade_and_errors(
     # A deleted sandbox refuses `/computer-use`.
     await plugin.command(['delete'])
     with pytest.raises(ValueError, match='was deleted'):
-        await plugin.computer_use_command([])
+        await computer_use(plugin, [])
 
     # A provider that gives a desktop only at create never replaces a sandbox to add one, even an unused one: a fork
-    # or copy of the conversation may work in it, and only `/sandbox delete` deletes a sandbox.
+    # or copy of the conversation may work in it, and only `/workspace delete` deletes a sandbox.
     provider.desktop_at_create = True
     refused_plugin = plugin_of(load(work))
     await refused_plugin.command(['fake'])
     deleted = list(provider.deleted)
     with pytest.raises(
         ValueError,
-        match=r'gives a desktop only to a new sandbox\. Run /sandbox delete, /new, /computer-use, then /sandbox fake',
+        match=(
+            r'gives a desktop only to a new sandbox\. '
+            r'Run /workspace delete, /new, /computer-use, then /workspace fake'
+        ),
     ):
-        await refused_plugin.computer_use_command(['on'])
+        await computer_use(refused_plugin, ['on'])
     assert provider.deleted == deleted
     assert screen(refused_plugin) is None
 
     # `/computer-use` first makes the sandbox with its desktop. Off and on again keeps it, also once compaction
     # dropped the markers.
     desktop_plugin = plugin_of(load(work))
-    await desktop_plugin.computer_use_command(['on'])
+    await computer_use(desktop_plugin, ['on'])
     await desktop_plugin.command(['fake'])
     assert provider.created_desktop[-1] is True
-    await desktop_plugin.computer_use_command(['off'])
+    await computer_use(desktop_plugin, ['off'])
     desktop_ref = history_sandbox(desktop_plugin.host.conversation.messages)
     await desktop_plugin.host.conversation.commit_messages(
         [
@@ -368,11 +394,10 @@ async def test_computer_use_toggle_upgrade_and_errors(
         ]
     )
     created = len(provider.created)
-    assert 'Computer use is on' in await desktop_plugin.computer_use_command(['on'])
+    assert 'Computer use is on' in await computer_use(desktop_plugin, ['on'])
     assert len(provider.created) == created
 
 
-@pytest.mark.moves_cache_prefix(reason='`/permissions full` mid-conversation adds the `computer` tool')
 async def test_the_computer_tool_needs_full_permissions(
     checkout: Path, provider: FakeProvider, display: FakeDisplay
 ) -> None:
@@ -388,7 +413,7 @@ async def test_the_computer_tool_needs_full_permissions(
         native = [type(tool).__name__ for tool in info.model_request_parameters.native_tools]
         offered.append([tool.name for tool in info.function_tools] + native)
         instructions.append(info.instructions or '')
-        if 'computer' not in offered[-1] or isinstance(messages[-1].parts[-1], ToolReturnPart):
+        if 'computer' not in offered[-1] or any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
             yield 'done'
         else:
             if revoke_mid_turn:
@@ -396,19 +421,34 @@ async def test_the_computer_tool_needs_full_permissions(
             args = json.dumps({'actions': planned}) if planned else '{'
             yield {0: DeltaToolCall(name='computer', json_args=args, tool_call_id='cu')}
 
+    def refusal(result: AgentRunResult[str]) -> str:
+        [content] = [
+            part.content
+            for message in result.new_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'cu'
+        ]
+        return str(content)
+
     session = on_screen(loaded, checkout, model=FunctionModel(stream_function=respond))
-    needs_full = 'The model gets the computer tool only under /permissions full.'
-    assert needs_full in await plugin.computer_use_command(['on'])
+    needs_full = 'The computer tool works only under /permissions full.'
+    assert needs_full in await computer_use(plugin, ['on'])
     assert needs_full in await plugin.command(['fake'])
 
-    # The screen can change anything, so outside `full` there is no `computer` tool, as harness offers none on a
-    # read-only workspace; the model is told why.
-    await session.prompt('click it')
-    assert 'computer' not in offered[-1]
+    # The screen can change anything, so outside `full` a `computer` call is refused; the model is told why. The tool
+    # stays declared, so switching to `full` between turns doesn't move the cached prefix.
+    planned[:] = [{'type': 'click', 'x': 1, 'y': 2}]
+    assert (
+        refusal(await session.prompt('click it'))
+        == 'The computer tool does nothing until the user runs /permissions full.'
+    )
+    assert {'computer', 'ComputerTool'} <= set(offered[-1])
     assert 'only once the user runs /permissions full' in instructions[-1]
+    assert display.actions == []
+    planned.clear()
 
     settings[PERMISSIONS_SETTING] = 'full'
-    assert needs_full not in await plugin.computer_use_command(['on'])
+    assert needs_full not in await computer_use(plugin, ['on'])
 
     # Arguments that are not JSON go back to the model as a retry, and nothing runs on the desktop.
     await session.prompt('garbled')
@@ -418,11 +458,12 @@ async def test_the_computer_tool_needs_full_permissions(
     await session.prompt('click it now')
     assert display.actions == [Click(x=1, y=2)]
 
-    # `/permissions` can leave `full` while a turn runs: the steps after that offer no computer tool of any kind.
+    # `/permissions` can leave `full` while a turn runs: the tool stays declared, so the cached prefix holds, but a
+    # call after that does nothing.
     revoke_mid_turn.append(True)
-    await session.prompt('click again')
-    assert {'computer', 'ComputerTool'} <= set(offered[-2])
-    assert {'computer', 'ComputerTool'}.isdisjoint(offered[-1])
+    assert 'until the user runs /permissions full' in refusal(await session.prompt('click again'))
+    assert {'computer', 'ComputerTool'} <= set(offered[-2]) == set(offered[-1])
+    assert display.actions == [Click(x=1, y=2)]
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
@@ -432,7 +473,7 @@ async def test_a_history_without_the_desktop_opening_the_sandbox_first(
     started_loaded = load(checkout)
     started = plugin_of(started_loaded)
     on_screen(started_loaded, checkout)
-    await started.computer_use_command(['on'])
+    await computer_use(started, ['on'])
     await started.command(['fake'])
     with_desktop = started.host.conversation.messages
     await started.on_session_end(SessionEnd(reason='exit'))
@@ -508,7 +549,7 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     await anyio.wait_all_tasks_blocked()
     assert row(plugin) == ['fake sandbox', '']
 
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
 
     await anyio.wait_all_tasks_blocked()
     assert row(plugin) == ['fake sandbox', watch(0)]
@@ -517,7 +558,7 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     await anyio.wait_all_tasks_blocked()
     assert row(plugin) == ['fake sandbox', watch(0)]
 
-    await plugin.computer_use_command(['off'])
+    await computer_use(plugin, ['off'])
     assert row(plugin) == ['fake sandbox', '']
 
     # A Pax resuming the conversation leaves a stopped sandbox alone, so no link until a turn reaches it.
@@ -548,6 +589,34 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
 
 
+async def test_computer_use_reads_the_key_store_off_the_event_loop(checkout: Path, linked: LinkedProvider) -> None:
+    plugin = plugin_of(load(checkout))
+    await plugin.command(['fake'])
+    await computer_use(plugin, ['on'])
+    await anyio.wait_all_tasks_blocked()
+    assert len(linked.links) == 1
+    # A Pax resuming the conversation reopens the sandbox in the watch link's mint, which a turn starts.
+    resumed_loaded = load(checkout, Transcript(messages=[*plugin.host.conversation.messages]))
+    await resumed_loaded.dispatch(TurnStart(text='go'))
+    await anyio.wait_all_tasks_blocked()
+    assert len(linked.links) == 2 and len(linked.reopened) == 2
+    assert linked.key_reads_on_loop == [False] * 6
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+    await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_delete_stops_a_link_still_coming(checkout: Path, linked: LinkedProvider) -> None:
+    plugin = plugin_of(load(checkout))
+    await plugin.command(['fake'])
+    linked.booted = anyio.Event()
+    await computer_use(plugin, ['on'])
+    await anyio.wait_all_tasks_blocked()
+    await plugin.command(['delete'])
+    linked.booted.set()
+    await anyio.wait_all_tasks_blocked()
+    assert linked.links == [] and row(plugin)[1] == ''
+
+
 async def test_a_link_still_coming_for_one_sandbox_does_not_hold_up_another(
     checkout: Path, linked: LinkedProvider
 ) -> None:
@@ -556,7 +625,7 @@ async def test_a_link_still_coming_for_one_sandbox_does_not_hold_up_another(
     shown: list[Transcript] = []
     for conversation_id in ('a', 'b'):
         plugin.host.conversation = Transcript(conversation_id=conversation_id)
-        await plugin.computer_use_command(['on'])
+        await computer_use(plugin, ['on'])
         await plugin.command(['fake'])
         await anyio.wait_all_tasks_blocked()
         shown.append(plugin.host.conversation)
@@ -585,7 +654,7 @@ async def test_an_expiring_link_is_renewed_before_it_stops_opening(
     monkeypatch.setattr(sandbox, 'monotonic', lambda: now[0])
     loaded = load(checkout)
     plugin = plugin_of(loaded)
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
     await anyio.wait_all_tasks_blocked()
     await plugin.command(['fake'])
     await anyio.wait_all_tasks_blocked()
@@ -614,7 +683,7 @@ async def test_an_expiring_link_is_renewed_before_it_stops_opening(
 async def test_no_link_is_got_outside_full_permissions(checkout: Path, linked: LinkedProvider) -> None:
     # Getting a link starts the desktop, which the model can't use outside `/permissions full`.
     plugin = plugin_of(load(checkout, settings={PERMISSIONS_SETTING: 'auto'}))
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
     await anyio.wait_all_tasks_blocked()
     await plugin.command(['fake'])
     await anyio.wait_all_tasks_blocked()
@@ -631,7 +700,7 @@ async def test_a_link_that_never_expires_is_got_once(
     monkeypatch.setattr(sandbox, 'monotonic', lambda: now[0])
     loaded = load(checkout)
     plugin = plugin_of(loaded)
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
     await anyio.wait_all_tasks_blocked()
     await plugin.command(['fake'])
     await anyio.wait_all_tasks_blocked()
@@ -648,7 +717,7 @@ async def test_a_link_that_cannot_be_got_leaves_the_row_without_one(
 ) -> None:
     linked.fail = True
     plugin = plugin_of(load(checkout))
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
     await anyio.wait_all_tasks_blocked()
     assert 'Computer use is on' in await plugin.command(['fake'])
     await anyio.wait_all_tasks_blocked()
@@ -674,7 +743,7 @@ async def test_a_turn_cut_off_mid_stream_keeps_computer_use_on(
             await anyio.sleep_forever()
 
     session = on_screen(loaded, checkout, model=FunctionModel(stream_function=respond))
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
     await anyio.wait_all_tasks_blocked()
     await plugin.command(['fake'])
     await anyio.wait_all_tasks_blocked()

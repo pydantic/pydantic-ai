@@ -37,17 +37,21 @@ class _ActivationGate(Generic[AgentDepsT]):
 class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     """Binds a contributed toolset to the capability that owns it.
 
-    For a deferred capability, the toolset waits for the capability to be active: until then it isn't prepared,
-    entered or listed, so a capability that's never loaded costs nothing, and one that can't be set up (an MCP
-    server that is down) can't fail a run that never loads it. The toolset is entered once, when the capability
-    first becomes active: inside the `load_capability` call, or at the step a load from code, or a load in the
-    run's history, makes it active. It stays entered, and exits with the run.
+    For a deferred capability, the toolset waits for the capability to be active: until then it isn't entered and its
+    tools aren't offered (a toolset that lists without entering, like a `FunctionToolset`, is still listed each step for
+    its tool kinds, see `_unloaded_tool_kinds`), so a capability that's never loaded costs nothing, and one that can't
+    be set up (an MCP server that is down) can't fail a run that never loads it. The toolset is entered once, when the
+    capability first becomes active: inside the `load_capability` call, or at the step a load from code, or a load in
+    the run's history, makes it active. It stays entered, and exits with the run.
     """
 
     capability: AbstractCapability[AgentDepsT]
 
     _gate: _ActivationGate[AgentDepsT] | None = field(default=None, repr=False, compare=False)
     """The run's state for a deferred capability's toolset, set by `for_run`."""
+
+    # Packaging only: the toolset it wraps is judged on its own.
+    _executes_tools = False
 
     # The contributed toolset is the capability's code: a factory or hook in it that enqueues is held to the
     # capability's authority, as its tools are through the `capability_id` stamped on their definitions.
@@ -203,8 +207,11 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     """Recover the id a capability was registered under in `ctx.capabilities` for the current run.
 
     A capability with no explicit `id` is registered under a derived id (see
-    `_build_run_capabilities`), so the resolved id only exists as a registry key.
+    `_build_run_capabilities`), so the resolved id only exists as a registry key. One with an explicit `id` is
+    registered under it, which a durable unit whose run context carries no registry can still resolve.
     """
+    if capability.id is not None:
+        return capability.id
     for capability_id, registered_capability in ctx.capabilities.items():
         if registered_capability is capability:
             return capability_id

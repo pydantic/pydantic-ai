@@ -2,7 +2,7 @@
 
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
@@ -93,6 +93,16 @@ def worktree_roots(identity: ProjectIdentity) -> list[str]:
         for fields in records
         if not any(field == 'bare' or field.startswith('prunable') for field in fields)
     ]
+
+
+def resolved_identities(folders: Iterable[str], known: Mapping[str, ProjectIdentity]) -> dict[str, ProjectIdentity]:
+    """The identity of each of `folders` that `known` lacks or holds stale; reads Git, so call it off the event loop."""
+    # A folder removed or recreated since it was last listed resolves again: one stat each, Git only for those.
+    return {
+        folder: project_identity(folder)
+        for folder in folders
+        if (identity := known.get(folder)) is None or Path(folder).exists() == identity.missing
+    }
 
 
 def placements(

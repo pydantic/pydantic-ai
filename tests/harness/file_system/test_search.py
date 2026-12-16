@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -20,6 +21,9 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
 
 from .conftest import tools_path
+
+ONE = '[1 matching line in 1 file]\n'
+"""The count header of a search that found one matching line."""
 
 
 class CountingBackend(LocalWorkspaceBackend):
@@ -62,7 +66,7 @@ async def test_no_rg_uses_one_command_and_preserves_ignores(tmp_path: Path, no_r
     workspace = Workspace(backend)
     tools = FileSystem[None](tools=['grep', 'list_files']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.grep('needle', workspace=workspace) == 'src/visible.py:1:needle'
+    assert await tools.grep('needle', workspace=workspace) == '[1 matching line in 1 file]\nsrc/visible.py:1:needle'
     assert backend.commands == 2  # probe then POSIX search with canonical paths
     assert backend.reads == 0
     assert await tools.list_files(glob='*.py', workspace=workspace) == 'src/visible.py'
@@ -102,14 +106,15 @@ async def test_many_search_results_use_batched_path_checks(tmp_path: Path, no_rg
     tools = FileSystem[None](root_dir=tmp_path, max_search_results=25, max_find_results=25).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     await tools.search_files('absent', workspace=backend)
-    for call in (
-        lambda: tools.search_files('needle', workspace=backend),
-        lambda: tools.grep('needle', workspace=backend),
-        lambda: tools.list_files(workspace=backend),
+    # A search's output starts with its count header; a listing has none.
+    for call, lines in (
+        (lambda: tools.search_files('needle', workspace=backend), 21),
+        (lambda: tools.grep('needle', workspace=backend), 21),
+        (lambda: tools.list_files(workspace=backend), 20),
     ):
         backend.commands = 0
         backend.realpaths = 0
-        assert len((await call()).splitlines()) == 20
+        assert len((await call()).splitlines()) == lines
         assert backend.commands <= 3
         # The root, the working directory and the search start; the results are checked in the search command.
         assert backend.realpaths <= 3
@@ -131,7 +136,7 @@ async def test_first_search_files_uses_command_not_walker(tmp_path: Path, no_rg_
     backend = CountingBackend(tmp_path, no_rg_path)
     tools = FileSystem[None](root_dir=tmp_path).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.search_files('needle', workspace=backend) == 'visible.txt:1:needle'
+    assert await tools.search_files('needle', workspace=backend) == '[1 matching line in 1 file]\nvisible.txt:1:needle'
     assert backend.commands == 2  # probe rg, then search with canonical paths
     assert backend.reads == 0
 
@@ -185,7 +190,9 @@ async def test_nested_gitignore_on_posix_search(tmp_path: Path, no_rg_path: str)
     backend = CountingBackend(tmp_path, no_rg_path)
     tools = FileSystem[None](root_dir=tmp_path).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.search_files('needle', workspace=backend) == 'src/visible.txt:1:needle'
+    assert (
+        await tools.search_files('needle', workspace=backend) == '[1 matching line in 1 file]\nsrc/visible.txt:1:needle'
+    )
     assert backend.reads == 0
 
 
@@ -197,7 +204,9 @@ async def test_posix_grep_explicit_ignored_file(tmp_path: Path, no_rg_path: str)
     tools = FileSystem[None](root_dir=tmp_path, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     assert await tools.grep('needle', workspace=backend) == 'No matches found.'
-    assert await tools.grep('needle', path='ignored.txt', workspace=backend) == 'ignored.txt:1:needle'
+    assert await tools.grep('needle', path='ignored.txt', workspace=backend) == (
+        '[1 matching line in 1 file]\nignored.txt:1:needle'
+    )
 
 
 async def test_posix_search_files_explicit_file(tmp_path: Path, no_rg_path: str, no_rg_git_path: str) -> None:
@@ -209,9 +218,13 @@ async def test_posix_search_files_explicit_file(tmp_path: Path, no_rg_path: str,
     assert isinstance(tools, FileSystemToolset)
     backend = CountingBackend(tmp_path, no_rg_path)
     # A named file is searched even when ignored, as `grep` does, and its name never reaches `find`.
-    assert await tools.search_files('needle', path='ignored.txt', workspace=backend) == 'ignored.txt:1:needle'
+    assert await tools.search_files('needle', path='ignored.txt', workspace=backend) == (
+        '[1 matching line in 1 file]\nignored.txt:1:needle'
+    )
     no_git = CountingBackend(tmp_path, no_rg_git_path)
-    assert await tools.search_files('needle', path='-notes.txt', workspace=no_git) == '-notes.txt:1:needle'
+    assert await tools.search_files('needle', path='-notes.txt', workspace=no_git) == (
+        '[1 matching line in 1 file]\n-notes.txt:1:needle'
+    )
 
 
 async def test_posix_search_files_applies_include_glob(tmp_path: Path, no_rg_path: str) -> None:
@@ -220,7 +233,9 @@ async def test_posix_search_files_applies_include_glob(tmp_path: Path, no_rg_pat
     backend = CountingBackend(tmp_path, no_rg_path)
     tools = FileSystem[None](root_dir=tmp_path).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.search_files('needle', include_glob='*.py', workspace=backend) == 'app.py:1:needle'
+    assert await tools.search_files('needle', include_glob='*.py', workspace=backend) == (
+        '[1 matching line in 1 file]\napp.py:1:needle'
+    )
     assert backend.reads == 0
 
 
@@ -230,7 +245,9 @@ async def test_posix_oversized_line_keeps_later_matches(tmp_path: Path, no_rg_gi
     backend = CountingBackend(tmp_path, no_rg_git_path)
     tools = FileSystem[None](root_dir=tmp_path, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.grep('needle', workspace=backend) == 'b.txt:1:needle\n[... truncated at 1000 lines]'
+    assert await tools.grep('needle', workspace=backend) == (
+        '[at least 1 matching line in at least 1 file]\nb.txt:1:needle\n[... truncated at 1000 lines]'
+    )
 
 
 async def test_posix_output_cap_reports_truncation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,7 +266,11 @@ async def test_posix_output_cap_reports_truncation(tmp_path: Path, monkeypatch: 
     tools = FileSystem[None](root_dir=root, max_search_results=20_000, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     result = await tools.grep('needle', workspace=backend)
-    assert result.startswith('many.txt:1:needle')
+    lines = result.splitlines()
+    header = re.fullmatch(r'\[at least (\d+) matching lines in at least 1 file\]', lines[0])
+    assert header is not None
+    assert int(header[1]) >= len([line for line in lines if line.startswith('many.txt:')]) > 100
+    assert lines[1].startswith('many.txt:1:needle')
     assert 'truncated' in result
     assert list(scratch.iterdir()) == []  # the capped search removed its temp files
 
@@ -264,7 +285,9 @@ async def test_posix_output_cap_drops_the_match_line_it_cuts(
     backend = CountingBackend(tmp_path, no_rg_git_path)
     tools = FileSystem[None](root_dir=tmp_path, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.grep('needle', workspace=backend) == 'a.txt:1:needle\n[... truncated at 1000 lines]'
+    assert await tools.grep('needle', workspace=backend) == (
+        '[at least 1 matching line in at least 1 file]\na.txt:1:needle\n[... truncated at 1000 lines]'
+    )
 
 
 async def test_posix_git_search_skips_tracked_hidden_paths(tmp_path: Path, no_rg_path: str) -> None:
@@ -277,7 +300,7 @@ async def test_posix_git_search_skips_tracked_hidden_paths(tmp_path: Path, no_rg
     backend = CountingBackend(tmp_path, no_rg_path)
     tools = FileSystem[None](root_dir=tmp_path, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    assert await tools.grep('needle', workspace=backend) == 'visible.txt:1:needle'
+    assert await tools.grep('needle', workspace=backend) == '[1 matching line in 1 file]\nvisible.txt:1:needle'
 
 
 async def test_no_rg_rejects_unsupported_regex(tmp_path: Path, no_rg_path: str) -> None:
@@ -296,8 +319,10 @@ async def test_posix_find_includes_explicitly_named_hidden_file(tmp_path: Path, 
     tools = FileSystem[None](root_dir=tmp_path, tools=['grep', 'list_files']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     assert await tools.list_files(glob='.secret', workspace=backend) == '.secret'
-    assert await tools.grep('needle', glob='.secret', workspace=backend) == '.secret:1:needle'
-    assert await tools.grep('needle', workspace=backend) == 'visible.txt:1:needle'
+    assert (
+        await tools.grep('needle', glob='.secret', workspace=backend) == '[1 matching line in 1 file]\n.secret:1:needle'
+    )
+    assert await tools.grep('needle', workspace=backend) == '[1 matching line in 1 file]\nvisible.txt:1:needle'
 
 
 async def test_posix_grep_context_drops_group_separator(tmp_path: Path, no_rg_path: str) -> None:
@@ -306,6 +331,7 @@ async def test_posix_grep_context_drops_group_separator(tmp_path: Path, no_rg_pa
     tools = FileSystem[None](root_dir=tmp_path, max_search_results=3, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     assert await tools.grep('needle', context=1, workspace=backend) == (
+        '[at least 1 matching line in at least 1 file, showing the first 3 lines]\n'
         'file.txt:1:needle\nfile.txt-2-b\nfile.txt-5-e\n[... truncated at 3 lines]'
     )
 
@@ -341,7 +367,7 @@ async def test_posix_grep_skips_an_unreadable_file(tmp_path: Path, no_rg_path: s
     workspace = Workspace(LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_path}))
     try:
         assert await tools.grep('needle', workspace=workspace) == (
-            'a.txt:1:needle\n[1 path could not be read (Permission denied): locked.txt]'
+            '[1 matching line in 1 file]\na.txt:1:needle\n[1 path could not be read (Permission denied): locked.txt]'
         )
         # An error on a readable file, such as an invalid pattern, still fails the search.
         with pytest.raises(ModelRetry, match='POSIX search failed'):
@@ -397,7 +423,7 @@ async def test_the_fallback_is_logged_once_per_workspace(
     assert isinstance(tools, FileSystemToolset)
     workspace = Workspace(LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_path}))
     with caplog.at_level(logging.DEBUG, logger='pydantic_ai_harness.file_system._toolset'):
-        assert await tools.grep('needle', workspace=workspace) == 'a.txt:1:needle'
+        assert await tools.grep('needle', workspace=workspace) == '[1 matching line in 1 file]\na.txt:1:needle'
         assert await tools.list_files(workspace=workspace) == 'a.txt'
     (record,) = caplog.records
     assert record.getMessage().startswith(f'`rg` is not on the PATH of the workspace at {tmp_path.resolve()}')
@@ -423,9 +449,9 @@ async def test_include_glob_with_a_slash_matches_alike_on_every_search_path(
     }
     for name, workspace in workspaces.items():
         nested = await tools.search_files('needle', include_glob='src/*.py', workspace=workspace)
-        assert nested == 'src/pkg/m.py:1:needle', name
+        assert nested == '[1 matching line in 1 file]\nsrc/pkg/m.py:1:needle', name
         below = await tools.search_files('needle', path='src', include_glob='*.py', workspace=workspace)
-        assert below == 'src/pkg/m.py:1:needle', name
+        assert below == '[1 matching line in 1 file]\nsrc/pkg/m.py:1:needle', name
 
 
 async def test_include_glob_without_a_slash_matches_file_names_at_any_depth_with_rg(
@@ -439,10 +465,12 @@ async def test_include_glob_without_a_slash_matches_file_names_at_any_depth_with
     tools = FileSystem[None]().get_toolset()
     assert isinstance(tools, FileSystemToolset)
     found = await tools.search_files('needle', include_glob='test_*.py', workspace=LocalWorkspaceBackend(tmp_path))
-    assert found == 'test_root.py:1:needle\ntests/test_m.py:1:needle'
+    assert found == '[2 matching lines in 2 files]\ntest_root.py:1:needle\ntests/test_m.py:1:needle'
     # Without `rg` or git, `find` prints `./test_root.py`, which the glob is matched against without the `./`.
     no_git = LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_git_path})
-    assert await tools.search_files('needle', include_glob='test_*.py', workspace=no_git) == 'test_root.py:1:needle'
+    assert await tools.search_files('needle', include_glob='test_*.py', workspace=no_git) == (
+        '[1 matching line in 1 file]\ntest_root.py:1:needle'
+    )
 
 
 async def test_include_glob_with_rg_only_syntax_still_goes_to_rg(tmp_path: Path) -> None:
@@ -455,25 +483,29 @@ async def test_include_glob_with_rg_only_syntax_still_goes_to_rg(tmp_path: Path)
     tools = FileSystem[None]().get_toolset()
     assert isinstance(tools, FileSystemToolset)
     workspace = LocalWorkspaceBackend(tmp_path)
-    assert await tools.search_files('needle', include_glob='src/**/*.py', workspace=workspace) == 'src/a.py:1:needle'
+    assert (
+        await tools.search_files('needle', include_glob='src/**/*.py', workspace=workspace) == f'{ONE}src/a.py:1:needle'
+    )
     both = await tools.search_files('needle', include_glob='src/*.{py,txt}', workspace=workspace)
-    assert both == 'src/a.py:1:needle\nsrc/b.txt:1:needle'
+    assert both == '[2 matching lines in 2 files]\nsrc/a.py:1:needle\nsrc/b.txt:1:needle'
     others = await tools.search_files('needle', include_glob='!tests/**', workspace=workspace)
-    assert others == 'src/a.py:1:needle\nsrc/b.txt:1:needle'
-    assert await tools.search_files('needle', include_glob='/src/*.py', workspace=workspace) == 'src/a.py:1:needle'
+    assert others == '[2 matching lines in 2 files]\nsrc/a.py:1:needle\nsrc/b.txt:1:needle'
+    assert (
+        await tools.search_files('needle', include_glob='/src/*.py', workspace=workspace) == f'{ONE}src/a.py:1:needle'
+    )
 
 
 @pytest.mark.parametrize(
     ('include_glob', 'expected'),
     [
-        ('pkg/*.py', 'src/pkg/m.py:1:needle'),
-        ('src/pkg/*.py', 'src/pkg/m.py:1:needle'),
+        ('pkg/*.py', '[1 matching line in 1 file]\nsrc/pkg/m.py:1:needle'),
+        ('src/pkg/*.py', '[1 matching line in 1 file]\nsrc/pkg/m.py:1:needle'),
         (
             'src/*.py',
-            'src/a.py:1:needle\nsrc/pkg/m.py:1:needle\nsrc/src/src/z.py:1:needle\nsrc/src/y.py:1:needle',
+            '[4 matching lines in 4 files]\nsrc/a.py:1:needle\nsrc/pkg/m.py:1:needle\nsrc/src/src/z.py:1:needle\nsrc/src/y.py:1:needle',
         ),
         ('docs/*.py', 'No matches found.'),
-        ('src/src/*.py', 'src/src/src/z.py:1:needle\nsrc/src/y.py:1:needle'),
+        ('src/src/*.py', '[2 matching lines in 2 files]\nsrc/src/src/z.py:1:needle\nsrc/src/y.py:1:needle'),
     ],
 )
 async def test_include_glob_is_also_matched_below_the_search_directory(
@@ -509,7 +541,10 @@ async def test_include_glob_with_a_slash_keeps_rg_to_its_directories(
     tools = FileSystem[None]().get_toolset()
     assert isinstance(tools, FileSystemToolset)
     workspace = LocalWorkspaceBackend(tmp_path)
-    assert await tools.search_files('needle', include_glob='src/*.py', workspace=workspace) == 'src/pkg/m.py:1:needle'
+    assert (
+        await tools.search_files('needle', include_glob='src/*.py', workspace=workspace)
+        == f'{ONE}src/pkg/m.py:1:needle'
+    )
 
 
 async def test_include_glob_with_a_slash_keeps_ignore_files_and_hidden_paths(tmp_path: Path) -> None:
@@ -524,8 +559,10 @@ async def test_include_glob_with_a_slash_keeps_ignore_files_and_hidden_paths(tmp
     tools = FileSystem[None]().get_toolset()
     assert isinstance(tools, FileSystemToolset)
     workspace = LocalWorkspaceBackend(tmp_path)
-    assert await tools.search_files('needle', include_glob='src/*.py', workspace=workspace) == 'src/a.py:1:needle'
-    assert await tools.search_files('needle', include_glob='./src/*.py', workspace=workspace) == 'src/a.py:1:needle'
+    assert await tools.search_files('needle', include_glob='src/*.py', workspace=workspace) == f'{ONE}src/a.py:1:needle'
+    assert (
+        await tools.search_files('needle', include_glob='./src/*.py', workspace=workspace) == f'{ONE}src/a.py:1:needle'
+    )
     assert await tools.search_files('needle', include_glob='nowhere/*.py', workspace=workspace) == 'No matches found.'
 
 
@@ -538,7 +575,7 @@ async def test_a_brace_alternative_naming_a_hidden_directory_searches_it_with_rg
     assert isinstance(tools, FileSystemToolset)
     workspace = LocalWorkspaceBackend(tmp_path)
     glob = '{.github,src}/**/*.yml'
-    found = '.github/x.yml:1:needle\nsrc/x.yml:1:needle'
+    found = '[2 matching lines in 2 files]\n.github/x.yml:1:needle\nsrc/x.yml:1:needle'
     assert await tools.search_files('needle', include_glob=glob, workspace=workspace) == found
     assert await tools.grep('needle', glob=glob, workspace=workspace) == found
     assert await tools.list_files(glob=glob, workspace=workspace) == '.github/x.yml\nsrc/x.yml'
@@ -549,7 +586,7 @@ async def test_a_brace_alternative_naming_a_hidden_directory_searches_it_with_rg
     assert await tools.search_files('needle', include_glob=excluded, workspace=workspace) == 'No matches found.'
     assert await tools.grep('needle', glob=excluded, workspace=workspace) == 'No matches found.'
     vendored = '!**/{.venv,node_modules}/**'
-    assert await tools.grep('needle', glob=vendored, workspace=workspace) == 'src/x.yml:1:needle'
+    assert await tools.grep('needle', glob=vendored, workspace=workspace) == f'{ONE}src/x.yml:1:needle'
 
 
 async def test_a_glob_does_not_make_rg_walk_hidden_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -582,9 +619,9 @@ async def test_a_glob_does_not_make_rg_walk_hidden_directories(tmp_path: Path, m
     assert await tools.list_files(glob='*', workspace=backend) == 'a.txt\nb.txt'
     # A glob or path naming a hidden entry still finds it.
     assert await tools.list_files(glob='.env', workspace=backend) == '.env'
-    assert await tools.grep('needle', glob='.env', workspace=backend) == '.env:1:needle'
+    assert await tools.grep('needle', glob='.env', workspace=backend) == f'{ONE}.env:1:needle'
     assert len((await tools.list_files(path='.cache', glob='*', workspace=backend)).splitlines()) == 6
-    assert len((await tools.grep('needle', path='.cache', glob='*', workspace=backend)).splitlines()) == 6
+    assert len((await tools.grep('needle', path='.cache', glob='*', workspace=backend)).splitlines()) == 7
 
 
 async def test_a_hidden_path_an_ignore_file_whitelists_stays_hidden_with_rg(tmp_path: Path) -> None:
@@ -595,8 +632,8 @@ async def test_a_hidden_path_an_ignore_file_whitelists_stays_hidden_with_rg(tmp_
     tools = FileSystem[None](root_dir=tmp_path, tools=['grep', 'list_files']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     workspace = LocalWorkspaceBackend(tmp_path)
-    assert await tools.grep('needle', workspace=workspace) == 'a.txt:1:needle'
-    assert await tools.search_files('needle', workspace=workspace) == 'a.txt:1:needle'
+    assert await tools.grep('needle', workspace=workspace) == f'{ONE}a.txt:1:needle'
+    assert await tools.search_files('needle', workspace=workspace) == f'{ONE}a.txt:1:needle'
     assert await tools.list_files(workspace=workspace) == 'a.txt'
 
 
@@ -609,7 +646,7 @@ async def test_a_glob_naming_a_hidden_directory_searches_it_with_rg(tmp_path: Pa
     tools = FileSystem[None](tools=['grep', 'list_files']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     workspace = LocalWorkspaceBackend(tmp_path)
-    found = '.github/workflows/ci.yml:1:needle'
+    found = f'{ONE}.github/workflows/ci.yml:1:needle'
     assert await tools.search_files('needle', include_glob='.github/*.yml', workspace=workspace) == found
     assert await tools.search_files('needle', include_glob='.github/**/*.yml', workspace=workspace) == found
     assert await tools.grep('needle', glob='.github/**', workspace=workspace) == found

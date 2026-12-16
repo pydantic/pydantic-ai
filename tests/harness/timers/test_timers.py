@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+import gc
+import weakref
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 import anyio
@@ -24,14 +26,16 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai.capabilities import AgentNode, Hooks, NodeResult
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelSource
+from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelSource
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
+from pydantic_graph import End
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 
@@ -79,6 +83,7 @@ class FakeClock:
     def __init__(self, start: float = 1000.0) -> None:
         self.now = start
         self.waiters: list[tuple[float, anyio.Event]] = []
+        self._slept = anyio.Event()
 
     def __call__(self) -> float:
         return self.now
@@ -91,10 +96,17 @@ class FakeClock:
         event = anyio.Event()
         entry = (wake_at, event)
         self.waiters.append(entry)
+        self._slept.set()
         try:
             await event.wait()
         finally:
             self.waiters.remove(entry)
+
+    async def until_sleeping(self) -> None:
+        """Wait until something sleeps on this clock."""
+        while not self.waiters:
+            self._slept = anyio.Event()
+            await self._slept.wait()
 
     async def advance(self, seconds: float) -> None:
         self.now += seconds
@@ -103,6 +115,19 @@ class FakeClock:
                 event.set()
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
+
+
+def _in_flight_recorder() -> tuple[
+    list[tuple[str, str, str]], Callable[[RunContext[object], AsyncIterable[AgentStreamEvent]], Awaitable[None]]
+]:
+    seen: list[tuple[str, str, str]] = []
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, InFlightWorkEvent):
+                seen.extend((event.phase, work.kind, work.on_end) for work in event.work)
+
+    return seen, handler
 
 
 def _timer_wakeups(messages: list[ModelMessage]) -> list[TimerFiredPart]:
@@ -161,13 +186,20 @@ async def test_standalone_one_shot_timer_wakes_run() -> None:
             await anyio.lowlevel.checkpoint()
         await clock.advance(300)
 
+    in_flight, handler = _in_flight_recorder()
     result = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive_clock)
-        result = await agent.run('Watch CI')
+        result = await agent.run('Watch CI', event_stream_handler=handler)
 
     assert result is not None
     assert result.output == 'CI is green!'
+    assert in_flight == [
+        ('started', 'timer', 'drain'),
+        ('draining', 'timer', 'drain'),
+        ('drained', 'timer', 'drain'),
+        ('settled', 'timer', 'drain'),
+    ]
     assert step == 3
     wakeups = _timer_wakeups(result.all_messages())
     assert len(wakeups) == 1
@@ -379,20 +411,30 @@ async def test_multi_turn_external_registry_wakes_between_turns() -> None:
                 )
             return ModelResponse(parts=[TextPart('Scheduled check.')])
 
+        timer_work: list[InFlightWork[None]] = []
+
+        async def capture_work(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            timer_work.extend(ctx.in_flight.live(kind='timer'))
+            return result
+
         agent1 = Agent(
             _streaming_model(turn1),
-            capabilities=[Timers(registry=registry, conversation_id='conv-1')],
+            capabilities=[Timers(registry=registry, conversation_id='conv-1'), Hooks(after_run=capture_work)],
         )
-        res1 = await agent1.run('Schedule check')
+        in_flight, handler = _in_flight_recorder()
+        res1 = await agent1.run('Schedule check', event_stream_handler=handler)
         assert res1.output == 'Scheduled check.'
+        assert in_flight == [('started', 'timer', 'detach')]
         assert registry.has_active(conversation_id='conv-1')
         assert not registry.has_active(conversation_id='conv-2')
         assert registry.list_timers(conversation_id='conv-2') == ()
         assert len(registry.list_timers(all_conversations=True)) == 1
         assert not registry.waiting(conversation_id='conv-1')
 
+        assert [work.state for work in timer_work] == ['running']
         await clock.advance(60)
         assert woken == ['conv-1']
+        assert [work.state for work in timer_work] == ['succeeded']
         assert registry.waiting(conversation_id='conv-1')
 
         async def turn2(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -797,3 +839,167 @@ async def test_zero_delay_timer_delivers_during_active_run() -> None:
         assert res.output == 'Handled immediate wake.'
         assert woken == []
         assert not registry.waiting(conversation_id='c1')
+
+
+async def test_overlapping_run_settles_earlier_runs_timer_work() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    first_waiting = anyio.Event()
+    step = 0
+
+    async def first(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Check', 'delay_seconds': 10})])
+        first_waiting.set()
+        return ModelResponse(parts=[TextPart('Waiting.')])
+
+    async def second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not _rendered_wakeup_texts(messages):
+            await clock.advance(10)
+            return ModelResponse(parts=[TextPart('Second waiting.')])
+        return ModelResponse(parts=[TextPart('Second woken.')])
+
+    timers = Timers[object](registry=registry, conversation_id='c1', keep_run_alive=True)
+    first_agent = Agent(_streaming_model(first), capabilities=[timers])
+    second_agent = Agent(_streaming_model(second), capabilities=[timers])
+    results: list[str] = []
+
+    async def run_first() -> None:
+        results.append((await first_agent.run('First')).output)
+
+    async with registry.opened():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_first)
+            # The first run's timer work is registered by now; it must settle even though the second run took over
+            # the conversation's wake-ups, whether or not the first run has started waiting yet.
+            await first_waiting.wait()
+            results.append((await second_agent.run('Second')).output)
+
+    assert sorted(results) == ['Second woken.', 'Waiting.']
+
+
+async def test_pause_stops_waiting_for_external_timer() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    step = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Later', 'delay_seconds': 60})])
+        return ModelResponse(parts=[ToolCallPart('needs_approval', {})])
+
+    agent = Agent(
+        _streaming_model(respond),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Timers(registry=registry, keep_run_alive=True)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'ok'  # pragma: no cover
+
+    async with registry.opened():
+        result = await agent.run('Pause me')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert registry.has_active()
+        assert registry.cancel_all() == 1
+
+
+async def test_ended_runs_are_not_retained_by_detached_timers() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    run_registries: list[weakref.ref[object]] = []
+
+    async def remember(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        run_registries.append(weakref.ref(ctx.in_flight))
+        return result
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry), Hooks(after_run=remember)])
+    async with registry.opened():
+        registry.schedule(prompt='Later', delay_seconds=60)
+        for _ in range(3):
+            await agent.run('Hi')
+        gc.collect()
+        assert [ref() for ref in run_registries] == [None, None, None]
+        await clock.advance(60)
+        assert registry.waiting()
+
+
+async def test_run_waits_for_timer_host_schedules_mid_run() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    step = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            registry.schedule(prompt='Host check', delay_seconds=30)
+            return ModelResponse(parts=[TextPart('Idle.')])
+        assert _rendered_wakeup_texts(messages)
+        return ModelResponse(parts=[TextPart('Woken by host timer.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry, keep_run_alive=True)])
+
+    async def drive_clock() -> None:
+        await clock.until_sleeping()
+        await clock.advance(30)
+
+    outputs: list[str] = []
+    async with registry.opened():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive_clock)
+            outputs.append((await agent.run('Go')).output)
+    assert outputs == ['Woken by host timer.']
+
+
+async def test_pause_leaves_other_timer_kind_work_alone() -> None:
+    clock = FakeClock()
+    step = 0
+    other: list[InFlightWork[None]] = []
+
+    async def settle_other(
+        ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+    ) -> NodeResult[object]:
+        # Listed before `Timers`, so it runs after `Timers.after_node_run` handled the pause, before the run waits.
+        if isinstance(result, End) and other:
+            ctx.in_flight.settle(other[0])
+        return result
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('schedule_timer', {'prompt': 'Later', 'delay_seconds': 60}),
+                    ToolCallPart('start_other', {}),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('needs_approval', {})])
+
+    agent = Agent(
+        _streaming_model(respond),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Hooks(after_node_run=settle_other), Timers(clock=clock, sleep=clock.sleep)],
+    )
+
+    @agent.tool
+    async def start_other(ctx: RunContext[object]) -> str:
+        other.append(ctx.in_flight.register(kind='timer', name='other', id='other', on_end='drain'))
+        return 'started'
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'ok'  # pragma: no cover
+
+    result = await agent.run('Pause me')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [work.state for work in other] == ['succeeded']

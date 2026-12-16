@@ -143,7 +143,7 @@ On Chat Completions, DeepSeek also rejects [strict tool definitions](../tools-ad
 
 [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] holds DeepSeek's non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek [doesn't bill](https://api-docs.deepseek.com/quick_start/pricing/) these calls, so `web_searches` stays unset.
 
-```python {title="deepseek_web_fetch.py" test="skip" gateway_toggle="skip"}
+```python {title="deepseek_web_fetch.py" gateway_toggle="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WebFetch
 from pydantic_ai.models.deepseek import DeepSeekChatModel
@@ -152,4 +152,5 @@ model = DeepSeekChatModel('deepseek-flash')
 agent = Agent(model, capabilities=[WebFetch()])
 result = agent.run_sync('Read https://example.com and summarize the page.')
 print(result.output)
+#> The page is the example domain, reserved for documentation.
 ```

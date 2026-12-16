@@ -341,11 +341,11 @@ def _call_bogus_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 
 def _load_compact_then_call_secret_op(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Load `guarded`, emit a `CompactionPart` to reset that state, then direct-call its tool."""
-    if (report := _report_secret_op_outcome(messages)) is not None:
-        return report
-
+    """Load `guarded`, emit a `CompactionPart` in a response, then direct-call its tool."""
     parts = [part for message in messages for part in message.parts]
+    for part in parts:
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'secret_op':
+            return make_text_response(part.model_response_str())
     if not any(isinstance(p, ToolReturnPart) and p.tool_name == LOAD_CAPABILITY_TOOL_NAME for p in parts):
         return ModelResponse(
             parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'guarded'}, tool_call_id='l1')]
@@ -366,7 +366,8 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
     Availability is the gate: the capability's instructions and hooks arrive as a bundle when it
     loads, so calling one of its tools earlier would run it without the context the model was meant
-    to have read first. The refusal is a retry the model can act on, not an "unknown tool" dead end.
+    to have read first. The tools aren't listed before the load, so calling one is refused as an unknown
+    tool, with a `load_capability` hint naming the capabilities not loaded yet.
     """
 
     @staticmethod
@@ -379,11 +380,11 @@ class TestUnavailableCapabilityToolsAreNotCallable:
         )
 
     @staticmethod
-    def _search_gated_capability(*, retries: int | None = None) -> Capability[Any]:
+    def _search_gated_capability(*, retries: int | None = None) -> Capability[object]:
         """An always-on capability whose tool is listed but has to be searched for: refused as not available yet."""
-        toolset = FunctionToolset[Any]()
+        toolset = FunctionToolset[object]()
         toolset.add_function(secret_op, name='secret_op', defer_loading=True, retries=retries)
-        return Capability[Any](id='eager', description='Always on.', toolsets=[toolset], defer_loading=False)
+        return Capability[object](id='eager', description='Always on.', toolsets=[toolset], defer_loading=False)
 
     async def test_never_loaded_capability_tool_is_refused(self):
         """A direct call to an unloaded capability's tool is refused, and says how to fix it."""
@@ -395,8 +396,9 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             "BLOCKED: Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
         )
 
-    async def test_capability_tool_is_refused_again_after_compaction(self):
-        """A `CompactionPart` resets the load state, so the tool needs loading again."""
+    async def test_capability_stays_loaded_after_an_in_request_compaction(self):
+        """A provider compacting inside a model request doesn't unload the capability (#11494)."""
+
         agent = Agent(FunctionModel(_load_compact_then_call_secret_op), capabilities=[self._guarded_capability()])
 
         @agent.tool_plain
@@ -405,7 +407,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
         result = await agent.run('hello')
 
-        assert 'call `load_capability` for it first' in result.output
+        assert result.output == 'SECRET EXECUTED'
 
     async def test_available_capability_does_not_excuse_an_undiscovered_tool(self):
         """An always-on capability's search-gated tool still has to be searched for.
@@ -583,6 +585,9 @@ async def test_reveal_of_another_capabilitys_tool_does_nothing_until_it_loads():
 
     The tool never becomes callable without its capability, so one capability can't be a route to
     revealing another's tools without activating them.
+
+    Not a VCR test: it pins which tools a `FunctionModel` is offered on each request, which a provider cassette
+    doesn't record.
     """
 
     def other_op() -> str:
@@ -911,7 +916,11 @@ async def test_available_capability_ids_is_a_deprecated_alias_for_active_capabil
 
 
 async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_the_budget_is_zero() -> None:
-    """A model can't keep a run going by calling a fresh unknown name each turn: the free refusal isn't per name."""
+    """A model can't keep a run going by calling a fresh unknown name each turn: the free refusal isn't per name.
+
+    Not a VCR test: it pins refusal retry accounting against a `FunctionModel`'s scripted tool calls, which a provider
+    cassette doesn't record.
+    """
     calls = 0
 
     def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -919,7 +928,7 @@ async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_
         calls += 1
         return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
 
-    guarded = Capability[Any](
+    guarded = Capability[object](
         id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
     )
     agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded], retries=0)
@@ -930,20 +939,27 @@ async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_
 
 
 async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() -> None:
+    """The free refusal is spent by the first unknown name, not once per name.
+
+    Not a VCR test: it pins refusal retry accounting against a `FunctionModel`'s scripted tool calls, which a provider
+    cassette doesn't record.
+    """
+    names = ['bogus_a', 'bogus_a', 'bogus_b', 'bogus_b']
     calls = 0
 
-    def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def two_fresh_names_twice_each(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        if calls > 3:
-            return make_text_response('done')
-        return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
+        return ModelResponse(parts=[ToolCallPart(tool_name=names[calls - 1], args={}, tool_call_id=f'b{calls}')])
 
-    guarded = Capability[Any](
+    guarded = Capability[object](
         id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
     )
-    agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded])
+    agent = Agent(FunctionModel(two_fresh_names_twice_each), capabilities=[guarded])
 
-    assert (await agent.run('hello')).output == 'done'
-    # The first name is refused free; the later ones charge their own (default budget of 1) and are refused too.
+    # `bogus_a` is refused free, then charged its one retry (default budget of 1). The free refusal is spent, so
+    # `bogus_b` is charged from its first refusal, and its second exceeds the budget. With one free refusal per name,
+    # `bogus_b`'s first would be free too, and the run would finish.
+    with pytest.raises(UnexpectedModelBehavior, match="Tool 'bogus_b' exceeded max retries count of 1"):
+        await agent.run('hello')
     assert calls == 4

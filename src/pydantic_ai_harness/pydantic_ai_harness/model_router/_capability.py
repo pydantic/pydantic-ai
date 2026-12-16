@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from functools import cache
 from typing import Annotated, Literal, Union
 
-from opentelemetry.metrics import NoOpMeterProvider
-from opentelemetry.trace import NoOpTracerProvider, Span, Status, StatusCode
+from opentelemetry.trace import Span, Status, StatusCode
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypeForm
 
@@ -17,16 +15,14 @@ from pydantic_ai._instrumentation import record_uncaught_errors
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    Instrumentation,
     ModelSelection,
     ModelSelector,
     durable_operation,
 )
-from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import ModelSelectionContext
-from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._usage import reserved_usage_limits
 
@@ -224,7 +220,7 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
                 message_history=messages,
                 usage=ctx.usage,
                 usage_limits=reserved_usage_limits(ctx.usage_limits),
-                capabilities=_instrumentation(ctx),
+                capabilities=parent_instrumentation(ctx),
             )
         except Exception as error:
             if not isinstance(error, UserError):
@@ -245,28 +241,6 @@ def _record(span: Span, attributes: dict[str, str | int | float], choice: str | 
         span.set_attributes({**attributes, 'model_router.fallback_reason': fallback_reason})
         if choice is not None:
             span.set_attribute('model_router.choice', choice)
-
-
-def _instrumentation(ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[None]]:
-    """The parent run's instrumentation, so the router run is traced exactly when the parent is.
-
-    An uninstrumented parent gets settings that record nothing rather than none at all: an agent
-    run without instrumentation settings shows Pydantic AI's first-run banner, which would then
-    describe the internal router instead of the agent the user wrote. A durable engine's worker
-    doesn't carry the run's capabilities, so there the router run follows the worker's own
-    instrumentation.
-    """
-    if isinstance(ctx, DurableRunContext):
-        return []
-    for capability in (ctx.capabilities or {}).values():
-        if isinstance(capability, Instrumentation):
-            return [Instrumentation(settings=capability.settings)]
-    return [Instrumentation(settings=_uninstrumented())]
-
-
-@cache
-def _uninstrumented() -> InstrumentationSettings:
-    return InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=NoOpMeterProvider())
 
 
 def _pick_probability(provider_details: Mapping[str, object] | None, pick: str) -> float | None:
