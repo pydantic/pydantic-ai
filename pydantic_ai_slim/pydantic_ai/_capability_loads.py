@@ -275,6 +275,21 @@ def keep_capability_revocations(
     return [*compacted[:index], revocation, *compacted[index:]]
 
 
+def keep_revocations_after_processing(
+    original: Sequence[ModelMessage], processed: list[ModelMessage], *, deferred_ids: Collection[str] | None
+) -> list[ModelMessage]:
+    """Record again each revocation a history processor dropped from *original*, as compaction does.
+
+    A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
+    it outlives a compaction, or the model could load the capability again. The record goes where compaction's
+    would: after the latest compaction part, or else at the start, so the newest message stays last. A no-op when
+    nothing was dropped, including on its own result, so a processor that keeps dropping it gets it back in the same
+    place on every request.
+    """
+    index = max(_insert_index(processed, kept_from=0), 0)
+    return keep_capability_revocations(original, processed, index=index, deferred_ids=deferred_ids)
+
+
 def keep_lowered_instructions(
     original: Sequence[ModelMessage], compacted: list[ModelMessage], *, kept_from: int
 ) -> list[ModelMessage]:

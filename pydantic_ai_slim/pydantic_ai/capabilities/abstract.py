@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
+from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -1534,6 +1535,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         if self._has_process_history:
             previous = request_context.messages
             messages = await self.process_history(ctx, list(previous))
+            # A revocation outlives whatever the processor dropped, as it outlives compaction.
+            messages = keep_revocations_after_processing(previous, messages, deferred_ids=deferred_capability_ids(ctx))
             request_context.messages = messages.copy()
             ctx.messages[:] = messages
             # This capability's own `before_model_request` may still append to history the deprecated way.

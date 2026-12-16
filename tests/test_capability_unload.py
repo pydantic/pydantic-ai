@@ -37,6 +37,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
+    ProcessHistory,
 )
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
@@ -948,6 +949,43 @@ async def test_a_non_reloadable_unload_survives_compaction() -> None:
     assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
     assert parse_loaded_capabilities(second.all_messages()) == set()
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+def _current_turn_only(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that keeps only the current turn: the latest user prompt and what followed it."""
+    start = max(
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, ModelRequest) and any(isinstance(part, UserPromptPart) for part in message.parts)
+    )
+    return messages[start:]
+
+
+async def test_a_non_reloadable_unload_survives_a_history_processor_that_drops_it() -> None:
+    """A history processor that trims the revocation's record away doesn't let the model load the capability again.
+
+    The revocation is recorded again in the processed history, as compaction does, so it's also in the history
+    the run ends with.
+    """
+    first_script = Script(['load_capability', 'close_for_good'])
+    agent = first_script.agent()
+    _with_unloading_tool(agent)
+    first = await agent.run('Was I refunded?')
+
+    resumed = Script(['load_capability', 'refund_status'])
+    second = await resumed.agent(ProcessHistory[object](processor=_current_turn_only)).run(
+        'Again?', message_history=first.all_messages()
+    )
+
+    assert resumed.catalogs == [[]] * 3
+    returns = _tool_returns(second.new_messages())
+    assert returns['load_capability'] == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert returns['refund_status'] == _REFUSED_FOR_GOOD
+    assert parse_loaded_capabilities(second.all_messages()) == set()
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+    assert _records(second.all_messages()) == [_REVOKE]
 
 
 async def test_compaction_ends_a_reloadable_unload_and_an_application_load_ends_a_revocation_before_it() -> None:
