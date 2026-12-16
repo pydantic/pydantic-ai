@@ -687,9 +687,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     ) -> _Judged | list[_Judgement]:
         """Judge every step, concurrently, reusing judgements of the same step under the same task.
 
-        One durable operation for the whole set, so a replay reuses the recorded judgements. The judge
-        requests of one compaction count as one request of the run, checked against its limits like the
-        summary request, and their tokens and cost come back with the judgements, for the compaction's usage.
+        One durable operation for the whole set, so a replay reuses the recorded judgements. The judge requests of one
+        compaction count as one request of the run, checked against its limits like the summary request, plus each
+        further request a judge makes, such as a retry, once it's made; their tokens and cost come back with the
+        judgements, for the compaction's usage.
         The return type keeps the list an earlier version recorded, so a durable run started before it replays.
         """
         keys = [_cache_key(task, step) for step in steps]
@@ -702,18 +703,19 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         usage = RunUsage()
         gate = anyio.Semaphore(self.judge_concurrency)
         error: Exception | None = None
+        extra_requests = 0
 
         async def judge(index: int, cancel: anyio.CancelScope) -> None:
-            nonlocal error
+            nonlocal error, extra_requests
+            own = RunUsage()
             try:
                 async with gate:
                     with second_model_prompt():
                         result = await self._judge_agent.run(
                             _judge_prompt(task, context, steps[index]),
                             conversation_id=ctx.conversation_id,
-                            usage=usage,
-                            # The run's own limits are checked around the whole set; without this, the shared
-                            # usage would hit `Agent.run`'s default 50-request limit on a long history.
+                            usage=own,
+                            # The run's own limits are checked around the whole set, not `Agent.run`'s default.
                             usage_limits=UsageLimits(request_limit=None),
                         )
             except Exception as exc:
@@ -721,6 +723,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 error = error or exc
                 cancel.cancel()
                 return
+            finally:
+                usage.incr(own)
+                extra_requests += max(own.requests - 1, 0)
             answer = result.output
             judgements[index] = _Judgement(answer.needed_verbatim, answer.still_matters, cached=False)
             self._remember(keys[index], (answer.needed_verbatim, answer.still_matters))
@@ -728,10 +733,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         async with anyio.create_task_group() as group:
             for index in pending:
                 group.start_soon(judge, index, group.cancel_scope)
-        # The set counts as one request of the run, and settles like a summary's usage.
+        # One request of the run for the set, plus each further request a judge made; settles like a summary's usage.
         counted = nested_usage(ctx)
         counted.usage.incr(usage)
-        counted.usage.requests = counted.baseline.requests + 1
+        counted.usage.requests = counted.baseline.requests + 1 + extra_requests
         if error is not None:
             count_failed_nested_usage(ctx, counted)
             raise error

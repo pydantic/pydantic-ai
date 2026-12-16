@@ -42,6 +42,7 @@ from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, call_tools, scripted_model
+from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -510,9 +511,10 @@ class TestShellTool:
         # The command removes the job directory once the launcher and the log watcher have written their last files
         # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
         # job's files wait until it's gone.
+        wait_for_job_files = bounded_until('[ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]')
         command = (
             'for job in .pydantic-ai-harness/shell/*; do'
-            ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
+            f' {wait_for_job_files};'
             ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
         )
         output = await call_tool(
@@ -570,12 +572,15 @@ class TestShellTool:
         assert not jobs.exists() or not any(jobs.iterdir())
 
 
+# Each watcher also ends on its own at the deadline `SET_DEADLINE` sets, so one that outlives a killed pytest (the job runs
+# under `setsid`, and `watcher.stop` can no longer appear once the test's directory is gone) does not loop forever.
+_FORGE_LOOP = f'{SET_DEADLINE}; while [ ! -e watcher.stop ] && ! {PAST_DEADLINE}; do'
 EARLY_FORGE = (
-    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
     '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
 )
 LATE_FORGE = (
-    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
     '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
     '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
     'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'
