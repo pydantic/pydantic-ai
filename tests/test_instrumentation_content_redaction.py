@@ -80,6 +80,7 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, Unexp
 from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
+    ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
     OperatorSource,
@@ -143,6 +144,7 @@ SECRETS = {
     'prompted_output_template': 'SENTINEL-prompted-output-template',
     'capability_instruction': 'SENTINEL-capability-instruction',
     'capability_data': 'SENTINEL-capability-data',
+    'capability_author': 'SENTINEL-capability-author',
     'capability_description': 'SENTINEL-capability-description',
     'conversation': 'SENTINEL-conversation',
     'spec': 'SENTINEL-spec',
@@ -1177,7 +1179,9 @@ class _RedactedPagePart(DataCapabilityPart, namespace='test_redaction', name='pa
 
 @dataclass
 class _CapabilityPartReporter(AbstractCapability[object]):
-    """Enqueues an operator-voice part, which renders on the system role, and a data part framed on the user channel.
+    """Enqueues an operator-voice part, which renders on the system role, and data parts framed on the user channel.
+
+    One data part's source is a model whose author label can quote content, so it's recorded only with content.
 
     The run it's in makes one request.
     """
@@ -1188,6 +1192,7 @@ class _CapabilityPartReporter(AbstractCapability[object]):
         ctx.enqueue(
             _RedactedNudgePart(content=OperatorText(SECRETS['capability_instruction']), source=OperatorSource()),
             _RedactedPagePart(content=SECRETS['capability_data'], source=ToolResultSource(tool_name='fetch')),
+            _RedactedPagePart(content=SECRETS['capability_data'], source=ModelSource(SECRETS['capability_author'])),
         )
         return request_context
 
@@ -1207,7 +1212,11 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     # Both parts have to have reached the model, or their sentinels prove nothing.
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
 
-    check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'capability_instruction', 'capability_data', 'capability_author', 'model_text'},
+    )
 
 
 @pytest.mark.parametrize('include_content', [True, False])

@@ -3228,7 +3228,8 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
     """Each part names its kind, capability, source and effective authority, with or without content.
 
     A workspace path and a model's author label can quote content, so they're recorded only with it, and the id of
-    an MCP server derived from its URL is redacted.
+    an MCP server derived from its URL is redacted. Not a VCR test: most of these sources come from capabilities and
+    workspaces rather than a provider exchange, so the parts are built directly.
     """
     (tmp_path / 'notes.md').write_text('A file.')
     workspace_source = await WorkspaceSource.from_workspace(
@@ -3240,7 +3241,11 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
         _PagePart(content='A page.', source=ToolResultSource(tool_name='fetch', tool_call_id='call_1')),
         _PagePart(content='A file.', source=workspace_source),
         _PagePart(content='Imported.', source=ImportedSource('claude-code')),
-        _PagePart(content='Via a server.', source=CapabilitySource('mcp:example.com', authority='none')),
+        _PagePart(
+            content='Via a server.',
+            source=CapabilitySource('mcp:example.com', authority='none'),
+            capability_id='mcp:example.com',
+        ),
     ]
     messages: list[ModelMessage] = [ModelRequest(parts=parts)]
     otel_messages = InstrumentationSettings(include_content=include_content, version=6).messages_to_otel_messages(
@@ -3295,7 +3300,7 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
         {
             'part_kind': 'capability',
             'kind': 'test_instrumented.page',
-            'capability_id': None,
+            'capability_id': '[REDACTED]',
             'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': '[REDACTED]'},
             'authority': 'none',
         },
@@ -3303,13 +3308,16 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
 
 
 def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_span(capfire: CaptureLogfire):
-    """The stored history on the run span carries each part's identity, recorded without content."""
+    """The stored history on the run span carries each part's identity, recorded without content.
 
-    class Reminds(AbstractCapability[Any]):
+    Not a VCR test: what's checked is the run span, which doesn't depend on the model's response.
+    """
+
+    class Reminds(AbstractCapability[object]):
         id = 'reminds'
 
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             ctx.enqueue(_ReminderPart(content=OperatorText('Be brief.'), source=OperatorSource()))
             return request_context
@@ -3348,7 +3356,8 @@ def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(cached: bo
     """A capability part still in the history a request sends names the MCP server by the id the request knows of.
 
     Nothing in the history marks that id as derived from a URL, so the request's known ids are what redact it, in the
-    per-message JSON cache an agent run uses as well as without one.
+    per-message JSON cache an agent run uses as well as without one. Not a VCR test: an agent run only fills the cache
+    after the request knows its ids, so the stale fragment is seeded directly.
     """
     settings = InstrumentationSettings(include_content=False)
     part = _PagePart(content='Via a server.', source=CapabilitySource('mcp:example.com', authority='none'))
