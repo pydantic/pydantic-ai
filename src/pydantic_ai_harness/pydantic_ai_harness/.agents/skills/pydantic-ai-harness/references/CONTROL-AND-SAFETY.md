@@ -486,7 +486,12 @@ before `rules`, and every deny (managed or not) before any ask, so a managed den
 managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
 never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
 only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
-`ApprovalReviewer` records its own as an agent's. A sub-agent is held to them only when the `Permissions` reaches it through `SubAgents(shared_capabilities=[...])`.
+`ApprovalReviewer` records its own as an agent's.
+`SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`, and
+carries it into durable child workflows, tasks and activities with each tool call, only when a layer applies. It refuses a
+delegation to a remote sub-agent while the layer applies, and a durable delegation under a rule whose `tools` is a
+predicate, which can't be carried. The person's `mode` and `rules` reach a delegate only through
+`shared_capabilities`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
