@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
-from pydantic_ai._deferred_capabilities import CodeUnloadedCache
+from pydantic_ai._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import (
@@ -191,9 +191,13 @@ class DurableRunContext(RunContext[AgentDepsT]):
             self.__dict__.setdefault(name, None)
         for name, default in _DEFAULTED_UNLESS_CARRIED:
             self.__dict__.setdefault(name, default)
-        # A memo of what `messages` records, not run state: each context gets its own, so one that carries `messages`
-        # reads it as in-process.
-        self.__dict__['_code_unloaded_cache'] = CodeUnloadedCache()
+        # A memo of what `messages` records, not run state: each context gets its own. The unit doesn't get `messages`,
+        # so what it records of unloads from code arrives as a snapshot, carried only when there are any. Without one,
+        # a context that carries `messages` reads them as in-process, and any other has none to read.
+        carried: dict[str, bool] | None = self.__dict__.pop('_code_unloaded_capability_ids', None)
+        if carried is None and 'messages' not in self.__dict__:
+            carried = {}
+        self.__dict__['_code_unloaded_cache'] = CodeUnloadedCache(carried=carried)
         for name, wire_type, adapter in _REHYDRATORS:
             if isinstance(value := self.__dict__.get(name), wire_type):
                 self.__dict__[name] = adapter.validate_python(value)
@@ -392,6 +396,11 @@ class DurableRunContext(RunContext[AgentDepsT]):
             '_deferred_capability_ids': ctx._deferred_capability_ids,
             'capability_active': ctx.capability_active,
         }
+        # The capabilities unloaded from code, read from history, which the unit doesn't get: a deferred capability's
+        # toolset listed there offers an unloaded capability's tools as the model was last given them. Only when there
+        # are any, so a payload for a run without one is unchanged.
+        if code_unloaded := context_code_unloaded_capability_ids(ctx):
+            serialized['_code_unloaded_capability_ids'] = code_unloaded
         # Only the reference crosses into the unit; the live handle stays in the container, and
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:

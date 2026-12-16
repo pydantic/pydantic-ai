@@ -49,6 +49,7 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
@@ -95,6 +96,7 @@ from pydantic_ai.messages import (
     AgentInstructionSource,
     CapabilityEvent,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
@@ -1227,7 +1229,9 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'root_capability',  # live capability chain, not serializable; reattached from the bound agent by deserialize_run_context
         'pending_messages',  # live run queue, meaningless outside the running agent; replaced by an EnqueueGuard
         '_compaction_requests',  # live run state; `request_compaction` raises inside an activity
-        '_code_unloaded_cache',  # run-local cache of history-derived state; a durable unit's context starts its own
+        # Run-local cache of history-derived state; a durable unit's context starts its own, seeded with the
+        # `_code_unloaded_capability_ids` snapshot when there is one
+        '_code_unloaded_cache',
         'messages',  # full history would be duplicated into every activity payload, against Temporal's 2MB limit
         'prompt',  # multi-modal BinaryContent would ride in every payload, against Temporal's 2MB limit; text-only subclasses can opt in
         'validation_context',  # arbitrary user object with no serialization contract
@@ -1310,6 +1314,36 @@ async def test_temporal_run_context_carries_tool_name_path():
 
     assert seen == [1, 0]
     assert '_tool_name_path' not in TemporalRunContext.serialize_run_context(ctx)
+
+
+def test_temporal_run_context_carries_code_unloads():
+    """A unit reads the capabilities unloaded from code without the history they're recorded in.
+
+    A deferred capability's toolset listed in an activity asks which capabilities were unloaded from code, to offer
+    their tools as the model was last given them. The answer crosses as a snapshot, only when there is one, so a
+    payload without it, from a run without an unload or a custom `serialize_run_context` that omits it, reads none,
+    unless it carries `messages` to read them from.
+
+    A unit test, not a workflow test: a workflow run shows the tools offered, not the payload that crossed the
+    activity boundary or how a payload without the snapshot loads.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)])
+    ]
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), messages=messages)
+
+    wire = to_jsonable_python(TemporalRunContext.serialize_run_context(ctx))
+    assert wire['_code_unloaded_capability_ids'] == {'refunds': False}
+    older_wire: dict[str, object] = {
+        key: value for key, value in wire.items() if key != '_code_unloaded_capability_ids'
+    }
+
+    assert [
+        context_code_unloaded_capability_ids(TemporalRunContext.deserialize_run_context(payload, deps=None))
+        for payload in (wire, older_wire, {**older_wire, 'messages': messages})
+    ] == [{'refunds': False}, {}, {'refunds': False}]
+    empty = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert '_code_unloaded_capability_ids' not in TemporalRunContext.serialize_run_context(empty)
 
 
 def test_temporal_run_context_carries_span_references():

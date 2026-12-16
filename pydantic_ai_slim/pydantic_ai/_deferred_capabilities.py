@@ -363,6 +363,9 @@ class CodeUnloadedCache:
     a new list, and an unload record is only ever appended.
     """
 
+    carried: dict[str, bool] | None = None
+    """What a durable unit's context was given at dispatch in place of `messages`, which it doesn't carry."""
+
     _key: tuple[int, ...] | None = None
     _value: dict[str, bool] = field(default_factory=dict[str, bool])
 
@@ -375,8 +378,10 @@ class CodeUnloadedCache:
 
 def context_code_unloaded_capability_ids(ctx: RunContext[Any]) -> dict[str, bool]:
     """`code_unloaded_capability_ids(ctx.messages)`, folded once per history for the step `ctx` belongs to."""
-    messages = ctx.messages
-    return ctx._code_unloaded_cache.get(messages)  # pyright: ignore[reportPrivateUsage]
+    cache = ctx._code_unloaded_cache  # pyright: ignore[reportPrivateUsage]
+    if cache.carried is not None:
+        return cache.carried
+    return cache.get(ctx.messages)
 
 
 def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, _PreparedToolsRecord | None]:
