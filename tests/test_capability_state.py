@@ -412,6 +412,66 @@ async def test_a_per_step_wrapper_copied_again_on_a_later_step_keeps_one_live_co
     assert seen_by_tool == [1, 2, 3]
 
 
+async def test_a_per_step_capability_copied_again_on_the_next_step_carries_run_state_but_not_activation_state() -> None:
+    @dataclass
+    class Recopied(Tally):
+        async def for_run(self, ctx: RunContext[None]) -> Recopied:
+            return copy(self)
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            run, activation = self.run_counts(ctx), self.activation_counts(ctx)
+            self.log.append(f'{self.id}: deactivate run={run.activations} activation={activation.activations}')
+
+    log: list[str] = []
+    inner = Recopied(log=log, id='inner', description='Counts activations.', defer_loading=True)
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None]:
+        # A new wrapper on every step, so `for_run` copies `inner` again while the previous step's copy is still in
+        # the tree: it's retired, and deactivated, only once the new one is in place.
+        return WrapperCapability[None](wrapped=inner)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _tool_returns(messages)
+        log.append('model request')
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'inner'})])
+        if len(returns) < 3:
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[DynamicCapability[None](factory, per_run_step=True)],
+        deps_type=type(None),
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    await agent.run('hi')
+
+    # Each copy's `on_deactivate` reads the activation it releases, and the run's count, which the next copy carries
+    # on; each copy's activation starts fresh.
+    assert log == snapshot(
+        [
+            'model request',
+            'inner: activate run=1 activation=1',
+            'inner: deactivate run=1 activation=1',
+            'inner: activate run=2 activation=1',
+            'model request',
+            'inner: deactivate run=2 activation=1',
+            'inner: activate run=3 activation=1',
+            'model request',
+            'inner: deactivate run=3 activation=1',
+            'inner: activate run=4 activation=1',
+            'model request',
+            'inner: deactivate run=4 activation=1',
+            'inner: after_run run=4 activation=0',
+        ]
+    )
+
+
 async def test_reading_state_outside_a_run_raises() -> None:
     counter = CallCounter()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
