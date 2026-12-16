@@ -266,16 +266,17 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 
 A deferred capability may be loaded mid-run or never, so start resources when it becomes active:
 
-1. Put resources in a toolset the capability owns (`get_toolset()`), or start them on first use. Owned toolsets are entered at activation, and a failure to enter one when the model loads the capability is a readable load failure. Never start resources in `__init__`, `for_run` or `before_run`.
+1. Put resources in a toolset the capability owns (`get_toolset()`), or start them on first use. Owned toolsets are entered at activation, and a failure to enter one when the model loads the capability is a readable load failure. A resource started on first use is still released in `on_deactivate` or the owned toolset's `__aexit__`. Never start resources in `__init__`, `for_run`, `before_run` or `wrap_run`.
 2. `before_run` is a check, not setup: it never runs for a capability loaded mid-run. Other setup goes in `on_activate`/`on_deactivate` (above).
 3. Instructions that need I/O belong in the capability's own instructions; a deferred capability's are resolved at the load.
-4. Don't block or wait for activation inside a hook. Per-step hooks only run once the capability is active; read `ctx.capability_active` or `ctx.active_capability_ids` to branch.
+4. Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. Code that runs either way (a toolset's `prepare`, another capability's hooks) can check `ctx.capability_active` or `ctx.active_capability_ids`.
 5. Per-run state lives on the run, not the shared capability instance (see the next section).
 
 | Hook | Runs | Use it for |
 |---|---|---|
 | `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
 | `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
 | `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
 | `on_deactivate` | Run end, also on failure or cancellation, or when a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
 | `after_run` | After the run produces a result | Changing the result, not cleanup |
