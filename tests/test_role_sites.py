@@ -150,6 +150,11 @@ ROLE_SITES: dict[Site, str] = {
         'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
         '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
     ),
+    (CORE + 'realtime/_session.py', '_wire_user_content', SYSTEM_FRAME): (
+        'tags the note `render_capability_parts_for_live_channel` puts before a capability part below operator, '
+        "fixed framework wording naming the author by an id the operator configured; the part's content stays in the "
+        'framed user body'
+    ),
     (CORE + 'realtime/_utils.py', 'SystemPromptText.__new__', SYSTEM_FRAME): (
         'tags the system-prompt text `_pending_message_text` and `_refresh_instructions` produce'
     ),

@@ -100,6 +100,8 @@ class Status:
     """Whether commands run straight in the session's directory, with no sandbox around them; `auto` says so."""
     plan_mode: Callable[[], bool] = lambda: False
     """Whether plan mode is active, painted in the permissions slot while on."""
+    permissions_managed: Callable[[], bool] = lambda: False
+    """Whether the managed settings file holds `permissions` to a stricter mode than the stored one; painted `(managed)`."""
     context_tokens: int | None = None
     context_estimated: bool = False
     """`context_tokens` is a character estimate, made before any response reported usage; painted with `~`."""
@@ -322,7 +324,10 @@ class Status:
             'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
             'permissions': _permission_fragments(
-                self.permissions(), plan_mode=self.plan_mode(), unwrapped=self.unwrapped
+                self.permissions(),
+                plan_mode=self.plan_mode(),
+                unwrapped=self.unwrapped,
+                managed=self.permissions_managed(),
             ),
         }, shorter
 
@@ -478,20 +483,24 @@ _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 
 
 
 def _permission_fragments(
-    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False
+    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False, managed: bool = False
 ) -> list[tuple[str, str]]:
     """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning.
 
     `auto` adds `(no sandbox)` while commands run straight in the session's directory: the commands it runs
-    without asking then reach the whole machine.
+    without asking then reach the whole machine. A mode your organization's managed settings hold you to is marked
+    `(managed)`.
     """
     if plan_mode:
         return [(theme.ACCENT, 'plan mode')]
     if mode is None:
         return []
+    label = _PERMISSION_LABELS[mode]
     if mode == 'auto' and unwrapped():
-        return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
-    return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
+        label = f'{label} (no sandbox)'
+    if managed:
+        label = f'{label} (managed)'
+    return [(theme.WARNING if mode == 'full' else theme.MUTED, label)]
 
 
 def _workspace_with_trust(path: str, trust: list[tuple[str, str]]) -> list[tuple[str, str]]:
