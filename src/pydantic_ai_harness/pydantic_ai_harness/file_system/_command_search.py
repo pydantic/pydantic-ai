@@ -17,11 +17,12 @@ _T = TypeVar('_T')
 _STATUS = '__harness_posix_status='
 _UNREADABLE = '__harness_posix_unreadable='
 """Prefix of the NUL-terminated stderr record naming a file `grep` could not read."""
-_GIT = 'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit'
-"""Git with the settings that run a program named in the repository's config turned off.
+_GIT = 'git -c core.fsmonitor= -c core.hooksPath=/dev/null -c safe.bareRepository=explicit'
+"""Git that runs no `core.fsmonitor` program or hook named in the repository's config.
 
-The workspace can write a repository's config, and a bare repository at the search root is only found
-without `.git` in its path, so it is not used unless named with `GIT_DIR`.
+An empty `core.fsmonitor` turns it off on every git version; before git 2.36, `false` named a program to run.
+The workspace can write files that form a repository at the search root, without a `.git` path;
+`safe.bareRepository=explicit` makes git use such a repository only when `GIT_DIR` names it.
 """
 
 

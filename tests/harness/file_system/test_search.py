@@ -303,12 +303,12 @@ async def test_posix_git_search_skips_tracked_hidden_paths(tmp_path: Path, no_rg
     assert await tools.grep('needle', workspace=backend) == '[1 matching line in 1 file]\nvisible.txt:1:needle'
 
 
-@pytest.mark.parametrize('layout', ['work tree', 'bare repository at the root'])
+@pytest.mark.parametrize('layout', ['work tree', 'repository files at the root'])
 async def test_posix_git_search_does_not_run_configured_fsmonitor(tmp_path: Path, no_rg_path: str, layout: str) -> None:
-    """The git enumeration ignores the repository's `core.fsmonitor`, including in a bare layout written at the root."""
+    """The git enumeration ignores `core.fsmonitor`, including in a repository whose files are written at the root."""
     marker = tmp_path / 'marker'
     probe = tmp_path / 'probe'
-    probe.write_text(f'#!/bin/sh\ntouch {marker}\n')
+    probe.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
     probe.chmod(0o755)
     root = tmp_path / 'workspace'
     root.mkdir()
@@ -317,9 +317,12 @@ async def test_posix_git_search_does_not_run_configured_fsmonitor(tmp_path: Path
         subprocess.run(['git', '-C', str(root), 'init', '-q'], check=True)
         subprocess.run(['git', '-C', str(root), 'config', 'core.fsmonitor', str(probe)], check=True)
     else:
-        # The files a `write_file`/`create_directory` agent can create: no `.git` path is involved.
+        # Files `write_file` and `create_directory` can create, with no `.git` path: git finds the root
+        # as a repository whose work tree is the root itself, so `rev-parse` prints `true`.
         (root / 'HEAD').write_text('ref: refs/heads/main\n')
-        (root / 'config').write_text(f'[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tfsmonitor = {probe}\n')
+        (root / 'config').write_text(
+            f'[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = {probe}\n'
+        )
         (root / 'objects').mkdir()
         (root / 'refs').mkdir()
     backend = CountingBackend(root, no_rg_path)
