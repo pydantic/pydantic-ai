@@ -884,10 +884,15 @@ class TestPermissionRules:
         ).output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
     async def test_ask_rule_on_any_tool_by_arguments(self) -> None:
-        def deploy(env: str, replicas: int = 1) -> str:
+        """A value that isn't a string matches no glob, even for a parameter that may be one."""
+
+        def deploy(env: str, replicas: int | str = 1) -> str:
             return f'deployed {env}'
 
-        rules = [PermissionRule('ask', tools=['deploy'], args={'env': 'prod*'}, reason='Production needs a look.')]
+        rules = [
+            PermissionRule('ask', tools=['deploy'], args={'env': 'prod*'}, reason='Production needs a look.'),
+            PermissionRule('ask', tools=['deploy'], args={'replicas': '*'}),
+        ]
         agent = _rules_agent(
             _calls(('deploy', {'env': 'staging', 'replicas': 3}), ('deploy', {'env': 'production'})),
             rules,
@@ -909,39 +914,57 @@ class TestPermissionRules:
 
     @pytest.mark.parametrize('managed', [False, True])
     @pytest.mark.parametrize(
-        ('rule', 'tools'),
+        ('rule', 'message'),
         [
-            (PermissionRule('deny', tools=['refund'], args={'amount': '5*'}), '`refund`'),
-            (PermissionRule('ask', tools=['refund'], args={'reson': '*'}), '`refund`'),
-            (PermissionRule('deny', tools=['refund'], args={'tags': 'vip'}), '`refund`'),
-            (PermissionRule('deny', tools=['refund'], args={'reason': '*', 'amount': '5*'}), '`refund`'),
-            (PermissionRule('deny', args={'nope': '*'}), '`run_command`, `refund`'),
+            (
+                PermissionRule('deny', tools=['refund'], args={'amount': '5*'}),
+                'A permission rule that denies calls globs the argument `amount`, but none of the tools it applies to '
+                '(`refund`) takes it as a string, so the rule would match no call.',
+            ),
+            (
+                PermissionRule('ask', tools=['refund'], args={'memo': '*'}),
+                'A permission rule that asks about calls globs the argument `memo`, but none of the tools it applies '
+                'to (`refund`) takes it as a string, so the rule would match no call.',
+            ),
+            (
+                PermissionRule('deny', tools=['refund'], args={'tags': 'vip'}),
+                'A permission rule that denies calls globs the argument `tags`, but none of the tools it applies to '
+                '(`refund`) takes it as a string, so the rule would match no call.',
+            ),
+            (
+                PermissionRule('deny', tools=['refund', 'lookup'], args={'reason': '*', 'path': 'secrets/*'}),
+                'A permission rule that denies calls globs the arguments `reason`, `path`, but none of the tools it '
+                'applies to (`refund`, `lookup`) takes all of them as strings, so the rule would match no call.',
+            ),
+            (
+                PermissionRule('deny', args={'nope': '*'}),
+                'A permission rule that denies calls globs the argument `nope`, but none of the tools it applies to '
+                '(`run_command`, `refund`, `lookup`) takes it as a string, so the rule would match no call.',
+            ),
         ],
     )
-    async def test_ask_or_deny_rule_on_an_argument_no_tool_takes_as_a_string_raises(
-        self, rule: PermissionRule, tools: str, managed: bool
+    async def test_ask_or_deny_rule_on_arguments_no_tool_takes_as_strings_raises(
+        self, rule: PermissionRule, message: str, managed: bool
     ) -> None:
         """A missing or non-string argument matches no glob, so the calls the rule names would follow the mode."""
 
         def refund(amount: float, reason: str, tags: list[str]) -> str:
             raise NotImplementedError
 
+        def lookup(path: str) -> str:
+            raise NotImplementedError
+
         agent = Agent[None, str](
             _calls(),
             deps_type=type(None),
-            tools=[_SHELL_TOOL, Tool(refund)],
+            tools=[_SHELL_TOOL, Tool(refund), Tool(lookup)],
             capabilities=[Permissions(managed_rules=[rule]) if managed else Permissions(rules=[rule])],
         )
-        [name] = [name for name in rule.args if name != 'reason']
-        verb = 'denies' if rule.verdict == 'deny' else 'asks about'
 
         with pytest.raises(UserError) as error:
             await agent.run('go')
 
-        assert str(error.value) == (
-            f'A permission rule that {verb} calls globs the argument `{name}`, which none of the tools it applies to '
-            f'({tools}) takes as a string, so the rule would match no call.'
-        )
+        assert str(error.value) == message
 
     @pytest.mark.parametrize(
         'rule',
@@ -950,12 +973,13 @@ class TestPermissionRules:
             PermissionRule('deny', tools=['refund'], args={'note': 'x*'}),
             PermissionRule('deny', tools=['refund'], args={'currency': 'x*'}),
             PermissionRule('deny', tools=['refund'], args={'ref': 'x*'}),
+            PermissionRule('deny', tools=['tag'], args={'label': 'x*'}),
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
             PermissionRule('deny', args={'reason': 'x*'}),
         ],
     )
     async def test_rules_that_can_match_a_string_argument_dont_raise(self, rule: PermissionRule) -> None:
-        """Allow rules, string-typed or untyped parameters, absent tools, and rules any tool can match are accepted."""
+        """Allow rules, string-typed, untyped or extra parameters, absent tools, and rules a tool can match pass."""
 
         def refund(
             amount: float,
@@ -966,8 +990,14 @@ class TestPermissionRules:
         ) -> str:
             raise NotImplementedError
 
+        def tag(**labels: str) -> str:
+            raise NotImplementedError
+
         agent = Agent[None, str](
-            _calls(), deps_type=type(None), tools=[_SHELL_TOOL, Tool(refund)], capabilities=[Permissions(rules=[rule])]
+            _calls(),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL, Tool(refund), Tool(tag)],
+            capabilities=[Permissions(rules=[rule])],
         )
 
         assert (await agent.run('go')).output == 'done'

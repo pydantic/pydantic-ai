@@ -379,7 +379,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return self.mode_for(ctx) == 'read-only'
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """Raise `UserError` for an ask or deny rule globbing an argument that no tool it applies to takes as a string.
+        """Raise `UserError` for an ask or deny rule whose `args` none of the tools it applies to takes all as strings.
 
         Such a rule matches no call, so the calls it was written for would follow the mode instead.
         """
@@ -650,29 +650,38 @@ async def _decided(
 
 
 def _check_args(rule: PermissionRule[Any], applying: Sequence[ToolDefinition]) -> None:
-    """Raise `UserError` when none of `applying`, the tools `rule` applies to, takes one of its `args` as a string."""
-    missing = next((name for name in rule.args if not any(_takes_string(tool, name) for tool in applying)), None)
-    if applying and missing is not None:
-        tools = ', '.join(f'`{tool.name}`' for tool in applying)
-        raise UserError(
-            f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls globs the argument '
-            f'`{missing}`, which none of the tools it applies to ({tools}) takes as a string, so the rule would match '
-            'no call.'
-        )
+    """Raise `UserError` when none of `applying`, the tools `rule` applies to, takes all its `args` as strings.
+
+    A rule matches a call only when every glob matches an argument of that call, so one tool must take them all.
+    """
+    if not applying or any(all(_takes_string(tool, name) for name in rule.args) for tool in applying):
+        return
+    single = len(rule.args) == 1
+    names = ', '.join(f'`{name}`' for name in rule.args)
+    tools = ', '.join(f'`{tool.name}`' for tool in applying)
+    raise UserError(
+        f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls globs the '
+        f'argument{"" if single else "s"} {names}, but none of the tools it applies to ({tools}) takes '
+        f'{"it as a string" if single else "all of them as strings"}, so the rule would match no call.'
+    )
 
 
 def _takes_string(tool_def: ToolDefinition, name: str) -> bool:
     """Whether `tool_def` declares a parameter `name` that may be a string, as `PermissionRule.args` globs need."""
-    properties = tool_def.parameters_json_schema.get('properties')
-    return is_str_keyed_dict(properties) and _may_be_string(properties.get(name))
+    schema = tool_def.parameters_json_schema
+    properties = schema.get('properties')
+    if is_str_keyed_dict(properties) and name in properties:
+        return _may_be_string(properties[name])
+    extra = schema.get('additionalProperties')
+    return extra is True or _may_be_string(extra)
 
 
 def _may_be_string(schema: object) -> bool:
     """Whether a JSON schema may accept a string; one without a `type`, such as a `$ref`, counts as possibly one."""
     if not is_str_keyed_dict(schema):
         return False
-    variants = schema.get('anyOf', schema.get('oneOf'))
-    if is_object_list(variants):
+    variants = [variant for key in ('anyOf', 'oneOf') if is_object_list(found := schema.get(key)) for variant in found]
+    if variants:
         return any(_may_be_string(variant) for variant in variants)
     kind = schema.get('type')
     return kind is None or kind == 'string' or (is_object_list(kind) and 'string' in kind)
