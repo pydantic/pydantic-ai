@@ -1873,8 +1873,11 @@ request already sent. The line below the draft shows checkpoint status without
 replacing the model footer. **Checkpoint queued** counts accepted prompts still
 waiting for inclusion. **Delivered to history** means they joined the run history, not that
 the provider acknowledged them. If the run stops first, **Not delivered** tells
-you to recall and retry. A refused draft stays editable with the reason shown.
-This never answers a question or approves a tool.
+you to recall and retry. A draft sent once the run has ended, while the turn
+still finishes, has no checkpoint left: it is queued after any older entries to
+run when the turn ends, and the footer says so until then. Any other refused
+draft stays editable with the reason shown. This never answers a question or
+approves a tool.
 
 With older queued entries or a saved edit, **next-checkpoint** mode asks before
 changing delivery order. The draft stays intact and the held edit stays non-runnable:

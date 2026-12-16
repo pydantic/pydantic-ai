@@ -145,14 +145,17 @@ class PromptDeliveryChoice:
         steer: Callable[[str], bool],
         finish_steering: Callable[[str], None],
         keep_position: Callable[[], None],
+        after_run: Callable[[], bool],
         paste: Callable[[str], None],
         set_notice: Callable[[str], None],
         on_open: Callable[[], None],
     ) -> None:
+        """`after_run` queues the draft as the next prompt once the run has no checkpoint left, returning whether it did."""
         self.busy_delivery = busy_delivery
         self.steer = steer
         self.finish_steering = finish_steering
         self.keep_position = keep_position
+        self.after_run = after_run
         self.paste = paste
         self.set_notice = set_notice
         self.on_open = on_open
@@ -182,11 +185,11 @@ class PromptDeliveryChoice:
             return False
         if not active_turn and not editing and not has_queued:
             return False
-        if editing or has_queued:
+        if editing:
             self.choose()
-        elif self.steer(command):
+        elif not has_queued and self.steer(command):
             self.finish_steering(draft.text.strip())
-        else:
+        elif not self.after_run():
             self.choose()
         return True
 

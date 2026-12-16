@@ -68,6 +68,9 @@ an idle editor sleeps between them.
 ANIMATED_REPAINT = 0.1
 """Seconds between timed repaints while the editor animates, unless the spinner is faster."""
 
+AFTER_RUN = 'Run was ending; queued to run after it.'
+"""The notice for a next-checkpoint draft that came after the run's last checkpoint, until the turn is over."""
+
 
 class PromptRewind(Exception):
     """Open the rewind picker without submitting or clearing the draft."""
@@ -90,6 +93,7 @@ class LivePrompt:
         toolbar: Callable[[], list[tuple[str, str]]],
         steer: Callable[[str], bool] | None = None,
         steering_status: Callable[[], str] = lambda: '',
+        run_ending: Callable[[], bool] = lambda: False,
         run_now: Callable[[str], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
@@ -113,6 +117,7 @@ class LivePrompt:
         `chords` maps a key or sequence such as `'ctrl-b'` or `'ctrl-x ctrl-s'` to an action returning a
         footer notice. `pinned` returns an optional styled row painted above the footer.
         `run_now` may take an accepted draft instead of queueing it, returning whether it did.
+        `run_ending` tells whether the active turn's run has ended, so a draft for its next checkpoint runs next instead.
         `spinner` returns the working animation; it is read on every frame, so a new choice shows at once.
         `panel` receives the current spinner frame and returns styled rows painted above the queue,
         such as running forks; it is read on every repaint, including between turns.
@@ -129,6 +134,7 @@ class LivePrompt:
         self.toolbar = toolbar
         self.steer = steer
         self.steering_status = steering_status
+        self.run_ending = run_ending
         self.run_now = run_now
         self.clock = clock
         self.selected = selected
@@ -171,6 +177,7 @@ class LivePrompt:
             steer=self._checkpoint_steer,
             finish_steering=self.finish_steering,
             keep_position=lambda: self.accept(follow_up=True, keep_position=True),
+            after_run=self._after_run,
             paste=self.paste,
             set_notice=self._set_notice,
             on_open=self.queue_panel.close,
@@ -442,6 +449,9 @@ class LivePrompt:
         With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now, unless an
         explicit delivery choice still holds it.
         """
+        # The turn that queued a draft for after its run is over, so the footer shows status again.
+        if self.notice == AFTER_RUN:
+            self.notice = ''
         # Keep the reserved edit while a delivery choice spans completion of the surrounding queue.
         if not self._submissions and not self.delivery.active:
             self._keep_edit_as_draft()
@@ -966,12 +976,24 @@ class LivePrompt:
         text = self.buffer.text.strip()
         if self.busy_delivery() == 'next-checkpoint' and can_steer(expand_bare_command(text)):
             if not self._checkpoint_steer(text):
-                self.delivery.choose()
+                if not self._after_run():
+                    self.delivery.choose()
                 return
         elif not self._steered(text):
             self.accept()
             return
         self.finish_steering(text)
+
+    def _after_run(self) -> bool:
+        """Queue the draft to run after the turn when the active run has ended, as it has no checkpoint left.
+
+        That is the earliest delivery left, so a sender that cannot answer the delivery choice is not left waiting.
+        """
+        if not (self.interrupts.active and self.run_ending()):
+            return False
+        self.accept(follow_up=True, keep_position=True)
+        self.notice = AFTER_RUN
+        return True
 
     def finish_steering(self, text: str) -> None:
         """Consume a draft only after native steering accepted it, restoring any earlier composer."""

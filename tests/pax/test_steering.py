@@ -14,7 +14,7 @@ from rich.text import Text
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
-from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.peers import PeerMessagePart
@@ -1349,3 +1349,172 @@ async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:
     await shell.session.prompt('start')
     await shell.close('exit')
     assert 'dropped' not in transcript.getvalue()
+
+
+@pytest.mark.parametrize(
+    ('window', 'key', 'older'),
+    [
+        ('finishing', 'enter', False),
+        ('finishing', 'enter', True),
+        ('finishing', 'alt-enter', True),
+        ('after_run', 'enter', False),
+        ('after_run', 'alt-enter', True),
+    ],
+)
+async def test_a_checkpoint_draft_after_the_run_ended_runs_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window: str, key: str, older: bool
+) -> None:
+    """The run-ending race (#18334): a run past its last checkpoint has none left, so the next prompt is the earliest.
+
+    The draft runs once, as the next prompt, after older queued entries, with no delivery choice a sender that only
+    types could not answer, and the footer shows status again once the turn is over.
+    """
+    finishing, release = anyio.Event(), anyio.Event()
+
+    class PauseAfterRun(AbstractCapability[None]):
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            if window == 'after_run' and not release.is_set():
+                finishing.set()
+                await release.wait()
+            return result
+
+    finish = StreamRenderer.finish
+
+    async def paused_finish(renderer: StreamRenderer) -> None:
+        if window == 'finishing' and not release.is_set():
+            finishing.set()
+            await release.wait()
+        await finish(renderer)
+
+    monkeypatch.setattr(StreamRenderer, 'finish', paused_finish)
+    agent = Agent(TestModel(custom_output_text='answer'), capabilities=[PauseAfterRun()])
+    shell = _headless_shell(agent, tmp_path, StringIO())
+
+    async def turn(text: str) -> None:
+        await shell.run_turn(TurnStart(text=text))
+
+    with no_leaked_tasks():
+        async with editor() as (live, _, _):
+            live.steer = shell.steer
+            live.busy_delivery = lambda: 'next-checkpoint'
+            live.run_ending = lambda: shell.run_ending
+            live.steering_status = shell.session.steering_status
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, turn('start'))
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await finishing.wait()
+                try:
+                    if older:
+                        live.submit('older')
+                    live.buffer.replace('late correction')
+                    live.feed(key)
+                    assert live.notice == 'Run was ending; queued to run after it.'
+                    assert not live.delivery.active and live.buffer.text == ''
+                    assert live.queued_messages == (*(['older'] if older else []), 'late correction')
+                finally:
+                    release.set()
+            assert not live.interrupts.active
+            follow_ups = [await live.read() for _ in live.queued_messages]
+            assert follow_ups == [*(['older'] if older else []), 'late correction']
+            # Idle again: the model/status footer is back, with no stale checkpoint notice above it.
+            rows = [Text.from_ansi(row).plain for row in live.frame()]
+            assert rows[-1].startswith('ready') and rows[-2].strip('─') == ''
+            for text in follow_ups:
+                await turn(text)
+    prompts = [
+        part.content
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert prompts == ['start', *follow_ups]
+
+
+@pytest.mark.parametrize('where', ['final_result_event', 'after_model_request', 'output_validator'])
+async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(where: str) -> None:
+    """Steering the run accepted after its last model request gets one more request, rather than waiting for a prompt."""
+    accepted: list[bool] = []
+    requests: list[list[ModelMessage]] = []
+
+    class RecordingModel(TestModel):
+        def _request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            requests.append(list(messages))
+            return super()._request(messages, model_settings, model_request_parameters)
+
+    def steer_once(at: str) -> None:
+        if where == at and not accepted:
+            accepted.append(session.steer('late'))
+
+    class SteerAfterResponse(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            steer_once('after_model_request')
+            return response
+
+    agent = Agent(RecordingModel(call_tools=[]), capabilities=[SteerAfterResponse()])
+
+    @agent.output_validator
+    def validate(output: str) -> str:
+        steer_once('output_validator')
+        return output
+
+    async def observe(event: AgentStreamEvent) -> None:
+        if type(event).__name__ == 'FinalResultEvent':
+            steer_once('final_result_event')
+
+    session = Session(agent, deps=None, on_stream_event=observe)
+    await session.prompt('start')
+    assert accepted == [True]
+    assert len(requests) == 2
+    assert [
+        part.content for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)
+    ] == ['start', 'late']
+    assert session.unread_steering == [] and not session.steering_closed
+    assert session.steering_status() == 'Delivered to history: 1'
+
+
+async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Path) -> None:
+    """An interrupt names accepted steering the model never read and keeps it to recall; it never runs on its own."""
+    started = anyio.Event()
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    async def wait_for_input() -> str:
+        started.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = StringIO()
+    shell = _headless_shell(agent, tmp_path, transcript, width=200)
+
+    async def turn() -> None:
+        await shell.run_turn(TurnStart(text='start'))
+
+    with no_leaked_tasks():
+        async with editor() as (live, _, _):
+            live.steer = shell.steer
+            live.busy_delivery = lambda: 'next-checkpoint'
+            live.run_ending = lambda: shell.run_ending
+            live.steering_status = shell.session.steering_status
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, turn())
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await started.wait()
+                live.buffer.replace('change direction')
+                live.feed('enter')
+                assert shell.session.steering_status() == 'Checkpoint queued: 1'
+                assert live.interrupts.cancel(exit_on_repeat=False)
+            assert live.queued_messages == ()
+            assert 'Steering not delivered: change direction' in transcript.getvalue()
+            assert shell.session.steering_status() == 'Not delivered: 1. Recall and retry.'
+            rows = [Text.from_ansi(row).plain for row in live.frame()]
+            assert rows[-1].startswith('ready')
+            live.feed('up')
+            assert live.buffer.text == 'change direction'

@@ -1190,6 +1190,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _run_ended: bool = field(default=False, init=False, repr=False)
+    """Whether the running turn's run has ended while the turn still finishes."""
     _closing: bool = field(default=False, init=False, repr=False)
     _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
@@ -1222,6 +1224,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def live_session(self) -> LiveRuntime:
         """This session as `host.live` lists it."""
         return self.loader.live_session
+
+    def _end_run(self) -> None:
+        self._run_ended = True
+
+    @property
+    def run_ending(self) -> bool:
+        """Whether the active turn's run has no checkpoint left, so the next prompt is the earliest delivery."""
+        return self._run_ended or self.session.steering_closed
 
     @property
     def queued(self) -> int:
@@ -2421,6 +2431,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
         await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
+        self._run_ended = False
         return self.interrupts.exit_requested
 
     async def run_turn(
@@ -2428,6 +2439,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
+        self._run_ended = False
         self.turning = True
         self.live_session.changed()
         try:
@@ -2640,9 +2652,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             screen=self.screen,
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
+                            run_ended=self._end_run,
                             tasks=self.tasks if self.session.delegations is not None else None,
                         )
                     finally:
+                        self._end_run()
                         self._mid_turn_commands = None
                         self._steering = None
                         steering_send.close()
@@ -2735,11 +2749,12 @@ async def _prompt_with_steering(
     images: Sequence[BinaryContent],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
+    ended: Callable[[], None],
     *,
     model: str | None = None,
     model_settings: ModelSettings | None = None,
 ) -> AgentRunResult[OutputT]:
-    """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
+    """Own feedback alongside the prompt, draining accepted messages at normal EOF; `ended` hears the run end."""
     send, receive = steering
 
     async def consume() -> None:
@@ -2756,6 +2771,7 @@ async def _prompt_with_steering(
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
+            ended()
             send.close()
     if error is not None:
         raise error
@@ -2828,6 +2844,7 @@ async def _run_prompt(
     screen: Screen,
     spinner: Callable[[], Spinner],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
+    run_ended: Callable[[], None],
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
     turn_text: str | None = None,
@@ -2875,7 +2892,14 @@ async def _run_prompt(
             with screen.bound(take_screen):
                 async with status_line:
                     result = await _prompt_with_steering(
-                        session, text, images, steering, echo_steering, model=model, model_settings=model_settings
+                        session,
+                        text,
+                        images,
+                        steering,
+                        echo_steering,
+                        run_ended,
+                        model=model,
+                        model_settings=model_settings,
                     )
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens

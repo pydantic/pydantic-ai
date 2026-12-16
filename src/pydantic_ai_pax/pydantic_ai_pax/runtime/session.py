@@ -1519,6 +1519,7 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
+        self._steering_closed = False
         self._run_context: RunContext[DepsT] | None = None
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
@@ -1547,6 +1548,11 @@ class Session(Generic[DepsT, OutputT]):
     def running(self) -> bool:
         """Whether a run, resume, or history replacement holds the conversation now."""
         return self._running
+
+    @property
+    def steering_closed(self) -> bool:
+        """Whether the running prompt's run has ended, so steering can no longer reach it."""
+        return self._steering_closed
 
     @property
     def pending_deferred_store(self) -> PendingDeferredStore | None:
@@ -2458,6 +2464,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             enqueue_id = self._last_context.enqueue(request, priority='asap')
         except UserError:
+            self._steering_closed = True
             return False
         assert enqueue_id is not None
         self._steering_ids.add(enqueue_id)
@@ -2778,7 +2785,7 @@ class Session(Generic[DepsT, OutputT]):
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
             # steering was already named for close in `_execute_prompt_turn`'s finally.
-            self._accepting_steering = False
+            self._accepting_steering = self._steering_closed = False
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
@@ -2848,13 +2855,13 @@ class Session(Generic[DepsT, OutputT]):
                         workspace=workspace,
                         deferred_results=deferred_results,
                     )
-                    self._accepting_steering = False
+                    self._close_steering()
                     self._messages = result.all_messages()
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    self._accepting_steering = False
+                    self._close_steering()
                     # Core captures partial responses and tool results during cleanup.
                     # If cancellation precedes graph startup, retain at least the prompt.
                     self._messages = messages or [*previous, *submitted]
@@ -2867,7 +2874,7 @@ class Session(Generic[DepsT, OutputT]):
                         logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
                     raise
                 except Exception as exc:
-                    self._accepting_steering = False
+                    self._close_steering()
                     self._report_setup_errors(exc)
                     await self._checkpoint.clear()
                     if self.conversations is not None:
@@ -2960,6 +2967,11 @@ class Session(Generic[DepsT, OutputT]):
         # live restored pause (`pending is not None`) reaches this delete.
         if pending is not None and content is None:
             await self._checkpoint.delete_strict()
+
+    def _close_steering(self) -> None:
+        """Stop taking steering: the run has ended, so input for it waits for the next prompt."""
+        self._accepting_steering = False
+        self._steering_closed = True
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
