@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -494,13 +495,17 @@ def _duration(cutoff: Cutoff) -> timedelta | None:
     """The length of a relative cutoff such as `7 days` or `P7D`; `None` for anything else."""
     if not isinstance(cutoff, str):
         return None
-    if iso := _ISO_DURATION.fullmatch(cutoff.upper()):
-        weeks, days, hours, minutes, seconds = (int(part or 0) for part in iso.groups())
-        return timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
-    if _FRIENDLY_DURATION.fullmatch(cutoff.lower()):
-        parts = _FRIENDLY_PART.findall(cutoff.lower())
-        if all(unit in _DURATION_UNITS for _, unit in parts):
-            return sum((int(count) * _DURATION_UNITS[unit] for count, unit in parts), timedelta())
+    try:
+        if iso := _ISO_DURATION.fullmatch(cutoff.upper()):
+            weeks, days, hours, minutes, seconds = (int(part or 0) for part in iso.groups())
+            return timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
+        if _FRIENDLY_DURATION.fullmatch(cutoff.lower()):
+            parts = _FRIENDLY_PART.findall(cutoff.lower())
+            if all(unit in _DURATION_UNITS for _, unit in parts):
+                return sum((int(count) * _DURATION_UNITS[unit] for count, unit in parts), timedelta())
+    except (OverflowError, ValueError):
+        # A count no duration can hold orders against nothing, so the caller treats the cutoff as later.
+        return None
     return None
 
 
@@ -531,6 +536,14 @@ def _later(old: Cutoff, new: Cutoff) -> bool:
     return True
 
 
+class _UnreadableCooldown(GateError):
+    """A cooldown file that does not parse; `digest` tells two unparseable texts apart."""
+
+    def __init__(self, message: str, digest: str) -> None:
+        super().__init__(message)
+        self.digest = digest
+
+
 def _uv_config(path: str, text: str | None) -> _Uv:
     """The cooldown keys of a `pyproject.toml` or `uv.toml`; a file that is absent sets none. An unreadable one raises."""
     if text is None:
@@ -543,7 +556,10 @@ def _uv_config(path: str, text: str | None) -> _Uv:
             else _Pyproject.model_validate(document).tool.uv
         )
     except (tomllib.TOMLDecodeError, ValidationError) as error:
-        raise GateError(f'Cannot read the dependency cooldown keys of {path}: {type(error).__name__}.') from error
+        raise _UnreadableCooldown(
+            f'Cannot read the dependency cooldown keys of {path}: {type(error).__name__}.',
+            hashlib.sha256(text.encode()).hexdigest(),
+        ) from error
 
 
 def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
@@ -570,6 +586,55 @@ def _effective_cooldown(github: ReviewGitHub, directory: str, ref: str) -> _Uv |
     return None
 
 
+def _widened_directories(
+    github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile]
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """The widened keys of each directory a changed file is in or left, and the source directory of each move."""
+    merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
+    # A directory a file moved into starts from the cutoffs of the directory it came from.
+    sources: dict[str, str] = {}
+    directories: set[str] = set()
+    for file in files:
+        directory = str(PurePosixPath(file.filename).parent)
+        directories.add(directory)
+        if file.previous_filename:
+            sources[directory] = str(PurePosixPath(file.previous_filename).parent)
+            directories.add(sources[directory])
+        if (
+            PurePosixPath(file.filename).name in COOLDOWN_FILES
+            and file.status != 'removed'
+            and github.file_text(file.filename, pull.head.sha) is None
+        ):
+            raise GateError(f'Cannot read {file.filename} at the head.')
+    widened: dict[str, list[str]] = {}
+    for directory in sorted(directories):
+        old = _effective_cooldown(github, directory, merge_base)
+        if old is None and directory in sources:
+            old = _effective_cooldown(github, sources[directory], merge_base)
+        new = _effective_cooldown(github, directory, pull.head.sha)
+        if names := widened_exemptions(old or _Uv(), new or _Uv()):
+            widened[directory] = names
+    return widened, sources
+
+
+def _cooldown_approvers(
+    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], excluded: set[str]
+) -> list[str]:
+    """Users with write access whose latest decision is an approval of the current head, and who are not `excluded`."""
+    latest: dict[str, Review] = {}
+    for review in sorted(reviews, key=review_order):
+        if review.user.type == 'User' and review.state in {'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'}:
+            latest[review.user.login] = review
+    return [
+        login
+        for login, review in latest.items()
+        if review.state == 'APPROVED'
+        and review.commit_id == pull.head.sha
+        and login.lower() not in excluded
+        and github.permission(login) in {'write', 'admin'}
+    ]
+
+
 def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
     """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
 
@@ -584,23 +649,7 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
         if PurePosixPath(file.filename).name in COOLDOWN_FILES
         or (file.previous_filename and PurePosixPath(file.previous_filename).name in COOLDOWN_FILES)
     ]
-    merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
-    widened: dict[str, list[str]] = {}
-    earlier_dirs: dict[str, str] = {}
-    for file in files:
-        directory = str(PurePosixPath(file.filename).parent)
-        earlier = str(PurePosixPath(file.previous_filename or file.filename).parent)
-        if (
-            PurePosixPath(file.filename).name in COOLDOWN_FILES
-            and file.status != 'removed'
-            and github.file_text(file.filename, pull.head.sha) is None
-        ):
-            raise GateError(f'Cannot read {file.filename} at the head.')
-        old = _effective_cooldown(github, earlier, merge_base) or _Uv()
-        new = _effective_cooldown(github, directory, pull.head.sha) or _Uv()
-        if names := widened_exemptions(old, new):
-            widened[directory] = names
-            earlier_dirs[directory] = earlier
+    widened, sources = _widened_directories(github, pull, files)
     if not widened:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
 
@@ -611,11 +660,11 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
             try:
                 config = (
                     _effective_cooldown(github, directory, sha)
-                    or _effective_cooldown(github, earlier_dirs[directory], sha)
+                    or (_effective_cooldown(github, sources[directory], sha) if directory in sources else None)
                     or _Uv()
                 )
-            except GateError as error:
-                state |= {f'{directory}:{name}': f'unreadable {error}' for name in names}
+            except _UnreadableCooldown as error:
+                state |= {f'{directory}:{name}': f'unreadable {error.digest}' for name in names}
                 continue
             for name in names:
                 cutoff = config.exclude_newer if name == 'exclude-newer' else config.exclude_newer_package.get(name)
@@ -639,18 +688,7 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
             ]
         )
     excluded = {pull.user.login.lower(), *(login.lower() for login, paths in pushed.items() if paths)}
-    latest: dict[str, Review] = {}
-    for review in sorted(reviews, key=review_order):
-        if review.user.type == 'User' and review.state in {'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'}:
-            latest[review.user.login] = review
-    approvers = [
-        login
-        for login, review in latest.items()
-        if review.state == 'APPROVED'
-        and review.commit_id == pull.head.sha
-        and login.lower() not in excluded
-        and github.permission(login) in {'write', 'admin'}
-    ]
+    approvers = _cooldown_approvers(github, pull, reviews, excluded)
     if approvers:
         return Verdict(summary=[f'Adds or widens a cooldown exemption ({exempted}); approved by @{approvers[0]}.'])
     return Verdict(

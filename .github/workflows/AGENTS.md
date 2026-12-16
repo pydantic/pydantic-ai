@@ -298,14 +298,16 @@ the merge base and at the head, and never greps the diff. A directory with both 
 It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
 `exclude-newer` moving later, to `false` or being removed. Removing or tightening an exemption does not trigger it. A
 cutoff the gate cannot order against the old one (a timestamp against a duration, or a value it cannot parse) counts as
-later. A changed file that does not parse, at the merge base or the head, fails this gate only, and the job. A renamed
-file is compared with the cutoffs of its old directory.
+later. A changed file that does not parse, at the merge base or the head, fails this gate only, and the job. A directory
+that a file left or entered is judged against itself, and a directory a file moved into starts from the cutoffs of the
+directory it came from. Moving the file that sets the global cutoff away from a directory removes it there. A duration
+no timedelta can hold counts as later.
 When it triggers, it passes only when a `User` with `write` or `admin` permission has an `APPROVED` review on the current
 head (the review's `commit_id` is the head) that no later review of theirs requested changes on or dismissed. That
 approver is neither the author nor any account that pushed a change to one of the widened keys that the head still
 carries. The pusher check is the walk of `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened
 key, and it records every account, not only those without write access. A pushed commit whose file does not parse reads
-as a change to every widened key of that file. The log must trace the branch back to its base, or the gate fails. Without
+as a change to every widened key of that file, one per distinct text. The log must trace the branch back to its base, or the gate fails. Without
 a trigger the gate passes at once. The gate reads no `uv.lock` and no inline metadata of a script
 (`.github/scripts/pydantic-ai-runner`): the first is generated, and the second is under `.github/`, which
 `Gate: .github changes by a maintainer` guards. In a merge group it passes without reading anything, so the queue never

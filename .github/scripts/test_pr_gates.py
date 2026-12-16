@@ -3300,13 +3300,14 @@ def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files
     assert not verdicts(other)['cooldown'].failures
 
 
-def test_the_cooldown_gate_compares_a_renamed_file_with_its_old_path() -> None:
+def test_moving_a_file_away_removes_the_cutoffs_of_its_old_directory() -> None:
     github = cooldown_github(None, pyproject(a=False), path='new/pyproject.toml', reviews=[])
     github.files = [
         ChangedFile(filename='new/pyproject.toml', previous_filename='old/pyproject.toml', status='renamed')
     ]
     github.texts[('old/pyproject.toml', OLD_HEAD)] = pyproject(a=False)
-    assert not verdicts(github)['cooldown'].failures
+    result = verdicts(github)['cooldown']
+    assert result.failures[0].startswith('Adds or widens a cooldown exemption (old/: `exclude-newer`)')
 
 
 def test_the_cooldown_gate_passes_a_deleted_pyproject_and_fails_closed_on_a_missing_or_unreadable_head() -> None:
@@ -3492,3 +3493,28 @@ def test_a_file_the_cooldown_gate_cannot_read_fails_only_its_own_status() -> Non
         'dispositions': 'success',
         'cooldown': 'failure',
     }
+
+
+def test_a_move_between_directories_is_judged_in_both() -> None:
+    """A `uv.toml` moved to the root shadows the root `[tool.uv]`; one moved away unshadows a weaker one."""
+    into_root = cooldown_github(pyproject(), pyproject(), reviews=[])
+    into_root.files = [ChangedFile(filename='uv.toml', previous_filename='clai/uv.toml', status='renamed')]
+    into_root.texts[('clai/uv.toml', OLD_HEAD)] = into_root.texts[('uv.toml', HEAD)] = 'native-tls = true'
+    assert verdicts(into_root)['cooldown'].failures
+    out_of_root = cooldown_github(pyproject('1 day'), pyproject('1 day'), reviews=[])
+    out_of_root.files = [ChangedFile(filename='clai/uv.toml', previous_filename='uv.toml', status='renamed')]
+    out_of_root.texts[('uv.toml', OLD_HEAD)] = out_of_root.texts[('clai/uv.toml', HEAD)] = 'exclude-newer = "7 days"'
+    assert verdicts(out_of_root)['cooldown'].failures
+
+
+def test_two_different_unreadable_pushed_states_exclude_the_pusher_between_them() -> None:
+    pushes = [push(PUSHED, HEAD, WRITER), push(BRANCHED, PUSHED, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: 'x = [1', PUSHED: 'x = [2\ntermflow-md = false'}
+    )
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+@pytest.mark.parametrize('cutoff', [f'{"9" * 30} days', f'P{"9" * 5000}D'])
+def test_a_duration_no_timedelta_holds_counts_as_a_later_cutoff(cutoff: str) -> None:
+    assert verdicts(cooldown_github(pyproject(), pyproject(cutoff), reviews=[]))['cooldown'].failures
