@@ -7,7 +7,7 @@ each hook and that a task or sub-agent run restores the outer one, never appears
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterable
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -337,18 +337,43 @@ async def _stream_step(agent_run: AgentRun[str, str], node: AgentNode[str]) -> N
     return await agent_run.next(node)
 
 
+async def _advance_in_turn(
+    runs: list[AgentRun[str, str]],
+    step: Callable[[AgentRun[str, str], AgentNode[str]], Awaitable[NodeResult[str]]] = AgentRun.next,
+) -> None:
+    """Advance each run one node in turn, from this task, until every run reaches `End`."""
+    nodes: list[NodeResult[str]] = [agent_run.next_node for agent_run in runs]
+    while not all(isinstance(node, End) for node in nodes):
+        for index, agent_run in enumerate(runs):
+            node = nodes[index]
+            nodes[index] = node if isinstance(node, End) else await step(agent_run, node)
+
+
+async def test_a_single_runs_steps_see_a_context_with_the_current_run_step():
+    """In a single run, the context current in a node hook is built for that step, so its `run_step` is the run's
+    current one rather than the one the run started with."""
+    run_steps: list[tuple[int, int]] = []
+
+    @dataclass
+    class RunSteps(AbstractCapability[None]):
+        async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+            current = get_current_run_context()
+            assert current is not None
+            run_steps.append((current.run_step, ctx.run_step))
+            return node
+
+    await Agent(TestModel(call_tools=[]), capabilities=[RunSteps()]).run('go')
+    assert run_steps and all(current == own for current, own in run_steps)
+    assert len({own for _, own in run_steps}) > 1
+
+
 async def test_each_step_sees_its_own_run_context_with_two_runs_advanced_from_one_task():
     """Two runs opened with `iter()` in one task and advanced in turn: each step of each run sees that run's context
     and the values its `wrap_run` set."""
     probe = StepProbe()
     agent = build_step_agent(probe)
     async with agent.iter('a', deps='A') as run_a, agent.iter('b', deps='B') as run_b:
-        runs: list[AgentRun[str, str]] = [run_a, run_b]
-        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
-        while not all(isinstance(node, End) for node in nodes):
-            for index, agent_run in enumerate(runs):
-                node = nodes[index]
-                nodes[index] = node if isinstance(node, End) else await _stream_step(agent_run, node)
+        await _advance_in_turn([run_a, run_b], _stream_step)
     assert run_a.result is not None and run_b.result is not None
 
     assert {seen.location for seen in probe.seen} == {
@@ -427,12 +452,7 @@ async def test_a_value_a_step_sets_carries_to_its_own_runs_later_steps():
 
     agent = Agent(TestModel(), deps_type=str, capabilities=[Changes()])
     async with agent.iter('a', deps='A') as run_a, agent.iter('b', deps='B') as run_b:
-        runs: list[AgentRun[str, str]] = [run_a, run_b]
-        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
-        while not all(isinstance(node, End) for node in nodes):
-            for index, agent_run in enumerate(runs):
-                node = nodes[index]
-                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
+        await _advance_in_turn([run_a, run_b])
 
     for deps in ('A', 'B'):
         values = [value for run, _, value in seen if run == deps]
@@ -456,12 +476,7 @@ async def test_each_steps_spans_are_under_its_own_runs_span_with_two_runs_advanc
         return ctx.deps
 
     async with agent.iter('prompt-a', deps='prompt-a') as run_a, agent.iter('prompt-b', deps='prompt-b') as run_b:
-        runs: list[AgentRun[str, str]] = [run_a, run_b]
-        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
-        while not all(isinstance(node, End) for node in nodes):
-            for index, agent_run in enumerate(runs):
-                node = nodes[index]
-                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
+        await _advance_in_turn([run_a, run_b])
 
     def run_of(span: ReadableSpan) -> str:
         """Which run a span is for, from the content it records: the prompt, or the deps the tool returns."""
@@ -524,12 +539,7 @@ async def test_each_step_sees_its_own_values_when_two_runs_share_a_run_id():
     probe = StepProbe()
     agent = build_step_agent(probe)
     async with agent.iter('a', deps='A', run_id='shared') as run_a, agent.iter('b', deps='B', run_id='shared') as run_b:
-        runs: list[AgentRun[str, str]] = [run_a, run_b]
-        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
-        while not all(isinstance(node, End) for node in nodes):
-            for index, agent_run in enumerate(runs):
-                node = nodes[index]
-                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
+        await _advance_in_turn([run_a, run_b])
     assert {seen.deps for seen in probe.seen} == {'A', 'B'}
     assert [seen for seen in probe.seen if seen.step_var != seen.deps] == []
 
