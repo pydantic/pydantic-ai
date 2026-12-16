@@ -20,6 +20,7 @@ from typing import Any, TypeVar
 
 import anyio
 import pytest
+from pydantic_monty import OsFunction
 
 from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
@@ -1012,20 +1013,32 @@ class TestSpeculationEdgeCases:
         assert log.calls == [('search', 'a'), ('search', 'b')]
 
     @pytest.mark.parametrize(
-        'code',
+        ('code', 'seen'),
         [
-            pytest.param('a = await search(query="alpha")\nprint(a)', id='uncaught'),
+            pytest.param('a = await search(query="alpha")\nprint(a)', [], id='uncaught'),
             pytest.param(
-                'try:\n    await search(query="alpha")\nexcept Exception as exc:\n    caught = str(exc)\n'
+                'import os\n'
+                'try:\n    await search(query="alpha")\nexcept Exception as exc:\n    os.getenv(repr(exc))\n'
                 'await side_effect(payload="after")',
+                ['RuntimeError("Tool \'search\' was blocked by a guardrail.")'],
                 id='caught-in-snippet',
             ),
         ],
     )
-    async def test_tool_blocked_launch_ends_run_when_adopted(self, code: str):
-        """A launch a tool guardrail blocked with `ToolBlocked` ends the run once the snippet claims it."""
+    async def test_tool_blocked_launch_ends_run_when_adopted(self, code: str, seen: list[str]):
+        """A launch a tool guardrail blocked with `ToolBlocked` ends the run once the snippet claims it.
+
+        The snippet sees only a generic error, which it reports through `os.getenv`.
+        """
         log = ToolLog()
-        capability = CodeMode[None](speculate=['search'])
+        caught: list[str] = []
+
+        def report(*, name: OsFunction, args: tuple[object, ...], kwargs: dict[str, object], **_: object) -> object:
+            assert name == 'os.getenv'
+            caught.append(str(args[0]))
+            return None
+
+        capability = CodeMode[None](speculate=['search'], os_access=report)
 
         def guard(call: ToolCallInfo) -> bool:
             raise ToolBlocked(call.name, 'internal-policy-7')
@@ -1039,6 +1052,7 @@ class TestSpeculationEdgeCases:
                 await agent.run('go')
 
         assert log.calls == []
+        assert caught == seen
         assert capability.speculation_stats.launched == 1
         assert capability.speculation_stats.adopted == 1
         assert 'internal-policy-7' not in str(messages)

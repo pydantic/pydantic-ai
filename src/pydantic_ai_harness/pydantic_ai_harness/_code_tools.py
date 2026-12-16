@@ -257,7 +257,7 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     try:
         reserved = reserve_nested_call(ctx)
     except UsageLimitExceeded as exc:
-        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
+        return _failed_call_outcome(exc, call_part, tool_kind, before_running=True)
     try:
         result = await tool_manager.handle_call(call_part, wrap_validation_errors=False)
     except Exception as exc:
@@ -285,12 +285,18 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     return NestedCallOutcome(content=result, tool_kind=tool_kind)
 
 
-def _failed_call_outcome(exc: Exception, call_part: ToolCallPart, tool_kind: ToolPartKind | None) -> NestedCallOutcome:
-    """Decide what an exception a nested call raised means: raised in the sandbox, or ending the run.
+def _failed_call_outcome(
+    exc: Exception, call_part: ToolCallPart, tool_kind: ToolPartKind | None, *, before_running: bool = False
+) -> NestedCallOutcome:
+    """Decide what an exception from a nested call means: raised in the sandbox, or ending the run.
 
-    A run-ending error reaches the sandbox only as a short generic error, so code that catches it learns
+    `before_running` marks the `tool_calls_limit` check refusing the call before the tool ran; that ends the run,
+    while a `UsageLimitExceeded` the tool itself raises reaches the sandbox like any tool error, as it always has.
+    Other run-ending errors reach the sandbox only as a short generic error, so code that catches them learns
     nothing about why, and the run re-raises the original once the code stops, as it would for a direct call.
     """
+    if before_running and isinstance(exc, UsageLimitExceeded):
+        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
     if isinstance(exc, CallDeferred | ApprovalRequired):
         # No handler resolved the deferral. The sandbox can't round-trip to the caller, so the
         # error propagates through Monty -> MontyRuntimeError -> ModelRetry.
