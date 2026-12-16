@@ -5,8 +5,9 @@ result comes back from the engine's durable unit as the same data it is in proce
 call holds it unchanged, with no file part in it, and no file is downloaded. Where the engine's harness can replay the
 run from its record, the replayed run's messages are checked the same way.
 
-`TestDBOS`, `TestTemporal`, `TestPrefect` and `TestAWSLambda` run the scenario with the rest of the suite. Hatchet's is in
-`tests/durable_exec/test_hatchet.py`, with that engine's harness. Each engine's support table lists the cell.
+`TestDBOS`, `TestTemporal`, `TestPrefect` and `TestAWSLambda` run the scenario with the rest of the suite. Hatchet's
+is in `tests/durable_exec/test_hatchet.py`, with that engine's harness. Each pending engine's support table lists the
+cell.
 """
 
 from __future__ import annotations
