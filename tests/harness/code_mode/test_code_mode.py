@@ -27,6 +27,7 @@ import anyio
 import pydantic_core
 import pytest
 from anyio.from_thread import BlockingPortal, start_blocking_portal
+from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, create_model
 from pydantic_core import SchemaValidator, core_schema
@@ -1785,12 +1786,14 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         [returned] = [
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
         ]
-        content: Any = returned.content
-        assert content['result'] == ['<coroutine external_future(0)>', '<coroutine external_future(1)>']
-        output = content['output']
-        assert output.startswith('2 nested tool calls were not awaited')
-        assert "- record({'value': 1}) " in output
-        assert "- record({'value': 2}) " in output
+        # Whether each call finished before the code did is a race, so only the listing itself is pinned.
+        assert returned.content == {
+            'result': ['<coroutine external_future(0)>', '<coroutine external_future(1)>'],
+            'output': IsStr(
+                regex=r"2 nested tool calls were not awaited.*\n- record\(\{'value': 1\}\) .*\n- record\(\{'value': 2\}\) .*",
+                regex_flags=re.DOTALL,
+            ),
+        }
 
     async def test_awaited_calls_add_nothing_to_the_result(self) -> None:
         """A snippet that awaits every call gets the same result as before unawaited calls were listed."""
