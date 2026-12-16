@@ -105,6 +105,9 @@ class LocalWorktrees:
 
         def remove() -> None:
             if path.exists():
+                # `git worktree remove` already refuses an unlisted folder and the repository's own checkout. Checking
+                # first keeps the refusal to this one message, before `remove_worktree` runs `_common_directory`, which
+                # fails with a different Git error depending on where the folder is.
                 if not is_linked_worktree(path=path):
                     raise ValueError(f'Refusing to remove {path}: Git does not list it as a worktree.')
                 remove_worktree(path=path, branch=workspace.branch if branch else None)
