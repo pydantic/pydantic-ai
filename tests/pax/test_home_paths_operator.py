@@ -30,6 +30,7 @@ from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, collect
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import wire_router_v1
 
@@ -564,6 +565,7 @@ async def test_a_forked_session_keeps_exactly_its_parents_home_files(tmp_path: P
         await shell.close('exit')
 
 
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 async def test_pax_acp_checks_where_your_skills_folder_leads_each_turn(home: Path, tmp_path: Path) -> None:
     """A `~/.agents/skills` link that leads into the rejected checkout from the next turn on is the checkout's then."""
     checkout = home / 'checkout'
@@ -584,6 +586,7 @@ async def test_pax_acp_checks_where_your_skills_folder_leads_each_turn(home: Pat
     assert '- shared:' not in second.instructions
 
 
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Path, tmp_path: Path) -> None:
     """The per-turn workspace caps your own files with the `workspace.untrusted_paths` saved at that turn."""
     store = SettingsStore(tmp_path / 'config.db')
