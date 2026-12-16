@@ -6,23 +6,20 @@ import warnings
 from typing import cast
 
 from anthropic import Omit, omit as OMIT
-from anthropic.types.beta import BetaThinkingBlockBindingParam, BetaThinkingConfigParam
+from anthropic.types.beta import BetaThinkingConfigParam
 
 from ... import _utils
 from ...messages import ModelMessage, ModelRequest, ModelResponse
 from ...profiles import ModelProfile
 from ...profiles.anthropic import AnthropicModelProfile
-from .._stale_thinking_block_warning import AnthropicStaleThinkingBlockWarning
+from .._thinking_binding import (
+    STALE_THINKING_BLOCK_MARKER,
+    THINKING_BINDING_BETA as ANTHROPIC_THINKING_BINDING_BETA,
+    AnthropicStaleThinkingBlockWarning,
+    can_add_drop_block as _can_add_drop_block,
+    drop_stale_thinking_blocks as _drop_stale_thinking_blocks,
+)
 from ._errors import reported_error_body
-
-ANTHROPIC_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
-
-
-_ANTHROPIC_DROP_STALE_THINKING_BLOCKS: BetaThinkingBlockBindingParam = {'prefix_mismatch_behavior': 'drop_block'}
-
-
-_STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
-
 
 _PYDANTIC_AI_METADATA_KEY = '__pydantic_ai__'
 
@@ -37,9 +34,7 @@ def can_add_drop_block(thinking: dict[str, object] | Omit) -> bool:
     `adaptive`, since Anthropic accepts `block_binding` only alongside adaptive thinking. A missing
     type counts as adaptive, which is what `drop_stale_thinking_blocks` fills in.
     """
-    return isinstance(thinking, Omit) or (
-        'block_binding' not in thinking and thinking.get('type', 'adaptive') == 'adaptive'
-    )
+    return _can_add_drop_block(None if isinstance(thinking, Omit) else thinking)
 
 
 def is_stale_thinking_block_error(
@@ -63,7 +58,7 @@ def is_stale_thinking_block_error(
     return (
         _utils.is_str_dict(reported)
         and isinstance(message := reported.get('message'), str)
-        and _STALE_THINKING_BLOCK_MARKER in message
+        and STALE_THINKING_BLOCK_MARKER in message
     )
 
 
@@ -77,8 +72,7 @@ def drop_stale_thinking_blocks(thinking: dict[str, object] | Omit) -> dict[str, 
     the caller asked for. The retry sends the whole object through `extra_body`, since the SDK's
     discriminated union has no typed home for `block_binding` on every config shape.
     """
-    configured: dict[str, object] = {} if isinstance(thinking, Omit) else thinking
-    return {'type': 'adaptive', **configured, 'block_binding': _ANTHROPIC_DROP_STALE_THINKING_BLOCKS}
+    return _drop_stale_thinking_blocks(None if isinstance(thinking, Omit) else thinking)
 
 
 def history_dropped_stale_thinking_blocks(

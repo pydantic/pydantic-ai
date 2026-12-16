@@ -130,7 +130,13 @@ from pydantic_ai.models._prompt_cache import (
     split_cache_setting,
     split_instruction_cache_points,
 )
-from pydantic_ai.models._stale_thinking_block_warning import AnthropicStaleThinkingBlockWarning
+from pydantic_ai.models._thinking_binding import (
+    STALE_THINKING_BLOCK_MARKER,
+    THINKING_BINDING_BETA,
+    AnthropicStaleThinkingBlockWarning,
+    can_add_drop_block,
+    drop_stale_thinking_blocks,
+)
 from pydantic_ai.models._tool_choice import (
     FORCING_UNSUPPORTED_REASON,
     resolve_tool_choice,
@@ -395,8 +401,6 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
 # Models that bind thinking blocks to the prefix that produced them reject a replay once it changes, e.g. when the
 # framing announcement joins the system prompt on a retry. This is the same recovery `AnthropicModel` has, via the
 # `additionalModelRequestFields` Converse forwards to the model; see `anthropic/_thinking_binding.py`.
-_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
-_STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
 # What a response reports in `provider_details['input_transformations']` once its request had to drop a thinking
 # block, or asked for the drop up front while replaying one (Converse doesn't say which blocks it dropped), in the
 # shape `AnthropicModel` reports. This is only the report: `sanitize_messages` keeps it on client history, so it is
@@ -417,7 +421,7 @@ def _is_stale_thinking_block_error(profile: ModelProfile, error: ModelHTTPError)
         error.status_code == 400
         and profile.get('anthropic_binds_thinking_blocks', False)
         and isinstance(message, str)
-        and _STALE_THINKING_BLOCK_MARKER in message
+        and STALE_THINKING_BLOCK_MARKER in message
     )
 
 
@@ -429,10 +433,10 @@ def _with_drop_block(params: ConverseRequestTypeDef) -> ConverseRequestTypeDef |
     """
     fields: dict[str, Any] = dict(params.get('additionalModelRequestFields') or {})
     thinking: dict[str, Any] = dict(fields.get('thinking') or {})
-    if 'block_binding' in thinking or thinking.get('type', 'adaptive') != 'adaptive':
+    if not can_add_drop_block(thinking):
         return None
-    fields['anthropic_beta'] = list(dict.fromkeys([*(fields.get('anthropic_beta') or []), _THINKING_BINDING_BETA]))
-    fields['thinking'] = {'type': 'adaptive', **thinking, 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
+    fields['anthropic_beta'] = list(dict.fromkeys([*(fields.get('anthropic_beta') or []), THINKING_BINDING_BETA]))
+    fields['thinking'] = drop_stale_thinking_blocks(thinking)
     return {**params, 'additionalModelRequestFields': fields}
 
 
@@ -448,8 +452,12 @@ def _warn_stale_thinking_block_recovery(model_name: str) -> None:
         "`prefix_mismatch_behavior='drop_block'`, so the run continued without that turn's reasoning, and later "
         'requests ask for the drop up front. The cause is something earlier in the request that is not byte-stable '
         'between turns, such as instructions carrying a per-request value, or a tool added, removed or reordered '
-        'mid-conversation. That same instability invalidates the prompt cache. To keep the retry and silence this '
-        "warning: `warnings.simplefilter('ignore', AnthropicStaleThinkingBlockWarning)`.",
+        'mid-conversation. That same instability invalidates the prompt cache. Making the prefix stable is the real '
+        'fix; to skip the rejected request instead, ask for the drop yourself: '
+        "`bedrock_additional_model_requests_fields={'thinking': {'type': 'adaptive', 'block_binding': "
+        "{'prefix_mismatch_behavior': 'drop_block'}}}`. To keep the retry and silence this warning: "
+        "`warnings.simplefilter('ignore', AnthropicStaleThinkingBlockWarning)`. See "
+        'https://pydantic.dev/docs/ai/models/bedrock/#thinking-block-binding',
         AnthropicStaleThinkingBlockWarning,
         stacklevel=3,
     )
@@ -652,6 +660,15 @@ _ALL_TOOL_RESULT_COLOCATABLE_CONTENT: frozenset[Literal['text', 'image', 'docume
     {'text', 'image', 'document', 'video'}
 )
 
+
+__all__ = (
+    'AnthropicStaleThinkingBlockWarning',
+    'BedrockConverseModel',
+    'BedrockModelName',
+    'BedrockModelSettings',
+    'BedrockStreamedResponse',
+    'LatestBedrockModelNames',
+)
 
 LatestBedrockModelNames = Literal[
     # Anthropic
@@ -1786,7 +1803,10 @@ class BedrockConverseModel(Model[BaseClient]):
         # One client object for both registration and the call, in case the property is reassigned mid-request.
         client = self.client
         try:
-            return await self._send_converse(client, params, stream, settings), asked_up_front
+            response = await self._send_converse(client, params, stream, settings)
+            if asked_up_front:
+                add_input_transformations_event('bedrock', [_THINKING_DROPPED])
+            return response, asked_up_front
         except ModelHTTPError as e:
             retry_params = _with_drop_block(params) if _is_stale_thinking_block_error(self.profile, e) else None
             if retry_params is None:

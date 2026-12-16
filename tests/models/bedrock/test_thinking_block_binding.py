@@ -6,7 +6,7 @@ import io
 import json
 from collections.abc import AsyncIterable, Generator
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -24,17 +24,22 @@ from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import sanitize_messages
 from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.instrumented import InstrumentedModel
 
 from ..._inline_snapshot import snapshot
-from ...conftest import try_import
+from ...conftest import IsInt, try_import
 
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
+    from logfire.testing import CaptureLogfire
     from urllib3 import HTTPResponse
 
-    from pydantic_ai.models._stale_thinking_block_warning import AnthropicStaleThinkingBlockWarning
-    from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
+    from pydantic_ai.models.bedrock import (
+        AnthropicStaleThinkingBlockWarning,
+        BedrockConverseModel,
+        BedrockModelSettings,
+    )
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 pytestmark = [
@@ -48,6 +53,25 @@ _STALE_THINKING_BLOCK_ERROR = (
     'Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". '
     'The `system` prompt differs from the one this block was created with.'
 )
+
+
+def _input_transformations_events(capfire: CaptureLogfire) -> list[dict[str, Any]]:
+    """The `bedrock.input_transformations` span events exported so far, then forget them."""
+    events = [
+        event
+        for span in capfire.exporter.exported_spans_as_dict()
+        for event in span.get('events', [])
+        if event['name'] == 'bedrock.input_transformations'
+    ]
+    capfire.exporter.clear()
+    return events
+
+
+_DROPPED_EVENT = {
+    'name': 'bedrock.input_transformations',
+    'timestamp': IsInt(),
+    'attributes': {'bedrock.input_transformations': '[{"type":"thinking_dropped","reason":"prefix_binding_mismatch"}]'},
+}
 
 
 @contextmanager
@@ -84,7 +108,7 @@ def _enforce_thinking_binding(client: BaseClient) -> Generator[list[dict[str, An
     reason='the framing announcement joins the system prompt on the retry, which is the rejection'
 )
 async def test_bedrock_retries_stale_thinking_block_with_drop_block(
-    allow_model_requests: None, bedrock_provider: BedrockProvider
+    allow_model_requests: None, bedrock_provider: BedrockProvider, capfire: CaptureLogfire
 ):
     """The framing announcement joins the system prompt on the retry, so Bedrock rejects the replayed thinking block.
 
@@ -95,7 +119,7 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
         holds: bool
 
     agent = Agent(
-        BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=bedrock_provider),
+        InstrumentedModel(BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=bedrock_provider)),
         output_type=Quote,
         instructions='Check the quote.',
         model_settings={'max_tokens': 4000, 'thinking': 'xhigh'},
@@ -118,6 +142,8 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
                 'Work it out carefully.'
             )
 
+    # The retried request reports the drop in the trace, once.
+    assert _input_transformations_events(capfire) == [_DROPPED_EVENT]
     assert result.output == snapshot(Quote(holds=True))
     assert [(fields['thinking']['block_binding'], fields.get('anthropic_beta')) for fields in sent] == snapshot(
         [
@@ -142,7 +168,9 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
     assert [(fields['thinking']['block_binding'], fields.get('anthropic_beta')) for fields in sent] == snapshot(
         [({'prefix_mismatch_behavior': 'drop_block'}, ['thinking-binding-controls-2026-08-01'])]
     )
-    # Converse doesn't say whether a block was dropped, so the up-front request is recorded as having dropped one.
+    # Converse doesn't say whether a block was dropped, so the up-front request is recorded as having dropped one,
+    # in the trace as well.
+    assert _input_transformations_events(capfire) == [_DROPPED_EVENT]
     later_response = later.all_messages()[-1]
     assert isinstance(later_response, ModelResponse)
     assert later_response.provider_details == snapshot(
@@ -238,7 +266,8 @@ async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
 
     def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
         # The rejection is what a stale-binding retry would answer to, so it shows whether the request asked to drop.
-        sent.append(json.loads(cast(bytes, request.body)))
+        assert isinstance(request.body, bytes)
+        sent.append(json.loads(request.body))
         body = json.dumps({'message': _STALE_THINKING_BLOCK_ERROR}).encode()
         headers = HTTPHeaders()
         headers['x-amzn-errortype'] = 'ValidationException'
@@ -255,7 +284,9 @@ async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
     ]
     with pytest.warns(UserWarning, match='Framework-reserved'):
         sanitized = sanitize_messages(history)
-    assert cast(ModelResponse, sanitized[1]).metadata == {'client_key': 'kept'}
+    sanitized_response = sanitized[1]
+    assert isinstance(sanitized_response, ModelResponse)
+    assert sanitized_response.metadata == {'client_key': 'kept'}
 
     with pytest.raises(ModelHTTPError), pytest.warns(AnthropicStaleThinkingBlockWarning):
         await model.request([*sanitized, ModelRequest.user_text_prompt('Second turn')], None, ModelRequestParameters())
