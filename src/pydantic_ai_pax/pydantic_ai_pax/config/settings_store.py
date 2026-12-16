@@ -135,9 +135,14 @@ def setting_json(value: JsonValue) -> str:
 class SettingsStore:
     """Persist overrides, never credentials or conversation messages."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        """Open or initialize a settings database at an explicit or user path."""
+    def __init__(self, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
+        """Open or initialize a settings database at an explicit or user path.
+
+        `typed_paths` are the other spellings of `path` a command can name, such as a symlinked folder as the user
+        typed it: only `protected_paths` reads them.
+        """
         self.path: Path = path or config_dir() / 'config.db'
+        self.typed_paths: tuple[Path, ...] = tuple(typed_paths)
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:

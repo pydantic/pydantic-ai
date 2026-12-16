@@ -14,7 +14,12 @@ import anyio
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    WrapRunHandler,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
@@ -31,6 +36,7 @@ from pydantic_ai_harness._warn import (
     warn_argument_renamed,
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
+from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -979,17 +985,20 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
-        **overrides: TaskAuthority,
+        **overrides: TaskAuthority | list[CarriedLayer],
     ) -> RecordedDelegation:
         """Run a delegation in a durable unit of its own, so recovery reuses its result.
 
-        A `task_authority` a listener set arrives as an override, so a delegation that sets none records the same
-        input as before it existed, and an input recorded without it replays as the sub-agent's own.
+        A `task_authority` a listener set, or the delegating run's managed layer, arrives as an override, so a
+        delegation that sets neither records the same input as before they existed, and an input recorded without
+        one replays without it.
         """
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
+        authority = overrides.get('task_authority')
+        layer = carried_layers(overrides.get('managed_layer', []))
         return await toolset._run_recorded(  # pyright: ignore[reportPrivateUsage]
-            ctx, agent_name, task, model, spec, level, managed, overrides.get('task_authority')
+            ctx, agent_name, task, model, spec, level, managed, authority if isinstance(authority, str) else None, layer
         )
 
     @classmethod

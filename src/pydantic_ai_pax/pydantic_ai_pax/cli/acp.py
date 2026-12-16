@@ -57,6 +57,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
+from pydantic_ai_pax.config.managed import LoadedManaged, load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import account_settings
 from pydantic_ai_pax.models.chains import chain_name, chains, settings_model
@@ -69,6 +70,7 @@ from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins,
 from pydantic_ai_pax.runtime.permissions import (
     PROTECTED_COMMANDS,
     KeepDelegatesChecked,
+    managed_layer,
     protected_paths,
     without_interactive_handlers,
 )
@@ -123,10 +125,16 @@ def _terminal_auth_description(name: str) -> str:
     )
 
 
-def _read_only_permissions(store: SettingsStore, *rules: PermissionRule[None]) -> Permissions[None]:
-    """`Permissions('read-only')` that asks every time before a change to Pax's or Git's settings, as in the shell."""
+def _read_only_permissions(
+    store: SettingsStore, managed: LoadedManaged | None, *rules: PermissionRule[None]
+) -> Permissions[None]:
+    """`Permissions('read-only')` with the managed layer, asking every time before a change to Pax's or Git's settings."""
     return Permissions[None](
-        'read-only', rules=rules, protected_paths=protected_paths(store), protected_commands=PROTECTED_COMMANDS
+        'read-only',
+        rules=rules,
+        protected_paths=protected_paths(store, managed),
+        protected_commands=PROTECTED_COMMANDS,
+        **managed_layer(managed),
     )
 
 
@@ -613,6 +621,7 @@ async def _open_session_agent(
     session_settings: Settings,
     template: StockAgent[None, str],
     model_name: str | None,
+    managed: LoadedManaged | None,
     codex: CodexProviderHold,
 ) -> tuple[StockAgent[None, str], _SessionResources, ACPSessionConfig[None], _PreviewTarget | None]:
     """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
@@ -646,7 +655,7 @@ async def _open_session_agent(
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = _read_only_permissions(store, *_ACP_PERMISSION_RULES)
+    permissions = _read_only_permissions(store, managed, *_ACP_PERMISSION_RULES)
     resources = _SessionResources(loader, AsyncExitStack())
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
@@ -753,13 +762,14 @@ async def _open_stock_acp_router(
     name: str,
     version: str,
     advertised: tuple[str, ...] | None,
+    managed: LoadedManaged | None,
 ) -> AsyncGenerator[ACPRouter]:
     global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
     async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
-        capabilities=[_read_only_permissions(store)],
+        capabilities=[_read_only_permissions(store, managed)],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
@@ -808,11 +818,12 @@ async def open_acp_router(
     File writes, shell commands (tools declaring a write `tool_kind` or recognized by `shell_command()`), and
     `IPythonCodeMode` `run_code` calls are held for the client's approval; other tools from loaded plugins run
     without prompting, as in the shell. `KeepDelegatesChecked` refuses any delegate that would run without
-    `Permissions('read-only')`.
+    `Permissions('read-only')`. The managed settings file's `max_mode` and `managed_rules` apply as in the shell.
     """
     # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
     name, version = agent_name(), installed().version
     advertised = await _advertised_models(model, store=store)
+    managed = await to_thread.run_sync(load_managed_settings)
     if stock:
         if launch_plugins:
             raise ValueError('--stock cannot be combined with launch_plugins')
@@ -824,6 +835,7 @@ async def open_acp_router(
             name=name,
             version=version,
             advertised=advertised,
+            managed=managed,
         ) as router:
             yield router
         return
@@ -880,6 +892,7 @@ async def open_acp_router(
                 session_settings=session_settings,
                 template=template,
                 model_name=model_name,
+                managed=managed,
                 codex=codex,
             )
             sessions[session.session_id] = (session_agent, resources, preview_target)
