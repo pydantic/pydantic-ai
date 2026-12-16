@@ -1730,6 +1730,8 @@ def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloa
     """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
 
     `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    Not a VCR test: it needs model-chosen `force_download` values, as dict and JSON arguments, that a recorded
+    provider response wouldn't reliably produce.
     """
     file = {'url': 'https://example.com/image.png', 'force_download': force_download}
     calls = {
