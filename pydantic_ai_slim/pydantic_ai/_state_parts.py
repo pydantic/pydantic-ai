@@ -506,10 +506,10 @@ def _statements_by_record(messages: Sequence[ModelMessage]) -> dict[str, StatePa
     }
 
 
-def _keys_hooks_edited(shown: Sequence[ModelMessage], processed: Sequence[ModelMessage]) -> set[StateKey]:
+def _keys_hooks_edited(shown: Sequence[ModelRequest], processed: Sequence[ModelMessage]) -> set[StateKey]:
     """The keys of the statements the hooks added, replaced with a copy, or took out of a request they kept.
 
-    `shown` is the request the hooks were given and `processed` the one they left. A statement they dropped along with
+    `shown` is the requests the hooks were given and `processed` the messages they left. A statement they dropped along with
     every other part of its request isn't an edit: that's a request they dropped.
     """
     kept_parts = {id(part) for message in processed if isinstance(message, ModelRequest) for part in message.parts}
@@ -521,11 +521,10 @@ def _keys_hooks_edited(shown: Sequence[ModelMessage], processed: Sequence[ModelM
     # A statement the hooks added themselves, such as a redacted stand-in for the value.
     edited = {state_key(part) for record_id, part in kept.items() if record_id not in given}
     for message in shown:
-        if isinstance(message, ModelRequest):
-            request_kept = id(message) in kept_requests or (
-                message.timestamp is not None and _request_identity(message) in kept_requests
-            )
-            edited.update(_keys_edited_in(message, kept_parts, kept, request_kept=request_kept))
+        request_kept = id(message) in kept_requests or (
+            message.timestamp is not None and _request_identity(message) in kept_requests
+        )
+        edited.update(_keys_edited_in(message, kept_parts, kept, request_kept=request_kept))
     return edited
 
 
