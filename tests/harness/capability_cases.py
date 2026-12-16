@@ -1535,6 +1535,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             absurd=(
                 'function_toolset__ask_user.call_tool:ask_user_question',
+                'external_event.ask_user_question',
                 'external_event.ask_user_question.ask',
             ),
             requests=('ask_user.answer',),
