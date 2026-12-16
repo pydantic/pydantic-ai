@@ -61,6 +61,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
@@ -762,6 +763,45 @@ async def test_unload_while_continuing_a_suspended_response_raises() -> None:
     )
     with pytest.raises(UserError, match="can't unload a capability while continuing a suspended response"):
         await Agent(model, capabilities=[_refunds(), hooks]).run(message_history=history)
+
+
+class _SuspendingModel(FunctionModel):
+    """A `FunctionModel` whose suspended responses the provider is still working on."""
+
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 0.0 if response.state == 'suspended' else None
+
+
+async def test_unload_after_a_suspended_response_raises() -> None:
+    """A run that ends on a suspended response as a `PendingModelResponse` runs none of its calls.
+
+    Its history must end on that response, so an unload queued after it could never be recorded, and would be lost.
+    """
+
+    def suspend_with_a_call(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart('refund_status', {'order_id': 'A1'}, tool_call_id='call-9')],
+            state='suspended',
+            provider_response_id='job',
+        )
+
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def unload_after_the_response(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        ctx.unload_capability('refunds', reloadable=False)
+        # The unload above raises.
+        return response  # pragma: no cover
+
+    agent = Agent(
+        _SuspendingModel(suspend_with_a_call),
+        output_type=[str, PendingModelResponse],
+        capabilities=[_refunds(), hooks],
+    )
+    with pytest.raises(UserError, match="can't unload a capability while continuing a suspended response"):
+        await agent.run('More?', message_history=await _loaded_history())
 
 
 @dataclass

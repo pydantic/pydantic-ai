@@ -339,7 +339,8 @@ class _LoadWindow:
     response: ModelResponse | None
     """The response an `after_model_request` hook is handling, whose own `load_capability` calls decide a load."""
     continues_suspended: bool = False
-    """Whether the request being prepared only continues a suspended response, which a revocation can't reach."""
+    """Whether the request being prepared only continues a suspended response, or the response an `after_model_request`
+    hook is handling is suspended, which an unload can't reach."""
 
 
 _load_window: ContextVar[_LoadWindow | None] = ContextVar('_load_window', default=None)

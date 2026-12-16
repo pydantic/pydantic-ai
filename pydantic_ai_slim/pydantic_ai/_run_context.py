@@ -1804,8 +1804,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 loaded capabilities: where no model request follows (such as `after_model_request` on a final
                 response, or `after_run`), from an output tool, in a realtime session, or inside a durable
                 execution activity, step, or task. Also from `before_run` or `before_model_request` when the request
-                only continues a suspended response, which an unload can't take effect on: unload it from the next
-                step.
+                only continues a suspended response, or from `after_model_request` on a suspended response, which an
+                unload can't take effect on: unload it from the next step.
         """
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import unload_capability
