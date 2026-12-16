@@ -1273,6 +1273,10 @@ class Hooks(AbstractCapability[AgentDepsT]):
     ) -> ValidatedToolArgs:
         for entry in _filter_tool_entries(self._get('before_tool_execute'), call=call):
             args = await _call_entry(entry, 'before_tool_execute', ctx, call=call, tool_def=tool_def, args=args)
+            # After each function, as `CombinedCapability` does: a later function that raises must not lose what
+            # the earlier ones left.
+            if (trace := ctx._tool_args_trace) is not None:  # pyright: ignore[reportPrivateUsage]
+                trace.executing(args)
         return args
 
     async def after_tool_execute(

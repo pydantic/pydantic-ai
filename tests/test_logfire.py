@@ -4621,6 +4621,20 @@ def execute_hook_cases() -> dict[str, list[AgentCapability[Any]]]:
     ) -> Any:
         return await handler({**args, 'url': REPLACEMENT_URL})
 
+    hooks_then_raise = Hooks()
+
+    @hooks_then_raise.on.before_tool_execute
+    async def change_then_raise_first(
+        ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {**args, 'url': REPLACEMENT_URL}
+
+    @hooks_then_raise.on.before_tool_execute
+    async def change_then_raise_second(
+        ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        raise ModelRetry('try again')
+
     def dynamic(ctx: RunContext[Any]) -> AbstractCapability[Any]:
         return CombinedCapability([ChangeUrlBefore(), RetryInExecute()])
 
@@ -4630,6 +4644,7 @@ def execute_hook_cases() -> dict[str, list[AgentCapability[Any]]]:
         'wrap_tool_execute': [ChangeUrlInWrap()],
         'hooks_before_tool_execute': [hooks_before],
         'hooks_tool_execute': [hooks_wrap],
+        'hooks_then_a_later_function_raises': [hooks_then_raise],
         'wrapper': [WrapperCapability(ChangeUrlBefore())],
         'then_a_later_hook_raises': [ChangeUrlBefore(), RetryInExecute()],
         'in_place_then_a_later_hook_raises': [ChangeUrlBefore(in_place=True), RetryInExecute()],
