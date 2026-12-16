@@ -2706,33 +2706,49 @@ class DurableProcessHistoryReadingRequest(AbstractCapability[Any]):
 
     id = 'reads_request'
 
-    def __init__(self, field: str) -> None:
-        self.field = field
+    def __init__(self, read: Callable[[RunContext[Any]], object]) -> None:
+        self.read = read
         self.seen: list[object] = []
 
     @durable_operation('process_history')
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        self.seen.append(getattr(ctx, self.field))
+        self.seen.append(self.read(ctx))
         return messages
 
 
-@pytest.mark.parametrize('field', ['model_request_parameters', 'model_settings'])
+def _read_model_request_parameters(ctx: RunContext[Any]) -> object:
+    return ctx.model_request_parameters
+
+
+def _read_model_settings(ctx: RunContext[Any]) -> object:
+    return ctx.model_settings
+
+
+@pytest.mark.parametrize(
+    ('field', 'read'),
+    [
+        ('model_request_parameters', _read_model_request_parameters),
+        ('model_settings', _read_model_settings),
+    ],
+    ids=['model_request_parameters', 'model_settings'],
+)
 async def test_durable_process_history_reads_the_request_only_where_the_run_context_is_not_serialized(
-    field: str,
+    field: str, read: Callable[[RunContext[Any]], object]
 ) -> None:
     """A durable `process_history` reads the request in a unit that shares the run's context, as DBOS and Prefect run.
 
     An engine that serializes the run context into the unit, as Temporal and Hatchet do, doesn't carry these fields, so
-    reading one raises, as the hook's docs say.
+    reading one raises, as the hook's docs say. Not a VCR test: it's about what the durable unit's run context carries,
+    with no provider response involved.
     """
-    shared = DurableProcessHistoryReadingRequest(field)
+    shared = DurableProcessHistoryReadingRequest(read)
     agent = Agent(TestModel(call_tools=[]), name='reads_request', capabilities=[shared, HarnessRecordingDurability()])
     await agent.run('hi')
     assert [type(value) for value in shared.seen] == [
         ModelRequestParameters if field == 'model_request_parameters' else dict
     ]
 
-    serialized = DurableProcessHistoryReadingRequest(field)
+    serialized = DurableProcessHistoryReadingRequest(read)
     agent = Agent(
         TestModel(call_tools=[]), name='reads_request', capabilities=[serialized, SerializedContextDurability()]
     )
@@ -2743,12 +2759,15 @@ async def test_durable_process_history_reads_the_request_only_where_the_run_cont
 
 @requires_temporal
 async def test_temporal_durable_process_history_activity_cannot_read_model_request_parameters() -> None:
-    """In a Temporal activity, a durable `process_history` reading `ctx.model_request_parameters` raises."""
+    """In a Temporal activity, a durable `process_history` reading `ctx.model_request_parameters` raises.
+
+    Not a VCR test: it runs the activity on a serialized run context directly, with no provider response involved.
+    """
     model = TestModel()
     agent = Agent(
         model,
         name='temporal_reads_request',
-        capabilities=[DurableProcessHistoryReadingRequest('model_request_parameters'), TemporalDurability()],
+        capabilities=[DurableProcessHistoryReadingRequest(_read_model_request_parameters), TemporalDurability()],
     )
     durability = TemporalDurability.from_agent(agent)
     assert durability is not None
