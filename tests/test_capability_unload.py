@@ -302,7 +302,19 @@ async def test_cold_revocation_prepares_the_frozen_tool_once() -> None:
     assert script.catalogs == [[]]
 
 
-@pytest.mark.parametrize('reloadable', [False, True])
+@pytest.mark.parametrize(
+    'reloadable',
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.moves_cache_prefix(
+                reason="a toolset that must be entered isn't listed on a cold resume, so the unloaded tool's earlier "
+                'addition is only sent again once the reload enters it'
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize('wrapper', [False, True])
 async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: bool) -> None:
     history = await _cold_history('close_case' if reloadable else 'close_for_good')
