@@ -147,7 +147,9 @@ orchestrator = Agent(
 
 A delegation counts once it reaches the delegate tool, after every capability's tool hooks, wherever those capabilities are [ordered](https://pydantic.dev/docs/ai/capabilities/custom/#ordering). One that a capability's hook stops first, such as with `SkipToolExecution` or `ModelRetry`, doesn't count, nor does one the delegate tool refuses before it starts (such as for a `working_directory` it can't use), `max_running_tasks` refuses, or a listener vetoes. That's decided from the call's result, so a durable engine that replays the run from its recorded results gives back the same slots.
 
-A delegation over budget gets the budget-exhausted message as its result, as when the delegate tool returns it: every capability's tool hooks see it, and the run's usage counts the call. Under durable execution it doesn't run the delegate tool's durable unit.
+A delegation over budget gets the budget-exhausted message as its result, as when the delegate tool returns it: every capability's tool hooks see it, and the run's usage counts the call. New durable runs skip the delegate tool's durable unit for these calls.
+
+On Temporal, DBOS, AWS Lambda, Absurd and pgtask, replay markers let older runs keep scheduling the unit for the rest of the run. A newly dispatched unit receives the workflow's refusal even on a fresh worker. Before upgrading, drain any pending delegate activities and their retries or pin them to the original workers: their existing inputs lack that decision. On engines that require matching task order but lack replay markers, such as Hatchet, finish or pin the entire run if it uses `max_calls`.
 
 ## Per-delegation model selection
 

@@ -742,8 +742,8 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
     assert replay.replay_failure is None
 
 
-_REFUSAL_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow:'
-"""The prefix of the `workflow.patched()` ID that marks a delegation refused over `max_calls` in workflow code.
+_REFUSAL_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
+"""The run-level patch that moves over-budget refusal into workflow code.
 
 Histories store it, so it can't change without breaking their replay.
 """
@@ -754,7 +754,7 @@ def _answer_refusal_patch(monkeypatch: pytest.MonkeyPatch, answer: bool) -> None
     patched = workflow.patched
 
     def fake(patch_id: str) -> bool:
-        return answer if patch_id.startswith(_REFUSAL_PATCH) else patched(patch_id)
+        return answer if patch_id == _REFUSAL_PATCH else patched(patch_id)
 
     monkeypatch.setattr(workflow, 'patched', fake)
 
@@ -763,11 +763,11 @@ def _answer_refusal_patch(monkeypatch: pytest.MonkeyPatch, answer: bool) -> None
 async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
     client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
 ) -> None:
-    """Only a call the history marks is refused over `max_calls` in workflow code, without the delegate's activity.
+    """Only a marked run skips the delegate activity for an over-budget call.
 
     A history recorded before ran that activity, whose tool refused the call, so replaying it under this code must
     schedule it too. Answering the patch off stands in for the code before the upgrade, which never recorded it; the
-    activity then runs on this code, where the tool doesn't refuse. Without the gate, replaying that history fails.
+    activity must return the refusal even on a fresh worker. Without the gate, replaying that history fails.
     Unsandboxed, so the fake reaches workflow code.
     """
     if not patched:
@@ -794,7 +794,7 @@ async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
         "choose the next action; do not delegate to 'worker' again."
     )
     refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
-    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"} (2 tool calls)'
+    assert output == f'{refused} | from the worker | {exhausted} (2 tool calls)'
 
     history = await handle.fetch_history()
     delegations = [

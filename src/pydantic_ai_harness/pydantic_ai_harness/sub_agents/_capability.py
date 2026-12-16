@@ -15,8 +15,15 @@ import anyio
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    DurableTraits,
+    WrapRunHandler,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ModelSettings
@@ -407,6 +414,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     durable unit of its own, so recovery rebuilds the created agents and reuses the delegations' results. Other durable
     engines, and a bound `DelegationTasks` owner under any of them, raise a `UserError`."""
 
+    _refuse_in_workflow: bool = field(default=True, init=False, repr=False, compare=False)
     _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
     """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
 
@@ -552,6 +560,15 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             toolsets.extend(resolved)
         return toolsets
 
+    def durable_traits(self) -> DurableTraits:
+        """Ask before concurrent run setup, including limits supplied by the bound task owner."""
+        owner = DelegationTasks.current()
+        if any(a.max_calls is not None for a in self._by_name.values()) or (
+            owner is not None and any(a.max_calls is not None for a in owner.agents.values())
+        ):
+            return DurableTraits(replay_patches=('pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow',))
+        return DurableTraits()
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SubAgents[AgentDepsT]:
         """A per-run copy that counts this run's delegations against `max_calls`.
 
@@ -562,9 +579,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """
         if at_max_depth(self.max_depth):
             return replace_no_init(self, _delegation_off=True)
-        if self.agent_folders is None:
-            return replace_no_init(self, _calls=Counter[str]())
         run = replace_no_init(self, _calls=Counter[str]())
+        if patches := self.durable_traits().replay_patches:
+            run._refuse_in_workflow = await replay_patched(ctx, patches[0])
+        if self.agent_folders is None:
+            return run
         run._per_run = True
         run._run_toolset = run._make_toolset()
         return run
@@ -848,7 +867,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             return None
         counted = self._counted_toolset
         if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
-            counted = self._counted_toolset = CountedDelegations(toolset, delegates=toolset, counts=self._calls)
+            counted = self._counted_toolset = CountedDelegations(
+                toolset, delegates=toolset, counts=self._calls, refuse_in_workflow=self._refuse_in_workflow
+            )
         return counted
 
     def _make_toolset(self) -> SubAgentToolset[AgentDepsT] | None:

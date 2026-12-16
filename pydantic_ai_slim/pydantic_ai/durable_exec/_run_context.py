@@ -132,6 +132,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
+    ('_tool_refusal', None),
     ('_permission_layers', None),
 )
 
@@ -405,6 +406,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
+        # New dispatches on legacy runs can reach a worker that saw none of the preceding calls.
+        if (refusal := ctx._tool_refusal) is not None:
+            serialized['_tool_refusal'] = refusal
         # Only when the harness set a managed layer for this call, so every other payload is unchanged.
         if (layers := permission_layers(ctx)) is not None:
             serialized['_permission_layers'] = layers

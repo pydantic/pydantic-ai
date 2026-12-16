@@ -1446,6 +1446,99 @@ steer: decide\
         [returned] = _delegate_returns(result)
         assert returned.endswith('(ok):\nW')
 
+    async def test_only_potentially_limited_runs_probe_the_delegation_patch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic_ai._run_durability import RunDurability
+
+        probes: list[str] = []
+
+        async def patched(self: RunDurability, patch_id: str) -> bool:
+            probes.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', patched)
+        worker = Agent[object, str](TestModel(), name='worker')
+        roster = SubAgents[object](agents=[SubAgent(worker)])
+        parent = Agent[object, str](TestModel(call_tools=[]), capabilities=[roster])
+        await parent.run('go')
+        assert probes == []
+        async with DelegationTasks(agents={'other': SubAgent(worker, max_calls=1)}).opened() as owner:
+            with owner.bind():
+                assert roster.durable_traits().replay_patches == (
+                    'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow',
+                )
+                await parent.run('go')
+        assert set(probes) == {'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'}
+        assert not roster.durable_traits().replay_patches
+
+    @pytest.mark.parametrize('completed', [1, 2], ids=['pending-refusal', 'recorded-refusal'])
+    async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:
+        """Replay a completed delegation and optionally a refusal, then dispatch live calls to fresh workers."""
+        from pydantic_ai._run_durability import RunDurability
+        from pydantic_ai.durable_exec import DurableRunContext
+
+        patch = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
+        units: list[str] = []
+        starts: list[str] = []
+        exhausted = (
+            "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+            "choose the next action; do not delegate to 'worker' again."
+        )
+        recorded = ['W', exhausted][:completed]
+
+        async def old_run(self: RunDurability, patch_id: str) -> bool:
+            return patch_id != patch
+
+        monkeypatch.setattr(RunDurability, '_patched', old_run)
+
+        def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            starts.append('worker')
+            return ModelResponse(parts=[TextPart('W')])
+
+        def roster() -> SubAgents[object]:
+            return SubAgents[object](
+                agents=[SubAgent(Agent[object, str](FunctionModel(child), name='worker'), max_calls=1)]
+            )
+
+        @dataclass
+        class Journal(AbstractCapability[object]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+                return toolset.visit_and_replace(lambda leaf: Unit(leaf) if isinstance(leaf, SubAgentToolset) else leaf)
+
+        @dataclass
+        class Unit(WrapperToolset[object]):
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+            ) -> object:
+                units.append(ctx.tool_call_id or '')
+                if len(units) <= completed:
+                    return recorded[len(units) - 1]
+                wire = DurableRunContext.serialize_run_context(ctx)
+                # An activity retry on another worker must refuse from the very same dispatch payload.
+                for _ in range(2):
+                    worker_ctx = DurableRunContext.deserialize_run_context(wire, ctx.deps)
+                    worker = roster().get_toolset()
+                    assert isinstance(worker, WrapperToolset)
+                    leaf = worker.wrapped
+                    assert (
+                        await leaf.call_tool(name, tool_args, worker_ctx, (await leaf.get_tools(ctx))[name])
+                        == exhausted
+                    )
+                return exhausted
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = (len(messages) - 1) // 2
+            if step == 3:
+                return ModelResponse(parts=[TextPart('done')])
+            args = {'agent_name': 'worker', 'task': 't'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=f'c{step}')])
+
+        result = await Agent(FunctionModel(parent), capabilities=[roster(), Journal()]).run('go')
+        assert units == ['c0', 'c1', 'c2']
+        assert _delegate_returns(result) == ['W', exhausted, exhausted]
+        assert starts == []
+
     async def test_a_replayed_refusal_gives_the_max_calls_slot_back(self) -> None:
         """A durable engine replays a tool call from its recorded result without running the tool again.
 

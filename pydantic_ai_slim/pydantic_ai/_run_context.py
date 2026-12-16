@@ -641,6 +641,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
     """
 
+    _tool_refusal: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    """A refusal decided by the workflow for a tool whose unit must still run on an older journal."""
     _permission_layers: _PermissionLayers = field(default_factory=_PermissionLayers, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 

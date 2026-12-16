@@ -1256,6 +1256,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
+        '_tool_refusal',  # only a new dispatch on a legacy run carries the workflow's refusal
         '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())

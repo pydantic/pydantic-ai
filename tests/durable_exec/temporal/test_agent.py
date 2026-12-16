@@ -4484,6 +4484,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             '_tool_call',
             '_tool_call_span',
             '_tool_name_path',
+            '_tool_refusal',
             'agent',
             'deadline',
             'deps',

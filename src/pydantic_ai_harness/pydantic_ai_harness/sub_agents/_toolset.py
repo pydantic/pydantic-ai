@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import time
 import warnings
 from collections import Counter
@@ -24,6 +23,7 @@ from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
 from pydantic_ai._tool_call_reservations import reserved_tool_calls
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
@@ -445,28 +445,6 @@ Its value is `'retry'` for a refusal the tool raised as a `ModelRetry`, or `'rep
 the call's result, so a durable engine records it, and a replay that returns the recorded result refunds the same way."""
 
 
-_REFUSE_OVER_BUDGET_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
-"""`workflow.patched()` ID prefix marking Temporal histories in which a delegation over `max_calls` is refused in
-workflow code, without running the delegate tool's activity.
-
-Before, the activity ran and its tool refused the call. Probed only for a delegation over budget, once per call, so a
-run that stays within its budgets records no marker, and only a call that history recorded on the old path takes it.
-Such a call whose activity hadn't finished runs it on this code, where the tool no longer refuses it.
-"""
-
-
-def _refuses_over_budget_in_workflow(ctx: RunContext[Any]) -> bool:
-    """Whether a delegation over `max_calls` is refused here, rather than in the delegate tool's durable unit.
-
-    Always, except under Temporal while replaying a call that a history recorded before the refusal moved here. The
-    patch ID names the call by its run, step and tool call ID, so a live call is never memoized onto the old path.
-    """
-    workflow = sys.modules.get('temporalio.workflow')
-    if workflow is None or not workflow.in_workflow():
-        return True
-    return workflow.patched(f'{_REFUSE_OVER_BUDGET_PATCH}:{ctx.run_id}:{ctx.run_step}:{ctx.tool_call_id}')
-
-
 @dataclass
 class _Start:
     """Whether the delegate tool call running in this context got past every check that could refuse it."""
@@ -495,6 +473,8 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
     """The toolset `wrapped` holds, perhaps behind a durable engine's wrapper, which resolves a call's delegate."""
     counts: Counter[str]
     """This run's delegations by sub-agent name."""
+    refuse_in_workflow: bool
+    """False for the entire lifetime of a run that scheduled a unit even for a refusal."""
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
@@ -510,12 +490,15 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
             if self.counts[agent_name] < sub_agent.max_calls:
                 self.counts[agent_name] += 1
                 charged = agent_name
-            elif _refuses_over_budget_in_workflow(ctx):
+            else:
                 telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
                 _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
-                return delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
-            # Otherwise a Temporal history recorded before the refusal moved to workflow code ran this call's
-            # activity, whose tool refused it: replaying it schedules that activity again and returns that refusal.
+                message = delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
+                if self.refuse_in_workflow:
+                    return message
+                # A recorded unit returns its original result. A live unit needs the workflow's decision:
+                # its worker may have seen none of the completed calls that exhausted this budget.
+                ctx = replace_no_init(ctx, _tool_refusal=message)
         result = await super().call_tool(name, tool_args, ctx, tool)
         if (refusal := _refusal(result)) is None:
             return result
@@ -982,6 +965,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         if name != self._tool_name or not self._charged_by_capability:
             return await super().call_tool(name, tool_args, ctx, tool)
+        if (refusal := ctx._tool_refusal) is not None:  # pyright: ignore[reportPrivateUsage]
+            return refusal
         start = _Start()
         token = _start.set(start)
         try:
