@@ -14,7 +14,8 @@ home folder, or the filesystem root, it holds for the session only, so Pax asks 
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
 reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
-definitions at all. A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run
+definitions at all. The `mcp` plugin gives each server from an accepted project MCP file at most the folder's authority
+(`MCPServers.ceiling`). A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run
 of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
 """
 
@@ -27,7 +28,7 @@ from typing import Self, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
-from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, TrustLevel
+from pydantic_ai_pax.config import CLAUDE_GLOBAL_FILE, INSTRUCTION_FILENAMES, TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
@@ -417,9 +418,18 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
     agents: list[str] = []
     prompt_found: list[str] = []
     prompt_separate: list[str] = []
+    # `os.path.realpath`, unlike `Path.resolve` before Python 3.13, doesn't raise on a symlink loop.
+    claude_global = os.path.realpath(Path(CLAUDE_GLOBAL_FILE).expanduser())
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in INSTRUCTION_FILENAMES if os.path.isfile(folder / name)), None)
+        name = next(
+            (
+                name
+                for name in INSTRUCTION_FILENAMES
+                if os.path.isfile(folder / name) and os.path.realpath(folder / name) != claude_global
+            ),
+            None,
+        )
         if name is not None:
             trusted.append(_label(folder / name, start))
             prompt_found.append(name)

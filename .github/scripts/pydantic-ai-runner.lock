@@ -26,6 +26,7 @@ listentome = false
 logfire = false
 logfire-api = false
 logfire-sdk = false
+openai = "2026-12-12T12:00:00Z"
 pydantic = false
 pydantic-ai-harness = false
 pydantic-core = false
@@ -35,6 +36,7 @@ pydantic-monty = false
 pydantic-monty-client = false
 pydantic-monty-runtime = false
 pydantic-settings = false
+pytest-xdist = "2026-12-12T00:00:00Z"
 semver = "2026-11-26T10:00:00Z"
 
 [manifest]
@@ -943,7 +945,7 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "3.63.0"
+version = "3.68.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -954,9 +956,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a3/f9/8cd6cb229260dd80be128079f27c705ffe2e828cad446b73d3b72b3da942/openai-3.63.0.tar.gz", hash = "sha256:d97e2cc745641c855140205671aea7b5d262219764340916ee4d96b94c806ce4", size = 2419406, upload-time = "2026-12-03T05:41:34.297Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a8/77/d50158769fc3c645b55c50c9eb9d35e958b3fe13f1869ccf5144dcc5ad86/openai-3.68.0.tar.gz", hash = "sha256:a04a68c6806814da43fef48d889533437f7407b0ac676444447604b6032e006a", size = 2553289, upload-time = "2026-12-12T04:28:09.691Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/b7/ef0bc74ed9d6d0c79a0b50bb36963a184a4631385eb1354c01630251b534/openai-3.63.0-py3-none-any.whl", hash = "sha256:51dbe5be02a11eb18b8ac35f2e89bdfbed42b40516f371648197bf7c4e721625", size = 2483418, upload-time = "2026-12-03T05:41:32.002Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/c1/a6544b3d4cb0cf0f129ab3a0d66e81be1f1d885225542c90c69eb7008f75/openai-3.68.0-py3-none-any.whl", hash = "sha256:02f47b83d2cb76bc9b6717a41910d142ab5e99c5e1eeed66b1577bcb09f400aa", size = 2683719, upload-time = "2026-12-12T04:28:07.695Z" },
 ]
 
 [[package]]
@@ -1210,7 +1212,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "absurd-sdk", marker = "extra == 'absurd'", specifier = ">=0.5.0,<0.6" },
-    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.11,<0.12" },
+    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.2.0rc1,<1.3" },
     { name = "aws-durable-execution-sdk-python", marker = "python_full_version >= '3.11' and extra == 'aws-lambda'", specifier = ">=1.7.0,<4" },
     { name = "beartype", marker = "python_full_version >= '3.15' and extra == 'stackone'", specifier = ">=0.23.0rc2" },
     { name = "boto3", marker = "extra == 'bedrock-agentcore'", specifier = ">=1.42.63,<2" },
@@ -1354,16 +1356,16 @@ requires-dist = [
     { name = "markdownify", marker = "extra == 'web-fetch'", specifier = ">=1.2" },
     { name = "mcp", marker = "extra == 'claude-agent'", specifier = ">=2.0.0,<3" },
     { name = "mistralai", marker = "extra == 'mistral'", specifier = ">=3.1.0,<4" },
-    { name = "openai", marker = "extra == 'bedrock-mantle'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'cerebras'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'crusoe'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'elevenlabs-realtime'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'openai-realtime'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'openrouter'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'snowflake'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'xai-realtime'", specifier = ">=3.50.0,<4" },
-    { name = "openai", marker = "extra == 'zai'", specifier = ">=3.50.0,<4" },
+    { name = "openai", marker = "extra == 'bedrock-mantle'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'cerebras'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'crusoe'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'elevenlabs-realtime'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'openai-realtime'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'openrouter'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'snowflake'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'xai-realtime'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'zai'", specifier = ">=3.67.0,<4" },
     { name = "opentelemetry-api", specifier = ">=1.28.0" },
     { name = "opentelemetry-instrumentation-httpx", marker = "extra == 'logfire'", specifier = ">=0.65b0" },
     { name = "prefect", marker = "extra == 'prefect'", specifier = ">=3.9.0" },

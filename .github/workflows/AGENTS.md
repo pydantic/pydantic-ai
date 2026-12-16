@@ -147,6 +147,32 @@ to read the same events again, at most 3 hours back. When no sweep succeeds for 
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
 
+# `actions.lock` pins every action a workflow runs
+
+`.github/workflows/actions.lock` is the workflow lockfile that `gh actions-lock` writes. It lists the
+action refs each workflow uses, and the remote actions that its `$/` local actions use. The refs that a remote
+action itself uses sit under `dependencies`. GitHub checks an onboarded workflow against `actions.lock`
+at job start, and `actions-lockfile.yml` runs `gh actions-lock --verify` on a pull request or merge group
+that changes `.github/`. That job is not a required check.
+
+Not to be confused with `.github/aw/actions-lock.json`, gh-aw's own pin store, a separate file that
+`gh aw compile` writes.
+
+- Write it with `gh actions-lock --no-narrow`, and no flag for local actions. Without `--no-narrow` the
+  tool rewrites each SHA pin to a tag, and the next `gh aw compile` restores the SHAs.
+- Change an action or its pin in any workflow, or add or remove a workflow, and run
+  `gh actions-lock --no-narrow` in the same change. A new workflow ships its lockfile entry.
+- Recompile gh-aw with `gh aw compile --action-mode action --action-tag v1.3.1 --actions-lock`: that one
+  step refreshes the lockfile too.
+- Keep the SHA pins in the workflow files. The lockfile adds to them.
+- `gh actions-lock` runs only through `gh` with the extension at `v0.5.1`, the version
+  `actions-lockfile.yml` installs.
+- A local action called with `./` runs shell steps only: see [`./` or `$/` for a local action](#-or--for-a-local-action).
+- A Dependabot bump of an action pin changes the workflow files and not `actions.lock`, and `actions lockfile` is not
+  a required check. Before merging one, a maintainer runs `gh actions-lock --no-narrow` on its branch and pushes the
+  lockfile. Nobody has observed Dependabot updating `actions.lock` here. On the first bump after this file
+  merges, check whether the PR carries the lockfile change, and drop this bullet when it does.
+
 # `./` or `$/` for a local action
 
 The workflow lockfile tool follows `$/` into a local action and locks the remote actions it uses, but cannot
@@ -946,8 +972,11 @@ such source with a comment naming that set. Every other workflow gets an unrestr
 - **After editing a workflow `*.md` source, recompile and commit the regenerated `*.lock.yml` in the same change** — a `*.md` edit without its recompiled lock is incomplete, and source and lock drift apart:
 
   ```
-  gh aw compile --action-mode action --action-tag v1.3.1
+  gh aw compile --action-mode action --action-tag v1.3.1 --actions-lock
   ```
+
+  `--actions-lock` also runs `gh actions-lock --no-narrow`, so the compile refreshes
+  [`actions.lock`](#actionslock-pins-every-action-a-workflow-runs).
 
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.

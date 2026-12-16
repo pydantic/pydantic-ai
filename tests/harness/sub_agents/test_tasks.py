@@ -5,6 +5,7 @@ import gc
 import json
 import os
 import sys
+import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -53,6 +54,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
     DelegationTasks,
+    ParentMessagePart,
     SavedTaskProblem,
     SavedTasks,
     SubAgent,
@@ -68,6 +70,7 @@ from tests.harness.step_persistence._histories import (
     record_less_json,
     tool_files_history,
 )
+from tests.harness.sub_agents._sent import sent_texts
 from tests.realtime_connections import InferredConnection
 
 WAIT = 10
@@ -161,7 +164,8 @@ async def test_resumed_task_keeps_partial_output_of_its_own_run_only(tmp_path: P
     @child.tool_plain
     async def hang() -> str:
         await asyncio.sleep(WAIT)
-        return 'late'  # pragma: no cover - cancelled by the timeout
+        # Cancelled by the timeout.
+        return 'late'  # pragma: no cover
 
     capability = SubAgents(agents=[SubAgent(child, timeout=0.1, keep_partial_output=True)], agent_folders=None)
     owner = DelegationTasks(directory=tmp_path)
@@ -658,14 +662,14 @@ async def test_steer_reaches_a_running_child_only() -> None:
                 release.set()
                 await running
             assert record.output == 'steered answer'
-            steered = [
-                part.content
-                for message in seen[1]
-                if isinstance(message, ModelRequest)
+            assert sent_texts(seen[1]) == ['inspect', 'focus on the tests']
+            # The application's steering is the user's own words; the task is the delegating agent's.
+            assert [type(part) for message in record.messages[:1] for part in message.parts] == [ParentMessagePart]
+            assert any(
+                isinstance(part, UserPromptPart) and part.content == 'focus on the tests'
+                for message in record.messages
                 for part in message.parts
-                if isinstance(part, UserPromptPart)
-            ]
-            assert steered == ['inspect', 'focus on the tests']
+            )
             assert 'focus on the tests' in str(record.messages)
             assert not owner.steer(record.id, 'too late'), 'a finished child offers resume instead'
             with pytest.raises(KeyError):
@@ -1451,9 +1455,7 @@ async def test_resume_closes_out_tool_calls_interrupted_by_process_exit(tmp_path
     assert [(part.tool_call_id, part.outcome, part.content) for part in returns] == [
         ('slow', 'interrupted', INTERRUPTED_TOOL_RETURN_CONTENT)
     ]
-    last = seen[-1]
-    assert isinstance(last, ModelRequest)
-    assert [part.content for part in last.parts if isinstance(part, UserPromptPart)] == ['inspect']
+    assert sent_texts(seen[-1:]) == ['inspect']
 
 
 async def test_failed_parent_drains_descendants() -> None:
@@ -1830,7 +1832,8 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
         async def save(self, record: DelegationTask) -> None:
             if self.closing:
                 saved.append(record.id)
-                if record.conversation_id == 'old':  # pragma: no cover -- only a drain that re-saves history gets here.
+                # Only a drain that re-saves history gets here.
+                if record.conversation_id == 'old':  # pragma: no cover
                     await anyio.sleep_forever()
                 if len(saved) == 48:
                     all_saving.set()
@@ -1910,6 +1913,106 @@ async def test_child_cost_budget_counts_from_the_spend_at_launch() -> None:
             assert record.outcome == 'ok'
 
 
+async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch() -> None:
+    # The parent's `tool_calls_limit` reserves its in-flight `delegate_task` call against the shared usage;
+    # that call is the parent's, so it doesn't eat into the child's own budget of two calls.
+    owner = DelegationTasks()
+    child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
+
+    @child.tool_plain
+    def first() -> str:
+        return 'one'
+
+    @child.tool_plain
+    def second() -> str:
+        return 'two'
+
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=3))
+            (record,) = owner.records.values()
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 3
+
+
+async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
+    # The child's first call asks for a retry, so its budget of one call is still free for the retry.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if attempts < 2:
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{attempts}')}
+        else:
+            yield 'worked'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    tries: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:
+        tries.append(None)
+        if len(tries) == 1:
+            raise ModelRetry('try again')
+        return 'done'
+
+    owner = DelegationTasks()
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
+            (record,) = owner.records.values()
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 2
+
+
+async def test_child_tool_call_budget_refuses_a_batch_over_it_before_any_call_runs() -> None:
+    # The child's budget is an absolute ceiling, so core's whole-batch check enforces it.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {i: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{i}') for i in range(3)}
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    ran: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:  # pragma: no cover
+        ran.append(None)
+        return 'done'
+
+    owner = DelegationTasks()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run(
+                'go', conversation_id='root', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=10)
+            )
+            (record,) = owner.records.values()
+            assert record.outcome == 'budget'
+    assert ran == []
+
+
 @pytest.mark.parametrize('contain_errors', [False, True])
 async def test_child_drops_inherited_token_counting_its_model_cannot_do(tmp_path: Path, contain_errors: bool) -> None:
     # The fallback runs ahead of containment, so the child completes instead of becoming a contained crash.
@@ -1929,13 +2032,13 @@ async def test_child_drops_inherited_token_counting_its_model_cannot_do(tmp_path
             assert usage.requests == 3
             (record,) = owner.records.values()
             assert record.outcome == 'ok'
-            prompts = [
+            tasks = [
                 part
                 for message in await saved_history(owner, record.id)
                 for part in message.parts
-                if isinstance(part, UserPromptPart)
+                if isinstance(part, ParentMessagePart)
             ]
-            assert len(prompts) == 1
+            assert len(tasks) == 1
 
 
 async def test_child_counts_inherited_tokens_before_its_request_when_its_model_can() -> None:
@@ -2274,3 +2377,128 @@ async def test_a_resume_accepted_while_its_last_result_is_delivered_can_be_backg
             finish.set()
             await owner.wait_children(None)
     assert (record.generation, record.output) == (2, 'second')
+
+
+async def test_delete_cancels_and_forgets_a_conversations_tasks() -> None:
+    """Deleting a conversation cancels its running task, drops its queued report and keeps other conversations' tasks.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    owner = DelegationTasks()
+
+    async def wait(record: DelegationTask) -> str:
+        await asyncio.Event().wait()
+        return 'unreachable'  # pragma: no cover
+
+    async with owner.opened():
+        await delegate(owner, conversation_id='gone')
+        (reported,) = owner.records.values()
+        reported.background, reported.delivered = True, False
+        await owner.delegate(
+            agent_name='worker', prompt='go', conversation_id='gone', model=None, background=True, resume=None, run=wait
+        )
+        (running,) = [record for record in owner.records.values() if record is not reported]
+        await delegate(owner, conversation_id='kept')
+        with owner.receiving(conversation_id='gone', parent_id=None, enqueue=lambda part: 'late'):
+            owner.queue_reports(conversation_id='gone', parent_id=None)
+            assert await owner.delete('gone') == sorted([reported.id, running.id])
+            # The deleted task's report, acknowledged late, is no longer known.
+            await owner.acknowledge('late')
+        assert running.outcome == 'cancelled'
+        assert [record.conversation_id for record in owner.records.values()] == ['kept']
+        assert await owner.delete('gone') == []
+
+
+@pytest.mark.parametrize('indexed', [True, False])
+async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, indexed: bool) -> None:
+    """Saved tasks of the conversation are deleted without an open owner, with or without an index.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        await delegate(owner, conversation_id='kept')
+        gone, kept = (
+            next(record.id for record in owner.records.values() if record.conversation_id == conversation)
+            for conversation in ('gone', 'kept')
+        )
+    if not indexed:
+        (tmp_path / '.index').unlink()
+    # Left running by a process that has exited.
+    interrupted = tmp_path / f'{gone}.json'
+    saved = {**json.loads(interrupted.read_text()), 'status': 'running'}
+    interrupted.write_text(json.dumps({**saved, 'owner_pid': 2**22 + 12345}))
+    # Still run by this live process, which keeps saving it.
+    live = 'd' * 32
+    (tmp_path / f'{live}.json').write_text(
+        json.dumps({**saved, 'id': live, 'owner_pid': os.getpid(), 'started_at': time.time()})
+    )
+    assert await DelegationTasks(directory=tmp_path).delete('gone') == [gone]
+    assert sorted(path.name for path in tmp_path.glob('*.json')) == sorted([f'{kept}.json', f'{live}.json'])
+    assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
+    async with DelegationTasks(directory=tmp_path).opened() as reopened:
+        assert list(reopened.records) == [kept]
+
+
+async def test_a_deleted_task_settling_late_is_not_saved_again(tmp_path: Path) -> None:
+    """A deleted task saved late writes nothing, until `restore` adds it again.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        assert await owner.delete('gone') == [record.id]
+        # As a foreground `delegate` woken by the drained worker marks it delivered.
+        await owner.save(record)
+        assert list(tmp_path.glob('*.json')) == []
+        await owner.restore(replace(record, status='finished'))
+        assert [path.name for path in tmp_path.glob('*.json')] == [f'{record.id}.json']
+
+
+async def test_delete_keeps_the_file_of_a_loaded_task_another_process_now_runs(tmp_path: Path) -> None:
+    """A loaded task another live process has resumed since keeps its file.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        # Resumed since by another live process, which saves it.
+        path = tmp_path / f'{record.id}.json'
+        resumed = {
+            **json.loads(path.read_text()),
+            'status': 'running',
+            'owner_pid': os.getpid(),
+            'started_at': time.time(),
+        }
+        path.write_text(json.dumps(resumed))
+        assert await owner.delete('gone') == [record.id]
+        assert path.exists()
+
+
+async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A save already writing the task finishes before `delete` removes its file.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    writing, release = asyncio.Event(), asyncio.Event()
+    write_bytes = anyio.Path.write_bytes
+
+    async def paused(path: anyio.Path, data: bytes) -> int:
+        writing.set()
+        await release.wait()
+        return await write_bytes(path, data)
+
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        monkeypatch.setattr(anyio.Path, 'write_bytes', paused)
+        saving = asyncio.create_task(owner.save(record))
+        await writing.wait()
+        deleting = asyncio.create_task(owner.delete('gone'))
+        await asyncio.sleep(0)
+        release.set()
+        await saving
+        assert await deleting == [record.id]
+    assert list(tmp_path.glob('*.json')) == []

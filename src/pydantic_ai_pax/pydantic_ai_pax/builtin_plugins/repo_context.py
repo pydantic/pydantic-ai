@@ -17,7 +17,7 @@ from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPa
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.coder._instructions import repo_context_sentences
 from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
-from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
+from pydantic_ai_pax.config import CLAUDE_GLOBAL_FILE, DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -98,7 +98,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         if not supports_local_workspace():
             return ()
         sentences = repo_context_sentences(self._repo_context())
-        return (self._for_run, _InstructionFileSentences[DepsT]('\n'.join(sentences)))
+        return (_RunRepoContext[DepsT](self), _InstructionFileSentences[DepsT]('\n'.join(sentences)))
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: 'AGENTS.md updated' if self._reloaded_in is not None else '',)
@@ -155,7 +155,8 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             paths = _PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True)
         return paths
 
-    async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
+    async def run_repo_context(self) -> RepoContext[DepsT]:
+        """The `RepoContext` for the next run, from the settings at its start."""
         # Read once per run: settings edits apply to the next run, not its cached instructions.
         walk_up_roots = ['~']
         symlink_roots: list[str] = []
@@ -178,6 +179,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         return replace(
             self._repo_context(),
             home_dir=home_dir,
+            exclude_files=(Path(CLAUDE_GLOBAL_FILE).expanduser(),),
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
@@ -196,7 +198,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     async def _nearest_root(self, walk_up_roots: Sequence[str]) -> Path | None:
         """The deepest of `walk_up_roots` that contains the workspace, or `None`."""
         # Compare resolved paths, so a root spelled through a symlink still contains the workspace.
-        working_dir = Path(await anyio.Path(self.host.workspace).resolve())
+        working_dir = Path(await anyio.Path(self.host.directory).resolve())
         roots: list[Path] = []
         for root in walk_up_roots:
             # Before Python 3.13, resolving a symlink loop raises; such a root cannot contain the workspace.
@@ -207,6 +209,20 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             key=lambda root: len(root.parts),
             default=None,
         )
+
+
+@dataclass
+class _RunRepoContext(AbstractCapability[DepsT]):
+    """`RepoContextPlugin.run_repo_context` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    plugin: RepoContextPlugin[DepsT]
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        return await (await self.plugin.run_repo_context()).for_run(ctx)
 
 
 def with_codex_override(paths: Sequence[str]) -> tuple[str, ...]:
