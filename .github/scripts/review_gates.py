@@ -478,6 +478,11 @@ def head_pushers(
     return pushed
 
 
+def _package_name(name: str) -> str:
+    """The name uv keys a package by (PEP 503): `termflow_md` and `Termflow.MD` are `termflow-md`."""
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+
 class _UvIndex(BaseModel):
     """The cutoffs of one `[[tool.uv.index]]` entry, which replace the global cutoff for packages from that index."""
 
@@ -500,14 +505,16 @@ class _Uv(BaseModel):
 
     def cutoffs(self) -> dict[str, Cutoff]:
         """Every cutoff set, by key: the global one, each package's, and each index's own and per-package ones."""
-        found: dict[str, Cutoff] = dict(self.exclude_newer_package)
+        found: dict[str, Cutoff] = {_package_name(name): cutoff for name, cutoff in self.exclude_newer_package.items()}
         if self.exclude_newer is not None:
             found[GLOBAL_CUTOFF] = self.exclude_newer
         for entry in self.index:
             where = f'index {entry.name or entry.url}'
             if entry.exclude_newer is not None:
                 found[f'{where} exclude-newer'] = entry.exclude_newer
-            found |= {f'{where} {package}': cutoff for package, cutoff in entry.exclude_newer_package.items()}
+            found |= {
+                f'{where} {_package_name(package)}': cutoff for package, cutoff in entry.exclude_newer_package.items()
+            }
         return found
 
 

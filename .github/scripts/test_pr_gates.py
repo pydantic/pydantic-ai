@@ -3455,6 +3455,15 @@ def test_a_renamed_file_keeps_the_pusher_who_wrote_the_exemption_at_its_old_path
     assert verdicts(github)['cooldown'].failures
 
 
+def test_a_respelled_package_name_keeps_the_pusher_who_wrote_the_exemption() -> None:
+    """uv keys a package by its normalized name, so `termflow_md` and `termflow-md` are one entry."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(
+        pyproject(), pyproject(termflow__md=LATER), pushes=pushes, pushed={BRANCHED: pyproject(termflow_md=LATER)}
+    )
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
 def test_a_push_that_changes_other_cutoffs_does_not_exclude_its_pusher() -> None:
     """An approver who merged `main` into the branch changed another entry, not the widened one."""
     head = pyproject(a=LATER, termflow__md=LATER)
