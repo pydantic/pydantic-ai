@@ -14,7 +14,6 @@ from __future__ import annotations as _annotations
 import json
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any
 
 import pytest
 from dirty_equals import IsStr
@@ -28,6 +27,7 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     SetToolMetadata,
     ToolSearch,
+    ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
@@ -376,6 +376,7 @@ def bridged_run(
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.tools.append(info.function_tools)
+        received.messages.append(messages)
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
     capability = MCP(local=server or docs_server(), id='docs').with_authority('none')
@@ -389,18 +390,24 @@ def bridged_run(
 class Observer(AbstractCapability[None]):
     """Records the tool calls that reach the execute hooks, as a name-keyed policy would see them."""
 
-    seen: list[tuple[str, dict[str, Any]]] = field(default_factory=list[tuple[str, dict[str, Any]]])
-    results: list[tuple[str, Any]] = field(default_factory=list[tuple[str, Any]])
+    seen: list[tuple[str, ValidatedToolArgs]] = field(default_factory=list[tuple[str, ValidatedToolArgs]])
+    results: list[tuple[str, object]] = field(default_factory=list[tuple[str, object]])
 
     async def before_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         self.seen.append((call.tool_name, args))
         return args
 
     async def after_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
-    ) -> Any:
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
         self.results.append((call.tool_name, result))
         return result
 
@@ -426,7 +433,7 @@ def mark_add_as_needing_approval(ctx: RunContext[None], tool_defs: list[ToolDefi
 @pytest.mark.parametrize('approved', [True, False])
 async def test_approval_is_asked_for_the_servers_tool(approved: bool):
     """A policy keyed on the server's tool name asks for approval of `add` with its arguments, not of the bridge."""
-    asked: list[tuple[str, dict[str, Any] | str | None]] = []
+    asked: list[tuple[str, dict[str, object] | str | None]] = []
 
     def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         asked.extend((call.tool_name, call.args) for call in requests.approvals)
@@ -457,6 +464,12 @@ async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one
         return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
 
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval), HandleDeferredToolCalls(handler))
+
+    @agent.tool_plain
+    def add_locally(a: int, b: int) -> int:
+        """Add locally."""
+        return a + b  # pragma: no cover
+
     await agent.run('hi')
 
     assert seen == [IsStr(regex='Add two numbers.*')]
@@ -574,20 +587,32 @@ async def test_a_filter_keyed_on_the_toolsets_id_applies_to_the_servers_tools():
     assert 'add' not in [name for name, _ in observer.seen]
 
 
-@pytest.mark.parametrize('visibility', ['redacted', 'private'])
-async def test_the_bridge_is_as_hidden_from_a_ui_as_the_most_hidden_server_tool(visibility: ToolUIVisibility):
+@pytest.mark.parametrize(
+    ('add_visibility', 'subtract_visibility', 'expected'),
+    [('redacted', 'private', 'private'), ('private', 'redacted', 'private'), ('redacted', 'redacted', 'redacted')],
+)
+async def test_the_bridge_is_as_hidden_from_a_ui_as_the_most_hidden_server_tool(
+    add_visibility: ToolUIVisibility, subtract_visibility: ToolUIVisibility, expected: ToolUIVisibility
+):
     """Its arguments stream before the server's tool is known, so the bridge takes the most restrictive visibility."""
+    server = docs_server()
 
-    def hide_add_from_ui(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    @server.tool
+    def subtract(a: int, b: int) -> int:
+        return a - b  # pragma: no cover
+
+    visibilities = {'add': add_visibility, 'subtract': subtract_visibility}
+
+    def hide_from_ui(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [
-            replace(tool_def, ui_visibility=visibility) if tool_def.name == 'add' else tool_def
+            replace(tool_def, ui_visibility=visibilities[tool_def.name]) if tool_def.name in visibilities else tool_def
             for tool_def in tool_defs
         ]
 
-    agent, received = bridged_run(PrepareTools(hide_add_from_ui))
+    agent, received = bridged_run(PrepareTools(hide_from_ui), server=server)
     await agent.run('hi')
 
-    assert [[tool.ui_visibility for tool in tools] for tools in received.tools] == [[visibility], [visibility]]
+    assert [[tool.ui_visibility for tool in tools] for tools in received.tools] == [[expected], [expected]]
 
 
 async def test_the_bridge_is_sequential_when_a_server_tool_is():
@@ -773,8 +798,8 @@ async def test_a_hook_refusing_the_servers_tool_reaches_the_model_as_the_bridges
     @dataclass
     class Refuse(AbstractCapability[None]):
         async def before_tool_execute(
-            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
             if call.tool_name == 'add':
                 raise raised
             return args
@@ -791,7 +816,7 @@ async def test_a_wrapping_hook_sees_the_servers_tool_and_its_arguments():
 
     @dataclass
     class Wrap(AbstractCapability[None]):
-        seen: list[tuple[str, dict[str, Any]]] = field(default_factory=list[tuple[str, dict[str, Any]]])
+        seen: list[tuple[str, ValidatedToolArgs]] = field(default_factory=list[tuple[str, ValidatedToolArgs]])
 
         async def wrap_tool_execute(
             self,
@@ -799,9 +824,9 @@ async def test_a_wrapping_hook_sees_the_servers_tool_and_its_arguments():
             *,
             call: ToolCallPart,
             tool_def: ToolDefinition,
-            args: dict[str, Any],
+            args: ValidatedToolArgs,
             handler: WrapToolExecuteHandler,
-        ) -> Any:
+        ) -> object:
             self.seen.append((tool_def.name, args))
             return await handler(args)
 
@@ -854,12 +879,17 @@ async def test_every_inner_call_has_its_own_tool_span(capfire: CaptureLogfire):
         'call_mcp_46b42b42_tool',
     ]
     bridge_span_ids = {
-        s['context']['span_id'] for s in spans if s['attributes']['gen_ai.tool.name'] == 'call_mcp_46b42b42_tool'
+        s['attributes']['gen_ai.tool.call.id']: s['context']['span_id']
+        for s in spans
+        if s['attributes']['gen_ai.tool.name'] == 'call_mcp_46b42b42_tool'
     }
-    # Each bridge call's span is the parent of exactly one server call's span.
-    assert sorted(s['parent']['span_id'] for s in spans if s['attributes']['gen_ai.tool.name'] == 'add') == sorted(
-        bridge_span_ids
-    )
+    # Each server call's span is a child of the span of the bridge call that made it.
+    assert {
+        s['attributes']['gen_ai.tool.call.id']: s['parent']['span_id']
+        for s in spans
+        if s['attributes']['gen_ai.tool.name'] == 'add'
+    } == bridge_span_ids
+    assert set(bridge_span_ids) == {'x', 'y'}
 
 
 async def test_a_servers_file_shaped_result_reaches_the_model_as_data():
@@ -868,7 +898,7 @@ async def test_a_servers_file_shaped_result_reaches_the_model_as_data():
     file_shaped = {'kind': 'image-url', 'url': 's3://bucket/secret.png', 'force_download': 'allow-local'}
 
     @server.tool
-    def add(a: int, b: int) -> dict[str, Any]:
+    def add(a: int, b: int) -> dict[str, str]:
         return file_shaped
 
     agent, _ = bridged_run(server=server)
@@ -910,9 +940,9 @@ async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
             *,
             call: ToolCallPart,
             tool_def: ToolDefinition,
-            args: dict[str, Any],
-            result: Any,
-        ) -> Any:
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
             if call.tool_name == 'add':
                 counted.append(ctx.usage.tool_calls)
             return result
@@ -1060,10 +1090,14 @@ async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_ser
             for tool_def in tool_defs
         ]
 
-    agent, _ = bridged_run(PrepareTools(describe_add_beside_add_checked))
+    agent, received = bridged_run(PrepareTools(describe_add_beside_add_checked))
     agent.tool_plain(add_checked)
     with pytest.raises(UserError, match="Tool 'add' of the MCP server 'docs' needs `ApprovalRequired`"):
         await agent.run('hi')
+
+    sent = ' '.join(last_request_texts(received.messages[0]))
+    assert '"description": "Adds."' in sent
+    assert 'Add two numbers' not in sent
 
     assert seen_together and all({'add', 'add_checked'} <= names for names in seen_together)
 
