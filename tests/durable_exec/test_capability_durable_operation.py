@@ -2860,18 +2860,22 @@ async def test_durable_before_model_request_under_a_history_processing_container
         seen.append(messages)
         return ModelResponse(parts=[TextPart('done')])
 
+    durability = HarnessRecordingDurability(isolated=isolated)
     agent = Agent(
         FunctionModel(respond),
         name='nested',
-        capabilities=[
-            _durable_wrapper_under_a_history_processing_container(),
-            HarnessRecordingDurability(isolated=isolated),
-        ],
+        capabilities=[_durable_wrapper_under_a_history_processing_container(), durability],
     )
 
     await agent.run('hi')
 
     assert _prompts(seen[0]) == ['hi', 'x', 'own']
+    assert [name for name, _ in durability.results if '__capability__' in name] == snapshot(
+        [
+            'nested__capability__durable_wrapper.before_model_request',
+            'nested__capability__durable_leaf.before_model_request',
+        ]
+    )
 
 
 @requires_temporal
@@ -3977,9 +3981,9 @@ async def test_dbos_durable_before_model_request_under_a_history_processing_cont
 
     assert _prompts(seen[0]) == ['hi', 'x', 'own']
     steps = await dbos.list_workflow_steps_async(workflow_id)
-    assert 'dbos_history_processed__capability__durable_wrapper.before_model_request' in [
-        step['function_name'] for step in steps
-    ]
+    step_names = [step['function_name'] for step in steps]
+    assert 'dbos_history_processed__capability__durable_wrapper.before_model_request' in step_names
+    assert 'dbos_history_processed__capability__durable_leaf.before_model_request' in step_names
 
 
 @requires_dbos
