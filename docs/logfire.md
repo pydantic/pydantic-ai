@@ -358,7 +358,7 @@ Agent.instrument_all(InstrumentationSettings(use_aggregated_usage_attribute_name
 
 ### Capabilities and toolsets
 
-Agent run spans record what the run was made of. `pydantic_ai.capabilities` lists the [capabilities](capabilities/overview.md) configured for the run, and `pydantic_ai.toolsets` the [toolsets](toolsets.md) its model requests used, including what a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] or [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset] resolved to. Both are keyed by class, so a query can find the runs that used a class by key alone:
+The agent run span records the run's [capabilities](capabilities/overview.md) in `pydantic_ai.capabilities` and the [toolsets](toolsets.md) its model requests used in `pydantic_ai.toolsets`, including what a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] or [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset] resolved to. Both are keyed by class, so a query can find the runs that used a class by key alone:
 
 ```json
 {
@@ -374,19 +374,15 @@ Agent run spans record what the run was made of. `pydantic_ai.capabilities` list
 }
 ```
 
-The key is the Pydantic AI or [Pydantic AI Harness](harness/index.md) class the capability or toolset is or extends, under the path you import it from. A class of your own is listed under the class it extends, with its own name in `user_class`. `active` says whether the capability was in force on any model request or loaded by the end of the run, so you can tell a [deferred capability](capabilities/on-demand.md) the model loaded from one it never did. Each model request span lists the ids active on that step in `pydantic_ai.active_capabilities`.
-
-A capability that holds others lists them in its `members`, keyed the same way: a bundle such as Harness's [`Coder`](harness/coder.md) or your own [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] subclass, a capability whose [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] replaces it with others such as Harness's [`Skills`](harness/skills.md), and a deferred group. A plain `CombinedCapability` isn't listed itself, only what it holds.
-
-What's left out:
-
-- Unnamed pieces Pydantic AI and Harness build a capability from (private classes with no `id`). They count towards the capability you configured, and are left out entirely when an app adds one on its own.
-- The framework's own bookkeeping, such as the toolsets holding the agent's own tools and output tools. Capabilities the framework adds on your behalf, such as `Instrumentation` and `ToolSearch`, are listed.
+- The key is the Pydantic AI or [Pydantic AI Harness](harness/index.md) class the capability or toolset is or extends, under the path you import it from. A class of your own goes in `user_class`.
+- `active` says whether the capability was in force on any model request or loaded by the end of the run, so you can tell a [deferred capability](capabilities/on-demand.md) the model loaded from one it never did.
+- A capability that holds others lists them in `members`, keyed the same way: a bundle such as Harness's [`Coder`](harness/coder.md) or your own [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] subclass, a capability whose [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] replaces it with others such as Harness's [`Skills`](harness/skills.md), and a deferred group. A plain `CombinedCapability` isn't listed, only what it holds.
+- Left out: the toolsets holding the agent's own tools and output tools, and the unnamed private pieces Pydantic AI and Harness build a capability from, which count toward the capability you configured.
 - Under [durable execution](durable_execution/overview.md), a `DynamicToolset` is listed as itself, not as what it resolved to.
+- Identical toolset records are listed once, so the list's length isn't a toolset count.
+- An `id` you chose is always recorded. `user_class`, an id the run assigned, and an id taken from run content, such as a [skill](harness/skills.md)'s name, are recorded only with [`include_content`](#excluding-prompts-and-completions). An id derived from an MCP server's URL is never recorded, since a URL can carry credentials.
 
-Toolsets that record the same are listed once, so the list's length isn't a toolset count.
-
-An `id` you chose is always recorded. `user_class`, an id the run assigned (built from the class name), and an id taken from run content, such as a [skill](harness/skills.md)'s name, are recorded only with [`include_content`](#excluding-prompts-and-completions). An id derived from an MCP server's URL is never recorded, since a URL can carry credentials.
+Each model request span lists the capability ids active on that step in `pydantic_ai.active_capabilities`.
 
 ### Configuring data format
 

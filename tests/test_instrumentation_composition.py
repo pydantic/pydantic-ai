@@ -693,15 +693,43 @@ def test_class_path_passes_over_a_framework_class_not_exported_under_its_name() 
     assert public_class_path(OutputToolset) == 'pydantic_ai.toolsets.AbstractToolset'
 
 
-def test_class_path_falls_back_to_the_defining_module_when_no_export_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without the exporting modules in `sys.modules`, the nearest framework class records under its defining module.
+def test_class_path_is_the_public_path_when_no_export_is_in_sys_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The class path is the exported one even when the first lookup sees a `sys.modules` without the exporting modules.
 
-    As in a Temporal sandbox with lazy passthrough disabled, where failing would fail the run. Unit, not VCR: it needs
-    `sys.modules` without the exporting modules, which a recorded run can't set up.
+    As in a Temporal workflow sandbox, whose `sys.modules` starts without them and whose importer passes the
+    loaded `pydantic_ai` packages through on import. The path used to fall back to the private defining module
+    there, and the cache kept that answer for the process. Unit, not VCR: it needs a `sys.modules` without the
+    exporting modules, which a recorded run can't set up.
     """
+    import builtins
+    import sys
     from types import SimpleNamespace
 
     from pydantic_ai import _instrumentation
+    from pydantic_ai.capabilities import ToolSearch
 
-    monkeypatch.setattr(_instrumentation, 'sys', SimpleNamespace(modules={}))
-    assert public_class_path.__wrapped__(BillingGuard) == 'pydantic_ai.capabilities.abstract.AbstractCapability'
+    host_modules = dict(sys.modules)
+    sandbox_modules: dict[str, Any] = {}
+    host_import = builtins.__import__
+
+    def passthrough_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        parts = name.split('.')
+        for depth in range(1, len(parts) + 1):
+            prefix = '.'.join(parts[:depth])
+            sandbox_modules[prefix] = host_modules[prefix]
+        return host_import(name, *args, **kwargs)
+
+    public_class_path.cache_clear()
+    with monkeypatch.context() as sandbox:
+        sandbox.setattr(_instrumentation, 'sys', SimpleNamespace(modules=sandbox_modules))
+        sandbox.setattr(builtins, '__import__', passthrough_import)
+        assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'
+        assert public_class_path(BillingGuard) == 'pydantic_ai.capabilities.AbstractCapability'
+        assert public_class_path(OutputToolset) == 'pydantic_ai.toolsets.AbstractToolset'
+    assert 'pydantic_ai.capabilities' in sandbox_modules
+
+    # Out of the sandbox, the cache holds the same public paths, and a fresh lookup agrees.
+    assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'
+    public_class_path.cache_clear()
+    assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'
+    assert public_class_path(BillingGuard) == 'pydantic_ai.capabilities.AbstractCapability'

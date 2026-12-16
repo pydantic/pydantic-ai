@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import lru_cache, partial
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 from urllib.parse import urlparse
 
@@ -698,6 +699,7 @@ def _is_framework_private(cls: type) -> bool:
 
 
 # Bounded, as user classes can be created dynamically (per request or tenant) and a cache entry keeps its class alive.
+# Caching is safe as the answer doesn't depend on what's imported or on call order.
 @lru_cache(maxsize=1024)
 def public_class_path(cls: type[AbstractCapability[Any]] | type[AbstractToolset[Any]]) -> str:
     """The import path of the nearest Pydantic AI or Harness class in `cls`'s MRO, for run composition attributes.
@@ -709,18 +711,30 @@ def public_class_path(cls: type[AbstractCapability[Any]] | type[AbstractToolset[
     `pydantic_ai.capabilities._tool_search.ToolSearch`. A subpackage export is preferred over a
     top-level one so core classes read consistently, falling back to the top-level package.
     """
-    bases = [base for base in cls.__mro__ if _is_framework_class(base) and not _is_framework_private(base)]
-    for base in bases:
+    for base in cls.__mro__:
+        if not _is_framework_class(base) or _is_framework_private(base):
+            continue
         name = base.__name__
         parts = base.__module__.split('.')
         prefixes = ['.'.join(parts[:depth]) for depth in range(2, len(parts) + 1)]
-        # Read the module's namespace directly: `getattr` would run a deprecation shim's `__getattr__`.
         for prefix in [*itertools.takewhile(lambda p: not p.rpartition('.')[2].startswith('_'), prefixes), parts[0]]:
-            if (module := sys.modules.get(prefix)) is not None and vars(module).get(name) is base:
+            # Read the module's namespace directly: `getattr` would run a deprecation shim's `__getattr__`.
+            if vars(_loaded_package(prefix)).get(name) is base:
                 return f'{prefix}.{name}'
-    # No exporting module is loaded, as in a Temporal sandbox with lazy module passthrough disabled:
-    # record the nearest framework class under its defining module rather than fail the run.
-    return f'{bases[0].__module__}.{bases[0].__qualname__}'
+    # Unreachable: `AbstractCapability` and `AbstractToolset` are in every such MRO, exported from their packages.
+    raise AssertionError(f'{cls!r} extends no exported Pydantic AI or Harness class')  # pragma: no cover
+
+
+def _loaded_package(name: str) -> ModuleType:
+    """The module `name`, an ancestor package of a module that defines a class, so already imported in this process.
+
+    It's imported with `__import__` rather than read from `sys.modules`, so the answer doesn't depend on what the
+    current `sys.modules` holds: in a Temporal workflow sandbox, `sys.modules` is the sandbox's own, which may not
+    have the package yet, while `__import__` is the sandbox's importer, which passes the already-loaded
+    `pydantic_ai` and `pydantic_ai_harness` packages through rather than loading them again.
+    """
+    __import__(name)
+    return sys.modules[name]
 
 
 class _ComponentRecord(TypedDict, total=False):
