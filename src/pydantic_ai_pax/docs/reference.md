@@ -411,9 +411,10 @@ reads one with `load_skill`, as tool output, and a skill's `/command` sends it a
 line as the repository's data. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders load as before, regardless of folder trust.
 
-The folder where you started Pax sets the maximum authority for project MCP servers,
-even in a `/workspace` conversation. The same cap applies to a `.mcp.json` in any folder
-above it, up to the repository root. In an untrusted folder, the server's authority is `'none'`,
+Pax uses the session folder, not the sandbox workspace, to set the maximum authority
+for project MCP servers, even in a `/workspace` conversation. The same cap applies to
+`.mcp.json` files from the session folder up to the repository root. If you haven't
+trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 

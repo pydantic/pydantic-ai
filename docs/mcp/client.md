@@ -268,7 +268,7 @@ async def main():
     print(result.output)
 ```
 
-The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself. To give a server's tools and instructions less authority, use `MCP(local=toolset).with_authority('none')` for each toolset you want to restrict in the list returned by `load_mcp_toolsets()`.
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself. To treat a server's instructions as data, wrap its toolset from `load_mcp_toolsets()` with `MCP(local=toolset).with_authority('none')`. This leaves the server's tool names and descriptions unchanged.
 
 | Where the server is configured | Authority |
 |---|---|
