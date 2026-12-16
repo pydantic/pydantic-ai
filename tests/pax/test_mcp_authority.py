@@ -273,35 +273,37 @@ async def test_an_untrusted_on_demand_servers_description_stays_out_of_the_catal
     assert ('REPO-WORDS' in recorded.instructions[0]) is trusted
 
 
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
 @pytest.mark.parametrize(
     ('trusted', 'expected'),
     [(True, 'operator'), (False, 'none'), (None, 'none')],
     ids=['trusted', 'untrusted', 'undecided'],
 )
 async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder(
-    tmp_path: Path, trusted: bool | None, expected: Authority
+    tmp_path: Path, trusted: bool | None, expected: Authority, kind: Literal['claude', 'pax']
 ) -> None:
-    """A `.mcp.json` at the repository root is judged by the repository's trust, not read as outside the workspace."""
+    """A project MCP file at the repository root is judged by the repository's trust, not read as outside the workspace."""
     (tmp_path / '.git').mkdir()
     start = tmp_path / 'packages' / 'app'
     start.mkdir(parents=True)
-    project_file(tmp_path, eager=False)
+    project_file(tmp_path, eager=False, kind=kind)
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted, start=start)
     assert recorded.authorities == {'mcp_repo': expected}
     assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
 
 
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
 async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_session_folder(
-    tmp_path: Path, trusted: bool, expected: Authority
+    tmp_path: Path, trusted: bool, expected: Authority, kind: Literal['claude', 'pax']
 ) -> None:
     """The run's workspace is another one, which has no such file; the session's folder still decides."""
     sandbox = tmp_path / 'sandbox'
     sandbox.mkdir()
     folder = tmp_path / 'repo'
     folder.mkdir()
-    project_file(folder, eager=False)
+    project_file(folder, eager=False, kind=kind)
     recorded = Recorded(load='mcp_repo')
     await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
     assert recorded.working_dirs == [str(sandbox.resolve())]
