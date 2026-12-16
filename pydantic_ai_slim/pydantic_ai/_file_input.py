@@ -12,6 +12,7 @@ from .messages import (
     AudioMediaType,
     AudioUrl,
     BinaryContent,
+    DataCapabilityPart,
     DocumentMediaType,
     DocumentUrl,
     FileUrl,
@@ -25,7 +26,6 @@ from .messages import (
     UserPromptPart,
     VideoMediaType,
     VideoUrl,
-    _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -169,24 +169,30 @@ def inferred_media_type(item: SendableFile) -> str | None:
 def file_content(part: ModelRequestPart) -> Sequence[object]:
     """The items of `part` that can hold a file for the model, or none when `part` can't hold one.
 
-    That's the content of a user prompt, of a tool result that carries files, and of the user content a capability
-    with `'none'` authority sent: `within_ceiling` turns that into a `_CapabilityContentPart`, which is what a
-    `prepare_model_request` hook sees, since capability parts are rendered after it runs.
+    That's the content of a user prompt, of a tool result that carries files, and of a `DataCapabilityPart` whose
+    content is a sequence of user content rather than text or structured content. A `prepare_model_request` hook sees
+    capability parts unrendered, since they're rendered after it runs, so files reach it there: the user content a
+    capability with `'none'` authority sent, which `within_ceiling` turns into a `_CapabilityContentPart`, and data
+    kinds that carry files, such as a background tool's result.
     """
-    if isinstance(part, UserPromptPart | _CapabilityContentPart) and not isinstance(
-        part.content, str | StructuredContent
-    ):
-        return part.content
-    if isinstance(part, ToolReturnPart) and part.files:
-        return part.content_items()
-    return ()
+    if isinstance(part, ToolReturnPart):
+        return part.content_items() if part.files else ()
+    if isinstance(part, UserPromptPart):
+        content = part.content
+    elif isinstance(part, DataCapabilityPart):
+        content = part.model_content()
+    else:
+        return ()
+    return () if isinstance(content, str | StructuredContent) else content
 
 
 def with_file_content(part: ModelRequestPart, items: Sequence[object]) -> ModelRequestPart:
     """`part` with `items` in place of its `file_content`.
 
-    A capability's content stays a part of the same kind, with its source and attribution, so what replaces a file in
-    it still reaches the model as that capability's data.
+    A data capability part stays a part of the same kind, with its source, attribution, attributes and record id, so
+    what replaces a file in it still reaches the model as that kind's data. Its new content is a list of user content,
+    which may now hold text where a file was: a kind narrowed to text has no items to replace, and one narrowed to a
+    sequence of files only gets the text on this request's copy, which the renderer sends like any other text item.
     """
     if isinstance(part, ToolReturnPart):
         return replace(part, content=list(items) if isinstance(part.content, list | tuple) else items[0])

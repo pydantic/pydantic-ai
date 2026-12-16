@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     TextContent,
     TextPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -35,7 +36,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness import CodeMode, ConvertFiles
+from pydantic_ai_harness import BackgroundTools, CodeMode, ConvertFiles
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 if TYPE_CHECKING:
@@ -180,6 +182,62 @@ class TestConvertFiles:
         assert kept.kind == 'pydantic_ai.capability_content'
         assert kept.source == CapabilitySource('plugin', authority='none')
         assert kept.model_content() == [bmp]
+
+    async def test_bmp_from_a_background_tool_is_converted_in_its_result(self) -> None:
+        """A background tool's files reach the hook in its `BackgroundToolResultPart`, a capability part not yet rendered.
+
+        The converted image takes the original's place inside that part, so the model reads it in the `<tool_result>`
+        frame, and the history keeps the original.
+        """
+        requests: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(messages)
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            if any(isinstance(part, UserPromptPart) and not isinstance(part.content, str) for part in last.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            if any(isinstance(part, ToolReturnPart) for part in last.parts):
+                return ModelResponse(parts=[TextPart('waiting')])
+            return ModelResponse(parts=[ToolCallPart('screenshot', {}, tool_call_id='call-1')])
+
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp', identifier='shot-1')
+        agent = Agent(
+            FunctionModel(model, profile=_profile('image/png')), capabilities=[ConvertFiles(), BackgroundTools()]
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def screenshot() -> ToolReturn:
+            return ToolReturn('taken', content=[bmp])
+
+        result = await agent.run('Take a screenshot')
+
+        sent = [part.content for part in requests[-1][-1].parts if isinstance(part, UserPromptPart)]
+        assert [
+            content if isinstance(content, str) else [_media_type_or_item(item) for item in content] for content in sent
+        ] == snapshot(
+            [
+                '<system>The accompanying <tool_result tool_name="screenshot" tool_call_id="call-1"> is part of what the `screenshot` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+                [
+                    TextContent(content='<tool_result tool_name="screenshot" tool_call_id="call-1">'),
+                    TextContent(content='taken'),
+                    'image/png',
+                    TextContent(content='</tool_result>'),
+                ],
+            ]
+        )
+        (converted,) = _images(requests[-1])
+        assert _format(converted) == 'PNG'
+        assert converted.identifier == 'shot-1'
+        [kept] = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, BackgroundToolResultPart)
+        ]
+        assert kept.source == ToolResultSource(tool_name='screenshot', tool_call_id='call-1')
+        assert (kept.tool_call_id, kept.content) == ('call-1', ['taken', bmp])
 
     async def test_bmp_in_tool_result_list_is_converted(self) -> None:
         recorder = _Recorder(_profile('image/png'), call_tool='snapshot')
