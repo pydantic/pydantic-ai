@@ -1612,6 +1612,81 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
         assert len(result.metadata['tool_calls']) == 4
 
+    async def test_a_denied_unawaited_call_is_not_listed(self) -> None:
+        """A denied call ran nothing, so it isn't listed among the unawaited calls that started."""
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        def needs_approval(value: int) -> str:
+            """A tool that requires approval."""
+            raise _ApprovalRequired()
+
+        def mark() -> str:
+            """Mark a point."""
+            return 'marked'
+
+        async def handler(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+            return DeferredToolResults(
+                approvals={call.tool_call_id: ToolDenied(message='nope') for call in requests.approvals}
+            )
+
+        from pydantic_ai.capabilities import HandleDeferredToolCalls  # optional-version probe
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(needs_approval), Tool(mark, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper, root_capability=HandleDeferredToolCalls(handler=handler))
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool(
+            'run_code',
+            # The sequential `mark()` waits for the calls started before it, so both have settled when the code ends.
+            {'code': 'a = record(value=1)\nb = needs_approval(value=2)\nc = mark()\n"done"'},
+            ctx,
+            tools['run_code'],
+        )
+
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+2 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- mark({}) returned 'marked'
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': 'done',
+            }
+        )
+
+    async def test_a_single_unawaited_call_is_named_in_the_singular(self) -> None:
+        """The note counts one call as one call."""
+
+        async def hang() -> str:
+            """Never return."""
+            await anyio.Event().wait()
+            raise AssertionError('unreachable')
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(hang))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool('run_code', {'code': 'a = hang()\n"done"'}, ctx, tools['run_code'])
+
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+1 nested tool call was not awaited, so the code got an unresolved future instead of its result, but it started anyway:
+- hang({}) was stopped when the code finished, before it returned, and may already have applied its change: check its effect before calling it again
+Calling it again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': 'done',
+            }
+        )
+
     async def test_unawaited_call_that_never_started_is_not_listed(self) -> None:
         """In `'sequential'` mode a call runs only when awaited, so one never awaited ran nothing to report."""
         executed: list[int] = []

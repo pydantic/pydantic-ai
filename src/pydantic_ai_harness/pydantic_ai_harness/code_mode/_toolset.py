@@ -407,10 +407,20 @@ def _describe_unawaited_calls(execution: RunCodeExecution) -> str:
             'check its effect before calling it again'
         )
 
+    if len(calls) == 1:
+        header = (
+            '1 nested tool call was not awaited, so the code got an unresolved future instead of its result, but it'
+        )
+        again = 'Calling it again'
+    else:
+        header = (
+            f'{len(calls)} nested tool calls were not awaited, so the code got unresolved futures instead of their '
+            'results, but each one'
+        )
+        again = 'Calling one again'
     return (
-        f'{len(calls)} nested tool calls were not awaited, so the code got unresolved futures instead of their '
-        f'results, but each one started anyway:\n{_describe_calls(calls, outcome)}\n'
-        'Calling one again repeats whatever it already did. Use `await` to get a result.'
+        f'{header} started anyway:\n{_describe_calls(calls, outcome)}\n'
+        f'{again} repeats whatever it already did. Use `await` to get a result.'
     )
 
 
@@ -956,12 +966,15 @@ class RunCodeExecution:
     def record_unawaited(self, undelivered: Sequence[Coroutine[Any, Any, object]]) -> None:
         """Record the nested calls among a finished feed's `undelivered` dispatches that started running.
 
-        One stopped before it started ran nothing, so it is left out.
+        One stopped before it started, or denied, ran nothing, so it is left out.
         """
         for call in undelivered:
             tool_call_id = self.dispatched_calls.get(call)
-            if tool_call_id is not None and tool_call_id in self.nested_calls:
-                self.unawaited_call_ids.append(tool_call_id)
+            if tool_call_id is None or tool_call_id not in self.nested_calls:
+                continue
+            if (result := self.nested_returns.get(tool_call_id)) is not None and result.outcome == 'denied':
+                continue
+            self.unawaited_call_ids.append(tool_call_id)
 
     async def stop_claimed_launches(self) -> None:
         """Cancel each claimed launch still running, for a dispatch that could not stop its own.
