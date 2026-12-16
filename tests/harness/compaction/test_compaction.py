@@ -7589,11 +7589,21 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     assert with_loaded == without
 
 
+class _CartItem(TypedDict):
+    name: str
+    qty: int
+    note: str
+
+
+class _Cart(TypedDict):
+    items: list[_CartItem]
+
+
 @pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
 async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Literal['sliding_window', 'summarizing']):
     """A strategy that drops the request holding a key's latest statement sends the model the current value."""
 
-    def cart(qty: int) -> dict[str, Any]:
+    def cart(qty: int) -> _Cart:
         return {'items': [{'name': f'item{i}', 'qty': qty if i == 3 else i, 'note': 'a long note'} for i in range(12)]}
 
     sent: list[list[ModelMessage]] = []
@@ -7610,7 +7620,7 @@ async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Lite
             keep_messages=2,
         )
     )
-    state: dict[str, Any] = {'cart': cart(1)}
+    state: dict[str, _Cart] = {'cart': cart(1)}
     agent = Agent(
         FunctionModel(respond),
         capabilities=[
