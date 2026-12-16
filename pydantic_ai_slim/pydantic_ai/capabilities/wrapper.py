@@ -327,6 +327,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
 
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        return self.wrapped._needs_replay_patch(patch_id)
+
     def durable_traits(self) -> DurableTraits:
         # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
         return replace(self.wrapped.durable_traits(), safe_at_runtime=False)

@@ -1460,7 +1460,8 @@ steer: decide\
         monkeypatch.setattr(RunDurability, '_patched', patched)
         worker = Agent[object, str](TestModel(), name='worker')
         roster = SubAgents[object](agents=[SubAgent(worker)])
-        parent = Agent[object, str](TestModel(call_tools=[]), capabilities=[roster])
+        traits = roster.durable_traits()
+        parent = Agent[object, str](TestModel(call_tools=[]), capabilities=[roster.prefix_tools('team')])
         await parent.run('go')
         assert probes == []
         async with DelegationTasks(agents={'other': SubAgent(worker, max_calls=1)}).opened() as owner:
@@ -1470,7 +1471,7 @@ steer: decide\
                 )
                 await parent.run('go')
         assert set(probes) == {'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'}
-        assert not roster.durable_traits().replay_patches
+        assert roster.durable_traits() == traits
 
     @pytest.mark.parametrize('completed', [1, 2], ids=['pending-refusal', 'recorded-refusal'])
     async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:

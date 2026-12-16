@@ -71,6 +71,8 @@ from pydantic_ai_harness.sub_agents._toolset import (
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
 
+_REFUSAL_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
+
 _TASK_CONTROL_INSTRUCTIONS = (
     'Manage the tasks you started with `list_tasks`, `check_task` (see what a running task is doing), '
     '`message_task` (steer a running task, or resume a finished one), `answer_task` (answer the question a task '
@@ -561,13 +563,15 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         return toolsets
 
     def durable_traits(self) -> DurableTraits:
-        """Ask before concurrent run setup, including limits supplied by the bound task owner."""
+        return DurableTraits(replay_patches=(_REFUSAL_PATCH,))
+
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        if patch_id != _REFUSAL_PATCH:
+            return super()._needs_replay_patch(patch_id)
         owner = DelegationTasks.current()
-        if any(a.max_calls is not None for a in self._by_name.values()) or (
+        return any(a.max_calls is not None for a in self._by_name.values()) or (
             owner is not None and any(a.max_calls is not None for a in owner.agents.values())
-        ):
-            return DurableTraits(replay_patches=('pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow',))
-        return DurableTraits()
+        )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SubAgents[AgentDepsT]:
         """A per-run copy that counts this run's delegations against `max_calls`.
@@ -580,8 +584,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if at_max_depth(self.max_depth):
             return replace_no_init(self, _delegation_off=True)
         run = replace_no_init(self, _calls=Counter[str]())
-        if patches := self.durable_traits().replay_patches:
-            run._refuse_in_workflow = await replay_patched(ctx, patches[0])
+        if self._needs_replay_patch(_REFUSAL_PATCH):
+            run._refuse_in_workflow = await replay_patched(ctx, _REFUSAL_PATCH)
         if self.agent_folders is None:
             return run
         run._per_run = True

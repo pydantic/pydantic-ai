@@ -379,6 +379,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     registered durable operations.
     """
 
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        """Whether this run can use a declared patch. Checked before concurrent `for_run` hooks."""
+        return True
+
     def durable_traits(self) -> DurableTraits:
         """What durable execution engines need to know about this capability before any run.
 
