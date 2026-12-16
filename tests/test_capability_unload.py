@@ -1,4 +1,8 @@
-"""Unloading a deferred capability during a run, from code: `RunContext.unload_capability()`."""
+"""Unloading a deferred capability during a run, from code: `RunContext.unload_capability()`.
+
+These public API tests use FunctionModel rather than VCR to schedule calls on either side of an unload
+and inspect the exact tools and history the agent offers on each step, before provider translation.
+"""
 
 from __future__ import annotations
 
@@ -279,14 +283,11 @@ async def test_model_can_load_a_reloadable_capability_the_application_unloaded()
     assert parse_loaded_capabilities(messages) == {'refunds'}
     assert code_unloaded_capability_ids(messages) == {}
     assert _tool_returns(messages)['refund_status'] == 'A1: refunded'
-    reveals = [
-        part.tools_added or part.tools_removed
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolAvailabilityDeltaPart)
+    assert _parts(messages, ToolAvailabilityDeltaPart) == [
+        ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='call-0'),
+        _REMOVED,
+        ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='call-2'),
     ]
-    assert reveals == [['refund_status']] * 3
 
 
 async def test_a_non_reloadable_unload_is_folded_from_history_when_the_conversation_resumes() -> None:
@@ -1772,7 +1773,10 @@ async def test_an_unloaded_capabilitys_tools_are_withdrawn_if_they_changed_since
 
 
 def test_an_unload_record_pickled_before_unloaded_existed_unpickles_without_it() -> None:
-    """A durable engine's codec or a stored workflow input can hold a part pickled before the field was added."""
+    """A durable engine's codec or a stored workflow input can hold a part pickled before the field was added.
+
+    Not a VCR test: unpickling an old message part makes no model request.
+    """
     old = CapabilityLoadDeltaPart.__new__(CapabilityLoadDeltaPart)
     old.__dict__.update(loaded=['refunds'], tool_call_id=None, part_kind='capability-load-delta')
     assert pickle.loads(pickle.dumps(old)) == CapabilityLoadDeltaPart(loaded=['refunds'])
@@ -1849,6 +1853,35 @@ async def test_a_client_load_does_not_end_a_revocation_in_the_server_history() -
     assert resumed.catalogs[0] == []
     assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+@pytest.mark.parametrize('client_ids', [('refunds',), ('refunds', 'billing'), ('billing', 'refunds')])
+async def test_reused_call_ids_preserve_server_and_unrelated_client_loads(client_ids: tuple[str, ...]) -> None:
+    """A resumed run keeps each valid exchange, without granting access to the revoked tool."""
+
+    def exchange(name: str) -> list[ModelMessage]:
+        return [
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': name}, tool_call_id='shared')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='shared')]),
+        ]
+
+    server = [
+        *exchange('guardrail'),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)]),
+    ]
+    client = sanitize_messages([message for name in client_ids for message in exchange(name)])
+    expected = ['guardrail', *[name for name in client_ids if name != 'refunds']]
+    resumed = Script(['refund_status'], skip=len(expected))
+    result = await resumed.agent().run('Again?', message_history=[*server, *client])
+
+    messages = result.all_messages()
+    assert messages[0] == server[0]
+    assert _parts(messages, LoadCapabilityReturnPart)[0] == server[1].parts[0]
+    assert [call.capability_id for call in _parts(messages, LoadCapabilityCallPart)] == expected
+    assert len(_parts(messages, LoadCapabilityReturnPart)) == len(expected)
+    assert parse_loaded_capabilities(messages) == set(expected)
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert _tool_returns(result.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
 
 
 async def test_dropping_a_clients_revoked_load_does_not_leave_its_tool_call_to_resume() -> None:

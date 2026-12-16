@@ -527,45 +527,53 @@ def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> 
     }
     if not revoked:
         return messages
-    dropped_calls = _client_load_calls_of(messages, revoked)
+    return filter_revoked_loads(messages, revoked)
+
+
+def filter_revoked_loads(
+    messages: Sequence[ModelMessage], revoked: set[str], *, client_start: int | None = None
+) -> list[ModelMessage]:
+    """Filter sanitized history, or return just the client suffix for a UI adapter before sanitization.
+
+    Observe calls in order, like `LoadExchanges.observe`. An id can be reused, so each return belongs to the
+    most recent parseable call with that id. A trusted call can disallow a client's return, never the reverse.
+    """
+    blocked: set[str] = set()
+    start = client_start or 0
     result: list[ModelMessage] = []
-    for message in messages:
-        from_client = _holds_client_loads(message)
-        parts = [
-            kept for part in message.parts if (kept := _without_load_of(part, revoked, dropped_calls, from_client))
-        ]
-        if parts:
-            result.append(message if parts == message.parts else replace(message, parts=parts))
-        elif isinstance(message, ModelRequest):
-            # Kept, emptied: dropped, it could leave a tool call before it as the last message, which a run resumes.
+    for index, message in enumerate(messages):
+        client = _holds_client_loads(message) if client_start is None else index >= client_start
+        parts = [kept for part in message.parts if (kept := _without_load_of(part, revoked, blocked, client))]
+        if index < start:
+            continue
+        if not client:
+            result.append(message)
+        elif parts:
+            result.append(replace(message, parts=parts))
+        elif client_start is None and isinstance(message, ModelRequest):
+            # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
             result.append(replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])]))
     return result
 
 
-def _client_load_calls_of(messages: Sequence[ModelMessage], revoked: set[str]) -> set[str]:
-    """The ids of the `load_capability` calls of `revoked` capabilities whose returns a client's history holds."""
-    calls = {
-        part.tool_call_id: part.capability_id
-        for message in messages
-        for part in message.parts
-        if isinstance(part, LoadCapabilityCallPart)
-    }
-    return {
-        part.tool_call_id
-        for message in messages
-        if _holds_client_loads(message)
-        for part in message.parts
-        if isinstance(part, LoadCapabilityReturnPart) and calls.get(part.tool_call_id) in revoked
-    }
-
-
 def _without_load_of(
-    part: ModelRequestPart | ModelResponsePart, revoked: set[str], dropped_calls: set[str], from_client: bool
+    part: ModelRequestPart | ModelResponsePart, revoked: set[str], blocked: set[str], client: bool
 ) -> ModelRequestPart | ModelResponsePart | None:
-    """`part` without a client's load of the `revoked` capabilities, or `None` if nothing is left of it."""
-    if isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart)):
-        return None if part.tool_call_id in dropped_calls else part
-    if not from_client or not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
+    """Track each call until another takes its id. Duplicate returns must not revive a revoked load."""
+    if isinstance(part, LoadCapabilityCallPart) and (name := part.capability_id) is not None:
+        if name in revoked:
+            blocked.add(part.tool_call_id)
+            return None if client else part
+        blocked.discard(part.tool_call_id)
+    return _filter_client_part(part, revoked, blocked) if client else part
+
+
+def _filter_client_part(
+    part: ModelRequestPart | ModelResponsePart, revoked: set[str], blocked: set[str]
+) -> ModelRequestPart | ModelResponsePart | None:
+    if isinstance(part, LoadCapabilityReturnPart) and part.tool_call_id in blocked:
+        return None
+    if not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
         return part
     loaded = [capability_id for capability_id in part.loaded if capability_id not in revoked]
     return replace(part, loaded=loaded) if loaded or part.unloaded else None

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
@@ -30,9 +30,8 @@ from typing_extensions import TypeVar
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._deferred_capabilities import (
-    LoadCapabilityCallPart,
-    LoadCapabilityReturnPart,
     code_unloaded_capability_ids,
+    filter_revoked_loads,
     without_tool_removals,
 )
 from pydantic_ai._instrumentation import record_exception
@@ -55,7 +54,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
-    ModelResponsePart,
     ModelResponseRejectedEvent,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
@@ -675,30 +673,7 @@ def _drop_revoked_capability_loads(
     """
     if not revoked:
         return list(messages)
-    dropped_calls = {
-        part.tool_call_id
-        for message in (*trusted_history, *messages)
-        for part in message.parts
-        if isinstance(part, LoadCapabilityCallPart) and part.capability_id in revoked
-    }
-    result: list[ModelMessage] = []
-    for message in messages:
-        parts = [kept for part in message.parts if (kept := _without_revoked_load(part, revoked, dropped_calls))]
-        if parts:
-            result.append(replace(message, parts=parts))
-    return result
-
-
-def _without_revoked_load(
-    part: ModelRequestPart | ModelResponsePart, revoked: set[str], dropped_calls: Collection[str]
-) -> ModelRequestPart | ModelResponsePart | None:
-    """`part` without the loads of the `revoked` capabilities, or `None` if nothing is left of it."""
-    if isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart)):
-        return None if part.tool_call_id in dropped_calls else part
-    if not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
-        return part
-    loaded = [capability_id for capability_id in part.loaded if capability_id not in revoked]
-    return replace(part, loaded=loaded) if loaded or part.unloaded else None
+    return filter_revoked_loads((*trusted_history, *messages), revoked, client_start=len(trusted_history))
 
 
 def _take_new_turn(
