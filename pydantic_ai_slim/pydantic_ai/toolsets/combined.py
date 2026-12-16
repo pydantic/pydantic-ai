@@ -5,6 +5,8 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
+import anyio
+
 from .._run_context import AgentDepsT, RunContext
 from .._utils import gather
 from ..exceptions import UserError
@@ -25,12 +27,14 @@ class _CombinedToolsetTool(ToolsetTool[AgentDepsT]):
 class CombinedToolset(AbstractToolset[AgentDepsT]):
     """A toolset that combines multiple toolsets.
 
+    Each successful entry opens its own child contexts. Nested entries in the same task close in reverse order.
+
     See [toolset docs](../toolsets.md#combining-toolsets) for more information.
     """
 
     toolsets: Sequence[AbstractToolset[AgentDepsT]]
 
-    _exit_stack: AsyncExitStack | None = field(init=False, default=None)
+    _exit_stacks: list[tuple[int, AsyncExitStack]] = field(init=False, default_factory=list[tuple[int, AsyncExitStack]])
 
     @property
     def id(self) -> str | None:
@@ -51,16 +55,22 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
         return replace(self, toolsets=new_toolsets)
 
     async def __aenter__(self) -> Self:
+        task_id = anyio.get_current_task().id
         async with AsyncExitStack() as exit_stack:
             for toolset in self.toolsets:
                 await exit_stack.enter_async_context(toolset)
-            self._exit_stack = exit_stack.pop_all()
+            self._exit_stacks.append((task_id, exit_stack.pop_all()))
         return self
 
-    async def __aexit__(self, *args: Any) -> bool | None:
-        if self._exit_stack is not None:
-            await self._exit_stack.aclose()
-            self._exit_stack = None
+    async def __aexit__(self, *args: object) -> None:
+        if self._exit_stacks:
+            task_id = anyio.get_current_task().id
+            # An exit stack can be handed to another task. If this task didn't enter the toolset, use the latest entry.
+            index = next(
+                (-offset for offset, (owner, _) in enumerate(reversed(self._exit_stacks), 1) if owner == task_id), -1
+            )
+            _, exit_stack = self._exit_stacks.pop(index)
+            await exit_stack.aclose()
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         return self._merge_tools(await gather(*(toolset.get_tools(ctx) for toolset in self.toolsets)))
