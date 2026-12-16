@@ -482,7 +482,9 @@ def head_pushers(
 
 def _package_name(name: str) -> str:
     """The name uv keys a package by (PEP 503): `termflow_md` and `Termflow.MD` are `termflow-md`."""
-    return re.sub(r'[-_.]+', '-', name).lower()
+    normalized = re.sub(r'[-_.]+', '-', name).lower()
+    # A name uv rejects is quoted, so it never equals a key that names a table's own cutoff.
+    return normalized if re.fullmatch(r'[a-z0-9-]+', normalized) else json.dumps(normalized)
 
 
 Cutoff = bool | datetime | date | str
@@ -515,11 +517,12 @@ class _Uv(_Cutoffs):
         if self.exclude_newer is not None:
             found[GLOBAL_CUTOFF] = self.exclude_newer
         for entry in self.index:
-            where = f'index {entry.name or entry.url}'
+            where = f'index {json.dumps(entry.name or entry.url)}'
             if entry.exclude_newer is not None:
-                found[f'{where} exclude-newer'] = entry.exclude_newer
+                found[f'{where} {GLOBAL_CUTOFF}'] = entry.exclude_newer
             found |= {
-                f'{where} {_package_name(package)}': cutoff for package, cutoff in entry.exclude_newer_package.items()
+                f'{where} package {_package_name(package)}': cutoff
+                for package, cutoff in entry.exclude_newer_package.items()
             }
         return found
 
