@@ -77,6 +77,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -92,6 +93,7 @@ from pydantic_ai.realtime import (
     RealtimeSession,
     RealtimeTurnCompleteEvent,
 )
+from pydantic_ai.realtime._utils import wrap_seeded_system_prompts
 from pydantic_ai.realtime.codec import (
     OutputTranscript,
     RealtimeCodecEvent,
@@ -3100,6 +3102,21 @@ def _wire_texts(sent: Sequence[ToolResult]) -> list[str]:
     return [item.content if isinstance(item, TextContent) else str(item) for item in result.content or []]
 
 
+async def _session_calling(agent: Agent[None, str], tool_name: str) -> tuple[list[ModelMessage], list[ToolResult]]:
+    """The history of a session in which the model calls `tool_name`, and the tool results it sent."""
+    connection = _Connection([ToolCall(tool_call_id='tc_1', tool_name=tool_name, args='{}'), ResponseDone()])
+
+    class _Model(_RecordingModel):
+        @asynccontextmanager
+        async def connect(self, **kwargs: Any) -> AsyncGenerator[RealtimeConnection]:
+            yield connection
+
+    async with agent.realtime(_Model()).session() as session:
+        async for _ in session:  # pragma: no branch
+            pass
+    return session.all_messages(), [frame for frame in connection.sent if isinstance(frame, ToolResult)]
+
+
 async def _tool_content_in_run_and_session(
     agent: Agent[None, str], tool_name: str
 ) -> tuple[list[ModelRequestPart], list[ModelRequestPart], list[ToolResult]]:
@@ -3111,18 +3128,8 @@ async def _tool_content_in_run_and_session(
         return ModelResponse(parts=[TextPart('Done.')])
 
     run = await agent.run('Hi', model=FunctionModel(answer))
-    connection = _Connection([ToolCall(tool_call_id='tc_1', tool_name=tool_name, args='{}'), ResponseDone()])
-
-    class _Model(_RecordingModel):
-        @asynccontextmanager
-        async def connect(self, **kwargs: Any) -> AsyncGenerator[RealtimeConnection]:
-            yield connection
-
-    async with agent.realtime(_Model()).session() as session:
-        async for _ in session:  # pragma: no branch
-            pass
-    sent = [frame for frame in connection.sent if isinstance(frame, ToolResult)]
-    return _user_channel(run.all_messages()), _user_channel(session.all_messages()), sent
+    messages, sent = await _session_calling(agent, tool_name)
+    return _user_channel(run.all_messages()), _user_channel(messages), sent
 
 
 @pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
@@ -3198,3 +3205,33 @@ async def test_session_keeps_nested_call_content_no_capability_lowers_as_returne
     assert session_part.content is nested
     assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
     assert _wire_texts(sent) == ['page text', 'plain text']
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_new_session_shows_a_capabilitys_tool_content_as_the_old_one_was_sent() -> None:
+    """A session seeded with the history of one that called a capability's tool shows the model the content as it was sent."""
+
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='page text')
+
+    agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
+    history, sent = await _session_calling(agent, 'fetch')
+
+    restarted = _RecordingModel()
+    await _drain(agent, restarted, message_history=history)
+
+    def squashed(texts: Sequence[str]) -> str:
+        return ''.join(''.join(texts).split())
+
+    seeded = [
+        part.content if isinstance(part.content, str) else ''.join(_item_text(item) for item in part.content)
+        for message in wrap_seeded_system_prompts(restarted.messages or [])
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert squashed(_wire_texts(sent)) in squashed(seeded)
+
+
+def _item_text(item: UserContent) -> str:
+    return item.content if isinstance(item, TextContent) else str(item)
