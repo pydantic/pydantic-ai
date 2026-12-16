@@ -1123,19 +1123,45 @@ async def test_shell_lines_are_not_forwarded(tmp_path: Path, repository: Path) -
         assert not marker.exists()
 
 
-async def test_a_session_that_takes_no_messages_says_how_to_fix_it(tmp_path: Path, repository: Path) -> None:
-    """With `sessions.accept_messages` off in a workspace's session, its prompts are refused with what to ask the user."""
+async def test_a_session_that_takes_no_messages_says_why(
+    tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused prompt says why and what to ask the user; `session_start` refuses before starting a session."""
     async with parent(tmp_path) as made:
-        workspace = await created(made.tools, repository)
-        await made.tools.session_start(made.ctx, workspace, 'say hi')
-        await made.tools.session_wait(made.ctx, workspace, timeout=10)
-        [session] = made.sessions_in((await made.tools.workspaces().get(workspace)).path)
+        tools = made.tools
+        workspace = await created(tools, repository)
+        starting, sending = tools_module.reported(tools.session_start), tools_module.reported(tools.session_send)
+        refused = f'Error: The session of workspace {workspace} takes no messages from you: '
+        off = (
+            '`sessions.accept_messages` is off. The user can turn it on with `/set sessions.accept_messages true`. '
+            'Ask the user to prompt it themselves.'
+        )
+        long = 'x' * (tools_module.MAX_MESSAGE_BYTES + 1)
+        assert await starting(made.ctx, workspace, long) == (
+            f'Error: A prompt is at most {tools_module.MAX_MESSAGE_BYTES} UTF-8 bytes; send a shorter one.'
+        )
+        settings = made.shell.context.settings
+        made.shell.context.settings = settings.model_copy(update={'session_accept_messages': False})
+        assert await starting(made.ctx, workspace, 'say hi') == refused + off
+        assert made.built == [], 'no session started'
+        made.shell.context.settings = settings
+
+        await tools.session_start(made.ctx, workspace, 'say hi')
+        await tools.session_wait(made.ctx, workspace, timeout=10)
+        [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         runtime = made.shell.process.live.runtime(session.session_id or '')
         assert runtime is not None
         runtime.context.settings = runtime.context.settings.model_copy(update={'session_accept_messages': False})
-        refused = await tools_module.reported(made.tools.session_send)(made.ctx, workspace, 'say hi again')
-        assert refused.startswith(f'Error: The session of workspace {workspace} takes no messages from you (')
-        assert refused.endswith('`/set sessions.accept_messages true`, or to prompt the session themselves.')
+        assert await sending(made.ctx, workspace, 'say hi again') == refused + off
+        runtime.context.settings = runtime.context.settings.model_copy(update={'session_accept_messages': True})
+
+        def closing(text: str, *, sender: str, steer: bool = False) -> str:
+            raise RuntimeError('This session takes no messages from other processes.')
+
+        monkeypatch.setattr(runtime, 'send_message', closing)  # As a closing session refuses them.
+        assert await sending(made.ctx, workspace, 'say hi again') == (
+            refused + 'This session takes no messages from other processes. Ask the user to prompt it themselves.'
+        )
         assert made.ctx.in_flight.live() == (), 'nothing to track'
         assert orchestrator_messages(session.conversation.messages) == ['say hi']
 

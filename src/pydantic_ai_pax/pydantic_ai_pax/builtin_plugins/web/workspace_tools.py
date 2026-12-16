@@ -25,6 +25,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import ModelRequest, ModelRequestPart, ToolReturnPart
 from pydantic_ai_harness.ask_user import AskUserAnswer
+from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
 from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
@@ -50,6 +51,11 @@ SENDER = 'orchestrator'
 """The peer a session's model reads the orchestrator's prompts from."""
 ANSWERING_AGENT = 'the orchestrator'
 """Who a session's model reads the orchestrator's answers to its questions from."""
+ACCEPT_MESSAGES = 'sessions.accept_messages'
+ACCEPT_MESSAGES_OFF = (
+    '`sessions.accept_messages` is off. The user can turn it on with `/set sessions.accept_messages true`.'
+)
+"""Why a session refuses the orchestrator's prompts while the user-only setting is off."""
 
 
 class SessionAnswer(BaseModel):
@@ -383,6 +389,8 @@ class WorkspaceTools:
     async def session_start(self, ctx: RunContext[None], workspace: str, prompt: str) -> str:
         """Start a session in the workspace, unless it has one, and send it `prompt`; then `session_wait`."""
         _prompt_only(prompt)
+        if self.service.host.setting(ACCEPT_MESSAGES) is False:  # User-only, so a new session's too.
+            raise RuntimeError(_refused(workspace, ACCEPT_MESSAGES_OFF))
         async with self._using(workspace, start=True) as view:
             self._send(ctx, workspace, view, prompt)
             assert view.session is not None, 'a followed view has its snapshot'
@@ -404,14 +412,12 @@ class WorkspaceTools:
     def _send(self, ctx: RunContext[None], workspace: str, view: SessionView, text: str) -> None:
         """Deliver `text` as the orchestrator's message, which the session's model never reads as its user's."""
         live_id = self.links[workspace].live_id
+        session = self.service.live.get(live_id)
         try:
-            delivered = self.service.live.get(live_id).send_message(text, sender=SENDER)
+            delivered = session.send_message(text, sender=SENDER)
         except RuntimeError as exc:
-            raise RuntimeError(
-                f'The session of workspace {workspace} takes no messages from you ({exc}), as with '
-                '`sessions.accept_messages` off. Ask the user to turn it on with `/set sessions.accept_messages true`, '
-                'or to prompt the session themselves.'
-            ) from exc
+            off = session.setting(ACCEPT_MESSAGES) is False
+            raise RuntimeError(_refused(workspace, ACCEPT_MESSAGES_OFF if off else str(exc))) from exc
         view.sent_message(delivered)
         self._track(ctx, workspace, live_id, starting=delivered == 'started')
 
@@ -512,8 +518,16 @@ async def _stopped(link: _Link) -> None:
         await asyncio.gather(link.task, return_exceptions=True)
 
 
+def _refused(workspace: str, why: str) -> str:
+    return (
+        f'The session of workspace {workspace} takes no messages from you: {why} Ask the user to prompt it themselves.'
+    )
+
+
 def _prompt_only(text: str) -> None:
-    """Refuse a `/command` or a `!` line, which reaches the session's model as text and never runs."""
+    """Refuse a `/command` or a `!` line, which reaches the session's model as text and never runs, or too long a prompt."""
+    if len(text.encode()) > MAX_MESSAGE_BYTES:
+        raise ValueError(f'A prompt is at most {MAX_MESSAGE_BYTES} UTF-8 bytes; send a shorter one.')
     command = expand_bare_command(text.strip())
     if command.startswith('!') or is_command_input(command):
         raise ValueError(
