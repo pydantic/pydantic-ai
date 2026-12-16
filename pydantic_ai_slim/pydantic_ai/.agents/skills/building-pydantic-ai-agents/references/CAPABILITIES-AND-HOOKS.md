@@ -259,7 +259,7 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 - `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
 - A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere it propagates and fails the run.
 - Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several.
-- Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. A realtime session is a run and fires them too.
+- Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. An engine that suspends a run by ending it (AWS Lambda, Absurd, pgtask) doesn't fire `on_deactivate` at the suspension, nor roll back a load it interrupts: it fires once, at the end of the resumed run. A realtime session is a run and fires them too.
 - `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.
 
 ### Isolate Mutable State Per Run

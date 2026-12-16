@@ -35,7 +35,7 @@ from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
-from ._deactivation import raise_deactivation_errors
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -741,10 +741,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 newly_activated.append(capability)
         except BaseException as error:
             # Also a cancellation: what this call activated is deactivated either way, shielded so the cancellation
-            # can't skip it.
+            # can't skip it. Not when a durable engine suspends the run, which isn't over.
             rollback_errors: list[Exception] = []
-            with anyio.CancelScope(shield=True):
-                rollback_errors = await _deactivate_in_order(reversed(newly_activated), ctx)
+            if not suspends_run(ctx, error):
+                with anyio.CancelScope(shield=True):
+                    rollback_errors = await _deactivate_in_order(reversed(newly_activated), ctx)
             if rollback_errors and isinstance(error, Exception):
                 raise ExceptionGroup(
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
