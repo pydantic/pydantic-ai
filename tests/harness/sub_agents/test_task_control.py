@@ -1603,6 +1603,93 @@ class TestDynamicAgents:
         assert (created.agent_name, created.instructions, created.model) == ('poet', 'Rhyme.', 'fast')
         assert result.output == 'old pond'
 
+    async def test_runs_that_share_a_run_id_each_create_their_own_agents(self) -> None:
+        """Two runs given the same `run_id` each create a `poet`: created agents belong to the run, not to its ID.
+
+        Each run's poet waits until the other run's has been asked, so both runs are in flight at once.
+        """
+        asked: list[str] = []
+        both_asked = anyio.Event()
+
+        async def poet(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            asked.append('poet')
+            if len(asked) == 2:
+                both_asked.set()
+            await both_asked.wait()
+            return text('a poem')
+
+        capability = SubAgents(models={'fast': FunctionModel(poet)}, dynamic_agents=DynamicAgents(models=['fast']))
+
+        async def run() -> list[str]:
+            parent = Agent(
+                scripted(
+                    call('create_agent', name='poet', description='d', instructions='i'),
+                    call('delegate_task', agent_name='poet', task='A poem.'),
+                    text('Done.'),
+                ),
+                capabilities=[capability],
+            )
+            return tool_returns((await parent.run('Go.', run_id='ticket-42')).all_messages())
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first, second = await asyncio.gather(run(), run())
+        created = "Created sub-agent 'poet'. Delegate tasks to it with `delegate_task`."
+        assert first == second == [created, 'a poem']
+
+    async def test_created_agents_survive_a_recovery_that_replays_their_delegations(self) -> None:
+        """A recovery creates the run's agents again, and takes their delegations' results from the journal.
+
+        `RecordingDurability` runs function tools in its journal's own code, as DBOS does: on recovery `create_agent`
+        and `delegate_task` run again, against the recovered run's own state, while each delegation runs in a
+        `delegate` unit, whose recorded result the recovery reuses. The two agents are created, and delegated to, in
+        parallel.
+        """
+        written: list[str] = []
+
+        def write(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            written.append('written')
+            return text('written')
+
+        def parent(durability: RecordingDurability) -> Agent[Any, str]:
+            def both(tool_name: str, **args: Any) -> ModelResponse:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name, {**args, key: name}, tool_call_id=f'{tool_name}-{name}')
+                        for key in ['name' if tool_name == 'create_agent' else 'agent_name']
+                        for name in ('poet', 'bard')
+                    ]
+                )
+
+            return Agent(
+                scripted(
+                    both('create_agent', description='d', instructions='i'),
+                    both('delegate_task', task='Write.'),
+                    lambda messages: text(' | '.join(tool_returns(messages))),
+                ),
+                name='durable',
+                capabilities=[
+                    SubAgents(models={'fast': FunctionModel(write)}, dynamic_agents=DynamicAgents(models=['fast'])),
+                    durability,
+                ],
+            )
+
+        recording = RecordingDurability()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await parent(recording).run('Go.')
+        assert first.output == (
+            "Created sub-agent 'poet'. Delegate tasks to it with `delegate_task`. | "
+            "Created sub-agent 'bard'. Delegate tasks to it with `delegate_task`. | written | written"
+        )
+        assert written == ['written', 'written']
+
+        # The recording engine journals by operation name, which both delegations share: they wrote the same.
+        journal = {name: result for name, result in recording.results if name.endswith('sub_agents.delegate')}
+        assert list(journal) == ['durable__capability__sub_agents.delegate']
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            recovered = await parent(RecordingDurability(journal=journal)).run('Go.')
+        assert recovered.output == first.output
+        assert written == ['written', 'written']
+
 
 class SerializingTransport(InMemoryTransport):
     """An in-memory transport that puts every message through the wire format, like a cross-process one."""

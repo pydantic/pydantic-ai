@@ -7,14 +7,20 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import anyio
 
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityState,
+    WrapRunHandler,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
@@ -53,6 +59,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     DEFAULT_MAX_DEPTH,
     SELF_AGENT_NAME,
     RecordedDelegation,
+    RunDelegations,
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
@@ -408,17 +415,14 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     _call_counts: dict[str, dict[str, int]] = field(
         default_factory=dict[str, 'dict[str, int]'], init=False, repr=False, compare=False
     )
-    """Run-scoped delegation counts (run_id -> name -> count), shared with the
-    toolset and cleared per run in `wrap_run`. Backs `SubAgent.max_calls`."""
+    """Delegation counts (run_id -> name -> count) of delegations charged inside a durable unit, which can't read
+    `_run_delegations`, shared with the toolset and cleared per run in `wrap_run`. Backs `SubAgent.max_calls`."""
 
-    _created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = field(
-        default_factory=dict[str, 'dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]'],
-        init=False,
-        repr=False,
-        compare=False,
-    )
-    """Run-scoped sub-agents created with `create_agent` (run_id -> name -> spec and sub-agent), shared with the
-    toolset and cleared per run in `wrap_run`."""
+    # The delegate tools read and change it in the run's own code: `create_agent` and a delegation to a created agent
+    # run there under every durable engine `dynamic_agents` supports, so the default `tool_access='refuse'` keeps the
+    # live sub-agents it holds out of every durable unit's payload. A delegation in a durable unit doesn't read it:
+    # its `max_calls` count stays in `_call_counts`.
+    _run_delegations: ClassVar[CapabilityState[RunDelegations]] = CapabilityState(RunDelegations)
 
     def __post_init__(self) -> None:
         if not isinstance(self.tool_retries, _Unset):
@@ -642,7 +646,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             return await self._run_owned(ctx, handler)
         finally:
             self._call_counts.pop(ctx.run_id or '', None)
-            self._created.pop(ctx.run_id or '', None)
 
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:
@@ -851,13 +854,13 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             id=self.id,
             task_control=self.task_control,
             dynamic_agents=self.dynamic_agents,
-            created=self._created,
             workspace_resolver=self.workspace_resolver,
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,
             _record_delegation=self._delegate
             if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
+            _run_delegations=self._run_delegations,
         )
 
     @durable_operation('delegate')
