@@ -409,11 +409,13 @@ works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
 line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority
-(a file in a folder above it, up to the repository root, has its level), whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
-(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
-and load as before in both cases. A `/workspace` conversation works in the sandbox's own workspace,
-which does not take the decision yet.
+for the directory it is sent to. Agent folders load as before, regardless of folder trust.
+
+The folder where you started Pax sets the maximum authority for project MCP servers,
+even in a `/workspace` conversation. The same cap applies to a `.mcp.json` in any folder
+above it, up to the repository root. In an untrusted folder, the server's authority is `'none'`,
+even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
+See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
 

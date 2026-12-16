@@ -273,9 +273,10 @@ field means `"operator"`. A server from a project file is capped at what
 in an untrusted or undecided folder, `"operator"` in a trusted one. A `.mcp.json`
 in a folder above the one you started in, up to the repository root, has the level
 of the folder you started in, even while a `/workspace` conversation works in the
-sandbox's own workspace. Outside a Git repository, a file Pax finds in a folder above the session's is also capped at that
-folder's own decision, so trusting a subfolder doesn't extend to it. Omitted, it has
-as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+sandbox's own workspace. Outside a Git repository, a file Pax finds in a parent
+folder is also capped by that folder's own trust decision. Trusting a subfolder
+doesn't extend trust to its parents. If you omit `authority`, the server gets the
+maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
