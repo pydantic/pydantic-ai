@@ -2625,14 +2625,19 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             'supports_system_prompts_before_user_turn', False
         )
 
-    def _without_native_system_prompts(self, parts: list[ModelRequestPart], *, leading: int) -> list[ModelRequestPart]:
+    def _without_native_system_prompts(
+        self, parts: list[ModelRequestPart], *, leading: int, first_request: bool
+    ) -> list[ModelRequestPart]:
         """`parts`, a request's parts as sent, without the system prompts the adapter sends natively.
 
         Those are no `<system>` block for a note to name. They're picked from `parts`, not from the request they come
         from, because a capability part is a system prompt only once rendered.
         """
         native = _native_system_prompt_indices(
-            ModelRequest(parts=parts), leading, enabled=self._sends_system_prompts_before_user_turn
+            ModelRequest(parts=parts),
+            leading,
+            enabled=self._sends_system_prompts_before_user_turn,
+            first_request=first_request,
         )
         return [part for i, part in enumerate(parts) if i not in native]
 
@@ -2762,7 +2767,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # renders as.
         leading = _leading_system_prompt_count(request) if first_request else 0
         has_genuine = _has_lasting_system_prompt(
-            self._without_native_system_prompts([part for _, _, part in expanded], leading=leading)[leading:]
+            self._without_native_system_prompts(
+                [part for _, _, part in expanded], leading=leading, first_request=first_request
+            )[leading:]
         )
         genuine_change = has_genuine and not _has_user_lookalike([sources for _, sources, _ in expanded])
         parts: list[ModelRequestPart] = []
@@ -3390,7 +3397,9 @@ def _has_mid_conversation_system_prompt(
     """
     for request_index, request in enumerate(message for message in messages if isinstance(message, ModelRequest)):
         start = standing_prompt_count if request_index == 0 else 0
-        native = _native_system_prompt_indices(request, start, enabled=native_before_user_turn)
+        native = _native_system_prompt_indices(
+            request, start, enabled=native_before_user_turn, first_request=request_index == 0
+        )
         if any(
             isinstance(part, SystemPromptPart) and i not in native for i, part in enumerate(request.parts) if i >= start
         ):
@@ -3406,7 +3415,7 @@ def _has_content(part: UserPromptPart) -> bool:
 
 
 def _native_system_prompt_indices(
-    message: ModelMessage, standing_prompt_count: int, *, enabled: bool
+    message: ModelMessage, standing_prompt_count: int, *, enabled: bool, first_request: bool = False
 ) -> frozenset[int]:
     """The positions of the request's mid-conversation system prompts that an API taking one only before a user turn takes.
 
@@ -3414,9 +3423,15 @@ def _native_system_prompt_indices(
     system prompts (not a note, nor a request-scoped prompt, which goes last in its request), after the request's
     standing prompt and ahead of its first user prompt, in a request that carries no tool result. Decided from the
     request alone, so a request renders the same on every later send.
+
+    In the first request, the adapter takes every system prompt it opens with for the standing prompt, whatever
+    `standing_prompt_count` says, because the messages it gets carry no more than their position: a rendered capability
+    part that sits among them stays a `<system>` block.
     """
     if not enabled or not isinstance(message, ModelRequest):
         return frozenset()
+    if first_request:
+        standing_prompt_count = max(standing_prompt_count, _leading_system_prompt_count(message))
     if any(_is_tool_result_part(part) for part in message.parts):
         return frozenset()
     first_user = next(
@@ -5626,6 +5641,7 @@ def _wrap_non_leading_system_prompts(
             _request_with_wrapped_system_prompts(
                 msg,
                 start=standing_prompt_count if offset == 0 else 0,
+                first_request=offset == 0,
                 native=native_before_user_turn,
                 sealed=sealed,
                 keep_request_scoped=keep_request_scoped,
@@ -5640,14 +5656,14 @@ def _wrap_non_leading_system_prompts(
 
 
 def _request_with_wrapped_system_prompts(
-    request: ModelRequest, *, start: int, native: bool, sealed: bool, keep_request_scoped: bool
+    request: ModelRequest, *, start: int, first_request: bool, native: bool, sealed: bool, keep_request_scoped: bool
 ) -> ModelRequest | None:
     """`request` with its mid-conversation `SystemPromptPart`s wrapped, or `None` when none needs it.
 
     `start` is where the standing prompt ends. With `native`, the ones `_native_system_prompt_indices` picks stay as
     they are.
     """
-    kept = _native_system_prompt_indices(request, start, enabled=native)
+    kept = _native_system_prompt_indices(request, start, enabled=native, first_request=first_request)
     wrapping = [
         i for i, part in enumerate(request.parts) if i >= start and i not in kept and isinstance(part, SystemPromptPart)
     ]
