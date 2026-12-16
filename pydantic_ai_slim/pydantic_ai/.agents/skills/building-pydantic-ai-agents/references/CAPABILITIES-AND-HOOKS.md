@@ -266,8 +266,8 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 
 A deferred capability may be loaded mid-run or never, so start resources when it becomes active:
 
-1. Put resources in a toolset the capability owns (`get_toolset()`), or start them on first use. Owned toolsets are entered at activation, and a failure to enter one is a readable load failure. Never start resources in `__init__`, `for_run` or `before_run`.
-2. `before_run` is a check, not setup: it never runs for a capability loaded mid-run. Setup and teardown that must also work then go in `on_activate`/`on_deactivate`.
+1. Put resources in a toolset the capability owns (`get_toolset()`), or start them on first use. Owned toolsets are entered at activation, and a failure to enter one when the model loads the capability is a readable load failure. Never start resources in `__init__`, `for_run` or `before_run`.
+2. `before_run` is a check, not setup: it never runs for a capability loaded mid-run. Other setup goes in `on_activate`/`on_deactivate` (above).
 3. Instructions that need I/O belong in the capability's own instructions; a deferred capability's are resolved at the load.
 4. Don't block or wait for activation inside a hook. Per-step hooks only run once the capability is active; read `ctx.capability_active` or `ctx.active_capability_ids` to branch.
 5. Per-run state lives on the run, not the shared capability instance (see the next section).
@@ -277,9 +277,9 @@ A deferred capability may be loaded mid-run or never, so start resources when it
 | `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
 | `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
 | `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
-| `on_deactivate` | Run end, also on failure or cancellation | Releasing what `on_activate` set up |
+| `on_deactivate` | Run end, also on failure or cancellation, or when a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
 | `after_run` | After the run produces a result | Changing the result, not cleanup |
-| Owned toolset `__aenter__` | At activation | Connections and processes the tools use |
+| Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use |
 
 ### Isolate Mutable State Per Run
 
