@@ -51,6 +51,9 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
         {
             # `jsonschema` compares every pair of items when it can't sort them, as for objects, which is quadratic.
             'uniqueItems': _unique_items,
+            # `jsonschema` collects every error in each branch, so only the first ones per branch are kept.
+            'anyOf': _any_of,
+            'oneOf': _one_of,
             'pattern': _pattern_keyword(matchers),
             'patternProperties': _pattern_properties_keyword(matchers),
             'additionalProperties': _additional_properties_keyword(matchers),
@@ -86,15 +89,14 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
 def _schema_problems(validator: Any, value: dict[str, Any], unresolvable: type[Exception]) -> list[str]:
     """What's wrong with `value` according to `validator`, one line per problem.
 
-    It lists at most `max_problems`, so output with many errors is still checked quickly.
+    It lists at most `_MAX_PROBLEMS`, so output with many errors is still checked quickly.
     """
-    max_problems = 20
     try:
         found: Iterator[Any] = validator.iter_errors(value)
-        errors = list(itertools.islice(found, max_problems + 1))
-        problems = [_error_message(error) for error in sorted(errors[:max_problems], key=_error_path)]
-        if len(errors) > max_problems:
-            problems.append(f'(only the first {max_problems} problems are listed)')
+        errors = list(itertools.islice(found, _MAX_PROBLEMS + 1))
+        problems = [_error_message(error) for error in sorted(errors[:_MAX_PROBLEMS], key=_error_path)]
+        if len(errors) > _MAX_PROBLEMS:
+            problems.append(f'(only the first {_MAX_PROBLEMS} problems are listed)')
         return problems
     except unresolvable as e:
         raise exceptions.UserError(
@@ -123,6 +125,9 @@ def _error_message(error: Any) -> str:
         message += f' (closest: {_error_message(closest)})'
     return message
 
+
+_MAX_PROBLEMS = 20
+"""How many schema errors a retry message lists, and how many `anyOf`/`oneOf` keep from each branch."""
 
 VALIDATING_PARTIAL_OUTPUT: ContextVar[bool] = ContextVar('pydantic_ai.output.validating_partial', default=False)
 """Whether output is being validated as a partial, streamed result, which `StructuredDict(validate=True)` skips."""
@@ -257,6 +262,45 @@ def _additional_keys(instance: dict[str, Any], schema: dict[str, Any], matchers:
     properties = schema.get('properties', {})
     patterns = [matchers[pattern] for pattern in schema.get('patternProperties', {})]
     return [key for key in instance if key not in properties and not any(match(key) for match in patterns)]
+
+
+def _any_of(validator: Any, any_of: list[Any], instance: Any, schema: Any) -> Iterator[Any]:
+    """`anyOf`, keeping only the first errors under each branch as context."""
+    from jsonschema.exceptions import ValidationError
+
+    valid_index, errors = _first_valid_branch(validator, any_of, instance)
+    if valid_index is None:
+        yield ValidationError(f'{instance!r} is not valid under any of the given schemas', context=errors)
+
+
+def _one_of(validator: Any, one_of: list[Any], instance: Any, schema: Any) -> Iterator[Any]:
+    """`oneOf`, keeping only the first errors under each branch as context."""
+    from jsonschema.exceptions import ValidationError
+
+    valid_index, errors = _first_valid_branch(validator, one_of, instance)
+    if valid_index is None:
+        yield ValidationError(f'{instance!r} is not valid under any of the given schemas', context=errors)
+        return
+    more_valid = [each for each in one_of[valid_index + 1 :] if validator.evolve(schema=each).is_valid(instance)]
+    if more_valid:
+        reprs = ', '.join(repr(each) for each in [*more_valid, one_of[valid_index]])
+        yield ValidationError(f'{instance!r} is valid under each of {reprs}')
+
+
+def _first_valid_branch(validator: Any, branches: list[Any], instance: Any) -> tuple[int | None, list[Any]]:
+    """The index of the first branch `instance` is valid under, if any, and the errors under the branches before it.
+
+    It keeps at most `_MAX_PROBLEMS + 1` errors per branch, which is enough for a useful `(closest: ...)` hint;
+    later, possibly closer, errors are dropped, as `_schema_problems` drops later top-level ones.
+    """
+    errors: list[Any] = []
+    for index, branch in enumerate(branches):
+        found: Iterator[Any] = validator.descend(instance, branch, schema_path=index)
+        branch_errors = list(itertools.islice(found, _MAX_PROBLEMS + 1))
+        if not branch_errors:
+            return index, errors
+        errors.extend(branch_errors)
+    return None, errors
 
 
 def _unique_items(validator: Any, unique_items: Any, instance: Any, schema: Any) -> Iterator[Any]:

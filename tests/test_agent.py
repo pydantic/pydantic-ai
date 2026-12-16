@@ -4285,6 +4285,72 @@ def test_structured_dict_validate_lists_a_bounded_number_of_problems(monkeypatch
     )
 
 
+@pytest.mark.parametrize('combinator', ['anyOf', 'oneOf'])
+def test_structured_dict_validate_keeps_a_bounded_number_of_branch_problems(
+    monkeypatch: pytest.MonkeyPatch, combinator: str
+):
+    """An `anyOf`/`oneOf` branch with many schema errors has only its first ones collected, as an optional field's has.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    names = [f'field_{index}' for index in range(64)]
+    rows_schema = {'type': 'array', 'items': {'type': 'object', 'required': names}}
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'rows': {combinator: [rows_schema, {'type': 'null'}]}},
+    }
+    validator_class = validator_for(schema)
+    required: Callable[..., Iterator[object]] = validator_class.VALIDATORS['required']
+    reported: list[object] = []
+
+    def record(error: object) -> object:
+        reported.append(error)
+        return error
+
+    def counting_required(*args: object) -> Iterator[object]:
+        # A lazy `map`, not a generator loop: validation abandons it early, so a loop's exit would never run.
+        return map(record, required(*args))
+
+    monkeypatch.setitem(validator_class.VALIDATORS, 'required', counting_required)
+    agent = Agent(
+        TestModel(custom_output_args={'rows': [{}] * 2}),
+        output_type=StructuredDict(schema, validate=True),
+        retries=0,
+    )
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Rows')
+    assert len(reported) == 21
+
+
+def test_structured_dict_validate_one_of_rejects_output_valid_under_several_branches():
+    """`oneOf` still rejects output that more than one branch accepts, and accepts output exactly one branch does.
+
+    It feeds output shaped to match several branches, which no provider sends on demand, so this is a unit test.
+    """
+    schema = {'type': 'object', 'properties': {'n': {'oneOf': [{'type': 'integer'}, {'minimum': 0}]}}}
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'n': 1}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'n': -1}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    result = Agent(FunctionModel(call_tool), output_type=StructuredDict(schema, validate=True)).run_sync('Count')
+
+    assert result.output == snapshot({'n': -1})
+    [retry_message] = retry_messages
+    assert json.loads(retry_message)['error'][0]['msg'] == snapshot(
+        "Output does not match the JSON schema: at `n`: 1 is valid under each of {'minimum': 0}, {'type': 'integer'}"
+    )
+
+
 async def test_structured_dict_validate_streams_partial_output():
     """Partial outputs aren't schema-checked, so `stream_output()` yields them; the final output still is.
 
