@@ -1573,8 +1573,7 @@ async def test_imported_tools_and_gateway_mcp_tools_both_execute(
             super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
 
     monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
-    # Off the event loop, as the launcher imports it: a first import of `pydantic_ai.mcp` scans package files.
-    module = await asyncio.to_thread(import_generated_agent, invocation, monkeypatch)
+    module = import_generated_agent(invocation, monkeypatch)
     agent: Agent[None, str] = module.agent
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
