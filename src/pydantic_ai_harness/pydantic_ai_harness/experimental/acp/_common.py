@@ -188,7 +188,7 @@ def apply_interrupted_turn(
 ) -> tuple[list[ModelMessage], schema.StopReason]:
     """Fold an interrupted pass's usage and committable history into the turn and map its stop reason.
 
-    A `ContentFilterError` answers `refusal` and commits the prompt and the tools that ran, without the
+    A `ContentFilterError` answers `refusal` and commits the messages the pass exchanged and the tools that ran, without the
     refused response: the Anthropic and OpenAI Chat adapters already drop an empty or reasoning-only response
     when they replay history, so it is not kept rather than relying on every provider to accept one.
     """
@@ -200,10 +200,11 @@ def apply_interrupted_turn(
     if not captured:
         return history, 'refusal'
     add_interrupted_pass_usage(usage, captured, history)
-    # The prompt is committed even when the raise came before the request was built, and the tools that
-    # ran stay, so nothing is trimmed from the front. Only a refused response this pass produced is
-    # dropped: the graph appends it before raising, while `RaiseContentFilterError` and a raise before
-    # the request is built leave `captured` ending in a request or in an earlier turn's response.
+    # The tools that ran stay, so nothing is trimmed from the front. A raise before the request is built
+    # leaves the prompt out of `captured`, so it is not committed, as for a usage limit at that point.
+    # Only a refused response this pass produced is dropped: the graph appends it before raising, while
+    # `RaiseContentFilterError` and a raise before the request is built leave `captured` ending in a
+    # request or in an earlier turn's response.
     last = captured[-1]
     earlier_runs = {message.run_id for message in history}
     refused = isinstance(last, ModelResponse) and last.finish_reason == 'content_filter'

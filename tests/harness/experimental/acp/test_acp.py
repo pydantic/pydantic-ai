@@ -1259,6 +1259,9 @@ class TestStopReason:
 
         responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
         assert [(m.text, m.finish_reason) for m in responses] == [('ok', 'content_filter')]
+        prompts = [part.content for m in follow_up_messages for part in m.parts if isinstance(part, UserPromptPart)]
+        # The refused prompt never reached the request, so it is not committed (as for a usage limit there).
+        assert prompts == [['one'], ['three']]
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""
