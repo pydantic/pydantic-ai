@@ -81,12 +81,17 @@ commit, not the pull request's live head, which can change after you check out. 
 case, because on a case-insensitive filesystem `Agents.md` or `claude.md` still loads:
 
 ```bash
-paths=$(git -C "${CANDIDATE_DIR:?substitute the literal path noted in Step 1}" diff --name-only \
-  "${POLICY_BASE_SHA:?substitute the literal SHA noted in Step 1}"...HEAD) \
+changed=$(mktemp)
+git -C "${CANDIDATE_DIR:?substitute the literal path noted in Step 1}" diff --name-only -z \
+  "${POLICY_BASE_SHA:?substitute the literal SHA noted in Step 1}"...HEAD >"$changed" \
   || { echo "could not list the changed paths; stop"; exit 1; }
-printf '%s\n' "$paths" \
-  | grep -iE '(^|/)(AGENTS\.md|CLAUDE\.md|CLAUDE\.local\.md|\.mcp\.json)$|(^|/)(\.claude|\.agents|agent_docs)/'
+grep -ziE '(^|/)(AGENTS\.md|CLAUDE\.md|CLAUDE\.local\.md|\.mcp\.json)$|(^|/)(\.claude|\.agents|agent_docs)/' \
+  "$changed" | tr '\0' '\n'
 ```
+
+`-z` separates the paths with NUL bytes and turns off git's path quoting. Without it, git prints a path
+with a non-ASCII byte, a tab, a quote or a backslash in quotes (`"\303\251t\303\251/CLAUDE.md"`), and the
+closing quote keeps the `$` anchor from matching.
 
 The check fails closed: an unset variable or any git error (a bad SHA, a missing worktree) stops it
 before the match, so a failed `diff` never looks like a clean result. On a PR you did not author, any
