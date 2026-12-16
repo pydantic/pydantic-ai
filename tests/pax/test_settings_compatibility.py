@@ -20,8 +20,9 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWritte
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.browser import BrowserSettings
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
-from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
@@ -319,7 +320,7 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().permissions == 'auto'
     # Older databases show the model in delegated-task rows unless the user turns it off.
     assert store.load().task_models is True
-    # Databases from before `/system_prompt` add no instructions of the user's own.
+    # Databases from before `/system-prompt` add no instructions of the user's own.
     assert store.load().instructions == ''
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
@@ -633,6 +634,21 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
         connection.execute("INSERT INTO settings VALUES ('sessions.import_external', 'false')")
     loaded = SettingsStore(path).load()
     assert loaded.session_import_external is False and loaded.session_namer is False
+
+
+def test_sessions_accept_messages_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
+    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('sessions.naming', False)
+    assert store.load().session_accept_messages is True
+    store.set('sessions.accept_messages', False)
+    store.set('sessions.import_external', False)
+    loaded = SettingsStore(path).load()
+    assert loaded.session_accept_messages is False and loaded.session_namer is False
 
 
 def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
@@ -1056,6 +1072,23 @@ def test_saved_coder_declarations_keep_delegation_off(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize('domains', [[], ['']])
+def test_saved_blank_browser_domains_fail_closed_and_are_kept(tmp_path: Path, domains: list[str]) -> None:
+    """A `browser` saved with no domains, which allowed no host, fails to load with a fix instead of allowing every host.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'settings.db')
+    settings = {'allowed_domains': domains}
+    declaration = {'id': 'browser', 'factory': 'pydantic_ai_pax.builtin_plugins.browser', 'settings': settings}
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('browser', json.dumps(declaration)))
+    [saved] = [plugin for plugin in store.plugins() if plugin.id == 'browser']
+    assert saved.settings == settings
+    with pytest.raises(ValidationError, match='Name at least one domain, or reset to allow every public host'):
+        BrowserSettings.model_validate(saved.settings)
+
+
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:
     """A database from before requirement tags, written as those builds wrote it, keeps every setting."""
     path = tmp_path / 'config.db'
@@ -1415,18 +1448,22 @@ async def test_saved_skill_folders_load_in_builds_with_and_without_the_feature(
 
 
 @pytest.mark.parametrize(
-    ('stored', 'supported', 'background_start'),
+    ('stored', 'ignored'),
     [
-        ('{"threshold": 0.7}', True, None),
-        ('{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}', True, 0.9),
-        ('{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}', False, None),
+        ('{"threshold": 0.7}', None),
+        (
+            '{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}',
+            'compaction: ignored saved background_compaction, background_start (needs compaction-background); '
+            'using defaults.',
+        ),
     ],
-    ids=['saved-before-background-compaction', 'this-build', 'build-without-background-compaction'],
+    ids=['saved-without-background-compaction', 'saved-by-a-build-with-background-compaction'],
 )
-async def test_saved_background_compaction_loads_in_builds_with_and_without_the_feature(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: str, supported: bool, background_start: float | None
+async def test_saved_background_compaction_is_ignored_and_kept_for_older_builds(
+    tmp_path: Path, stored: str, ignored: str | None
 ) -> None:
-    """A `compaction` saved before background compaction keeps it off; a build lacking the feature drops it."""
+    """Background compaction is gone: a saved setting for it is ignored, and kept for the builds that still read it."""
+    assert 'compaction-background' not in features.SUPPORTED_FEATURES
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
@@ -1438,13 +1475,12 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
             ),
         )
     if 'background' in stored:
+        # As the builds that had background compaction saved it.
         requires = frozenset({'compaction-background'})
         store.save_plugin(
             store.plugins()[0], requires={'background_compaction': requires, 'background_start': requires}
         )
     saved = store.plugins()
-    if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-background'})
     loader: PluginLoader[None] = PluginLoader(
         store=store,
         console=Console(file=io.StringIO(), width=200),
@@ -1458,14 +1494,20 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
     threshold, chain, *_ = entry.loaded.capabilities
     assert await compacts_past_share(threshold, 0.7)
-    assert isinstance(chain, FallbackCompaction) and chain.background_start == background_start
-    assert entry.ignored == (
-        None
-        if supported
-        else 'compaction: ignored saved background_compaction, background_start (needs compaction-background); '
-        'using defaults.'
-    )
+    assert isinstance(chain, FallbackCompaction)
+    assert entry.ignored == ignored
     assert store.plugins() == saved
+
+    await loader.save_settings('compaction', CompactionSettings(threshold=0.6))
+
+    [declaration] = store.plugins()
+    background = {key: value for key, value in json.loads(stored).items() if key.startswith('background')}
+    assert declaration.settings == {'threshold': 0.6, **background}
+    assert store.plugin_requirements('compaction') == (
+        {'background_compaction': ['compaction-background'], 'background_start': ['compaction-background']}
+        if background
+        else None
+    )
     await loader.close('exit')
 
 
@@ -1783,9 +1825,9 @@ async def test_saving_mcp_settings_tags_the_servers_being_saved(
             plugin.host.save_settings(settings)
         assert (plugin not in this_build.loaded_plugins()) is reloads
 
-    # A save writes every field, so even a server that sets neither on-demand key is stored with both.
+    # A save writes every field, so even a server that sets none of the on-demand keys is stored with all of them.
     await save(MCPSettings(servers={'docs': StdioServer(type='stdio', command='docs')}))
-    assert store.plugin_requirements('mcp') == {'servers': ['mcp-defer-loading']}
+    assert store.plugin_requirements('mcp') == {'servers': ['mcp-authority', 'mcp-defer-loading']}
     with monkeypatch.context() as patched:
         patched.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'mcp-defer-loading'})
         older = loader()
@@ -2065,12 +2107,14 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await first.load_all()
     [entry] = [entry for entry in first.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is True
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is True
     source = CoderSource(entry.loaded.plugin.host)
-    source.apply(next(row for row in source.rows() if row.key == 'session_recall'), 'false')
+    source.apply(next(row for row in source.rows() if row.key == 'conversation_search'), 'false')
     await first.close('exit')
     requirements = store.plugin_requirements('coder')
     assert isinstance(requirements, dict) and requirements['session_recall'] == ['coder-session-recall']
+    assert store.plugins()[0].settings['session_recall'] is False, 'saved under the key older builds read'
+    assert 'conversation_search' not in store.plugins()[0].settings
 
     if not supported:
         monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-session-recall'})
@@ -2079,7 +2123,7 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await second.load_all()
     [entry] = [entry for entry in second.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is (not supported)
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is (not supported)
     assert entry.ignored == (
         None if supported else 'coder: ignored saved session_recall (needs coder-session-recall); using defaults.'
     )
@@ -2188,9 +2232,9 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     loaded = entries['coder'].loaded
     old = entries['older'].loaded
     assert loaded is not None and old is not None
-    assert bool(loaded.plugin.host.settings(CoderSettings).delegate_models) is supported
+    assert bool(loaded.plugin.host.settings(CoderSettings).sub_agent_models) is supported
     assert loaded.plugin.host.settings(CoderSettings).review_agent is review_supported
-    assert old.plugin.host.settings(CoderSettings).delegate_models == {}
+    assert old.plugin.host.settings(CoderSettings).sub_agent_models == {}
     assert old.plugin.host.settings(CoderSettings).review_agent is False
     source = CoderSource(loaded.plugin.host)
     unrelated = next(row for row in source.rows() if row.key == 'unrestricted_filesystem')
@@ -2199,7 +2243,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     assert store.plugins()[0].settings['delegate_models'] == original
     assert store.plugins()[0].settings['review_agent'] is True
     if supported:
-        row = next(row for row in source.rows() if row.key == 'delegate_models')
+        row = next(row for row in source.rows() if row.key == 'sub_agent_models')
         saved = store.plugins()
         with pytest.raises(ValidationError):
             source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"bad"}}}')

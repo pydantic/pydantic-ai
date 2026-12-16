@@ -1,12 +1,12 @@
-"""Workspaces: checkouts of a repository on their own branch, made, listed, and destroyed with /workspaces.
+"""Worktrees: checkouts of a repository on their own branch, made, listed, and destroyed with /worktrees.
 
-The built-in `workspaces` plugin, off by default. Its settings are the kinds of workspace there are: named
+The built-in `worktrees` plugin, off by default. Its settings are the kinds of worktree there are: named
 profiles of a backend with its options. This release has one backend, `local-worktree`, a Git worktree on
-this machine. A workspace's sessions run in the Pax that opens them, in its checkout, as any other session
+this machine. A worktree's sessions run in the Pax that opens them, in its checkout, as any other session
 does, so the web UI's sidebar lists them under their repository, by branch.
 
-The workspaces are kept in a registry in Pax's state directory, so every Pax lists the same ones;
-see `registry`. `Workspaces` in `manager` is what `/workspaces` and the web UI's orchestrator call.
+The worktrees are kept in a registry in Pax's state directory, so every Pax lists the same ones;
+see `registry`. `Workspaces` in `manager` is what `/worktrees` and the web UI's orchestrator call.
 """
 
 from collections.abc import Iterable, Sequence
@@ -24,7 +24,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces.manager import Workspaces
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import Workspace
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import Plugin, PluginCatalog, PluginHost, enabled_settings
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 
 __all__ = (
     'KindName',
@@ -38,14 +38,14 @@ __all__ = (
     'describe',
 )
 
-NAME = 'workspaces'
+NAME = 'worktrees'
 """The plugin's id, as `/plugins` lists it."""
-USAGE = 'Usage: /workspaces [list | create KIND [REPO [REF]] | destroy ID]'
+USAGE = 'Usage: /worktrees [list | create KIND [REPO [REF]] | destroy ID]'
 _SUBCOMMANDS = ('list', 'create', 'destroy')
 
 
 def configured(plugins: PluginCatalog | None) -> Workspaces | None:
-    """The registry with the kinds the `workspaces` plugin is configured with, for another plugin; `None` while it is off."""
+    """The registry with the kinds the `worktrees` plugin is configured with, for another plugin; `None` while it is off."""
     settings = enabled_settings(plugins, NAME, WorkspacesSettings)
     return None if settings is None else Workspaces(kinds=settings.kinds)
 
@@ -56,10 +56,10 @@ def describe(workspace: Workspace) -> str:
 
 
 class WorkspacesPlugin(Plugin[WorkspacesSettings]):
-    """Checkouts of a repository on their own branch: /workspaces makes, lists, and destroys them."""
+    """Checkouts of a repository on their own branch: /worktrees makes, lists, and destroys them."""
 
     scope = 'process'
-    """One registry for the process; `host.workspace` follows the session that runs `/workspaces`."""
+    """One registry for the process; `host.directory` follows the session that runs `/worktrees`."""
 
     def __init__(self, host: PluginHost[None], settings: WorkspacesSettings) -> None:
         super().__init__(host, settings)
@@ -68,8 +68,18 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
     def get_commands(self) -> Sequence[Command]:
         return (
             Command(
+                name='worktrees',
+                description='List worktrees; create KIND [REPO [REF]] or destroy ID',
+                handler=self.command,
+                complete=self.complete,
+                during_turn=True,
+                during_turn_subcommands=('list',),
+                live=True,
+            ),
+            # The old name, kept working for existing habits.
+            Command(
                 name='workspaces',
-                description='List workspaces; create KIND [REPO [REF]] or destroy ID',
+                description='Deprecated: use /worktrees',
                 handler=self.command,
                 complete=self.complete,
                 during_turn=True,
@@ -96,19 +106,19 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
             case [] | ['list']:
                 listing = await self.workspaces.listing()
                 if not listing:
-                    return 'No workspaces. Make one with /workspaces create KIND [REPO [REF]].'
+                    return 'No worktrees. Make one with /worktrees create KIND [REPO [REF]].'
                 return '\n'.join(describe(workspace) for workspace in listing)
             case ['create', kind, *rest] if len(rest) <= 2:
                 repo, ref = (*rest, '', '')[:2]
-                workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.workspace)
+                workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.directory)
                 return (
-                    f'Created workspace {workspace.id} at {workspace.path} on branch {workspace.branch}. '
+                    f'Created worktree {workspace.id} at {workspace.path} on branch {workspace.branch}. '
                     "Start a session there with the web UI's New session, or run Pax in it."
                 )
             case ['destroy', workspace_id]:
                 workspace = await self.workspaces.destroy(workspace_id, live=self.host.live)
                 kept = 'removed' if workspace.teardown == 'remove' else 'kept'
-                return f'Destroyed workspace {workspace.id}; its checkout at {workspace.path} was {kept}.'
+                return f'Destroyed worktree {workspace.id}; its checkout at {workspace.path} was {kept}.'
             case _:
                 raise ValueError(USAGE)
 
@@ -123,17 +133,17 @@ _FIELDS: dict[str, str] = {
 _TEARDOWN_LABELS = {'remove': 'Remove the checkout', 'keep': 'Keep the checkout'}
 
 
-class WorkspacesSource:
-    """The settings menu: each kind's options, then rows to add and remove kinds; a `plugins.menus.FieldSource`."""
+class WorkspacesSource(ModelFieldSource[WorkspacesSettings]):
+    """The settings menu: each kind's options, then rows to add and remove kinds."""
 
-    title = 'Workspaces settings'
+    title = 'Worktrees settings'
 
     def __init__(self, host: PluginHost[None]) -> None:
-        self._host = host
+        super().__init__(host, WorkspacesSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         rows: list[FieldRow] = []
-        for name in self._saved().kinds:
+        for name in self.settings.kinds:
             for field, label in _FIELDS.items():
                 info = WorktreeKind.model_fields[field]
                 rows.append(
@@ -154,30 +164,23 @@ class WorkspacesSource:
         return rows
 
     def current(self, row: FieldRow) -> str:
-        kinds = self._saved().kinds
+        kinds = self.settings.kinds
         if row.key in ('add', 'remove'):
             return ', '.join(kinds) or 'no kinds'
         name, _, field = row.key.partition('.')
         return str(kinds[name].model_dump()[field])
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._changed(row, text)
-        except ValidationError as exc:
-            return exc.errors()[0]['msg']
-        return None
-
     def apply(self, row: FieldRow, raw: str) -> str:
-        self._host.save_settings(self._changed(row, raw))
+        self.save(self.updated(row, raw))
         return f'{row.label}: {row.display(raw)}.'
 
     def reset(self, row: FieldRow) -> str:
-        self._host.save_settings(self._changed(row, row.default))
+        self.save(self.updated(row, row.default))
         return f'{row.label}: {row.display(row.default) or "(empty)"} (default).'
 
     async def add(self, dialogs: Dialogs) -> list[str]:
         """Ask for a new kind's name and add it with the default options."""
-        kinds = (await to_thread.run_sync(self._saved)).kinds
+        kinds = (await to_thread.run_sync(lambda: self.settings)).kinds
 
         def check(name: str) -> str | None:
             if name in kinds:
@@ -191,12 +194,12 @@ class WorkspacesSource:
         name = await dialogs.text(title='New workspace kind', label='Name', placeholder='docs-worktree', check=check)
         if not name:
             return []
-        await to_thread.run_sync(self._host.save_settings, WorkspacesSettings(kinds={**kinds, name: WorktreeKind()}))
+        await to_thread.run_sync(self.save, WorkspacesSettings(kinds={**kinds, name: WorktreeKind()}))
         return [f'Added workspace kind {name}.']
 
     async def remove(self, dialogs: Dialogs) -> list[str]:
         """Pick a kind and remove it, once confirmed."""
-        kinds = (await to_thread.run_sync(self._saved)).kinds
+        kinds = (await to_thread.run_sync(lambda: self.settings)).kinds
         name = await dialogs.choose(
             title='Remove a workspace kind', options=[Option(value=name, label=name) for name in kinds]
         )
@@ -205,14 +208,12 @@ class WorkspacesSource:
         ):
             return []
         remaining = {key: kind for key, kind in kinds.items() if key != name}
-        await to_thread.run_sync(self._host.save_settings, WorkspacesSettings(kinds=remaining))
+        await to_thread.run_sync(self.save, WorkspacesSettings(kinds=remaining))
         return [f'Removed workspace kind {name}.']
 
-    def _saved(self) -> WorkspacesSettings:
-        return self._host.settings(WorkspacesSettings)
-
-    def _changed(self, row: FieldRow, text: str) -> WorkspacesSettings:
-        saved = self._saved()
+    def updated(self, row: FieldRow, raw: str) -> WorkspacesSettings:
+        """Validate the settings with one kind's option, `KIND.FIELD`, changed to `raw`."""
+        saved = self.settings
         name, _, field = row.key.partition('.')
-        kind = WorktreeKind.model_validate(saved.kinds[name].model_dump() | {field: text})
+        kind = WorktreeKind.model_validate(saved.kinds[name].model_dump() | {field: raw})
         return WorkspacesSettings(kinds={**saved.kinds, name: kind})

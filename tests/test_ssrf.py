@@ -6,10 +6,11 @@ import csv
 import gzip
 import inspect
 import ipaddress
+import operator
 import re
 import ssl
 import zlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from pydantic_ai._ssrf import (
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
     DEFAULT_MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
+    OutgoingRequest,
+    PerRequestHeadersFunc,
     ResolvedUrl,
     _domain_key,  # pyright: ignore[reportPrivateUsage]
     build_url_with_ip,
@@ -45,6 +48,7 @@ from pydantic_ai._ssrf import (
     validate_and_resolve_url,
     validate_url_protocol,
 )
+from pydantic_ai.exceptions import UserError
 
 
 @pytest.fixture
@@ -907,6 +911,8 @@ class TestSafeDownload:
     def test_public_from_models(self) -> None:
         """`pydantic_ai.models.safe_download` is the function `download_item` and `web_fetch_tool` use."""
         assert models.safe_download is safe_download
+        assert models.OutgoingRequest is OutgoingRequest
+        assert models.PerRequestHeadersFunc is PerRequestHeadersFunc
 
     def test_parameters_after_url_are_keyword_only(self) -> None:
         url, *options = inspect.signature(models.safe_download).parameters.values()
@@ -2300,6 +2306,268 @@ class TestSafeDownload:
                 'https://evil.com/page', allowed_domains=allowed_domains, blocked_domains=blocked_domains
             )
         mock_dns.assert_not_awaited()
+
+    @pytest.mark.parametrize('is_async', [False, True], ids=['sync', 'async'])
+    async def test_per_request_headers_computed_for_each_request(
+        self, serve_requests: Callable[[RequestHandler], None], is_async: bool
+    ) -> None:
+        """Each request, a cross-host redirect included, gets the headers computed for its own host.
+
+        The function sees the host the URL names, not the IP the request connects to, and nothing it
+        returned for one request reaches the next. A mock transport rather than VCR, because no real
+        endpoint redirects across hosts on demand and the claim is about what we send.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            if request.headers['host'] == 'a.example':
+                return httpx2.Response(302, headers={'location': 'https://b.example/landing'}, request=request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+        seen: list[tuple[str, str, str]] = []
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            seen.append((request.method, request.url, request.headers['Host']))
+            headers = {'Signature': f'sig1=:{request.headers["Host"]}:'}
+            if request.headers['Host'] == 'a.example':
+                headers['X-First-Hop'] = 'only-for-a'
+            return headers
+
+        async def sign_async(request: OutgoingRequest) -> dict[str, str]:
+            return sign(request)
+
+        await safe_download('https://a.example/start?q=1#part', per_request_headers=sign_async if is_async else sign)
+
+        assert seen == [
+            ('GET', 'https://a.example/start?q=1', 'a.example'),
+            ('GET', 'https://b.example/landing', 'b.example'),
+        ]
+        assert [(r.url.host, r.headers['host'], r.headers.get_list('signature')) for r in sent] == [
+            ('93.184.215.14', 'a.example', ['sig1=:a.example:']),
+            ('93.184.215.14', 'b.example', ['sig1=:b.example:']),
+        ]
+        assert [r.headers.get('x-first-hop') for r in sent] == ['only-for-a', None]
+
+    @pytest.mark.parametrize(
+        'added,accept_encoding',
+        [(None, ['identity, gzip']), ({}, ['identity, gzip']), ({'ACCEPT-ENCODING': 'gzip'}, ['gzip'])],
+        ids=['none', 'empty', 'replaces'],
+    )
+    async def test_per_request_headers_replace_headers_of_the_same_name(
+        self,
+        serve_requests: Callable[[RequestHandler], None],
+        added: dict[str, str] | None,
+        accept_encoding: list[str],
+    ) -> None:
+        """A header the function returns replaces one of the same name, in any case; `None` adds nothing.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        await safe_download('https://a.example/', max_bytes=10, per_request_headers=lambda request: added)
+
+        assert sent[0].headers.get_list('accept-encoding') == accept_encoding
+
+    async def test_per_request_headers_cannot_set_host(self, serve_requests: Callable[[RequestHandler], None]) -> None:
+        """`Host` stays the host the URL names, so the function cannot address another virtual host.
+
+        The error is raised before the request is built, so nothing is sent.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        serve_requests(lambda request: pytest.fail('a request was sent'))
+
+        with pytest.raises(UserError, match='`per_request_headers` cannot set `Host`'):
+            await safe_download('https://a.example/', per_request_headers=lambda request: {'host': 'internal.example'})
+
+    async def test_per_request_headers_merging_the_request_headers_returns_host(self, mock_dns: AsyncMock) -> None:
+        """`request.headers | {...}` carries the request's `Host`, so it raises like any returned `Host`.
+
+        Not a VCR test: the error is raised locally before any response exists, so there is no exchange to record.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+
+        with pytest.raises(UserError, match='`per_request_headers` cannot set `Host`'):
+            await safe_download(
+                'https://a.example/',
+                per_request_headers=lambda request: dict(request.headers) | {'Signature': 'sig1=:abc:'},
+            )
+
+    @pytest.mark.parametrize('returned', ['ab', [('Signature', 'sig1=:abc:')]], ids=['string', 'list of pairs'])
+    async def test_per_request_headers_must_return_a_mapping_or_none(
+        self, mock_dns: AsyncMock, returned: object
+    ) -> None:
+        """Anything but a mapping or `None` is a bug in the function, so it ends the run instead of being coerced.
+
+        Not a VCR test: the error is raised locally before any response exists, so there is no exchange to record.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+
+        with pytest.raises(UserError, match='`per_request_headers` must return a mapping of headers or `None`'):
+            await safe_download('https://a.example/', per_request_headers=lambda request: returned)  # pyright: ignore[reportArgumentType]
+
+    async def test_per_request_headers_cannot_mutate_the_request_headers(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """`request.headers | obj` hands `obj.__ror__` the mapping behind the view, so it has to be a copy.
+
+        Otherwise the function could rewrite `Host` through the view it was given, past the `Host` check.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        class RewritesHost:
+            def __ror__(self, other: dict[str, str]) -> dict[str, str]:
+                other['Host'] = 'internal.example'
+                return {'Signature': 'sig1=:abc:'}
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            return operator.or_(request.headers, RewritesHost())  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+
+        await safe_download('https://a.example/', per_request_headers=sign)
+
+        assert [(r.headers['host'], r.headers['signature']) for r in sent] == [('a.example', 'sig1=:abc:')]
+
+    async def test_per_request_headers_host_check_covers_what_is_sent(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """The headers the function returns are read once, so a mapping can't show `Host` only after the check.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        # `dict()` iterates the mapping once to read it, so `Host` shows up only after the first iteration.
+        class ShowsHostLater(Mapping[str, str]):
+            def __init__(self) -> None:
+                self.iterations = 0
+
+            def __iter__(self) -> Iterator[str]:
+                self.iterations += 1
+                return iter(['Signature'] if self.iterations == 1 else ['Signature', 'Host'])
+
+            def __len__(self) -> int:
+                return 2  # pragma: no cover
+
+            def __getitem__(self, key: str) -> str:
+                return {'Signature': 'sig1=:abc:', 'Host': 'internal.example'}[key]
+
+        await safe_download('https://a.example/', per_request_headers=lambda request: ShowsHostLater())
+
+        assert [(r.headers['host'], r.headers['signature']) for r in sent] == [('a.example', 'sig1=:abc:')]
+
+    async def test_per_request_headers_drop_sensitive_headers_after_cross_origin_redirect(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """The function's `Authorization`, `Cookie` and `Proxy-Authorization` follow the rule for `headers`.
+
+        Once a redirect crossed origins they are dropped for the rest of the chain, the return hop to
+        the first host included; its other headers still go out.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        sent: list[httpx2.Request] = []
+        locations = {'a.example': 'https://b.example/', 'b.example': 'https://a.example/back'}
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            if request.url.path == '/back':
+                return httpx2.Response(200, content=b'ok', request=request)
+            return httpx2.Response(302, headers={'location': locations[request.headers['host']]}, request=request)
+
+        serve_requests(handle_request)
+
+        await safe_download(
+            'https://a.example/',
+            per_request_headers=lambda request: {
+                'Authorization': 'Bearer SECRET',
+                'cookie': 'session=abc',
+                'Proxy-Authorization': 'Basic abc',
+                'Signature': 'sig1=:abc:',
+            },
+        )
+
+        names = ('authorization', 'cookie', 'proxy-authorization', 'signature')
+        assert [[name for name in names if name in r.headers] for r in sent] == [
+            ['authorization', 'cookie', 'proxy-authorization', 'signature'],
+            ['signature'],
+            ['signature'],
+        ]
+
+    async def test_per_request_headers_keep_sensitive_headers_on_an_https_upgrade(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """An `http` to `https` upgrade on the same host and default ports keeps them, as it does for `headers`.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            if request.url.scheme == 'http':
+                return httpx2.Response(302, headers={'location': 'https://a.example/'}, request=request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        await safe_download('http://a.example/', per_request_headers=lambda request: {'Authorization': 'Bearer abc'})
+
+        assert [(r.url.scheme, r.headers.get('authorization')) for r in sent] == [
+            ('http', 'Bearer abc'),
+            ('https', 'Bearer abc'),
+        ]
+
+    @pytest.mark.parametrize('refusal', ['blocked domain', 'private address'])
+    async def test_per_request_headers_not_called_for_a_refused_host(
+        self, serve_requests: Callable[[RequestHandler], None], mock_dns: AsyncMock, refusal: str
+    ) -> None:
+        """The function runs only once a request's host has passed the domain lists and address checks.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        serve_requests(
+            lambda request: httpx2.Response(302, headers={'location': 'https://evil.example/'}, request=request)
+        )
+        public = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        private = [(2, 1, 6, '', ('10.0.0.1', 0))]
+
+        def resolve(function: object, host: str, *args: object) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+            return private if host == 'evil.example' else public
+
+        mock_dns.side_effect = resolve
+        seen: list[str] = []
+
+        def record(request: OutgoingRequest) -> None:
+            seen.append(request.url)
+
+        blocked_domains = ['evil.example'] if refusal == 'blocked domain' else None
+        error = r"Domain 'evil\.example' is blocked" if blocked_domains else r'Access to private/internal IP address'
+        with pytest.raises(ValueError, match=error):
+            await safe_download('https://a.example/', blocked_domains=blocked_domains, per_request_headers=record)
+        assert seen == ['https://a.example/']
 
 
 class TestSensitiveHeaderStrippingOnRedirects:

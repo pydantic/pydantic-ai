@@ -159,7 +159,7 @@ class LivePrompt:
             remember_busy_delivery=lambda mode: self.remember_busy_delivery(mode),
             edit=self.edit_queue_entry,
             discard=self.discard,
-            steer=self._steered,
+            steer=self._steered_and_followed,
             paste=self.paste,
             set_notice=self._set_notice,
             on_toggle=self._clear_question_focus,
@@ -496,10 +496,32 @@ class LivePrompt:
                 self.feed(key, data)
         self.paint()
 
+    def _interrupts_turn(self) -> bool:
+        """Whether Ctrl+C or Esc now cancels the running turn, with no edit or open overlay to take the key first."""
+        return (
+            self.interrupts.active
+            and self._editing is None
+            and self.calibration.test is None
+            and not self.delivery.active
+            and not self.queue_panel.open
+            and not (self.questions.focused or self.questions.routing)
+            and all(_edits_draft(held) for held, _ in self._pasted_keys or ())
+        )
+
+    def _held_by_paste(self, key: str, data: str) -> bool:
+        """Hold a key typed while a paste reads its images; transcript keys and an interrupt of running work pass."""
+        if (
+            self._pasted_keys is None
+            or key in TRANSCRIPT_KEYS
+            or (key in ('ctrl-c', 'escape') and self._interrupts_turn())
+        ):
+            return False
+        self._pasted_keys.append((key, data))
+        return True
+
     def feed(self, key: str, data: str = '') -> None:
         """Route editing, completion and interrupts without rendering a widget tree."""
-        if self._pasted_keys is not None:
-            self._pasted_keys.append((key, data))
+        if self._held_by_paste(key, data):
             return
         if self.calibration.feed(key, data, draft=self.buffer):
             self.paint()
@@ -917,6 +939,12 @@ class LivePrompt:
         """Hand prompt text to the active run; commands and shell lines never steer."""
         command = expand_bare_command(text)
         return self.steer is not None and can_steer(command) and self.steer(command)
+
+    def _steered_and_followed(self, text: str) -> bool:
+        """Steer as `_steered` does, then show the response, as steering the draft does."""
+        if steered := self._steered(text):
+            self.output.view.follow()
+        return steered
 
     def steer_draft(self) -> None:
         """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
@@ -1433,3 +1461,14 @@ def _toolbar_text(text: str) -> str:
     """One toolbar fragment on one row; a link becomes an OSC 8 hyperlink, which a click opens on either screen."""
     shown = ' '.join(terminal_text(text).splitlines())
     return hyperlink(shown, url=text.url) if isinstance(text, LinkText) else shown
+
+
+_DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
+
+
+def _edits_draft(key: str) -> bool:
+    """Whether a key only edits the draft, so replaying it later cannot change which widget takes Esc.
+
+    No such key can be bound to an input action or start a chord.
+    """
+    return (len(key) == 1 and key.isprintable()) or key in _DRAFT_EDIT_KEYS

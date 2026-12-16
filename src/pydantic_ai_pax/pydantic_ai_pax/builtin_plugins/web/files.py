@@ -4,7 +4,6 @@ import heapq
 import os
 import subprocess
 import time
-from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +11,7 @@ from pathlib import Path
 import anyio
 from anyio import to_thread
 
+from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
 from pydantic_ai_pax.runtime.git_command import git_command
 from pydantic_ai_pax.runtime.processes import git_executable
@@ -33,19 +33,25 @@ class _Listing:
 
 
 class WorkspaceFiles:
-    """Each session folder's files and their folders, read once per `FRESH_FOR` however many browsers ask."""
+    """Each session folder's files and their folders, read once per `FRESH_FOR` however many browsers ask.
+
+    A listing gone stale is dropped as another folder is read.
+    """
 
     def __init__(self) -> None:
         self._listings: dict[Path, _Listing] = {}
-        self._reading: defaultdict[Path, anyio.Lock] = defaultdict(anyio.Lock)
+        self._reading = KeyedLocks[Path]()
         """One per folder, so requests that find its listing stale wait for one read instead of starting their own."""
 
     async def find(self, folder: Path, query: str) -> list[CompletionInfo]:
         """The best `MATCH_LIMIT` paths in `folder` for `query`, the text after `@`, each replacing `@query`."""
-        async with self._reading[folder]:
+        async with self._reading.hold(folder):
             listing = self._listings.get(folder)
             if listing is None or time.monotonic() - listing.read_at > FRESH_FOR:
                 listing = _Listing(read_at=time.monotonic(), paths=await list_paths(folder))
+                self._listings = {
+                    path: kept for path, kept in self._listings.items() if listing.read_at - kept.read_at <= FRESH_FOR
+                }
                 self._listings[folder] = listing
         found = await to_thread.run_sync(best, listing.paths, query)
         return [_completion(path, query) for path in found]
