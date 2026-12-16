@@ -339,14 +339,15 @@ async def _stream_step(agent_run: AgentRun[str, str], node: AgentNode[str]) -> N
 
 async def _advance_in_turn(
     runs: list[AgentRun[str, str]],
-    step: Callable[[AgentRun[str, str], AgentNode[str]], Awaitable[NodeResult[str]]] = AgentRun.next,
+    step: Callable[[AgentRun[str, str], AgentNode[str]], Awaitable[NodeResult[str]]] | None = None,
 ) -> None:
-    """Advance each run one node in turn, from this task, until every run reaches `End`."""
+    """Advance each run one node in turn, from this task, until every run reaches `End`, with `step` or `AgentRun.next`."""
     nodes: list[NodeResult[str]] = [agent_run.next_node for agent_run in runs]
     while not all(isinstance(node, End) for node in nodes):
         for index, agent_run in enumerate(runs):
             node = nodes[index]
-            nodes[index] = node if isinstance(node, End) else await step(agent_run, node)
+            if not isinstance(node, End):
+                nodes[index] = await (step(agent_run, node) if step is not None else agent_run.next(node))
 
 
 async def test_a_single_runs_steps_see_a_context_with_the_current_run_step():
@@ -355,8 +356,8 @@ async def test_a_single_runs_steps_see_a_context_with_the_current_run_step():
     run_steps: list[tuple[int, int]] = []
 
     @dataclass
-    class RunSteps(AbstractCapability[None]):
-        async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+    class RunSteps(AbstractCapability[object]):
+        async def before_node_run(self, ctx: RunContext[object], *, node: AgentNode[object]) -> AgentNode[object]:
             current = get_current_run_context()
             assert current is not None
             run_steps.append((current.run_step, ctx.run_step))
