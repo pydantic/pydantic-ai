@@ -28,6 +28,7 @@ from acp.experimental.v2 import schema as v2_schema
 
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolCallEvent,
@@ -55,8 +56,8 @@ from pydantic_ai_harness.experimental.acp._common import (
     DEFAULT_VERSION,
     MODEL_CONFIG_ID,
     TurnCancelled,
+    apply_interrupted_turn,
     apply_permission_option,
-    apply_usage_limit,
     approval_scope,
     bound_title as _bound_title,
     cached_approval_decision,
@@ -763,10 +764,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         except asyncio.CancelledError:
             await self._abort_cancelled_turn(state, turn, repair_messages(captured or history))
             raise
-        except UsageLimitExceeded as exc:
+        except (UsageLimitExceeded, ContentFilterError) as exc:
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, record=True)
-            history, stop_reason = apply_usage_limit(exc, usage, captured, history, turn.started)
+            history, stop_reason = apply_interrupted_turn(exc, usage, captured, history, turn.started)
         except Exception as exc:
             _logger.exception('ACP v2 turn failed for session %s', state.session_id)
             state.active_turn_updates = []
