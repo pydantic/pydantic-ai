@@ -43,6 +43,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     sort_notes,
     write_checkpoint_ref,
 )
+from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.frame import heading, run_frame_loop
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal, run_worker, worker_stopping
 from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
@@ -179,19 +180,6 @@ def _head_cells(text: str, cells: int) -> str:
 
 def _colored(text: str, *, role: str, bold: bool = False) -> str:
     return theme.paint(_safe(text), role=role, bold=bold)
-
-
-def _fit_hints(hints: Sequence[str], width: int) -> str:
-    """Join as many leading hints with ` - ` as fit alongside the final close hint."""
-    joined = ' - '.join(hints)
-    if len(joined) <= width:
-        return joined
-    tail = hints[-1]
-    prefix = list(hints[:-1])
-    while prefix and len(' - '.join([*prefix, tail])) > width:
-        prefix.pop()
-    result = ' - '.join([*prefix, tail])
-    return result if len(result) <= width else tail[:width]
 
 
 def _compact_path(path: str, max_width: int) -> str:
@@ -957,7 +945,7 @@ class DiffBrowser:
                 'Ctrl+G refresh',
                 'Esc close',
             ]
-        return _colored(_fit_hints(hints, width), role=theme.MUTED)
+        return _colored(_head_cells(fit_hints(hints[:-1], width=width, last=hints[-1]), width), role=theme.MUTED)
 
     def handle_key(self, key: QuestionKey) -> BrowserAction | None:
         """Process one decoded key or paste; return a `BrowserAction` when leaving the loop, else `None`."""

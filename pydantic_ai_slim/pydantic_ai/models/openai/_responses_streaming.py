@@ -507,6 +507,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             case responses.ResponseComputerToolCall() | responses.ResponseReasoningItem():
                 # A computer call's actions all arrive in its `done` event, so it is mapped there.
                 pass
+            case (
+                responses.ResponseReasoningDeadline()
+                | responses.ResponseCurrentTimeReminder()
+                | responses.ResponseClockCall()
+                | responses.ResponseClockCallOutput()
+            ):
+                # The persistent reasoning timing items are mapped from their `done` event, by `timing_part`.
+                pass
             case responses.ResponseOutputMessage():
                 if item.phase is not None:
                     self._phase_by_item[item.id] = item.phase

@@ -86,7 +86,7 @@ with try_import() as imports_successful:
     from websockets.frames import Close
 
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-    from pydantic_ai.realtime import elevenlabs_agents as rt_elevenlabs
+    from pydantic_ai.realtime import _websocket, elevenlabs_agents as rt_elevenlabs
     from pydantic_ai.realtime.elevenlabs_agents import (
         ElevenLabsAgentsRealtimeConnection,
         ElevenLabsAgentsRealtimeModel,
@@ -311,7 +311,7 @@ def patched_connect(ws: FakeWebSocket) -> Generator[None]:
         ws.url = url
         return FakeOpening(ws)
 
-    with mock.patch.object(rt_elevenlabs.websockets, 'connect', connect):
+    with mock.patch.object(_websocket, 'RealtimeConnect', connect):
         yield
 
 
@@ -322,7 +322,7 @@ def failing_connect(exc: Exception) -> Generator[None]:
     def connect(url: str, **kwargs: Any) -> FakeOpening:
         return FakeOpening(exc=exc)
 
-    with mock.patch.object(rt_elevenlabs.websockets, 'connect', connect):
+    with mock.patch.object(_websocket, 'RealtimeConnect', connect):
         yield
 
 

@@ -1752,3 +1752,10 @@ def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
     """Not a VCR test: frame layout is local rendering with no model request."""
     browser, _ = make_browser(tmp_path)
     assert browser.frame(width=80, height=4)[-1] == truncate(browser.footer(width=79), 79)
+
+
+def test_the_footer_fits_its_width_in_cells(tmp_path: Path) -> None:
+    """Not a VCR test: footer hint layout is local rendering with no model request."""
+    browser, _ = make_browser(tmp_path)
+    assert 'Esc close' in browser.footer(width=20)
+    assert all(visible_length(browser.footer(width=width)) <= width for width in range(1, 120))

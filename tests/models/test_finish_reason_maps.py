@@ -213,12 +213,6 @@ MAPS: dict[str, Case | Exempt] = {
             literal_values(IncompleteDetails.model_fields['reason'].annotation) | literal_values(ResponseStatus)
         ),
         map_items=lambda: RESPONSES_FINISH_REASON_MAP.items(),
-        unlisted={
-            'reasoning_deadline_exceeded': Exempt(
-                'Sent by the persistent reasoning beta, which openai-python does not type yet: '
-                'https://developers.openai.com/api/docs/guides/persistent-reasoning'
-            ),
-        },
         unmapped={
             'in_progress': _PENDING,
             'queued': _PENDING,

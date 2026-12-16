@@ -36,7 +36,9 @@ from pydantic_ai_pax.config.plugin_requirements import (
     withheld,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
+from pydantic_ai_pax.mcp.tokens import OAuthSignIn, account as token_account
 from pydantic_ai_pax.models.profiles import provider_of
+from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import (
     _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
     ComposerAnswerer,
@@ -92,11 +94,13 @@ from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import (
     CapabilitySettingsError,
     build,
+    credentials,
     forget_file,
     scope,
     settings_capability,
 )
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
     DeclaredPlugin,
@@ -106,6 +110,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
     PromptInputs,
     handling,
 )
+from pydantic_ai_pax.plugins.sign_in import SignInMethod
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
@@ -1126,25 +1131,29 @@ class SessionPlugins(Generic[DepsT]):
         _requested('remove', name)
         requires = self._requirements(entry)
         was_loaded = entry.loaded is not None
-        await self.unload(name)
-        # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
-        self._process.launch -= {name}
-        checkout_notice = ''
+        drop_in = checkout = forgot = False
         # A relative path never names a drop-in, only an approval saved before paths were anchored: forget it.
         if entry.path is not None and entry.path.is_absolute() and not entry.shipped:
             # Unrelated file plugins remain removable even when the drop-in directory cannot be resolved.
-            if entry.path.parent.parent.name == CHECKOUTS_DIR and entry.path.parent == await to_thread.run_sync(
+            checkout = entry.path.parent.parent.name == CHECKOUTS_DIR and entry.path.parent == await to_thread.run_sync(
                 checkout_dir, self.plugins_dir, name
-            ):
-                checkout_notice = (
-                    f' Checkout kept at {entry.path.parent}. Delete that directory before reinstalling from Git.'
-                )
-            else:
-                self._process.store.save_plugin(
-                    entry.declaration.model_copy(update={'enabled': False}), requires=requires
-                )
-                await self._load_released(entry)
-                return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
+            )
+            drop_in = not checkout
+        if not drop_in:
+            # Before anything changes, so a credential that cannot be forgotten leaves a removal to retry.
+            forgot = await self._forget_credentials(entry)
+        await self.unload(name)
+        # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
+        self._process.launch -= {name}
+        checkout_notice = (
+            f' Checkout kept at {entry.path.parent}. Delete that directory before reinstalling from Git.'
+            if checkout and entry.path is not None
+            else ''
+        )
+        if drop_in:
+            self._process.store.save_plugin(entry.declaration.model_copy(update={'enabled': False}), requires=requires)
+            await self._load_released(entry)
+            return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
         self._process.store.delete_plugin(name)
         shipped = self._project.get(name) or self._process.builtin.get(name)
         # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
@@ -1157,9 +1166,58 @@ class SessionPlugins(Generic[DepsT]):
             self._process.disallow(name)
             return f'Removed {name}.{checkout_notice}'
         origin = 'declared by the project' if name in self._project else 'built in'
-        return (
-            f'{name} is {origin}; restored its defaults. Use /plugins disable {name} to turn it off.{checkout_notice}'
-        )
+        reset = f'{name} is {origin}; restored its defaults'
+        if forgot:
+            reset += ' and forgot its sign-ins and key choices'
+        return f'{reset}. Use /plugins disable {name} to turn it off.{checkout_notice}'
+
+    async def _forget_credentials(self, entry: PluginEntry[DepsT]) -> bool:
+        """Forget the plugin's `credentials` that no other enabled plugin lists, nor one loaded in any live session.
+
+        Whether it listed any to forget, stored or not.
+
+        Another session's instance of this plugin goes with it. A list, since a third-party sign-in may not be hashable.
+        """
+        loaded = [
+            type(plugin.plugin).credentials
+            for session in (self, *self._process.sessions)
+            for other, plugin in session._loaded.items()
+            if other != entry.name
+        ]
+        enabled = [
+            self._credentials(other) or ()
+            for other in self.entries()
+            if other.name != entry.name and other.loaded is None and other.declaration.enabled
+        ]
+        kept = [_account(credential) for listed in (*loaded, *enabled) for credential in listed]
+        owned = self._credentials(entry)
+        if owned is None:  # The declaration still goes.
+            self._console.print(
+                f'Could not read the sign-ins {entry.name} keeps; sign out of its services yourself.',
+                style=theme.color(theme.WARNING),
+                markup=False,
+            )
+            owned = ()
+        forgotten = [credential for credential in owned if _account(credential) not in kept]
+        await to_thread.run_sync(_forget, forgotten)
+        return bool(forgotten)
+
+    def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod] | None:
+        """The `Plugin.credentials` remove forgets: a loaded plugin's, or one a module declaration names.
+
+        A drop-in file, a Git checkout or a project's declaration that is not loaded is not imported. `None` when
+        the declaration no longer imports.
+        """
+        if entry.loaded is not None:
+            return type(entry.loaded.plugin).credentials
+        if entry.path is not None or entry.project:
+            return ()
+        try:
+            return credentials(
+                self._process.import_module(entry.name, entry.declaration, fresh=False), entry.declaration
+            )
+        except Exception:  # noqa: BLE001 -- any import failure: the caller decides what it means.
+            return None
 
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""
@@ -1615,6 +1673,25 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         settings_model=None if settings is None else model,
         settings=settings,
     )
+
+
+def _account(credential: KeySlot | SignInMethod) -> object:
+    """What `credential` forgets: its credential-store account where Pax knows it, else the object itself."""
+    if isinstance(credential, KeySlot):
+        return credential.storage_account
+    if isinstance(credential, OAuthSignIn):
+        return token_account(credential.name)
+    if isinstance(credential, PKCESignIn):
+        return credential.account
+    return credential
+
+
+def _forget(owned: Sequence[KeySlot | SignInMethod]) -> None:
+    for credential in owned:
+        if isinstance(credential, KeySlot):
+            credential.clear()
+        else:
+            credential.sign_out()
 
 
 def _requested(action: str, name: str) -> None:

@@ -154,6 +154,7 @@ from pydantic_ai_pax.runtime.session import (
     Session,
     StockAgent,
     agent_capabilities,
+    attach_conversation_workspace,
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
@@ -548,7 +549,8 @@ def create_shell(
 
     status = Status(
         fields=lambda: context.settings.footer_fields,
-        permissions=lambda: context.settings.permissions,
+        permissions=context.effective_permissions,
+        permissions_managed=lambda: context.effective_permissions() != context.settings.permissions,
         unwrapped=lambda: shell.runs_unwrapped(),
     )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
@@ -1477,6 +1479,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
             store=self.context.store,
+            managed=self.context.managed,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
@@ -2248,6 +2251,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         run_level = self.run_plugins()
         configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
+            await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
             if place is None:

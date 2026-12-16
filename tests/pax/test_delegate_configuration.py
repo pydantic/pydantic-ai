@@ -27,7 +27,8 @@ from pydantic_ai.workspaces import (
     Workspace,
 )
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
-from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest, SubAgents
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
 from pydantic_ai_pax.config import Settings
@@ -35,6 +36,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
+from pydantic_ai_pax.runtime.session import ClampOversizedParts
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from tests.pax.pretend_windows import pretend_windows
 
@@ -567,3 +569,19 @@ async def test_saved_models_do_not_enable_delegation_when_sub_agents_disabled(tm
 
     agent = await _stock_agent(host, FunctionModel(inspect))
     await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+@pytest.mark.parametrize('cache_notices', [True, False])
+def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
+    """Not a VCR test: it pins the capabilities delegates share, and no request is sent."""
+    settings: dict[str, JsonValue] = {
+        'repo_context': False,
+        'skill_folders': [],
+        'sub_agents': True,
+        'cache_notices': cache_notices,
+    }
+    host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings=settings)
+    capabilities = [cap for cap in CoderPlugin[None].from_host(host).get_capabilities() if not callable(cap)]
+    (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
+    (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
+    assert any(isinstance(cap, ClampOversizedParts) for cap in delegation.shared_capabilities)
