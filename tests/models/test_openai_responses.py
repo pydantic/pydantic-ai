@@ -15955,6 +15955,7 @@ async def test_responses_count_tokens_with_tools(allow_model_requests: None, ope
 
 async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(allow_model_requests: None) -> None:
     """The user's `extra_body`, of any mapping type, wins over the `input` and `tools` the count call carries in the body.
+    A partial `extra_body` leaves the keys it does not name in place.
 
     Not a VCR test: a recording can't show which value won without a re-record.
     """
@@ -15974,6 +15975,17 @@ async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(all
     assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body'] == snapshot(
         {'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1}
     )
+
+    await model.count_tokens(
+        [ModelRequest.user_text_prompt('hi')],
+        OpenAIResponsesModelSettings(extra_body={'other': 1}),
+        ModelRequestParameters(function_tools=[tool_def], allow_text_output=False),
+    )
+
+    kept = cast(MockOpenAIResponses, mock_client).count_kwargs[1]['extra_body']
+    assert kept['other'] == 1
+    assert kept['input'] == [{'role': 'user', 'content': 'hi'}]
+    assert [tool['name'] for tool in kept['tools']] == ['get_weather']
 
 
 async def test_responses_count_tokens_rejects_extra_body_without_string_keys(allow_model_requests: None) -> None:
