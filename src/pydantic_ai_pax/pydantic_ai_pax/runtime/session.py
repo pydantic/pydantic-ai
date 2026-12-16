@@ -39,11 +39,12 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     LocalWorkspace,
     ModelFallback,
+    RawToolArgs,
     ResolveModelId,
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
@@ -52,6 +53,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     UserContent,
     UserPromptPart,
 )
@@ -59,7 +61,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
@@ -333,6 +335,24 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """
 
     max_part_chars: int | None = 1_048_576
+
+    async def before_tool_validate(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+    ) -> RawToolArgs:
+        response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
+        serving_system = response.provider_name if response is not None and response.provider_name else ctx.model.system
+        if (
+            (limit := self.max_part_chars) is not None
+            and serving_system in {'openai', 'openai-codex'}
+            and len(call.args_as_json_str()) > limit
+        ):
+            raise ModelRetry(f'Tool arguments exceed the {limit:,}-character OpenAI limit. Retry with smaller chunks.')
+        return args
 
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""

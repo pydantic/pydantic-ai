@@ -23,9 +23,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
@@ -116,6 +119,136 @@ def small_limit(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_clamps_at_openai_limit() -> None:
     """Not a VCR test: it pins the configured 1 MiB limit, and no request is sent."""
     assert ClampOversizedParts[None]().max_part_chars == 1_048_576
+
+
+@pytest.mark.parametrize('system', ['openai', 'openai-codex'])
+async def test_rejects_new_oversized_openai_tool_call_before_execution(system: str) -> None:
+    """Not a VCR test: exact boundary-sized calls are impractical to record and no request is sent."""
+    oversized = 3_489_079
+    limit = 1_048_576
+
+    def arguments(size: int) -> str:
+        return '{"code":"' + 'x' * (size - 11) + '"}'
+
+    requests: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        requests.append(messages)
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('run_code', arguments(oversized), tool_call_id='call_oversized')])
+        if returns[-1].outcome == 'retried':
+            return ModelResponse(parts=[ToolCallPart('run_code', arguments(limit), tool_call_id='call_limit')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        for index, part in enumerate(respond(messages, info).parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {
+                    index: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=part.args_as_json_str(),
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+
+    class OpenAIFunctionModel(FunctionModel):
+        @property
+        def system(self) -> str:
+            return system
+
+    agent = Agent(OpenAIFunctionModel(respond, stream_function=stream))
+    executed: list[int] = []
+
+    @agent.tool_plain
+    def run_code(code: str) -> str:
+        executed.append(len(code) + 11)
+        return 'ran'
+
+    result = await Session(agent, deps=None).prompt('run it')
+
+    assert result.output == 'done'
+    assert executed == [limit]
+    retry = next(
+        part
+        for message in requests[1]
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    )
+    assert retry.tool_call_id == 'call_oversized'
+    assert retry.content == 'Tool arguments exceed the 1,048,576-character OpenAI limit. Retry with smaller chunks.'
+    assert (
+        max(
+            len(part.args_as_json_str())
+            for messages in requests[1:]
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolCallPart)
+        )
+        <= limit
+    )
+
+
+class _FallbackTestModel(TestModel):
+    def __init__(self, system: str, *, fail: bool = False) -> None:
+        super().__init__()
+        self._system = system
+        self._fail = fail
+        self._argument_sizes = iter((LIMIT + 1, LIMIT))
+
+    def _request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        if self._fail:
+            raise ModelHTTPError(429, self.model_name, {'message': 'rate limited'})
+        return super()._request(messages, model_settings, model_request_parameters)
+
+    def gen_tool_args(self, tool_def: ToolDefinition) -> dict[str, str]:
+        del tool_def
+        size = next(self._argument_sizes)
+        return {'code': 'x' * (size - 11)}
+
+
+@pytest.mark.usefixtures('small_limit')
+@pytest.mark.parametrize(
+    ('systems', 'expected_size'),
+    [
+        pytest.param(('anthropic', 'openai-codex'), LIMIT, id='fallback-to-codex'),
+        pytest.param(('openai', 'anthropic'), LIMIT + 1, id='fallback-from-openai'),
+    ],
+)
+async def test_selection_fallback_uses_the_serving_system(systems: tuple[str, str], expected_size: int) -> None:
+    """Not a VCR test: it exercises Pax's in-process selection and the synthetic limit stays cheap."""
+    names = tuple(f'{system}:test' for system in systems)
+    models = {
+        names[0]: _FallbackTestModel(systems[0], fail=True),
+        names[1]: _FallbackTestModel(systems[1]),
+    }
+    agent = Agent(TestModel())
+    session = Session(agent, deps=None)
+    session.model = 'chain:test'
+    session.expand_model = lambda _name: names
+    session.resolve_model = models.__getitem__
+    executed: list[int] = []
+
+    @agent.tool_plain
+    def run_code(code: str) -> str:
+        executed.append(len(code) + 11)
+        return 'ran'
+
+    result = await session.prompt('run it')
+
+    assert result.output == '{"run_code":"ran"}'
+    assert executed == [expected_size]
+    responses = [message for message in session.messages if isinstance(message, ModelResponse)]
+    assert responses and {response.provider_name for response in responses} == {systems[1]}
 
 
 async def _openai_codex(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
