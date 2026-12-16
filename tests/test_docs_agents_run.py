@@ -44,7 +44,7 @@ AGENTS_NOT_RUN_ALLOWLIST: dict[str, int] = {
     'docs/evals/online-evaluation.md': 2,
     'docs/harness/adaptive-reasoning.md': 2,
     'docs/harness/cdp-browser.md': 2,
-    'docs/harness/compaction.md': 23,
+    'docs/harness/compaction.md': 22,
     'docs/harness/firecrawl-search.md': 1,
     'docs/harness/keenable-search.md': 1,
     'docs/harness/peers.md': 1,

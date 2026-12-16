@@ -68,7 +68,7 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
     the agent has no model of its own, the first usable one serves the run, and the others are fallen back to
     when it fails. When the agent has a model, it's attempted first and the usable candidates follow it.
 
-    ```python
+    ```python {run_agent="agent"}
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import ModelFromCredentials
 

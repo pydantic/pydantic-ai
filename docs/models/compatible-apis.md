@@ -522,7 +522,7 @@ GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its
 
 [Helmcode](https://helmcode.com/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://helmcode.com/docs/models) at `https://api.helmcode.com/v1`. Pass your Helmcode API key (`HELMCODE_API_KEY` in their documentation) as `api_key`:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -726,7 +726,7 @@ Many OpenAI-compatible servers accept a `system` message only at the start of th
 
 If your endpoint accepts a `system` message at any position, set [`supports_inline_system_prompts`][pydantic_ai.profiles.ModelProfile.supports_inline_system_prompts] to `True` in the model's profile to send the prompt as one:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.profiles import ModelProfile
