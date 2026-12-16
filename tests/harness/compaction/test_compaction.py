@@ -7638,9 +7638,11 @@ async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Lite
         for item in part.content
         if isinstance(item, TextContent)
     )
-    # The model reads the current value of item 3: in full, or as a patch to a baseline the compaction kept.
+    # The model reads the current value of item 3. The sliding window keeps turn 0's full statement as the baseline,
+    # so it gets a patch against that; the summary keeps no statement, so it gets the full value.
     patched = '[{"op":"replace","path":"/items/3/qty","value":77}]' in text
-    assert patched or re.findall(r'"name":"item3","qty":(\d+),', text)[-1] == '77'
+    assert patched == (strategy == 'sliding_window')
+    assert re.findall(r'"name":"item3","qty":(\d+),', text)[-1] == ('1' if patched else '77')
     latest = StatePart.current(result.all_messages(), 'cart')
     # History records what the model was sent: a patch when it kept the baseline, the full value otherwise.
     assert (
