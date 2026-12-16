@@ -15,7 +15,7 @@ from pydantic_ai.capabilities import PrefixTools, Toolset
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolKindLike, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition, ToolPrepareFunc
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
@@ -151,6 +151,38 @@ def test_an_unloaded_deferred_toolset_that_needs_entering_contributes_no_kinds()
     )
     assert _offered_tools(agent) == [['load_capability', 'read_notes']]
     assert ts.entered == 0
+
+
+@pytest.mark.parametrize('own_entry', [False, True])
+def test_an_unloaded_deferred_toolset_behind_a_wrapper_contributes_kinds_unless_the_wrapper_needs_entering(
+    own_entry: bool,
+):
+    """A wrapper is looked through for kinds, unless it has its own `__aenter__`, which it may need run to list.
+
+    The capability is never loaded, so neither the wrapper nor what it wraps is entered.
+    """
+    entered: list[str] = []
+
+    class NeedsEntering(WrapperToolset[object]):
+        # The test asserts it's never entered.
+        async def __aenter__(self):  # pragma: no cover
+            entered.append('enter')
+            return self
+
+    fs = FunctionToolset[object](tools=[Tool(read_file, tool_kind=FILE_READ)])
+    agent = Agent(
+        tools=[Tool(read_notes, prepare=_with(unless_tool_kind=FILE_READ))],
+        capabilities=[
+            Toolset(
+                NeedsEntering(fs) if own_entry else WrapperToolset(fs),
+                id='files',
+                description='File tools.',
+                defer_loading=True,
+            )
+        ],
+    )
+    assert _offered_tools(agent) == ([['load_capability', 'read_notes']] if own_entry else [['load_capability']])
+    assert entered == []
 
 
 def test_tools_naming_each_others_kind_keep_the_first():
