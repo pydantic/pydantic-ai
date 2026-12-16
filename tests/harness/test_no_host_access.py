@@ -17,6 +17,7 @@ import os
 import posixpath
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -84,8 +85,11 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
         tripwire.check(event, args)
 
 
-# An audit hook can't be removed, so one is installed for the module and does nothing unless a test arms it.
-sys.addaudithook(_audit)
+@cache
+def _install_audit_hook() -> None:
+    # An audit hook can't be removed, so it is installed once, by the first test that needs it, and does nothing
+    # unless a test arms it. Installing it at import would slow every process that only collects this module.
+    sys.addaudithook(_audit)
 
 
 _WORKSPACE_FILES = {
@@ -109,6 +113,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Tripwire]
     monkeypatch.chdir(root)
     monkeypatch.setenv('HOME', str(root / 'home'))
     tripwire = _Tripwire((str(root), '/workspace'))
+    _install_audit_hook()
     _tripwires.append(tripwire)
     try:
         yield tripwire
