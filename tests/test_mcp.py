@@ -21,8 +21,8 @@ import subprocess
 import sys
 import warnings
 import weakref
-from collections.abc import Callable, Generator, Sequence
-from contextlib import AsyncExitStack, nullcontext
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import partial
@@ -821,6 +821,71 @@ class TestMCPToolsetIntegration:
             assert await toolset.list_tools()
         assert not toolset.is_running
         assert not toolset.client.is_connected()
+
+    @pytest.mark.parametrize(
+        'cancel',
+        [
+            pytest.param(False, id='error'),
+            pytest.param(
+                True,
+                id='cancelled',
+                marks=pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 suppresses cancellation during shutdown'),
+            ),
+        ],
+    )
+    async def test_lazy_reconnect_after_interrupted_close(self, cancel: bool):
+        stopping = asyncio.Event()
+        finish_shutdown = asyncio.Event()
+        close_error = ValueError('shutdown failed')
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            if not stopping.is_set():
+                stopping.set()
+                if cancel:
+                    await finish_shutdown.wait()
+                else:
+                    raise close_error
+
+        server = FastMCP('test_server', lifespan=lifespan, instructions='server instructions')
+        toolset = MCPToolset(server, tools=[], cache_resources=False)
+
+        async def run_session() -> None:
+            async with toolset:
+                assert await toolset.list_tools() == []
+                assert toolset.instructions == 'server instructions'
+
+        if cancel:
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(run_session())
+                try:
+                    async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                        await stopping.wait()
+                    task.cancel('cancel shutdown')
+                    with pytest.raises(asyncio.CancelledError, match=r'^cancel shutdown$'):
+                        await task
+                finally:
+                    finish_shutdown.set()
+                    # Wait for the client's shielded shutdown before checking the toolset.
+                    await toolset.client.close()
+        else:
+            with pytest.raises(ValueError, match=r'^shutdown failed$') as exc_info:
+                await run_session()
+            assert exc_info.value is close_error
+
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+        with pytest.raises(AttributeError, match='available after initialization'):
+            toolset.instructions
+
+        @server.tool
+        def ping() -> str:
+            return 'pong'
+
+        async with toolset:
+            assert await toolset.list_resources() == []  # The first uncached request opens the session.
+            assert [tool.name for tool in await toolset.list_tools()] == ['ping']
 
     async def test_run_cancelled_by_scope_closes_session(self, fastmcp_server: FastMCP[None]):
         """A plain run that a cancelled scope ends still closes its toolset's session, and a later run reconnects."""

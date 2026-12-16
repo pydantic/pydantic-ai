@@ -1557,16 +1557,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
                 self._running_count -= 1
                 if self._running_count == 0 and self._exit_stack is not None:
-                    await self._exit_stack.aclose()
-                    self._exit_stack = None
-                    self._server_info = None
-                    self._server_capabilities = None
-                    self._instructions = None
-                    self._session_run_context = None
-                    self._calling_run_contexts = None
-                    self._cached_tools = None
-                    self._cached_resources = None
-                    self._cached_prompts = None
+                    try:
+                        await self._exit_stack.aclose()
+                    finally:
+                        self._exit_stack = None
+                        self._server_info = None
+                        self._server_capabilities = None
+                        self._instructions = None
+                        self._session_run_context = None
+                        self._calling_run_contexts = None
+                        self._cached_tools = None
+                        self._cached_resources = None
+                        self._cached_prompts = None
         return None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
