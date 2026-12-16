@@ -307,7 +307,8 @@ _XAI_USER_BEFORE_TOOL_RESULTS = pytest.mark.xfail(
     strict=True,
     reason=(
         "`XaiModel` sends a request's user parts ahead of its tool results, so any user text stored with a tool result "
-        '(here the summary) comes between the call and its result; a plain `UserPromptPart` there does the same.'
+        '(here the summary) comes between the call and its result; a plain `UserPromptPart` there does the same '
+        '(https://github.com/pydantic/pydantic-ai/issues/18434).'
     ),
 )
 
