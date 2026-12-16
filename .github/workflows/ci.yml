@@ -2121,7 +2121,11 @@ jobs:
       - run: uv sync --only-dev
 
       - name: run tests
-        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py
+        run: >-
+          uv run --package pydantic-ai-pax coverage run -m pytest
+          tests/test_windows_workspace.py tests/harness/coder/test_windows.py
+          'tests/harness/step_persistence/test_step_persistence.py::TestRunIdIsPerCall::test_concurrent_explicit_run_id_reuse_raises[file]'
+          tests/harness/step_persistence/test_step_persistence.py::TestAtomicFileWrites
 
       # The remote-sandbox fakes run commands as POSIX processes on the host, so their suites must skip here.
       - name: run sandbox backend tests
