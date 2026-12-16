@@ -25,6 +25,7 @@ bytes on every request, for every model that serves it.
 from __future__ import annotations
 
 import difflib
+import threading
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, Literal, cast
@@ -305,6 +306,9 @@ _ChangeKey = tuple[tuple[bool, str], tuple[bool, str], str]
 _CHECKED_CHANGES: dict[_ChangeKey, bool] = {}
 """Whether the stored change of each default change checked in this process is the one its two values give."""
 
+_CHECKED_CHANGES_LOCK = threading.Lock()
+"""Guards the eviction, so concurrent requests on a free-threaded build can't break it."""
+
 _CHECKED_CHANGES_MAX = 8_192
 """How many checked changes are remembered, least recently used first out: a few digests each, about a megabyte."""
 
@@ -326,10 +330,11 @@ def _change_key(previous: StatePart, current: StatePart, change: str) -> _Change
 
 
 def _remember_change(key: _ChangeKey, holds: bool) -> None:
-    _CHECKED_CHANGES.pop(key, None)
-    if len(_CHECKED_CHANGES) >= _CHECKED_CHANGES_MAX:
-        _CHECKED_CHANGES.pop(next(iter(_CHECKED_CHANGES)), None)
-    _CHECKED_CHANGES[key] = holds
+    with _CHECKED_CHANGES_LOCK:
+        _CHECKED_CHANGES.pop(key, None)
+        if len(_CHECKED_CHANGES) >= _CHECKED_CHANGES_MAX:
+            _CHECKED_CHANGES.pop(next(iter(_CHECKED_CHANGES)), None)
+        _CHECKED_CHANGES[key] = holds
 
 
 def _stored_change_holds(previous: StatePart, current: StatePart) -> bool:
