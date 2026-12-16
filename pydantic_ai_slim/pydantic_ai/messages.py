@@ -6321,11 +6321,14 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
             return 'withdrawal'
         return 'delta' if self.change is not None else 'baseline'
 
-    def render_change(self, previous: Self) -> str | None:
+    def render_change(self, previous: Any) -> str | None:
         """Describe the change from `previous`, or return `None` to send the full value.
 
         Override for a domain-specific change instead of JSON Patch or unified diff. Use only the two
         values and return plain text without framing. History projection repeats this check after edits.
+
+        `previous` is always a statement of the same class, so an override annotates it `previous: Self`.
+        The base takes `Any` because a type checker rejects a `Self` parameter narrowed by an override.
         """
         from ._state_parts import default_change
 
