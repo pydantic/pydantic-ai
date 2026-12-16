@@ -310,7 +310,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
                 CONTEXT_DIFF_TAG,
                 f'\n{part.change}\n',
                 id=element_id,
-                format='json-patch' if form == 'json-patch' else None,
+                format=None if form == 'diff' else form,
             )
         system = UserTurnSystemPromptPart(text, timestamp=part.timestamp)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
@@ -338,9 +338,11 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
     )
 
 
-def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'withdrawn']) -> str:
+def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'custom', 'withdrawn']) -> str:
     """What a statement of the state `key` is, as a note names it: the latest value, a change to it, or its withdrawal."""
     match form:
+        case 'custom':
+            return f'a change to the latest value of the `{key}` state'
         case 'json-patch':
             return f'a JSON Patch (RFC 6902) to the latest value of the `{key}` state'
         case 'diff':

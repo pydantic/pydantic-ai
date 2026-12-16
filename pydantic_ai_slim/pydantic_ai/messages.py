@@ -5783,7 +5783,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     """The change from the statement `base_hash` names, filled in and stored when it's recorded, or `None`.
 
     A JSON Patch ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)) for a JSON value, or a unified diff for
-    text. `None` when there's no earlier statement or the change isn't shorter than the full value.
+    text, or the description from a subclass's `render_change`. `None` when there's no earlier statement or the
+    change isn't shorter than the full value.
     """
 
     on_change: Literal['append', 'rewrite'] = 'append'
@@ -5828,18 +5829,43 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         """The key, then the attributes the kind declares."""
         return {'key': self.key, **super()._rendered_attributes()}
 
+    @property
+    def statement_type(self) -> Literal['baseline', 'delta', 'withdrawal']:
+        """The recorded form. A request without the matching base sends even a delta in full."""
+        if self.withdrawn:
+            return 'withdrawal'
+        return 'delta' if self.change is not None else 'baseline'
+
+    def render_change(self, previous: Self) -> str | None:
+        """Describe the change from `previous`, or return `None` to send the full value.
+
+        Override for a domain-specific change instead of JSON Patch or unified diff. Use only the two
+        values and return plain text without framing. History projection repeats this check after edits.
+        """
+        from ._state_parts import default_change
+
+        return default_change(previous, self.content)
+
+    def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
+        part = _otel_messages.text_part(self.text or '', include_content=settings.include_content)
+        part['capability_kind'] = self.kind
+        part['state_statement'] = self.statement_type
+        if self.capability_id is not None:
+            part['capability_id'] = self.capability_id
+        return [part]
+
     @classmethod
-    def current(cls, messages: Sequence[ModelMessage], key: str) -> StatePart | None:
+    def current(cls, messages: Sequence[ModelMessage], key: str) -> Self | None:
         """The latest statement of `key` of this kind in `messages`, or `None` if there is none or it was withdrawn.
 
         Reads the last statement, whatever the model has seen of the earlier ones: every statement stores the full value.
         Called on a subclass, it reads that kind's statements; on `StatePart`, the core kind's.
         """
-        latest: StatePart | None = None
+        latest: Self | None = None
         for message in messages:
             if isinstance(message, ModelRequest):
                 for part in message.parts:
-                    if isinstance(part, StatePart) and part.key == key and part.kind == cls._registered_kind:
+                    if isinstance(part, cls) and part.key == key and part.kind == cls._registered_kind:
                         latest = part
         return latest if latest is not None and not latest.withdrawn else None
 
@@ -5884,11 +5910,11 @@ class _RenderedStatePart(StatePart, _register=False):
     _registered_kind: ClassVar[str | None] = None
     """Unregistered: it takes the `kind` of the statement it renders, whichever kind that is."""
 
-    form: Literal['full', 'diff', 'json-patch'] = 'full'
+    form: Literal['full', 'diff', 'json-patch', 'custom'] = 'full'
     """What the model is sent: the full value, a unified diff or a JSON Patch."""
 
     @classmethod
-    def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch']) -> Self:
+    def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch', 'custom']) -> Self:
         """`part` as it's rendered in `form`."""
         return cls(
             key=part.key,

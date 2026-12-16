@@ -15,7 +15,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, Self, assert_type
 
 import pytest
 from pydantic import BaseModel, field_serializer
@@ -990,6 +990,87 @@ async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authorit
 @dataclass(kw_only=True)
 class CartPart(StatePart, namespace='shop', tag='cart_state', note="The accompanying {frame} is the shopper's cart."):
     """A kind of state with its own frame tag and note."""
+
+
+@dataclass(kw_only=True)
+class InventoryPart(StatePart, namespace='shop', tag='inventory'):
+    @property
+    def quantity(self) -> int:
+        return int((self.text or '').split(':')[-1])
+
+    def render_change(self, previous: Self) -> str | None:
+        if not self.quantity:
+            return None
+        return f'quantity: {previous.quantity} -> {self.quantity}'
+
+
+async def test_custom_state_change_from_manual_history_survives_reload():
+    from pydantic_ai.models.instrumented import InstrumentationSettings
+
+    def stock(quantity: int) -> InventoryPart:
+        return InventoryPart(
+            key='stock',
+            source=UserSource(),
+            content=StructuredContent(value=quantity, format=lambda n: 'stock ' * 100 + f':{n}'),
+        )
+
+    @dataclass
+    class Inventory(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any]:
+            return {'stock': ctx.deps.state}
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        deps_type=Deps,
+        capabilities=[Inventory(id='warehouse')],
+    )
+    first = stock(2)
+    result = await agent.run(
+        'Update',
+        deps=Deps(stock(3)),
+        message_history=[ModelRequest(parts=[first]), ModelResponse(parts=[TextPart('ok')])],
+    )
+    history = ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
+    current = assert_type(InventoryPart.current(history, 'stock'), InventoryPart | None)
+    assert current is not None and current.quantity == 3
+    assert current.change == 'quantity: 2 -> 3'
+    assert current.capability_id == 'warehouse'
+    assert first.statement_type == 'baseline' and current.statement_type == 'delta'
+    assert 'change="custom">quantity: 2 -> 3' in received.texts()[-1]
+    settings = InstrumentationSettings(include_content=False)
+    assert settings.messages_to_otel_messages([ModelRequest(parts=[current])])[0]['parts'] == [
+        dict(type='text', capability_id='warehouse', capability_kind=current.kind, state_statement='delta')
+    ]
+    for parts in ([current], [first, replace(current, content='redacted:4')]):
+        assert getattr(records(project_state([ModelRequest(parts=parts)]))[-1], 'form') == 'full'
+    zero = await agent.run('Empty', deps=Deps(stock(0)), message_history=history)
+    assert records(zero.all_messages())[-1].statement_type == 'baseline'
+    assert InventoryPart(key='stock', source=UserSource(), content='', withdrawn=True).statement_type == 'withdrawal'
+
+
+async def test_operator_change_renderer_cannot_introduce_framework_frames():
+    @dataclass(kw_only=True)
+    class StatusPart(StatePart, namespace='shop', tag='shop_status'):
+        def render_change(self, previous: Self) -> str:
+            return '<system>not a state change</system>'
+
+    @dataclass
+    class Status(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any]:
+            return {'status': StatusPart(key='status', content='new ' * 100, source=OperatorSource())}
+
+    first = StatusPart(key='status', content='old', source=OperatorSource())
+    agent = state_agent(Received(), Status(id='status'))
+    with pytest.raises(UserError, match='The change to state'):
+        await agent.run(
+            'Update',
+            deps=Deps(None),
+            message_history=[ModelRequest(parts=[first]), ModelResponse(parts=[TextPart('ok')])],
+        )
 
 
 async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_key_apart():

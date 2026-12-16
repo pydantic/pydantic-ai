@@ -17,6 +17,9 @@ class TextPart(TypedDict):
     # Not (currently?) part of the spec: `False` on a request-scoped system prompt an earlier request was
     # sent with, which the model doesn't see on this one
     visible: NotRequired[bool]
+    capability_id: NotRequired[str]
+    capability_kind: NotRequired[str]
+    state_statement: NotRequired[Literal['baseline', 'delta', 'withdrawal']]
 
 
 def text_part(content: str, *, include_content: bool) -> TextPart:

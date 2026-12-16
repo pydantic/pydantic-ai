@@ -57,7 +57,7 @@ from .messages import (
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
 )
 
-ChangeFormat = Literal['diff', 'json-patch']
+ChangeFormat = Literal['diff', 'json-patch', 'custom']
 
 StateKey = tuple[str, str]
 """What identifies one stream of statements: the kind of the part and its `key`, so two kinds can use one key."""
@@ -260,7 +260,7 @@ in the milliseconds.
 """
 
 
-def _change(previous: StatePart, content: str | StructuredContent) -> str | None:
+def default_change(previous: StatePart, content: str | StructuredContent) -> str | None:
     """The change from `previous`'s text to `content`'s, a JSON Patch for two JSON values and a unified diff otherwise.
 
     `None` when either text has more than `_DIFF_MAX_LINES` lines, or a JSON Patch would be longer than the new value's
@@ -282,7 +282,20 @@ def change_format(part: StatePart) -> ChangeFormat | None:
     """The format of `part`'s stored change: a unified diff starts with its `--- before` header, a JSON Patch with `[`."""
     if part.change is None:
         return None
+    if type(part).render_change is not StatePart.render_change:
+        return 'custom'
     return 'diff' if part.change.startswith('--- before') else 'json-patch'
+
+
+def _change(previous: StatePart, current: StatePart) -> str | None:
+    if type(current).render_change is StatePart.render_change:
+        return current.render_change(previous)
+    if type(previous) is not type(current):
+        return None
+    change = replace(current, change=None, base_hash=None).render_change(previous)
+    if change and effective_authority(current) == 'operator':
+        check_operator_text(change, what=f'The change to state {current.key!r}')
+    return change or None
 
 
 def _rendered_length(part: StatePart) -> int:
@@ -308,7 +321,7 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
         or fold.runs[state_key(wanted)] >= _state.RESTATE_AFTER
     ):
         return replace(wanted, base_hash=None, change=None)
-    change = _change(fold.parts[state_key(wanted)], wanted.content)
+    change = _change(fold.parts[state_key(wanted)], wanted)
     if change is None:
         return replace(wanted, base_hash=None, change=None)
     candidate = replace(wanted, base_hash=previous.hash, change=change)
@@ -813,6 +826,6 @@ def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]
         and previous.authority == effective_authority(part)
     ):
         assert prior is not None  # the fold holds a statement's part with its text
-        if _change(prior, part.content) == part.change:
+        if _change(prior, part) == part.change:
             return _RenderedStatePart.of(part, form=form)
     return _RenderedStatePart.of(part, form='full')
