@@ -262,13 +262,21 @@ def test_windows_tries_the_writes_since_os_access_ignores_acls(
     assert managed.locked_down is (admin or not (file_writable or folder_writable))
 
 
+def _never_writable(_path: Path) -> bool:
+    return False
+
+
+@pytest.mark.parametrize('file_writable', [True, False])
 def test_a_windows_probe_that_can_write_leaves_the_file_and_folder_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_writable: bool
 ) -> None:
     path = write_managed(tmp_path, {})
     before = path.read_bytes()
     monkeypatch.setattr(sys, 'platform', 'win32')
     monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: False)
+    if not file_writable:
+        # The folder probe runs only after the file probe fails.
+        monkeypatch.setattr(managed_module, '_can_open_for_writing', _never_writable)
     managed = load_managed_settings(path)
     assert managed is not None
     assert not managed.locked_down
