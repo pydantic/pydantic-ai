@@ -15395,6 +15395,58 @@ async def test_server_message_history_follow_up(client_sends: str):
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
 
 
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """`addToolOutput` for a frontend tool resends the server tool's result with it, which the history already holds."""
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content == 'pick a file':
+            yield {
+                0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='srv-1'),
+                1: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1'),
+            }
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=[ExternalToolset([ToolDefinition(name='pick_file')])],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'server value'
+
+    prompt = UIMessage(id='u1', role='user', parts=[TextUIPart(text='pick a file')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt]), None)
+    answered = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='lookup', tool_call_id='srv-1', input={}, output='server value'),
+            DynamicToolOutputAvailablePart(tool_name='pick_file', tool_call_id='front-1', input={}, output='a.txt'),
+        ],
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt, answered]), stored)
+
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+        ]
+    )
+
+
 async def test_client_held_history_drops_provider_part_state():
     """A client's history reaches the model without native tool parts, part provider ids or unlisted `provider_details`.
 

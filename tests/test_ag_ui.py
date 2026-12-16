@@ -13535,6 +13535,7 @@ async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answe
     A client that sends only the `ToolMessage` leaves the result orphaned from its call, and one that also
     echoes the assistant turn's `tool_calls` doesn't. The stored history already holds a result for the
     call either way; the client's copy is dropped without a warning, and the model still sees the stored one.
+    The `skipped_tool_calls` scenario in `tests/ui_roundtrip` shows the real AG-UI client sending that copy.
     """
     seen: list[list[ModelMessage]] = []
 
