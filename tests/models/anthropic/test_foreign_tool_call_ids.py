@@ -441,18 +441,15 @@ async def test_foreign_tool_call_id_is_hashed_in_a_direct_request(allow_model_re
     assert _sent_ids(mock_client) == await _sent_tool_ids(_history(GEMINI_TOOL_CALL_ID), stream=False)
 
 
-class _CountsPrepares(FunctionModel):
-    prepares = 0
-
+class _FailsWhenPrepared(FunctionModel):
     def prepare_messages(
         self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None = None
     ) -> list[ModelMessage]:
-        self.prepares += 1
-        return super().prepare_messages(messages, model_request_parameters)
+        raise AssertionError('prepare_messages ran')  # pragma: no cover
 
 
 async def test_another_models_continuation_over_a_foreign_id_is_not_prepared() -> None:
     """A model without the flag resumes a suspended response over a foreign ID as it did before: unprepared."""
-    model = _CountsPrepares(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='other')
-    await Agent(model).run(None, message_history=_suspended_history(provider_name='function'))
-    assert model.prepares == 0
+    model = _FailsWhenPrepared(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='other')
+    result = await Agent(model).run(None, message_history=_suspended_history(provider_name='function'))
+    assert result.output.endswith('done')
