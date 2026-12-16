@@ -2,8 +2,10 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
+from typing import TypeVar
 
-from rich.console import Console
+from rich.console import Console, ConsoleDimensions
 from rich.text import Text
 from termflow.tui.layout import truncate
 from termflow.tui.terminal import raw_mode
@@ -13,6 +15,8 @@ from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
+
+ResultT = TypeVar('ResultT')
 
 
 @dataclass(kw_only=True)
@@ -45,7 +49,7 @@ class QuestionMenu:
     def hint(self) -> str:
         """Show the available actions without a separate Space-key convention."""
         if self.editing_custom:
-            return 'Enter submits - Esc back - Ctrl-C decline'
+            return 'Enter submit - Esc back - Ctrl+C decline'
         move = 'Up/Down or Tab/Shift+Tab move'
         if self.cursor == self.other:
             return f'{move} - type your answer - Esc decline'
@@ -172,19 +176,14 @@ class QuestionMenu:
             if self.details is not None:
                 # Details can outgrow the pinned rows; keep them scrollable before confirmation.
                 console.print(Text(self.details, style=theme.color(theme.MUTED)))
-            with raw_mode():
-                while True:
-                    surface.paint(self.frame(width=console.width, height=console.height), select_pinned=True)
-                    key = key_source()
-                    if isinstance(key, TranscriptKey):
-                        # Scrolling the transcript or copying painted text must not answer or edit the question.
-                        surface.transcript_key(key.key, key.data)
-                        continue
-                    if key == 'ctrl-c' or (key == 'escape' and not self.editing_custom):
-                        return None
-                    result = self.choose(key)
-                    if result is not None:
-                        return result
+            return run_inline_picker(
+                surface=surface,
+                console=console,
+                rows=lambda: self.frame(width=console.width, height=console.height),
+                key_source=key_source,
+                choose=self.choose,
+                cancels=lambda key: key == 'ctrl-c' or (key == 'escape' and not self.editing_custom),
+            )
         finally:
             # The panel showed the question while it was open; the transcript keeps it above the answer.
             if self.details is None:
@@ -195,6 +194,45 @@ class QuestionMenu:
                 surface.release()
 
 
+def run_inline_picker(
+    *,
+    surface: PromptSurface,
+    console: Console,
+    rows: Callable[[], tuple[str, ...]],
+    key_source: Callable[[], QuestionKey],
+    choose: Callable[[str | Paste], ResultT | None],
+    cancels: Callable[[str | Paste], bool],
+) -> ResultT | None:
+    """Pin `rows()` in raw mode until `choose` answers a key, or `None` once `cancels` one.
+
+    Rows are built again only after a key or a `console` resize. An idle poll repaints the same rows, which the
+    surface skips unless output streamed meanwhile. Scrolling the transcript or copying painted text goes to the
+    surface and never answers.
+    """
+    shown: tuple[str, ...] = ()
+    drawn: ConsoleDimensions | None = None
+    with raw_mode():
+        while True:
+            if drawn != (current := console.size):
+                shown, drawn = rows(), current
+            surface.paint(shown, select_pinned=True)
+            key = key_source()
+            if key == '':
+                continue
+            drawn = None
+            if isinstance(key, TranscriptKey):
+                surface.transcript_key(key.key, key.data)
+            elif cancels(key):
+                return None
+            elif (result := choose(key)) is not None:
+                return result
+
+
+@cache
+def _measure() -> Console:
+    return Console()
+
+
 def _wrap(text: str, *, width: int) -> list[str]:
     """Fold `text` to plain rows of at most `width` cells, keeping its own line breaks."""
-    return [line.plain for line in Text(text).wrap(Console(), width=max(1, width), overflow='fold')]
+    return [line.plain for line in Text(text).wrap(_measure(), width=max(1, width), overflow='fold')]

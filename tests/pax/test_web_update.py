@@ -41,7 +41,7 @@ UV_LINES = ['Resolved 3 packages', 'Installed 3 packages']
 
 
 def _use(monkeypatch: pytest.MonkeyPatch, updates: Updates) -> None:
-    def build(*, channel: object) -> Updates:
+    def build(*, channel: object, current: object) -> Updates:
         return updates
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
@@ -53,7 +53,7 @@ def test_the_page_follows_an_update(code: int, make_web: MakeWeb, monkeypatch: p
     updates, _ = _updates(['stable'], codes=[code], lines=UV_LINES)
     _use(monkeypatch, updates)
     web_ = make_web(Agent(TestModel()))
-    # The test client serves the page without `/web`, which is what tells CLAI a page watches.
+    # The test client serves the page without `/web`, which is what tells Pax a page watches.
     updates.capture = lambda: True
     with web_.client.websocket_connect(
         f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
@@ -76,6 +76,7 @@ def test_the_page_follows_an_update(code: int, make_web: MakeWeb, monkeypatch: p
             UpdateInfo(target='0.53.0', line='Installed 3 packages'),
         ]
         assert (output.text, output.level) == ('\n'.join(UV_LINES), 'error' if code else 'info')
+        assert web_.plugin.service._uv_output == []  # pyright: ignore[reportPrivateUsage]
         _, changed = receive_until(socket_, UpdateChanged)
         _, result = receive_until(socket_, Notice)
         if code:
@@ -84,8 +85,8 @@ def test_the_page_follows_an_update(code: int, make_web: MakeWeb, monkeypatch: p
             web_.post('/api/input', {'text': '/exit'})
         else:
             assert changed.update == UpdateInfo(target='0.53.0', restarting=True)
-            assert result.text == 'Updated CLAI to 0.53.0 (stable). Restarting...'
-            # A page that connects, or reloads, before CLAI exits still shows the restart.
+            assert result.text == 'Updated Pax to 0.53.0 (stable). Restarting...'
+            # A page that connects, or reloads, before Pax exits still shows the restart.
             assert web_.get('/api/state').json()['update'] == {'target': '0.53.0', 'line': '', 'restarting': True}
         assert running.result(timeout=10) == 'exit'
 

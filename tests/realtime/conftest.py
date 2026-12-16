@@ -217,8 +217,8 @@ def _ws_cassette(
     `subdir` overrides the cassette subdirectory (default: the test module), so a test that also records
     an HTTP VCR cassette (which uses the module-named subdirectory) doesn't collide with the WS cassette.
     """
-    module = cast('str', request.node.fspath.basename).replace('.py', '')  # pyright: ignore[reportUnknownMemberType]
-    name = sanitize_filename(cast('str', request.node.name), 240)  # pyright: ignore[reportUnknownMemberType]
+    module = cast('str', request.node.fspath.basename).replace('.py', '')
+    name = sanitize_filename(cast('str', request.node.name), 240)
     path = CASSETTES_DIR / (subdir or module) / f'{name}.yaml'
     plan = realtime_cassette_plan(cassette_exists=path.exists(), record_mode=_record_mode(request))
     if plan == 'error_missing':
@@ -233,8 +233,8 @@ def _ws_cassette(
         )
     cassette = RealtimeCassette.load(path) if plan == 'replay' else RealtimeCassette()
     try:
-        hold_open = request.node.get_closest_marker('realtime_ws_hold_open') is not None  # pyright: ignore[reportUnknownMemberType]
-        unsent_heartbeat = request.node.get_closest_marker('realtime_ws_unsent_heartbeat')  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        hold_open = request.node.get_closest_marker('realtime_ws_hold_open') is not None
+        unsent_heartbeat = request.node.get_closest_marker('realtime_ws_unsent_heartbeat')
         if isinstance(unsent_heartbeat, pytest.Mark):
             assert unsent_heartbeat.kwargs.get('reason'), '`realtime_ws_unsent_heartbeat` requires `reason=...`'
         with patched_ws_connect(
@@ -386,8 +386,8 @@ def gateway_openai_ws_cassette(
 ) -> Iterator[tuple[Provider[Any], RealtimeCassette]]:
     """An OpenAI realtime provider that routes through the Pydantic AI Gateway, cassette-backed.
 
-    The gateway relays OpenAI's realtime WebSocket verbatim, so the same OpenAI transport (and its
-    `websockets` reference) is patched; only the provider's base URL and bearer key differ. Recording
+    The gateway relays OpenAI's realtime WebSocket verbatim, so the same `RealtimeConnect` dial
+    is patched; only the provider's base URL and bearer key differ. Recording
     needs a real `PYDANTIC_AI_GATEWAY_API_KEY`; offline replay never dials, so a placeholder is enough.
     """
     if not (gateway_imports_successful() and openai_imports_successful()):  # pragma: no cover
@@ -424,6 +424,16 @@ def azure_config() -> tuple[str, str]:
     )
 
 
+@pytest.fixture(scope='session')
+def azure_voice_live_credentials() -> tuple[str | None, str | None]:
+    """Capture a real Azure AI Voice Live endpoint and key, if set, before offline placeholders clear them.
+
+    Voice Live is its own resource, whose key can work while the Azure OpenAI one doesn't. Replay has neither set,
+    so the provider falls back to the Azure OpenAI placeholders, as before.
+    """
+    return os.getenv('AZURE_VOICELIVE_ENDPOINT'), os.getenv('AZURE_VOICELIVE_API_KEY')
+
+
 @pytest.fixture
 def azure_ws_cassette(
     request: pytest.FixtureRequest, azure_config: tuple[str, str]
@@ -444,15 +454,27 @@ def azure_ws_cassette(
 
 @pytest.fixture
 def azure_voice_live_ws_cassette(
-    request: pytest.FixtureRequest, azure_config: tuple[str, str]
+    request: pytest.FixtureRequest,
+    azure_config: tuple[str, str],
+    azure_voice_live_credentials: tuple[str | None, str | None],
 ) -> Iterator[tuple[AzureProvider, RealtimeCassette]]:
     """An `AzureProvider` whose Azure AI Voice Live WebSocket is cassette-backed."""
     if not azure_imports_successful():  # pragma: no cover
         pytest.skip('openai / websockets not installed')
     endpoint, api_key = azure_config
     endpoint = endpoint.partition('/openai/')[0].rstrip('/')
+    voice_live_endpoint, voice_live_api_key = azure_voice_live_credentials
     with _ws_cassette(request, 'openai') as cassette:
-        yield AzureProvider(azure_endpoint=endpoint, api_version='2026-04-10', api_key=api_key), cassette
+        yield (
+            AzureProvider(
+                azure_endpoint=endpoint,
+                api_version='2026-04-10',
+                api_key=api_key,
+                voice_live_endpoint=voice_live_endpoint,
+                voice_live_api_key=voice_live_api_key,
+            ),
+            cassette,
+        )
 
 
 @pytest.fixture

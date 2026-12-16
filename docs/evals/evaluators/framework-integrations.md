@@ -41,7 +41,7 @@ This adapter wraps [`ragas.metrics.Faithfulness`](https://docs.ragas.io/en/stabl
 for a single-turn sample. Each case is expected to provide the retrieved context as part of its
 inputs or metadata.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs Ragas, which the docs tests do not install" lint="skip"}
 from dataclasses import dataclass
 
 from ragas.dataset_schema import SingleTurnSample
@@ -74,7 +74,7 @@ class RagasFaithfulness(Evaluator):
 
 Usage is the same as any built-in evaluator:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs Ragas, which the docs tests do not install" lint="skip"}
 from pydantic_evals import Case, Dataset
 
 dataset = Dataset(
@@ -100,7 +100,7 @@ This adapter wraps [DeepEval's `GEval` metric](https://docs.confident-ai.com/doc
 to score a criterion against a `LLMTestCase`. DeepEval's `measure` is synchronous, so the
 evaluator is synchronous too.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs DeepEval, which the docs tests do not install" lint="skip"}
 from dataclasses import dataclass
 
 from deepeval.metrics import GEval

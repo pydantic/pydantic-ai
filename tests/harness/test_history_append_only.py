@@ -11,10 +11,9 @@ between requests.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -23,6 +22,7 @@ from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CompactionThreshold,
     LocalWorkspace,
     ToolSearch,
     Toolset,
@@ -34,7 +34,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     CodeMode,
-    FallbackCompaction,
+    CompactOnRequest,
     FileSystem,
     Peers,
     ReportStaleFiles,
@@ -44,6 +44,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
+from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTaskEvent,
@@ -54,6 +55,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_harness.system_reminders import LLMReminder, Reminder
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..append_only import (
     PROVIDERS,
     Allowed,
@@ -72,9 +74,10 @@ from ..append_only import (
 )
 from ..capability_cases import Unbuildable
 from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
+from .shell._context import fake_job
 
 
-def _run_look_up(topic: str) -> tuple[str, dict[str, Any]]:
+def _run_look_up(topic: str) -> tuple[str, dict[str, object]]:
     return 'run_code', {'code': f'await look_up(topic={topic!r})'}
 
 
@@ -92,7 +95,7 @@ def _tides(port: str) -> str:
     return f'High tide at noon in {port}.'
 
 
-def _deferred_forecast_and_tides() -> AbstractCapability[Any]:
+def _deferred_forecast_and_tides() -> AbstractCapability[object]:
     return Toolset(
         FunctionToolset(
             [Tool(_forecast, name='forecast', defer_loading=True), Tool(_tides, name='tides', defer_loading=True)]
@@ -100,21 +103,21 @@ def _deferred_forecast_and_tides() -> AbstractCapability[Any]:
     )
 
 
-def _forecasting() -> AbstractCapability[Any]:
+def _forecasting() -> AbstractCapability[object]:
     return Capability(
         id='forecasting', description='Weather forecasts.', tools=[Tool(_forecast, name='forecast')], defer_loading=True
     )
 
 
-def _open_forecasting(ctx: RunContext[Any]) -> str:
+def _open_forecasting(ctx: RunContext[object]) -> str:
     """Open the forecasting capability."""
     ctx.load_capability('forecasting')
     return 'Opened.'
 
 
 def _summarized_load(
-    load: tuple[str, dict[str, Any]], *extra: AbstractCapability[Any]
-) -> Callable[[Path], tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]]:
+    load: tuple[str, dict[str, object]], *extra: AbstractCapability[object]
+) -> Callable[[Path], tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]]:
     """Load `forecasting` and call `forecast` in the first run; the continued run compacts, then calls it again.
 
     A load the summary replaced is recorded again right after it as a `CapabilityLoadDeltaPart` and the reveal of its
@@ -144,25 +147,36 @@ def _summarized_load(
 
     def conversation(
         tmp_path: Path,
-    ) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
-        compaction = SummarizingCompaction(TestModel(), max_messages=8, keep_messages=2)
-        return [compaction, _forecasting(), *extra], scenario, still_loaded
+    ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
+        compaction = SummarizingCompaction(TestModel(), keep_messages=2)
+        return (
+            [CompactionThreshold(tokens=_SECOND_RUN_TOKENS), compaction, _forecasting(), *extra],
+            scenario,
+            still_loaded,
+        )
 
     return conversation
 
 
-def _tidal() -> AbstractCapability[Any]:
+_SECOND_RUN_TOKENS = 30
+"""A threshold the load conversations first cross on the second run's second request."""
+
+_SEARCHED_SECOND_RUN_TOKENS = 25
+"""The same for the Tool Search conversation, whose turns are shorter."""
+
+
+def _tidal() -> AbstractCapability[object]:
     return Capability(id='tidal', description='Tide times.', tools=[Tool(_tides, name='tides')], defer_loading=True)
 
 
-def _run_code(code: str) -> tuple[str, dict[str, Any]]:
+def _run_code(code: str) -> tuple[str, dict[str, object]]:
     return 'run_code', {'code': code}
 
 
 def _code_mode_discoveries(
-    tides_discovery: tuple[str, dict[str, Any]],
-    tides_call: tuple[str, dict[str, Any]],
-    forecast_discovery: tuple[str, dict[str, Any]] = ('search_tools', {'queries': ['forecast']}),
+    tides_discovery: tuple[str, Mapping[str, object]],
+    tides_call: tuple[str, Mapping[str, object]],
+    forecast_discovery: tuple[str, Mapping[str, object]] = ('search_tools', {'queries': ['forecast']}),
 ) -> Scenario:
     """Reveal `forecast` and call it from code in the first run, then reveal and call `tides` in the continued one.
 
@@ -170,11 +184,11 @@ def _code_mode_discoveries(
     """
     return Scenario(
         turns=(
-            Turn(calls=(forecast_discovery,)),
+            Turn(calls=((forecast_discovery[0], dict(forecast_discovery[1])),)),
             Turn(calls=(_run_code("await forecast(city='Paris')"),)),
             Turn(text='Sunny in Paris.'),
-            Turn(calls=(tides_discovery,)),
-            Turn(calls=(tides_call,)),
+            Turn(calls=((tides_discovery[0], dict(tides_discovery[1])),)),
+            Turn(calls=((tides_call[0], dict(tides_call[1])),)),
             Turn(text='High tide at noon.'),
         ),
         serialize_history=True,
@@ -200,16 +214,6 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
     'SystemReminders(LLMReminder)': (
         lambda _: SystemReminders(
             dynamic_reminders=[LLMReminder(TestModel(custom_output_text='Refocus.'), interval=2)]
-        ),
-        Scenario(),
-    ),
-    # Starts a background summary on almost every request but never reaches its trigger: a held summary
-    # must not move the history before compaction is due.
-    'FallbackCompaction(background_start=...)': (
-        lambda _: FallbackCompaction(
-            fallback_chain=[SummarizingCompaction(TestModel(), max_messages=1, keep_messages=1)],
-            max_tokens=100_000,
-            background_start=0.0001,
         ),
         Scenario(),
     ),
@@ -278,7 +282,8 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
     # callable without another search, and the requests after the compaction only append.
     'SummarizingCompaction+ToolSearch': (
         lambda _: [
-            SummarizingCompaction(TestModel(), max_messages=8, keep_messages=2),
+            CompactionThreshold(tokens=_SEARCHED_SECOND_RUN_TOKENS),
+            SummarizingCompaction(TestModel(), keep_messages=2),
             ToolSearch(strategy='keywords'),
             _deferred_forecast_and_tides(),
         ],
@@ -294,6 +299,11 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
             ),
         ),
     ),
+    # `CompactOnRequest` only asks: the strategy listed with it compacts when the model calls `compact_context`.
+    'CompactOnRequest+SummarizingCompaction': (
+        lambda _: [CompactOnRequest(), SummarizingCompaction(TestModel(), keep_messages=2)],
+        Scenario(state_calls=(('compact_context', {'focus': 'the forecast'}),)),
+    ),
     # The documented contrast: the catalog lives in `run_code`'s description.
     'CodeMode(dynamic_catalog=False)+ToolSearch': (
         lambda _: [CodeMode(dynamic_catalog=False), ToolSearch(strategy='keywords'), _deferred_forecast_and_tides()],
@@ -307,9 +317,21 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
 """Non-default configurations worth their own case, keyed by a case name."""
 
 SCENARIOS: dict[str, Scenario] = {
+    # As core's `agent:effort_change`: the Responses model has a mid-conversation effort channel; Chat Completions
+    # uses gpt-5.2, which accepts function tools at each effort.
+    'AdaptiveReasoning': Scenario(model_names={'openai-responses': 'gpt-6.1-sol', 'openai-chat': 'gpt-5.2'}),
     'CodeMode': Scenario(look_up=_run_look_up),
     'ToolBridge': Scenario(look_up=_bridge_look_up),
-    'CompactOnRequest': Scenario(state_calls=(('compact_context', {'focus': 'the forecast'}),)),
+    # A button pressed in one step stays held into the run's next step, which releases it.
+    'ComputerUse': Scenario(
+        turns=(
+            Turn(calls=(('computer', {'actions': [{'type': 'mouse_down'}]}),)),
+            Turn(calls=(('computer', {'actions': [{'type': 'mouse_up'}, {'type': 'screenshot'}]}),)),
+            Turn(text='Clicked.'),
+            Turn(calls=(('look_up', {'topic': 'sports'}),)),
+            Turn(text='Here is more.'),
+        )
+    ),
     'DeduplicateFileReads': Scenario(
         state_calls=(('read_file', {'path': 'notes.md'}), ('read_file', {'path': 'notes.md'}))
     ),
@@ -375,23 +397,26 @@ _HISTORY = (('messages', 'user-prompt'), ('messages', 'model-response'), ('messa
 """Every kind of history part, for compaction, which may rewrite any of them (but not the system prompt or tools)."""
 
 ALLOWED: dict[str, Allowed] = {
-    'ClearToolResults': Allowed(_COMPACTION, _HISTORY),
-    'CompactOnRequest': Allowed(
+    'AdaptiveReasoning': Allowed(
+        'docs/harness/adaptive-reasoning.md: an API without a mid-conversation effort channel gets each change as the '
+        'request-level effort, which is part of the cache key',
+        (('settings', 'setting:reasoning_effort'),),
+        max_moves=3,
+        providers=('openai-chat',),
+    ),
+    'CompactOnRequest+SummarizingCompaction': Allowed(
         'Compaction rewrites history by design, once per accepted `compact_context` request from the model',
         _HISTORY,
     ),
+    # A compaction: it clears the superseded read and puts its note of what it cleared ahead of the history.
     'DeduplicateFileReads': Allowed(
-        'Clears superseded file reads in place, as documented, when the model reads a file again',
-        (('messages', 'tool-return'),),
+        f'{_COMPACTION}: it clears superseded file reads, as documented, once the model reads a file again',
+        _HISTORY,
     ),
     'PruneToolResults': Allowed(
         'Replaces the tool result the model pruned, once per accepted `prune_tool_result` call',
         (('messages', 'tool-return'),),
     ),
-    # With a 20-token trigger every request is over it, so each request with an older step outside the
-    # one-token tail judges and rewrites it: two in this conversation.
-    'RelevanceCompaction': Allowed(_COMPACTION, _HISTORY, max_moves=2),
-    'SlidingWindowCompaction': Allowed(_COMPACTION, _HISTORY),
     # The compaction, which removes the load's reveal of `forecast` (sent as a system message) with the rest, and on
     # Chat Completions, which has no deferred-tool channel, the first run's reveal adding `forecast` to `tools`
     # (docs/tools-advanced.md). The load recorded again after the summary, and the statement of the capability's
@@ -408,7 +433,6 @@ ALLOWED: dict[str, Allowed] = {
             'SummarizingCompaction+RunContext.load_capability',
         )
     },
-    'SummarizingCompaction': Allowed(_COMPACTION, _HISTORY),
     # The compaction, and on Chat Completions, which has no deferred-tool channel, the first run's reveal adding
     # `forecast` to `tools` (docs/tools-advanced.md). The reveal recorded after the summary must move nothing more.
     # Only Chat Completions needs the second move: Anthropic and OpenAI Responses move once, for the compaction,
@@ -418,9 +442,6 @@ ALLOWED: dict[str, Allowed] = {
         (*_HISTORY, ('tools', 'tool:search_tools')),
         max_moves=2,
     ),
-    # With a 10-token target every request is over it, so the tier clears each tool result as it ages out of
-    # `keep_pairs`: one on the third request and one on the fifth.
-    'TieredCompaction': Allowed(_COMPACTION, _HISTORY, max_moves=2),
     'WarnNearLimits': Allowed(
         f'Request-scoped system prompt ({_PULLS}10561): sent for one request, then left out. Anthropic clears it '
         'natively with `clear_at`; elsewhere it is a request-only tail',
@@ -505,7 +526,7 @@ _REPORT = 'The logs show one error.'
 
 def _delegation_reports(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A background delegation that settles between the runs, and its report delivered in the second.
 
     The parent delegates in the background and answers; the child finishes; the second run, continued from
@@ -555,7 +576,7 @@ def _delegation_reports(
         around=owning,
         between_runs=settle,
     )
-    capabilities: list[AbstractCapability[Any]] = [
+    capabilities: list[AbstractCapability[object]] = [
         SubAgents(agents=[SubAgent(child)], agent_folders=None),
         DelegationReports(owner, conversation_id='parent'),
     ]
@@ -567,7 +588,7 @@ _PEER_NOTE = 'The deploy finished.'
 
 def _peer_message(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A peer message that arrives between the runs enters the second run's history once, as peer data."""
     network = InMemoryPeerNetwork()
     inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
@@ -617,10 +638,85 @@ def _stale_files(
     return [ReportStaleFiles(), FileSystem(), LocalWorkspace(tmp_path)], scenario, notified
 
 
+def _shell_job_reports(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
+    """A background shell job that finishes between runs enters the second run's history once as `ShellJobFinishedPart`."""
+    woken = anyio.Event()
+    finished = anyio.Event()
+
+    def wake() -> None:
+        woken.set()
+
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: 'parent',
+        can_wake=lambda: True,
+        wake=wake,
+        poll_min=0.01,
+        poll_max=0.01,
+    )
+
+    async def job_status() -> tuple[bool, int | None]:
+        return (not finished.is_set(), 0 if finished.is_set() else None)
+
+    async def job_alive() -> bool:
+        return not finished.is_set()  # pragma: no cover
+
+    job = fake_job(
+        status=job_status,
+        is_alive=job_alive,
+        launch_tool='start_command',
+        conversation_id='parent',
+        tool_call_id='call_1',
+        output_path=str(tmp_path / 'output.log'),
+    )
+
+    @asynccontextmanager
+    async def watching() -> AsyncGenerator[None]:
+        async with watcher.opened():
+            watcher.on_job_started(job)
+            yield
+
+    async def settle() -> None:
+        finished.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await woken.wait()
+
+    def delivered_once(result: ConversationResult) -> None:
+        parts = [
+            part
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, ShellJobFinishedPart)
+        ]
+        assert len(parts) == 1, f'expected one shell job notice in history, found {len(parts)}'
+        assert parts[0].launch_tool == 'start_command'
+        assert parts[0].exit_code == 0
+
+    scenario = Scenario(
+        turns=(
+            Turn(text='First turn.'),
+            Turn(calls=(('look_up', {'topic': 'sports'}),)),
+            Turn(text='Noted the finished job.'),
+        ),
+        serialize_history=True,
+        run_kwargs={'conversation_id': 'parent'},
+        around=watching,
+        between_runs=settle,
+    )
+    capabilities: list[AbstractCapability[object]] = [
+        LocalWorkspace(tmp_path),
+        Shell(denied_commands=[]),
+        watcher.reports(),
+    ]
+    return capabilities, scenario, delivered_once
+
+
 CONVERSATIONS = {
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
+    'ShellJobWatcher.reports()': _shell_job_reports,
     'SummarizingCompaction+Capability(defer_loading=True)': _summarized_load(
         ('load_capability', {'id': 'forecasting'})
     ),
@@ -660,7 +756,8 @@ def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path,
 @pytest.mark.parametrize('provider', PROVIDERS)
 @pytest.mark.parametrize(
     'name',
-    sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()),
+    sorted(CAPABILITIES.keys() - UNBUILDABLE)
+    + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)),
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
@@ -676,7 +773,10 @@ async def test_conversation_only_appends(
         fixture, scenario = VARIANTS[name]
         capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, tmp_path)
     else:
-        capabilities = build_capabilities(name, CAPABILITIES[name].load, CASES[name].fixture, tmp_path)
+        # A case's build may write the files its stand-ins read, so it runs off the event loop.
+        capabilities = await anyio.to_thread.run_sync(
+            build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, tmp_path
+        )
         scenario = SCENARIOS.get(name, Scenario())
     clock = inject_clock(monkeypatch)
     result = await run_conversation(provider, capabilities, scenario, clock)

@@ -1,9 +1,9 @@
-"""Run a `!` command on a pseudo-terminal, handing it CLAI's terminal once it goes full screen.
+"""Run a `!` command on a pseudo-terminal, handing it Pax's terminal once it goes full screen.
 
 A command that sees a terminal behaves as it does in a shell: it can prompt, and a full-screen program
 such as `nano`, `vim`, `less`, or `htop` can draw. Its output is captured as with a pipe, without
 colours, until the program switches to the alternate screen, as full-screen programs do. From then on
-it owns CLAI's terminal and nothing more is captured. No list of programs is involved.
+it owns Pax's terminal and nothing more is captured. No list of programs is involved.
 
 POSIX only: Windows has no pseudo-terminal in the standard library, so commands there keep pipes.
 """
@@ -14,19 +14,25 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
+from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, MODES_OFF
 
 FULL_SCREEN = re.compile(rb'\x1b\[\?(?:1049|1047|47)h')
 """Switching to the alternate screen, the moment a program starts drawing a full screen."""
+_SCREEN = re.compile(rb'\x1b\[\?(?:1049|1047|47)([hl])')
+"""Entering or leaving the alternate screen."""
+_SWITCH_LENGTH = len(b'\x1b[?1049h')
 
 _ESCAPE = re.compile(
     rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-OQ-WYZ\\`-~])'
 )
 """Control and colour sequences, which a captured transcript cannot draw."""
+_STRING = re.compile(rb'\x1b(?:\][^\x07\x1b]*|[PX^_][^\x1b]*)')
+"""An OSC, DCS, or other string sequence before its terminator."""
 _MAX_ESCAPE = 4096
 _LINE_END = re.compile(rb'\r+\n')
 _INTERRUPT = b'\x03'
@@ -38,14 +44,14 @@ COMMAND_ENVIRONMENT = {'PAGER': 'cat', 'GIT_PAGER': 'cat'}
 
 @dataclass(frozen=True, kw_only=True)
 class Terminal:
-    """The terminal CLAI runs on: the file descriptors keys arrive on and output goes to."""
+    """The terminal Pax runs on: the file descriptors keys arrive on and output goes to."""
 
     input: int = 0
     output: int = 1
 
 
 def attached_terminal() -> Terminal | None:
-    """CLAI's terminal, or `None` on Windows or when its input or output is not a terminal."""
+    """Pax's terminal, or `None` on Windows or when its input or output is not a terminal."""
     if sys.platform == 'win32' or not (os.isatty(0) and os.isatty(1)):
         return None
     return Terminal()
@@ -72,6 +78,10 @@ class TerminalText:
         if not final:
             cut = len(data)
             escape = data.rfind(b'\x1b')
+            # The escape of a string's terminator, split from its `\`, leaves the string open.
+            opened = data.rfind(b'\x1b', 0, escape)
+            if escape == cut - 1 and opened >= 0 and _STRING.fullmatch(data, opened, escape):
+                escape = opened
             if escape >= 0 and not _ESCAPE.match(data, escape) and cut - escape < _MAX_ESCAPE:
                 cut = escape
             cut = len(data[:cut].rstrip(b'\r'))
@@ -80,24 +90,64 @@ class TerminalText:
         return _LINE_END.sub(b'\n', _ESCAPE.sub(b'', data)).replace(b'\x1b', b'')
 
 
-class PtyRun:
-    """One command's pseudo-terminal, and the relay between it and CLAI's terminal.
+def _read_keys(fd: int) -> bytes:
+    """The keys waiting on `fd`; once it ends or hangs up, it stops being read."""
+    try:
+        data = os.read(fd, 4096)
+    except BlockingIOError:  # A spurious wakeup.
+        return b''
+    except OSError:  # A hung-up terminal reports `EIO`.
+        data = b''
+    if not data:
+        asyncio.get_running_loop().remove_reader(fd)
+    return data
 
-    Until the command goes full screen, its output goes to `capture` and keys go to it, except Ctrl-C,
-    which calls `interrupt` so CLAI interrupts the command as it does any other. Once it goes full
-    screen, `full_terminal()` takes CLAI's display off the screen and the relay passes everything through.
+
+@contextlib.contextmanager
+def ctrl_c_as_key(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[None]:
+    """Read Ctrl+C as a key that calls `interrupt`, while a command that takes no input runs elsewhere.
+
+    The terminal stays in raw mode, so Ctrl+C never becomes SIGINT. Some SDK clients take SIGINT for
+    themselves: the Daytona SDK's socket.io client cancels every task and stops the loop. Other keys
+    are dropped, as the command reads none.
+    """
+    from prompt_toolkit.input.vt100 import raw_mode
+
+    loop = asyncio.get_running_loop()
+
+    def key() -> None:
+        if _INTERRUPT in _read_keys(terminal.input):
+            interrupt()
+
+    with raw_mode(terminal.input):
+        loop.add_reader(terminal.input, key)
+        try:
+            yield
+        finally:
+            loop.remove_reader(terminal.input)
+
+
+class PtyRun:
+    """One command's pseudo-terminal, and the relay between it and Pax's terminal.
+
+    Until the command goes full screen, its output goes to `capture` and keys go to it, except Ctrl+C,
+    which calls `interrupt` so Pax interrupts the command as it does any other. Once it goes full
+    screen, `full_terminal()` takes Pax's display off the screen and the relay passes everything through.
     """
 
     def __init__(
         self, *, terminal: Terminal, capture: Callable[[bytes], None], interrupt: Callable[[], object]
     ) -> None:
-        """Open the pseudo-terminal at the size of CLAI's terminal."""
+        """Open the pseudo-terminal at the size of Pax's terminal."""
         self.terminal = terminal
         self.capture = capture
         self.interrupt = interrupt
         self.handed_over = False
+        self._alternate = False
+        self._switch = b''
+        """The start of a screen switch split across reads."""
         self.leader, self.follower = os.openpty()
-        # Keys the command is not reading are dropped rather than blocking CLAI.
+        # Keys the command is not reading are dropped rather than blocking Pax.
         os.set_blocking(self.leader, False)
         self.closed = asyncio.Event()
         self._text = TerminalText()
@@ -113,7 +163,7 @@ class PtyRun:
         return f'exec 3<>{shlex.quote(os.ttyname(self.follower))} 3>&-\n{command}'
 
     def start(self) -> None:
-        """Relay output and keys, with CLAI's terminal in raw mode so each key reaches the command."""
+        """Relay output and keys, with Pax's terminal in raw mode so each key reaches the command."""
         from prompt_toolkit.input.vt100 import raw_mode
 
         loop = self._loop = asyncio.get_running_loop()
@@ -128,7 +178,7 @@ class PtyRun:
         self._stack.callback(loop.remove_reader, self.terminal.input)
 
     def pass_through(self, data: bytes) -> None:
-        """Write `data` to CLAI's terminal as it is."""
+        """Write `data` to Pax's terminal as it is."""
         view = memoryview(data)
         while view:
             view = view[os.write(self.terminal.output, view) :]
@@ -139,15 +189,20 @@ class PtyRun:
             await asyncio.wait_for(self.closed.wait(), _DRAIN_GRACE)
 
     def close(self) -> None:
-        """Stop relaying, give CLAI's display its screen back, and restore the terminal's modes."""
+        """Stop relaying, give Pax's display its screen back, and restore the terminal's modes."""
         if not self.handed_over:
             self.capture(self._text.feed(b'', final=True))
+        elif self._alternate:
+            # The command ended without leaving the alternate screen, as when killed: leave it, and its modes.
+            self.pass_through((MODES_OFF + LEAVE).encode())
         self._stack.close()
         self._close_follower()
         os.close(self.leader)
+        # A resize the signal already scheduled must not reach whatever reuses the descriptor.
+        self.leader = -1
 
     def _close_follower(self) -> None:
-        """Close CLAI's copy of the command's end, so the command's exit ends the output."""
+        """Close Pax's copy of the command's end, so the command's exit ends the output."""
         if self.follower >= 0:
             os.close(self.follower)
             self.follower = -1
@@ -155,15 +210,17 @@ class PtyRun:
     def _output(self) -> None:
         try:
             data = os.read(self.leader, 65536)
-        except BlockingIOError:  # pragma: no cover -- a spurious wakeup.
+        # A spurious wakeup.
+        except BlockingIOError:  # pragma: lax no cover
             return
-        except OSError:  # pragma: lax no cover -- Linux reports the other end's last close as an error.
+        # Linux reports the other end's last close as an error.
+        except OSError:  # pragma: lax no cover
             data = b''
         if not data:
             asyncio.get_running_loop().remove_reader(self.leader)
             self.closed.set()
         elif self.handed_over:
-            self.pass_through(data)
+            self._relay(data)
         elif full := FULL_SCREEN.search(data := self._text.release(data)):
             self._hand_over(data, full.start())
         else:
@@ -173,10 +230,19 @@ class PtyRun:
         self.capture(self._text.feed(data[:start], final=True))
         self.handed_over = True
         self._stack.enter_context(full_terminal())
-        self.pass_through(data[start:])
+        self._relay(data[start:])
+
+    def _relay(self, data: bytes) -> None:
+        """Pass `data` through, noting whether the command is left on the alternate screen."""
+        scanned = self._switch + data
+        if switches := _SCREEN.findall(scanned):
+            self._alternate = switches[-1] == b'h'
+        escape = scanned.rfind(b'\x1b')
+        self._switch = scanned[escape:] if escape >= 0 and len(scanned) - escape < _SWITCH_LENGTH else b''
+        self.pass_through(data)
 
     def _key(self) -> None:
-        data = os.read(self.terminal.input, 4096)
+        data = _read_keys(self.terminal.input)
         if not self.handed_over and _INTERRUPT in data:
             data = data[: data.index(_INTERRUPT)]
             self.interrupt()
@@ -188,10 +254,12 @@ class PtyRun:
         self._loop.call_soon_threadsafe(self._resize)
 
     def _resize(self) -> None:
-        """Give the pseudo-terminal CLAI's size, which signals the command when it changed."""
+        """Give the pseudo-terminal Pax's size, which signals the command when it changed."""
         import fcntl
         import termios
 
+        if self.leader < 0:
+            return
         with contextlib.suppress(OSError):
             fcntl.ioctl(
                 self.leader, termios.TIOCSWINSZ, fcntl.ioctl(self.terminal.output, termios.TIOCGWINSZ, b'\0' * 8)

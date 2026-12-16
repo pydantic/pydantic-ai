@@ -1,10 +1,10 @@
 """Opt-in Agent of Empires (AoE) status, session, and title integration.
 
-AoE launches CLAI as a custom agent in a tmux session and reads a non-built-in agent's state from
+AoE launches Pax as a custom agent in a tmux session and reads a non-built-in agent's state from
 `/tmp/aoe-hooks-<euid>/<instance>/status`. This plugin writes that file the way AoE's own hooks do,
-publishes the conversation ID beside it, remembers which conversation the AoE session holds so a
-restarted pane picks it up again, and, when its `titles` setting is on, pushes the conversation
-title with `aoe session rename`.
+publishes the conversation ID and Pax's full idle check (`host.process_idle`) beside it, remembers which
+conversation the AoE session holds so a restarted pane picks it up again, and, when its `titles`
+setting is on, pushes the conversation title with `aoe session rename`.
 """
 
 import asyncio
@@ -19,20 +19,22 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 
 import anyio
 from anyio.to_thread import run_sync
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
-from pydantic_ai_pax.config.settings_store import state_dir
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler
+from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     Plugin,
     PluginHost,
     SessionEnd,
@@ -50,9 +52,12 @@ _SESSION_ID = re.compile(r'[A-Za-z0-9_.][A-Za-z0-9_.-]{0,255}')
 """AoE's `is_valid_session_id`."""
 _AGENT_SESSION = re.compile(r'aoe_(?!term_).*_([A-Za-z0-9_-]{1,8})')
 """The tmux session AoE starts an agent in: `aoe_<title>_<first 8 characters of the instance ID>`."""
-_CLAI2 = frozenset({'pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2'})
+_PAX_COMMANDS = frozenset({'pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2'})
 _RUNNING_REFRESH = 60.0
 """AoE ignores a `running` status older than 15 minutes, so a long run rewrites it well before that."""
+_IDLE_POLL = 1.0
+"""Commands, queued input, and background work send no event, so the full idle check is polled; this also
+wakes the `running` refresh."""
 _LOOKUP_ATTEMPTS = 20
 _LOOKUP_INTERVAL = 0.25
 """AoE sets the instance ID on the tmux session just after starting the pane, so allow it five seconds."""
@@ -69,7 +74,7 @@ class AoeSettings(BaseModel):
         default=False,
         description=(
             "Rename the AoE session after the conversation title. With AoE's `session.tie_workdir_to_name`, "
-            'a rename can move an AoE-managed worktree out from under CLAI2.'
+            'a rename can move an AoE-managed worktree out from under Pax.'
         ),
     )
 
@@ -80,7 +85,7 @@ def hooks_base() -> Path:
 
 
 def state_directory() -> Path:
-    """Where the AoE session to conversation mapping lives: `$XDG_STATE_HOME/pydantic-clai2/aoe`."""
+    """Where the AoE session to conversation mapping lives: `$XDG_STATE_HOME/pydantic-ai-pax/aoe`."""
     return state_dir() / 'aoe'
 
 
@@ -145,7 +150,7 @@ def _hidden_instance_id(pane: str, session_name: str) -> str | None:
 
 
 def nested(pane_pid: int) -> bool:
-    """Whether another CLAI is an ancestor of this process within the pane, so that one reports instead."""
+    """Whether another Pax is an ancestor of this process within the pane, so that one reports instead."""
     listing = _output('ps', '-A', '-o', 'pid=,ppid=,args=')
     if listing is None:
         return False
@@ -154,17 +159,19 @@ def nested(pane_pid: int) -> bool:
         fields = line.split(None, 2)
         if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
             processes[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) == 3 else '')
-    pid = os.getpid()
-    while pid != pane_pid and pid in processes:
+    pid, seen = os.getpid(), set[int]()
+    # `ps` on macOS and BSD lists PID 0 as its own parent, so stop at the first PID seen twice.
+    while pid != pane_pid and pid in processes and pid not in seen:
+        seen.add(pid)
         pid = processes[pid][0]
-        if pid in processes and _is_clai2(processes[pid][1]):
+        if pid in processes and _is_pax(processes[pid][1]):
             return True
     return False
 
 
-def _is_clai2(args: str) -> bool:
+def _is_pax(args: str) -> bool:
     tokens = args.split()
-    return any(Path(token).name in _CLAI2 for token in tokens[:2]) or tokens[1:3] in (
+    return any(Path(token).name in _PAX_COMMANDS for token in tokens[:2]) or tokens[1:3] in (
         ['-m', 'pydantic_ai_pax'],
         ['-m', 'pydantic_clai2'],
     )
@@ -274,6 +281,13 @@ class Mappings:
         finally:
             os.close(descriptor)
 
+    def forget(self, conversation_id: str) -> None:
+        """Remove each instance's record of `conversation_id`."""
+        for path in self.directory.iterdir() if self.directory.is_dir() else ():
+            with suppress(OSError):
+                if path.read_text(encoding='utf-8').strip() == conversation_id:
+                    path.unlink()
+
 
 class _CurrentSession(BaseModel):
     """The part of `aoe session current --json` this plugin reads."""
@@ -309,6 +323,7 @@ def rename(aoe: str, profile: str, instance_id: str, title: str) -> bool | None:
 class _Published:
     status: AoeStatus | None = None
     status_at: float = -math.inf
+    idle: bool | None = None
     session_id: str | None = None
     title: str | None = None
 
@@ -319,8 +334,7 @@ class _Reporter:
 
     host: PluginHost[None]
     running: int = 0
-    waiting: dict[str, str | None] = field(default_factory=dict[str, str | None])
-    """Open questions by request ID, with the run that asked each."""
+    waits: RunWaits = field(init=False)
     failed: bool = False
     hooks: HookFiles | None = None
     mappings: Mappings | None = None
@@ -331,9 +345,12 @@ class _Reporter:
     changed: anyio.Event = field(default_factory=anyio.Event)
     worker: asyncio.Task[None] | None = None
 
+    def __post_init__(self) -> None:
+        self.waits = RunWaits(on_change=self.update)
+
     @property
     def status(self) -> AoeStatus:
-        return 'waiting' if self.waiting else 'running' if self.running else 'error' if self.failed else 'idle'
+        return 'waiting' if self.waits.waiting else 'running' if self.running else 'error' if self.failed else 'idle'
 
     def foreground(self, ctx: RunContext[None]) -> bool:
         """A run of the shell's own conversation, rather than a background `/fork`."""
@@ -352,40 +369,36 @@ class _Reporter:
             return await handler()
         finally:
             self.running -= foreground
-            # An ended run can no longer be waiting on the questions it left open.
-            self.waiting = {request: run for request, run in self.waiting.items() if run != ctx.run_id}
             self.update()
-
-    def asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.waiting[event.request.id] = ctx.run_id
-        self.update()
-
-    def answered(self, event: AskUserAnsweredEvent) -> None:
-        self.waiting.pop(event.request_id, None)
-        self.update()
 
     async def attach(self, *, hooks: HookFiles, mappings: Mappings, aoe: str | None) -> None:
         self.hooks = hooks
         self.mappings = mappings
         self.aoe = aoe
-        self.worker = asyncio.create_task(self.publish(), name='clai2-aoe')
+        self.worker = asyncio.create_task(self.publish(), name='pax-aoe')
 
     async def publish(self) -> None:
         """Write whatever changed, one write at a time, until the plugin unloads."""
         while True:
             self.changed = anyio.Event()
-            for step in (self.publish_status, self.publish_session, self.publish_title):
+            for step in (self.publish_idle, self.publish_status, self.publish_session, self.publish_title):
                 try:
                     await step()
                 except Exception:
                     _LOGGER.debug('aoe: publishing failed', exc_info=True)
-            with anyio.move_on_after(_RUNNING_REFRESH if self.published.status == 'running' else math.inf):
+            with anyio.move_on_after(_IDLE_POLL):
                 await self.changed.wait()
 
     @property
     def instance(self) -> HookFiles:
         assert self.hooks is not None, 'only an attached reporter publishes'
         return self.hooks
+
+    async def publish_idle(self) -> None:
+        idle = self.host.process_idle
+        if idle != self.published.idle:
+            await run_sync(self.instance.write, 'idle', 'true' if idle else 'false')
+            self.published.idle = idle
 
     async def publish_status(self) -> None:
         published, status = self.published, self.status
@@ -433,48 +446,46 @@ class _Reporter:
                 except asyncio.CancelledError:
                     pass
             if self.hooks is not None:
-                try:
-                    await run_sync(self.hooks.remove, 'status')
-                except OSError:
-                    _LOGGER.debug('aoe: could not remove the status file', exc_info=True)
+                for name in ('status', 'idle'):
+                    try:
+                        await run_sync(self.hooks.remove, name)
+                    except OSError:
+                        _LOGGER.debug('aoe: could not remove %s', name, exc_info=True)
 
 
 @dataclass
 class _Reporting(AbstractCapability[None]):
-    """Report foreground runs and open questions as they happen."""
+    """Report foreground runs as they happen."""
 
     reporter: _Reporter
 
     async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         return await self.reporter.run(ctx, handler)
 
-    @on_event(AskUserRequestedEvent)
-    async def _question(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.reporter.asked(ctx, event)
-
-    @on_event(AskUserAnsweredEvent)
-    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.reporter.answered(event)
-
 
 class AoePlugin(Plugin[AoeSettings]):
     """Report to Agent of Empires only inside its tmux sessions. Nothing happens anywhere else."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        return cls(host, host.settings(AoeSettings, requires={'titles': [TITLES_FEATURE]}))
+    requires = {'titles': [TITLES_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: AoeSettings) -> None:
         super().__init__(host, settings)
         self.pane = os.environ.get('TMUX_PANE')
-        # Headless runs have no terminal, and AoE only starts CLAI in a tmux pane on a POSIX system.
+        # Headless runs have no terminal, and AoE only starts Pax in a tmux pane on a POSIX system.
         candidate = sys.platform != 'win32' and bool(os.environ.get('TMUX')) and bool(self.pane)
         self.reporter = _Reporter(host=host) if candidate and host.console.is_terminal else None
         if self.reporter is not None:
             self.reporter.titles = settings.titles
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return () if self.reporter is None else (_Reporting(self.reporter),)
+        return () if self.reporter is None else (self._waits, self._reporting)
+
+    def _waits(self, ctx: RunContext[None]) -> RunWaitsCapability | None:
+        # Per run, as `on_session_start` drops the reporter outside an AoE session.
+        return None if self.reporter is None else RunWaitsCapability(self.reporter.waits)
+
+    def _reporting(self, ctx: RunContext[None]) -> _Reporting | None:
+        return None if self.reporter is None else _Reporting(self.reporter)
 
     async def on_session_start(self, event: SessionStart) -> None:
         reporter, pane = self.reporter, self.pane
@@ -507,7 +518,7 @@ class AoePlugin(Plugin[AoeSettings]):
         if conversation_id is None or conversation.messages or conversation.title is not None:
             return
         try:
-            notice = await conversation.resume(conversation_id, allow_other_workspace=True)
+            notice = await conversation.resume(conversation_id, allow_other_directory=True)
         except (LookupError, ValueError, RuntimeError) as exc:
             _LOGGER.debug('aoe: could not resume %s', conversation_id, exc_info=True)
             notice = f'Could not resume conversation {conversation_id} of this AoE session: {exc}'
@@ -521,6 +532,11 @@ class AoePlugin(Plugin[AoeSettings]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if self.reporter is not None:
             self.reporter.update()
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        # A reused ID is in use again, so a mapping to it is current.
+        if event.reason == 'deleted':
+            await run_sync(Mappings(state_directory()).forget, event.conversation_id)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # Failed loads also call this, so it must tolerate a session that never started.

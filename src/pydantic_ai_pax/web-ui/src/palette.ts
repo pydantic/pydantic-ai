@@ -1,6 +1,6 @@
 import type { Palette } from './protocol'
 
-// The slots CLAI paints its roles with in the terminal (`ui/rendering/theme.py`), so `/theme` looks the same here.
+// The slots Pax paints its roles with in the terminal (`ui/rendering/theme.py`), so `/theme` looks the same here.
 const ACCENT = 12
 const ERROR = 1
 const THINKING = 5
@@ -15,7 +15,7 @@ function channels(hex: string): [number, number, number] {
 }
 
 /** `from` moved `amount` of the way to `to`. */
-export function blend(from: string, to: string, amount: number): string {
+function blend(from: string, to: string, amount: number): string {
   const a = channels(from)
   const b = channels(to)
   return `#${a.map((value, index) => Math.round(value + ((b[index] ?? 0) - value) * amount).toString(16).padStart(2, '0')).join('')}`

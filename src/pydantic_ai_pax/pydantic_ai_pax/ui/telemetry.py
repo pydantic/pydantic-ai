@@ -2,8 +2,8 @@
 
 Nothing is recorded until a sink subscribes. The built-in `observability` plugin subscribes its own instance when
 it starts, and unsubscribes before it shuts that instance down. UI records and spans need its `ui_events`
-setting; `handled_error`, for failures CLAI shows the user and recovers from, does not. Every span and log uses
-the `pax` instrumentation scope, like everything else CLAI emits itself.
+setting; `handled_error`, for failures Pax shows the user and recovers from, does not. Every span and log uses
+the `pax` instrumentation scope, like everything else Pax emits itself.
 
 Instrument the shared chokepoints (`run_worker`, `Commands.execute_async`, `FieldMenu`, the plugin loader,
 `/keys`, the prompt editor) rather than individual menus, so a new menu is covered without extra code.
@@ -12,7 +12,7 @@ secrets and free-text values stay out. The one exception is a submitted prompt's
 `prompt_text` only when the subscriber records message content, as agent spans do.
 """
 
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -20,13 +20,15 @@ from functools import partial
 from typing import Literal
 
 import logfire
-from opentelemetry.trace import Span, SpanKind, get_current_span, use_span
+from opentelemetry.context import Context
+from opentelemetry.trace import Link, Span, SpanKind, Tracer, TracerProvider, get_current_span, use_span
+from opentelemetry.util.types import Attributes
 
-from pydantic_ai._instrumentation import record_exception, set_error_status
+from pydantic_ai._instrumentation import record_exception, record_uncaught_errors, set_error_status
 
 Attribute = str | int | float | bool
-SCOPE = 'clai2'
-"""The instrumentation scope for everything CLAI emits itself: session roots, UI records, and handled errors."""
+SCOPE = 'pax'
+"""The instrumentation scope for everything Pax emits itself: session roots, UI records, and handled errors."""
 
 NAMES = frozenset(
     {'command', 'menu', 'field', 'choice', 'setting', 'plugin', 'label', 'key_name', 'new_key_name', 'event'}
@@ -81,7 +83,7 @@ def conversation_selected() -> None:
     """Call every subscriber's `root` once startup has selected the conversation to resume.
 
     A session root opened before then has a provisional ID; binding it right away makes the running session
-    findable by its saved ID, instead of only once a turn runs or CLAI exits.
+    findable by its saved ID, instead of only once a turn runs or Pax exits.
     """
     for sink in list(_sinks):
         sink.root()
@@ -126,7 +128,7 @@ def record(msg_template: str, /, **attributes: Attribute) -> None:
 
 
 def handled_error(msg_template: str, error: BaseException, /, **attributes: Attribute) -> None:
-    """Log a failure CLAI showed the user and recovered from, at `error` level; see `log_error`.
+    """Log a failure Pax showed the user and recovered from, at `error` level; see `log_error`.
 
     It nests under the current span when that belongs to the session, such as a command's UI span, and under the
     session root otherwise. Unlike UI records it does not need `ui_events`. Only the `NAMES` attributes are exempt
@@ -236,6 +238,78 @@ def operation_name(operation: object) -> str:
     path = '.'.join(part for part in qualname.split('.') if part not in ('<locals>', '<lambda>'))
     prefix = module.removeprefix('pydantic_ai_pax.') if isinstance(module, str) else ''
     return f'{prefix}:{path}' if prefix else path
+
+
+class _ContentFreeTracer(Tracer):
+    """A tracer whose context-managed spans record a failure as its type alone, with no message or traceback."""
+
+    def __init__(self, tracer: Tracer) -> None:
+        self._tracer = tracer
+
+    def start_span(
+        self,
+        name: str,
+        context: Context | None = None,
+        kind: SpanKind = SpanKind.INTERNAL,
+        attributes: Attributes = None,
+        links: Sequence[Link] | None = None,
+        start_time: int | None = None,
+        record_exception: bool = True,
+        set_status_on_exception: bool = True,
+    ) -> Span:
+        return self._tracer.start_span(
+            name, context, kind, attributes, links, start_time, record_exception, set_status_on_exception
+        )
+
+    @contextmanager
+    def start_as_current_span(  # pyright: ignore[reportIncompatibleMethodOverride] -- the base's context manager type is private to OTel.
+        self,
+        name: str,
+        context: Context | None = None,
+        kind: SpanKind = SpanKind.INTERNAL,
+        attributes: Attributes = None,
+        links: Sequence[Link] | None = None,
+        start_time: int | None = None,
+        record_exception: bool = True,
+        set_status_on_exception: bool = True,
+        end_on_exit: bool = True,
+    ) -> Generator[Span]:
+        with self._tracer.start_as_current_span(
+            name,
+            context,
+            kind,
+            attributes,
+            links,
+            start_time,
+            record_exception=False,
+            set_status_on_exception=False,
+            end_on_exit=end_on_exit,
+        ) as span:
+            with record_uncaught_errors(span, include_content=False):
+                yield span
+
+
+class ContentFreeTracerProvider(TracerProvider):
+    """The `tracer_provider` for an instrumentor whose spans can carry a failure's message, such as HTTP clients.
+
+    A transport can echo a request header value in the message, and the traceback repeats it. The instrumentor
+    opens each span with `start_as_current_span`, which records the exception and describes the ERROR status
+    with its message, so only a tracer that takes over both jobs keeps the text out.
+    """
+
+    def __init__(self, provider: TracerProvider) -> None:
+        self._provider = provider
+
+    def get_tracer(
+        self,
+        instrumenting_module_name: str,
+        instrumenting_library_version: str | None = None,
+        schema_url: str | None = None,
+        attributes: Attributes = None,
+    ) -> Tracer:
+        return _ContentFreeTracer(
+            self._provider.get_tracer(instrumenting_module_name, instrumenting_library_version, schema_url, attributes)
+        )
 
 
 def keep_names(match: logfire.ScrubMatch) -> object:

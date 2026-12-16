@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import re
 from collections.abc import Generator
 
 import pytest
@@ -13,7 +14,7 @@ from rich.text import Text
 
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output, without_terminal
 from pydantic_ai_pax.ui.prompt.line_input import LineInput, read_line
-from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
+from pydantic_ai_pax.ui.prompt.prompt_surface import INLINE_OFF, LEAVE, PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, TranscriptKey
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -46,8 +47,8 @@ async def test_output_printed_before_the_prompt_stays_on_screen(key_pipe: PipeIn
         assert await read_line(PROMPT, console=console) == 'the-code'
     assert not terminal.alternate, 'a compact panel stays compact'
     assert LEAVE not in terminal.getvalue(), 'the panel stays on screen'
-    screen = [line for line in terminal.lines() if line]
-    assert screen[-3:] == [URL, PROMPT.rstrip(), 'the-code']
+    assert [line for line in terminal.lines() if line] == [URL], 'the answered prompt is erased'
+    assert terminal.getvalue().endswith(INLINE_OFF + URL + '\r\n'), 'the cursor shows and lines wrap again'
 
 
 async def test_hidden_answer_is_counted_and_pastes_join_into_one_line(key_pipe: PipeInput) -> None:
@@ -57,7 +58,7 @@ async def test_hidden_answer_is_counted_and_pastes_join_into_one_line(key_pipe: 
     with holding_output(surface.held):
         assert await read_line(PROMPT, console=console, hidden=True) == 'https://example.com/callback'
     assert 'callback' not in terminal.getvalue()
-    assert [line for line in terminal.lines() if line][-1] == '[28 characters]'
+    assert re.findall(r'\[\d+ characters?\]', terminal.getvalue())[-1] == '[28 characters]'
 
 
 async def test_ctrl_enter_confirms(key_pipe: PipeInput) -> None:
@@ -123,6 +124,18 @@ def test_long_answer_wraps_and_keeps_the_cursor_in_view() -> None:
     assert LineInput(prompt='Paste: ', hidden=True).frame(width=40)[1] == '\x1b[7m \x1b[27m'
 
 
+def test_read_line_answer_wraps_at_word_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('COLORTERM', raising=False)
+    line = LineInput(prompt='Paste: ')
+    line.feed(Paste(text='Best pick for persistence layer in a multi-agent app'))
+    rows = list(line.frame(width=40))
+    assert rows[:1] == ['\x1b[1;95mPaste: \x1b[0m']
+    assert [Text.from_ansi(row).plain for row in rows[1:]] == [
+        'Best pick for persistence layer in a ',
+        'multi-agent app ',
+    ]
+
+
 def test_hidden_answers_are_edited_only_at_the_end() -> None:
     """The count cannot show where a moved cursor is, so moving it would edit text the user cannot see."""
     line = LineInput(prompt='Code: ', hidden=True)
@@ -147,6 +160,6 @@ async def test_without_a_terminal_or_dialogs_it_refuses() -> None:
     """A plain prompt would read EOF there and return as if cancelled."""
     with (
         without_terminal('/login paste'),
-        pytest.raises(ValueError, match=r'/login paste .* this CLAI has no terminal'),
+        pytest.raises(ValueError, match=r'/login paste .* this Pax has no terminal'),
     ):
         await read_line('> ', console=Console(file=io.StringIO()))

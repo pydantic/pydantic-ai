@@ -2,6 +2,10 @@
 
 import hashlib
 import re
+import secrets
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -11,7 +15,16 @@ from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins.workspaces.kinds import WorktreeKind
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import Workspace
-from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
+from pydantic_ai_pax.config.private_files import file_lock
+from pydantic_ai_pax.plugins.git import remove_checkout
+from pydantic_ai_pax.runtime.worktrees import (
+    add_worktree,
+    clone_or_fetch,
+    commit_of,
+    holds_work,
+    remove_worktree,
+    repository_root,
+)
 
 _SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:')
 """Git's scp-like syntax, `git@github.com:owner/repo.git`."""
@@ -41,49 +54,87 @@ class Checkout:
 class Backend(Protocol):
     """What a kind of workspace does: make the files, and remove them again.
 
-    The local Git worktree is the first. Its sessions run in this CLAI, in the checkout, as any other does.
+    The local Git worktree is the first. Its sessions run in this Pax, in the checkout, as any other does.
     """
 
     async def create(self, *, workspace_id: str, kind: WorktreeKind, repo: str, ref: str) -> Checkout:
         """Make the workspace's files: `repo` checked out from `ref` on a new branch; `ValueError` when that fails."""
         ...
 
-    async def destroy(self, workspace: Workspace) -> None:
-        """Remove the workspace's files; `ValueError` when they are not where a workspace's files go."""
+    async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
+        """Remove the workspace's files, and its branch with `branch`; `ValueError` when they are not where they go."""
         ...
 
 
 @dataclass(kw_only=True)
 class LocalWorktrees:
-    """`local-worktree`: a linked Git worktree of a local repository, or of a clone CLAI keeps under `clones`."""
+    """`local-worktree`: a linked Git worktree of a local repository, or of a clone Pax keeps under `clones`."""
 
     clones: Path
 
     async def create(self, *, workspace_id: str, kind: WorktreeKind, repo: str, ref: str) -> Checkout:
         remote = is_url(repo)
         if remote:
-            digest = hashlib.sha256(repo.encode()).hexdigest()[:10]
-            source = self.clones / f'{repo_slug(repo)}-{digest}'
-            await to_thread.run_sync(lambda: clone_or_fetch(url=repo, path=source))
+            source = self._clone(repo)
         else:
             source = await to_thread.run_sync(repository_root, Path(repo).expanduser().resolve())
-        commit = await to_thread.run_sync(lambda: commit_of(repo=source, ref=ref, remote=remote))
         root = Path(kind.root).expanduser() if kind.root else source / '.worktrees'
         path = root / workspace_id
-        if await to_thread.run_sync(path.exists):
-            raise ValueError(f'{path} already exists.')
         branch = f'{kind.branch_prefix}{workspace_id}'
 
         def check_out() -> None:
-            root.mkdir(parents=True, exist_ok=True)
-            add_worktree(repo=source, path=path, branch=branch, base=commit)
+            with _clone_lock(source) if remote else nullcontext():
+                if remote:
+                    clone_or_fetch(url=repo, path=source)
+                commit = commit_of(repo=source, ref=ref, remote=remote)
+                if path.exists():
+                    raise ValueError(f'{path} already exists.')
+                root.mkdir(parents=True, exist_ok=True)
+                add_worktree(repo=source, path=path, branch=branch, base=commit)
 
         await to_thread.run_sync(check_out)
         return Checkout(path=path.resolve(), root=root.resolve(), branch=branch)
 
-    async def destroy(self, workspace: Workspace) -> None:
+    async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
+        """Also delete the clone a remote repository's workspace was made from, once it holds no worktree or unpushed work."""
         path, root = workspace.path.resolve(), workspace.root.resolve()
         if path.parent != root or path.name != workspace.id:
             raise ValueError(f'Refusing to remove {path}: it is not the folder of workspace {workspace.id} in {root}.')
-        if await to_thread.run_sync(path.exists):
-            await to_thread.run_sync(lambda: remove_worktree(path=path))
+        clone = self._clone(workspace.repo) if is_url(workspace.repo) else None
+
+        def remove() -> None:
+            if path.exists():
+                remove_worktree(path=path, branch=workspace.branch if branch else None)
+            if clone is not None:
+                with suppress(ValueError):  # Another Pax is using the clone, so it stays.
+                    _prune(clone)
+
+        await to_thread.run_sync(remove)
+
+    def _clone(self, repo: str) -> Path:
+        return self.clones / f'{repo_slug(repo)}-{hashlib.sha256(repo.encode()).hexdigest()[:10]}'
+
+
+def _prune(clone: Path) -> None:
+    """Delete `clone` if it holds no work: moved aside first, so a deletion cut short never leaves a broken clone."""
+    with _clone_lock(clone):
+        if not clone.exists() or holds_work(clone):
+            return
+        doomed = clone.with_name(f'{clone.name}.deleting-{secrets.token_hex(4)}')
+        try:
+            clone.rename(doomed)  # Fails while a file in it is open on Windows; the clone then stays as it is.
+        except OSError:
+            return
+    with suppress(OSError):
+        remove_checkout(doomed)
+
+
+@contextmanager
+def _clone_lock(clone: Path) -> Generator[None]:
+    """Keep other Pax processes from adding a worktree to `clone` or deleting it; `ValueError` when it stays busy."""
+    try:
+        # Beside the clones, not among them, and kept: a process may be waiting on it when the clone goes.
+        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
+            yield
+    except sqlite3.OperationalError:
+        raise ValueError(f'Another Pax is using {clone}. Try again.') from None

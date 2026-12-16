@@ -39,6 +39,7 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, model_setti
 from pydantic_ai_pax.ui.prompt.live_prompt import PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.block_diff import BlockDiffRenderer
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_tasks import task
 
@@ -103,7 +104,7 @@ async def test_chat_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         assert 'Retained history may include partial progress' in output.getvalue()
         assert 'Turn not saved' not in output.getvalue()
     elif mode == 'cancel':
-        assert 'Turn cancelled' in output.getvalue()
+        assert 'Interrupted. Type what to do instead.' in output.getvalue()
     elif mode == 'interrupt':
         assert 'Input cleared' in output.getvalue()
 
@@ -140,7 +141,7 @@ async def test_plugin_commands_wait_for_a_running_delegated_task(
 async def test_double_interrupt_during_a_background_report_turn_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A settled background report starts a turn on its own; pressing Ctrl-C twice there quits CLAI."""
+    """A settled background report starts a turn on its own; pressing Ctrl+C twice there quits Pax."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'Reading the report'
@@ -158,7 +159,7 @@ async def test_double_interrupt_during_a_background_report_turn_exits(
     earlier.status, earlier.outcome = 'finished', 'cancelled'
     shell.tasks.owner.records.update({report.id: report, earlier.id: earlier})
     assert await shell.run() == 'exit'
-    assert 'Turn cancelled. Use /exit to quit.' in output.getvalue()
+    assert 'Interrupted. Type what to do instead.' in output.getvalue()
     # The interrupt stops only children this turn started; one an earlier turn left cancelled stays resumable.
     assert not earlier.user_stopped
 
@@ -195,7 +196,9 @@ async def test_model_string_and_non_command_plugin(tmp_path: Path, monkeypatch: 
     )
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'vllm', 'github-copilot'])
+@pytest.mark.parametrize(
+    'provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm', 'github-copilot']
+)
 async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     inputs(monkeypatch, ['hello', '/exit'])
     loop_thread = threading.get_ident()
@@ -205,7 +208,8 @@ async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest
         assert name == f'{provider}:test'
         return TestModel(custom_output_text='Connected response')
 
-    monkeypatch.setattr(f'pydantic_ai_pax.models.{provider.replace("-", "_")}.model', model)
+    module = {'openrouter': 'openrouter', 'github-copilot': 'github_copilot'}.get(provider, 'compatible')
+    monkeypatch.setattr(f'pydantic_ai_pax.models.{module}.model', model)
     output = io.StringIO()
     await chat(
         Agent(TestModel()),
@@ -225,13 +229,17 @@ async def test_keys_command_in_shell(tmp_path: Path, monkeypatch: pytest.MonkeyP
         texts=[typed('shell_key'), typed('private-value')],
     )
     original = key_menu.run_keys_flow
+    stores: list[SettingsStore] = []
 
-    async def scripted(*, runners: Runners = script.runners) -> None:
-        await original(runners=runners)
+    async def scripted(*, store: SettingsStore, runners: Runners = script.runners) -> None:
+        stores.append(store)
+        await original(store=store, runners=runners)
 
     monkeypatch.setattr(key_menu, 'run_keys_flow', scripted)
     output = io.StringIO()
-    await chat(Agent(TestModel()), deps=None, console=Console(file=output), store=SettingsStore(tmp_path / 'config.db'))
+    session_store = SettingsStore(tmp_path / 'other.db')
+    await chat(Agent(TestModel()), deps=None, console=Console(file=output), store=session_store)
+    assert stores == [session_store]
     assert api_keys.load_keys()['SHELL_KEY'].get_secret_value() == 'private-value'
     assert '/keys' in output.getvalue()
     assert 'private-value' not in output.getvalue()
@@ -316,7 +324,7 @@ async def test_codex_login_and_turns_share_lazy_auth(tmp_path: Path, monkeypatch
         instances.append(self)
         return 'Signed in.'
 
-    def model(self: CodexAuth, name: str) -> TestModel:
+    async def model(self: CodexAuth, name: str) -> TestModel:
         assert name == 'openai-codex:test'
         instances.append(self)
         return TestModel(custom_output_text='Connected response')
@@ -360,7 +368,7 @@ async def test_lazy_add_model_menu_and_named_selection(tmp_path: Path, monkeypat
     ('width', 'expected'),
     [
         (160, [theme.LITHIUM, theme.LITHIUM, theme.PURPLE, theme.PURPLE, theme.AI_CYAN, theme.AI_CYAN]),
-        (40, [theme.LITHIUM]),
+        (16, [theme.LITHIUM]),
     ],
 )
 async def test_banner_keeps_brand_colours_under_every_theme(
@@ -378,8 +386,29 @@ async def test_banner_keeps_brand_colours_under_every_theme(
     )
     # Before the live panel opens; its frames repaint the same banner from the transcript.
     text = Text.from_ansi(output.getvalue().split(ENTER, 1)[0])
-    logo_rows = [line for line in text.split() if {'█', '═'} & set(line.plain) or line.plain == 'CLAI 2.0']
+    logo_rows = [line for line in text.split() if {'█', '═'} & set(line.plain) or line.plain == 'Pax']
     colours = [
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
+
+
+@pytest.mark.parametrize(('commands', 'filled'), [([], False), (['/set display.diff_blocks true'], True)])
+async def test_set_diff_blocks_fills_the_next_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], filled: bool
+) -> None:
+    """`/set display.diff_blocks` reaches the renderer the shell paints its next diff with."""
+    renderers: list[type] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        renderers.append(type(theme.diff_renderer(width=20)))
+        yield 'done'
+
+    inputs(monkeypatch, [*commands, 'edit', '/exit'])
+    await chat(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert [renderer is BlockDiffRenderer for renderer in renderers] == [filled]

@@ -99,6 +99,9 @@ from pydantic_ai_harness._workspace_provider import (
     safe_credential_reason,
     stop_shielded,
 )
+from pydantic_ai_harness.computer_use import Display, SupportsDisplay
+from pydantic_ai_harness.computer_use._display import checked_desktop_size
+from pydantic_ai_harness.computer_use._x11 import DISPLAY, x11_display
 
 try:
     from sprites import AsyncCmd, AsyncSprite, AsyncSpritesClient
@@ -132,6 +135,11 @@ _HANDSHAKE_TIMEOUT = 10.0
 _INTERNAL_EXEC_TIMEOUT = 30
 # Bounds the control-plane lookup that confirms, after each command, the Sprite was not deleted while it ran.
 _DELETION_CHECK_TIMEOUT = 2.0
+# A deletion can end a command before the control plane stops listing the Sprite: the live test that deletes
+# one mid-command got it back from a lookup right after the command ended (2026-11-25 and 2026-11-30). A
+# command whose wrapper never reported is looked up again until the Sprite is gone or this many seconds pass.
+_DELETION_WAIT = 10.0
+_DELETION_POLL_INTERVAL = 0.5
 # Combined output ceiling and error preview size, as in Pydantic AI's local backend.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _PREVIEW_BYTES = 64 * 1024
@@ -399,20 +407,29 @@ def _gone_message(sprite_name: str) -> str:
     )
 
 
-async def _check_sprite_deleted(sprite: AsyncSprite, *, deadline: float) -> None:
+async def _check_sprite_deleted(sprite: AsyncSprite, *, deadline: float, finished: bool) -> None:
     """Raise `WorkspaceUnavailableError` if the control plane says `sprite` no longer exists.
 
     A Sprite deleted mid-command can still report a normal exit, and a user's SIGKILL also exits
     137; only a control-plane 404 proves the Sprite died. A stalled or failing lookup must not
-    replace the command's real result, and the lookup ends by the command's `deadline`.
+    replace the command's real result, and the lookups end by the command's `deadline`.
+
+    A command that `finished` (its wrapper reported) gets one lookup. One whose wrapper was killed
+    may have been ended by a deletion the control plane does not show yet, so it is looked up again
+    for up to `_DELETION_WAIT` seconds.
     """
-    with anyio.CancelScope(deadline=min(deadline, anyio.current_time() + _DELETION_CHECK_TIMEOUT)):
-        try:
-            await sprite.client.get_sprite(sprite.name)
-        except NotFoundError as error:
-            raise WorkspaceUnavailableError(_gone_message(sprite.name)) from error
-        except Exception:
-            pass
+    wait = _DELETION_CHECK_TIMEOUT if finished else _DELETION_WAIT
+    with anyio.CancelScope(deadline=min(deadline, anyio.current_time() + wait)):
+        while True:
+            try:
+                await sprite.client.get_sprite(sprite.name)
+            except NotFoundError as error:
+                raise WorkspaceUnavailableError(_gone_message(sprite.name)) from error
+            except Exception:
+                pass
+            if finished:
+                return
+            await anyio.sleep(_DELETION_POLL_INTERVAL)
 
 
 def _create_refused(error: Exception) -> bool:
@@ -431,7 +448,7 @@ async def _recover_create(client: AsyncSpritesClient, name: str, error: Exceptio
         raise error from None
 
 
-class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem):
+class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsDisplay):
     """A Fly.io Sprite behind the Pydantic AI `WorkspaceBackend` protocol.
 
     Pass `sandbox=` to wrap a `sprites.AsyncSprite` you already have, or `ref=` to reattach to one.
@@ -443,6 +460,11 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
     plus `env`. A `working_dir` is created on a Sprite the backend creates; an attached or
     caller-supplied Sprite must already have it. File writes go through the Sprite's filesystem
     API; the other file operations run as shell commands.
+
+    With `desktop`, `True` or a `(width, height)` (1280x800 by default), the Sprite gets a desktop for
+    [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse] on first use, which installs the programs it needs.
+    A cold wake closes its windows. The display restarts on the next screenshot or action, and until then a program
+    started from the shell can't open a window. A new backend starts the display on its first command.
     """
 
     def __init__(
@@ -454,6 +476,7 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         runtime: str | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
+        desktop: bool | tuple[int, int] = False,
     ) -> None:
         if ref is not None:
             check_provider(ref, 'sprites')
@@ -470,7 +493,12 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         self._working_dir = absolute_path('working_dir', working_dir)
         # A Sprite this backend creates starts without `working_dir`; it is made on first acquisition.
         self._working_dir_pending = sandbox is None and ref is None and self._working_dir is not None
-        self._env = dict(env or {})
+        self._display = x11_display(
+            self._run_argv,
+            checked_desktop_size(desktop),
+            lambda: f'Sprite {self._ref.id if self._ref else "(not created)"}',
+        )
+        self._env = {**({'DISPLAY': DISPLAY} if self._display else {}), **(env or {})}
         # `working_dir` as the Sprite resolves it (`pwd -P`): the protocol reports a canonical absolute path.
         self._resolved_working_dir: str | None = None
         self._client = client
@@ -489,6 +517,11 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
     @property
     def ref(self) -> WorkspaceRef | None:
         return self._ref
+
+    @property
+    def display(self) -> Display | None:
+        """The Sprite's desktop, when created with `desktop=True`."""
+        return self._display
 
     async def get_sandbox(self) -> AsyncSprite:
         """Return the typed `sprites.AsyncSprite`, for Sprites features the workspace API does not cover.
@@ -692,8 +725,19 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
+        _check_command_timeout(timeout)
+        if self._display is not None:
+            # Checked first, so a bad command or `env` doesn't create a Sprite.
+            self._command_args(command, shell, env)
+            # Started before the command, so a program it opens shows on the screen.
+            await self._display.start()
         async with self._operation():
             return await self._run(command, shell=shell, env=env, timeout=timeout)
+
+    async def _run_argv(self, argv: list[str], *, env: Mapping[str, str], timeout: float | None) -> CommandResult:
+        """Run `argv` without starting the display, as the display's own commands do."""
+        async with self._operation():
+            return await self._run(argv, env=env, timeout=timeout)
 
     async def _run(
         self,
@@ -762,7 +806,12 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         unconfirmed = _working_dir_to_confirm(code, directory, marker, exec_command, check=check_working_dir)
         if unconfirmed is not None:
             await self._check_working_dir(sandbox, unconfirmed, result, timeout=timeout, deadline=deadline.deadline)
-        await _check_sprite_deleted(sandbox, deadline=deadline.deadline)
+        # Without the marker the wrapper was killed or never ran; a working-directory check that ran since shows
+        # the Sprite was still there, so only an unexplained missing marker is looked up again. A wrapper that
+        # could not create its stderr capture (a full disk, a read-only `/tmp`) also exits 125 without the
+        # marker, so in that state every command waits out `_DELETION_WAIT` before it returns.
+        finished = unconfirmed is not None or marker.encode() in exec_command.get_stdout()
+        await _check_sprite_deleted(sandbox, deadline=deadline.deadline, finished=finished)
         return result
 
     def _command_args(self, command: WorkspaceCommand, shell: bool, env: Mapping[str, str] | None) -> list[str]:
@@ -799,8 +848,8 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             started = exec_command.ws is not None
             await _close_command(exec_command)
             if capture_stderr and started:
-                # Removes the capture file, as far as the shielded grace allows.
-                await stop_shielded(lambda: self._read_capture(capture))
+                # Removes the capture file. The read-back is a fresh exec, so the grace matches its exec bound.
+                await stop_shielded(lambda: self._read_capture(capture), grace=_INTERNAL_EXEC_TIMEOUT)
         return _map_error(error, sprite_name) if isinstance(error, Exception) else None
 
     async def _check_working_dir(
@@ -923,11 +972,12 @@ def _ending_with(marker: str, capture: str, args: list[str]) -> list[str]:
     printed on stdout after the marker line, and `_split_output` separates the two again. The file is
     removed when the command finishes; one stopped by a timeout or a cancellation can leave it in
     `/tmp`, but every command gets a fresh name, so no later command reads it. The exit status is the
-    command's.
+    command's. The command is `exec`ed in a subshell, so an `argv[0]` named like a builtin (`echo`, `cd`,
+    `exit`) runs the program on `PATH` and cannot end the wrapper before it reports.
     """
     script = (
         'cat >/dev/null; err=$1; shift; : >"$err" || exit 125; '
-        f'"$@" 2>"$err"; status=$?; printf "\\n%s\\n" {marker}; cat "$err"; rm -f "$err"; exit "$status"'
+        f'(exec "$@") 2>"$err"; status=$?; printf "\\n%s\\n" {marker}; cat "$err"; rm -f "$err"; exit "$status"'
     )
     return ['sh', '-c', script, 'sh', capture, *args]
 

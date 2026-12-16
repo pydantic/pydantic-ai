@@ -21,13 +21,14 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
@@ -35,7 +36,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime import repl_state
-from pydantic_ai_pax.runtime.monty_cells import NOTE_CHARS, MontyCell
+from pydantic_ai_pax.runtime.monty_cells import NOTE_CHARS, MontyCell, MontyCellPart
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -139,7 +140,7 @@ async def test_a_fork_never_inherits_a_stale_state(workspace: Path) -> None:
     """A REPL left under an ID does not reach a fork given that ID, even when the forked session has none."""
     script = Script()
     await turn(workspace, script, 'set', session_id=FORK_ID)
-    store = SqliteConversationStore(database=workspace / 'sessions.db')
+    store = SqliteSessionStore(database=workspace / 'sessions.db')
     # Deleted outside the `/resume` browser, so its REPL file stays behind.
     await store.delete(source=(await store.get(conversation_id=FORK_ID)).summary)
     saved = Session(Agent(TestModel()), deps=None, conversations=store, workspace=workspace)
@@ -175,7 +176,7 @@ async def test_background_fork_starts_from_the_session_state(workspace: Path) ->
 
 
 async def test_busy_session_resumes_as_a_fork_with_a_copy(workspace: Path) -> None:
-    store = SqliteConversationStore(database=workspace / 'sessions.db')
+    store = SqliteSessionStore(database=workspace / 'sessions.db')
     session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=workspace)
     await session.prompt('earlier work')
     states = session.repl_states
@@ -198,7 +199,7 @@ async def test_busy_session_resumes_as_a_fork_with_a_copy(workspace: Path) -> No
 
 def catalog(workspace: Path) -> 'Sessions[None, str]':
     """The saved sessions as `/resume` and `PluginHost.sessions` manage them, from a shell on another session."""
-    store = SqliteConversationStore(database=workspace / 'sessions.db')
+    store = SqliteSessionStore(database=workspace / 'sessions.db')
     context = CommandContext(
         settings=Settings(model=None),
         store=SettingsStore(workspace / 'config.db'),
@@ -292,11 +293,11 @@ class TestReplStates:
         assert list(tmp_path.iterdir()) == []
 
     async def test_a_new_conversation_never_inherits_a_stale_state(self, tmp_path: Path) -> None:
-        """A REPL left under an ID, by a session deleted outside CLAI, does not reach a new session reusing it."""
+        """A REPL left under an ID, by a session deleted outside Pax, does not reach a new session reusing it."""
         session = Session(
             Agent(TestModel()),
             deps=None,
-            conversations=SqliteConversationStore(database=tmp_path / 'sessions.db'),
+            conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
             workspace=tmp_path,
         )
         stale = dump(tmp_path, SESSION_ID)
@@ -423,13 +424,63 @@ async def test_a_user_cell_runs_in_the_session_monty(workspace: Path) -> None:
 
     await shell.run_turn(TurnStart(text='what is x + 1?'), headless=True)
     assert asker.results == ['42']
-    [prompt] = asker.prompts
-    assert prompt.count('Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in') == 2
-    assert 'x = 41' in prompt and prompt.endswith('what is x + 1?')
+    assert asker.prompts == ['what is x + 1?'], "the cells are run_code's data, not the user's text"
+    request = shell.session.messages[0]
+    assert isinstance(request, ModelRequest)
+    first, second, prompt, *_ = request.parts
+    assert isinstance(first, MontyCellPart) and isinstance(second, MontyCellPart) and isinstance(prompt, UserPromptPart)
+    assert (first.code, second.code, first.source) == (
+        'x = 41',
+        'print("x is", x)\nx',
+        ToolResultSource(tool_name='run_code'),
+    )
 
     # Told once: the next prompt carries no note.
     await shell.run_turn(TurnStart(text='again'), headless=True)
-    assert asker.prompts[-1] == 'again'
+    assert asker.prompts == ['what is x + 1?', 'again']
+    assert len(sent_cells(shell.session)) == 2
+
+
+def sent_cells(session: Session[None, str]) -> list[MontyCellPart]:
+    return [
+        part
+        for message in session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, MontyCellPart)
+    ]
+
+
+async def test_a_cell_waits_for_a_turn_that_starts(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn whose setup fails keeps the cells; not a VCR test, as it fails before any provider request."""
+    asker = Asker('x')
+    shell = monty_shell(workspace, asker)
+    await shell.commands.execute_async('/monty x = 41')
+    session = shell.session
+    bind = session._bind_prompt  # pyright: ignore[reportPrivateUsage]
+
+    async def fail(*args: object, **kwargs: object) -> object:
+        monkeypatch.setattr(session, '_bind_prompt', bind)
+        raise RuntimeError('setup failed')
+
+    monkeypatch.setattr(session, '_bind_prompt', fail)
+    with pytest.raises(RuntimeError, match='setup failed'):
+        await session.prompt('first')
+    await session.prompt('second')
+    assert [cell.code for cell in sent_cells(session)] == ['x = 41']
+
+
+async def test_a_cell_declines_steering_so_it_waits_for_the_next_turn(workspace: Path) -> None:
+    shell = monty_shell(workspace, Asker('pass'))
+    steered: list[bool] = []
+
+    async def steer(_: object) -> None:
+        steered.append(shell.session.steer('later'))
+
+    shell.session.on_stream_event = steer
+    await shell.session.run_in_monty('x = 1')
+    assert steered and not any(steered)
+    assert shell.session.unread_steering == []
 
 
 async def test_a_failing_cell_is_reported_not_retried(workspace: Path) -> None:
@@ -473,6 +524,7 @@ def test_a_cell_report_reads_its_result() -> None:
     assert MontyCell(code='', returned='{"result": {"a": 1}}').report() == '-> {"a": 1}'
     assert MontyCell(code='', returned='{"result": "text"}').report() == '-> text'
     assert MontyCell(code='', returned=None).report() == ''
-    long = MontyCell(code='x', returned='y' * (NOTE_CHARS + 3)).note()
-    assert long.endswith('\n... 3 more characters') and 'It returned:' in long
-    assert MontyCell(code='x', returned='', failed=True).note().endswith('It failed:\n(nothing)')
+    long = MontyCell(code='x', returned='y' * (NOTE_CHARS + 3)).part()
+    assert long.content.endswith('\n... 3 more characters') and long.outcome is None
+    failed = MontyCell(code='s = "```"', returned='', failed=True).part()
+    assert (failed.outcome, failed.content) == ('failed', '````python\ns = "```"\n````\n(nothing)')

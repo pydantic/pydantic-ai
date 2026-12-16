@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -46,10 +45,11 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, SubAgentToolset
+from tests.harness.sub_agents._sent import sent_texts
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
-from ..conftest import CountingModel
+from ..conftest import CountingModel, openai_imports_successful, openai_without_token_counting
 
 
 @dataclass
@@ -245,21 +245,21 @@ class TestToolset:
         assert isinstance(toolset, SubAgentToolset)
         assert 'run_agent' in toolset.tools
 
-    def test_tool_retries_default_is_resilient(self) -> None:
+    def test_max_retries_default_is_resilient(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)]).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries == 2
 
-    def test_tool_retries_none_inherits_agent_default(self) -> None:
+    def test_max_retries_none_inherits_agent_default(self) -> None:
         agent = Agent(TestModel(), name='x')
-        toolset = SubAgents(agents=[SubAgent(agent)], tool_retries=None).get_toolset()
+        toolset = SubAgents(agents=[SubAgent(agent)], max_retries=None).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries is None
 
-    def test_tool_retries_configures_delegate_tool(self) -> None:
+    def test_max_retries_configures_delegate_tool(self) -> None:
         agent = Agent(TestModel(), name='x')
-        toolset = SubAgents(agents=[SubAgent(agent)], tool_retries=3).get_toolset()
+        toolset = SubAgents(agents=[SubAgent(agent)], max_retries=3).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries == 3
 
@@ -713,6 +713,29 @@ class TestDelegation:
         assert result.output == 'all done'
         assert usage.requests == 3
 
+    @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+    @pytest.mark.parametrize('provider', ['openai-codex', 'openai-chatgpt'])
+    async def test_unmanaged_child_drops_inherited_token_counting_on_openai_codex_and_chatgpt(
+        self, allow_model_requests: None, provider: Literal['openai-codex', 'openai-chatgpt']
+    ) -> None:
+        """These providers serve no token counting, so the child starts again without the up-front count."""
+        worker = Agent(openai_without_token_counting(provider, 'W'), name='worker')
+        usage = RunUsage()
+        parent: Agent[object, str] = Agent(
+            CountingModel(_delegate_then_finish('worker')),
+            capabilities=[SubAgents(agents=[SubAgent(worker)], agent_folders=None)],
+        )
+        result = await parent.run('go', usage=usage, usage_limits=UsageLimits(count_tokens_before_request=True))
+        assert result.output == 'all done'
+        assert [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == snapshot(['W'])
+        assert usage.requests == 3
+
 
 class TestRunControls:
     async def test_usage_limits_isolate_child_accounting_and_aggregate_usage(self) -> None:
@@ -804,7 +827,7 @@ class TestRunControls:
         worker = Agent(FunctionModel(slow_fn), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.01)])],
         )
         result = await parent.run('go')
         assert result.output == 'all done'
@@ -863,7 +886,7 @@ class TestRunControls:
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -923,7 +946,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -944,7 +967,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -961,7 +984,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         worker = Agent(FunctionModel(slow_fn), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.01, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -1086,7 +1109,7 @@ steer: decide\
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=30)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=30)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == ['W']
@@ -1270,9 +1293,7 @@ class TestNameValidation:
 
 def _prompt(messages: list[ModelMessage]) -> str:
     """The prompt the current run started from, which tells a shared model function which run it is serving."""
-    part = messages[0].parts[-1]
-    assert isinstance(part, UserPromptPart)
-    return str(part.content)
+    return sent_texts(messages[:1])[-1]
 
 
 def _delegate_to_self(task: str) -> ModelResponse:
@@ -1440,6 +1461,22 @@ class TestIncludeSelf:
     def test_max_depth_counts_the_top_level_run(self) -> None:
         with pytest.raises(ValueError, match='must be at least 1; got 0'):
             SubAgents[None](max_depth=0)
+
+    async def test_combining_per_run_copies_gives_the_merged_roster_its_own_toolset(self) -> None:
+        """A run's layer is combined before `for_run`, but `combine` still handles copies that already resolved."""
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+        first = await SubAgents[None](
+            agents=[SubAgent(Agent(TestModel(), name='first'))], agent_folders=['agents']
+        ).for_run(ctx)
+        second = await SubAgents[None](
+            agents=[SubAgent(Agent(TestModel(), name='second'))], agent_folders=['agents']
+        ).for_run(ctx)
+
+        merged = SubAgents[None].combine([first, second])
+
+        assert isinstance(merged, SubAgents)
+        assert merged._run_toolset is not None  # pyright: ignore[reportPrivateUsage]
+        assert merged._run_toolset is not first._run_toolset  # pyright: ignore[reportPrivateUsage]
 
     def test_combining_keeps_self(self) -> None:
         worker = Agent(TestModel(), name='worker')

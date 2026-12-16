@@ -11,6 +11,7 @@ from typing import cast
 import anyio
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai import (
     Agent,
@@ -18,28 +19,35 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     ModelRequestContext,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     RunContext,
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
     TextPart,
     ToolCallPart,
     ToolCallPartDelta,
     ToolReturnPart,
 )
+from pydantic_ai.models import infer_model_profile
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
+from pydantic_ai_pax.ui.rendering.status import LinkText, Status, StatusLine, StatusLink
 from pydantic_ai_pax.ui.rendering.theme import LITHIUM, MUTED, THINKING, WARNING, sgr
 from tests.pax.test_app_edges import inputs
 
@@ -226,7 +234,7 @@ async def test_footer_paints_the_context_figure_on_alert(monkeypatch: pytest.Mon
     async with StatusLine(Console(file=output, force_terminal=True, width=80, height=24), status):
         pass
     painted = output.getvalue()
-    assert f'{sgr(WARNING)}9{sgr(WARNING)}0' in painted and f'{sgr(WARNING)}m' not in painted
+    assert f'{sgr(WARNING)}90/?' in painted and f'{sgr(WARNING)}m' not in painted
 
 
 def test_clearing_the_conversation_resets_its_figures() -> None:
@@ -434,7 +442,8 @@ async def test_the_shell_shows_the_model_window_without_compaction(
 
 def test_tool_status_transitions() -> None:
     status = Status()
-    status.observe(PartStartEvent(index=0, part=NativeToolCallPart('web_search', {})))
+    status.observe(PartStartEvent(index=0, part=FilePart(content=BinaryContent(data=b'x', media_type='text/plain'))))
+    assert status.activity == 'ready'
     call = ToolCallPart('shell', {})
     status.observe(PartStartEvent(index=0, part=call))
     assert status.activity == 'tool: shell'
@@ -442,6 +451,100 @@ def test_tool_status_transitions() -> None:
     status.observe(FunctionToolCallEvent(part=call))
     assert status.activity == 'running: shell'
     status.observe(FunctionToolResultEvent(part=ToolReturnPart('shell', 'done')))
+    assert status.activity == 'working'
+
+
+def test_native_tool_status_transitions() -> None:
+    status = Status()
+    search = NativeToolCallPart('web_search', {'query': 'pydantic ai'}, 'ws1', provider_name='anthropic')
+    status.observe(PartStartEvent(index=0, part=search))
+    assert status.activity == 'tool: web_search (anthropic)'
+    assert status.streamed_chars == len(search.args_as_json_str())
+
+    status.observe(PartEndEvent(index=0, part=search))
+    assert status.activity == 'running: web_search (anthropic)'
+
+    status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('web_search', [], 'ws1', provider_name='anthropic'))
+    )
+    assert status.activity == 'working'
+
+    mcp = NativeToolCallPart(
+        'mcp_server:linear',
+        {'action': 'call_tool', 'tool_name': 'list_issues', 'tool_args': {'team': 'AI'}},
+        'mcp1',
+        provider_name='claude-agent',
+    )
+    status.observe(PartStartEvent(index=2, part=mcp))
+    assert status.activity == 'tool: linear/list_issues (claude-agent)'
+    status.observe(PartEndEvent(index=2, part=mcp))
+    assert status.activity == 'running: linear/list_issues (claude-agent)'
+
+    streaming_status = Status()
+    streaming_mcp = NativeToolCallPart('mcp_server:linear', None, 'mcp2', provider_name='claude-agent')
+    streaming_status.observe(PartStartEvent(index=0, part=streaming_mcp))
+    assert streaming_status.activity == 'tool: linear (claude-agent)'
+    assert streaming_status.streamed_chars == 0
+    streaming_mcp_args = '{"action":"call_tool","tool_name":"list_issues","tool_args":{"team":"AI"}}'
+    streaming_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=streaming_mcp_args)))
+    streaming_status.observe(
+        PartEndEvent(
+            index=0,
+            part=NativeToolCallPart('mcp_server:linear', streaming_mcp_args, 'mcp2', provider_name='claude-agent'),
+        )
+    )
+    assert streaming_status.activity == 'running: linear/list_issues (claude-agent)'
+    assert streaming_status.streamed_chars == len(streaming_mcp_args)
+
+    partial_status = Status()
+    partial_args = '{"query":"pyd'
+    partial_status.observe(
+        PartStartEvent(index=0, part=NativeToolCallPart('web_search', partial_args, 'ws2', provider_name='anthropic'))
+    )
+    assert partial_status.activity == 'tool: web_search (anthropic)'
+    assert partial_status.streamed_chars == len(partial_args)
+
+    replaced_status = Status()
+    replaced_start = NativeToolSearchCallPart(args=None, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_start))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == 0
+
+    replaced_delta = '{"query":"weather"}'
+    replaced_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=replaced_delta)))
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_final = NativeToolSearchCallPart(
+        args={'queries': ['weather']}, tool_call_id='ts1', provider_name='anthropic'
+    )
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('tool_search', [], 'ts1', provider_name='anthropic'))
+    )
+    assert replaced_status.activity == 'working'
+
+    reused = NativeToolSearchCallPart(args={'queries': ['time']}, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=reused))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta) + len(reused.args_as_json_str())
+
+    code = NativeToolCallPart('code_execution', {'code': 'print(1)'}, 'c1')
+    status.observe(PartStartEvent(index=4, part=code))
+    assert status.activity == 'tool: code_execution (provider)'
+    status.observe(PartEndEvent(index=4, part=code))
+    assert status.activity == 'running: code_execution (provider)'
+    status.observe(PartStartEvent(index=5, part=NativeToolReturnPart('code_execution', {'stdout': '1'}, 'c1')))
     assert status.activity == 'working'
 
 
@@ -462,16 +565,15 @@ async def test_stable_status_colors_without_spinner(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr('pydantic_ai_pax.ui.rendering.status.anyio.sleep', tick)
     async with StatusLine(
-        Console(file=output, force_terminal=True, width=40, height=24),
+        Console(file=output, force_terminal=True, width=80, height=24),
         Status(model='test\x1b\n'),
         clock=lambda: now[0],
     ):
         while len(frames) < 11:
             await original_sleep(0)
     plain = [re.sub(r'\x1b\[[0-9;]*m|\x1b8', '', frame) for frame in frames]
-    assert plain[0].startswith('test?? | context:')
+    assert plain[0] == 'test?? | context: ?/? tokens | ~0 streamed tokens | ready'
     assert all(frame == plain[0] for frame in plain)
-    assert all(len(frame) == 39 for frame in plain)
     assert frames[0] == frames[10]
     assert ('38;2;' in frames[0]) == truecolor
     assert sgr(LITHIUM) in frames[0]
@@ -502,7 +604,7 @@ async def test_status_accents_follow_the_theme(
         async with StatusLine(Console(file=output, force_terminal=True, width=160, height=24), status):
             pass
         painted = output.getvalue().partition('\x1b[24;1H\x1b[2K')[2].partition('\x1b8')[0]
-        expected = ''.join(sgr(role) + char for role, text in fragments for char in text)
+        expected = ''.join(sgr(role) + text for role, text in fragments)
         assert painted == expected + '\x1b[0m'
 
 
@@ -520,7 +622,7 @@ async def test_row_reserved_before_margins_and_again_on_resize() -> None:
         await asyncio.wait_for(painted.wait(), timeout=5)
         first = output.getvalue()
         assert first.count('\x1bD' * 4 + '\x1b[4A\x1b7\x1b[1;20r') == 1
-        assert '│> Working ⠋ Ctrl-C to interrupt' in first
+        assert '│> Working ⠋ Ctrl+C to interrupt' in first
         assert first.count('\x1b[24;1H') >= 2
         console.height = 30
         painted.clear()
@@ -536,7 +638,7 @@ async def test_row_reserved_before_margins_and_again_on_resize() -> None:
         console.height = 24
         painted.clear()
         await asyncio.wait_for(painted.wait(), timeout=5)
-        assert 'Ctrl-C to interrupt' in output.getvalue()[before:]
+        assert 'Ctrl+C to interrupt' in output.getvalue()[before:]
 
 
 async def test_tiny_terminal() -> None:
@@ -608,6 +710,22 @@ def test_plugin_segments_are_appended_and_empties_are_skipped() -> None:
     assert ''.join(text for _, text in status.toolbar()) == status.text()
 
 
+def test_a_link_segment_shows_its_text_and_keeps_its_url_apart() -> None:
+    status = Status(
+        model='m',
+        fields=lambda: ('plugins',),
+        status_segments=(
+            lambda: 'docker sandbox',
+            lambda: StatusLink(text='watch live', url='https://dеsktop.example/?token=t\x1b'),
+            lambda: 'last',
+        ),
+    )
+    assert status.text() == 'docker sandbox | watch live ↗ | last'
+    assert status.toolbar() == [(MUTED, 'docker sandbox | '), (MUTED, 'watch live ↗'), (MUTED, ' | last')]
+    [link] = [text for _, text in status.toolbar() if isinstance(text, LinkText)]
+    assert link.url == 'https://d?sktop.example/?token=t?', 'a URL carries neither terminal controls nor non-ASCII'
+
+
 def test_a_failing_segment_reports_itself_instead_of_breaking_the_row() -> None:
     def broken() -> str:
         raise RuntimeError('no directory')
@@ -636,17 +754,102 @@ async def test_plugin_segments_are_painted_muted(monkeypatch: pytest.MonkeyPatch
         pass
     muted = sgr(MUTED)
     painted = output.getvalue()
-    assert f'{muted}c{muted}w{muted}d' in painted
-    assert f'{muted}m{muted}p' in painted
+    assert f'{muted}cwd: /tmp' in painted
+    assert f'{muted}m{muted} | ' in painted
     assert sgr(WARNING) not in painted
 
 
-async def test_a_fragment_wider_than_the_terminal_still_mutes_only_itself() -> None:
+@pytest.mark.parametrize(
+    ('status', 'width', 'shown'),
+    [
+        (
+            Status(model='m', workspace='/' + 'a' * 50, status_segments=(lambda: 'café ✓\x1b',)),
+            121,
+            'm | …' + 'a' * 39 + ' | context: ?/? tokens | ~0 streamed tokens | ready | café ✓?',
+        ),
+        (Status(model='m', activity='漢' * 80), 62, '?/? | ' + '漢' * 27 + ' '),
+    ],
+)
+async def test_the_row_paints_unicode_once_per_fragment_and_cuts_by_cells(
+    monkeypatch: pytest.MonkeyPatch, status: Status, width: int, shown: str
+) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    output = io.StringIO()
+    async with StatusLine(Console(file=output, force_terminal=True, width=width, height=24), status):
+        pass
+    painted = output.getvalue().partition('\x1b[24;1H\x1b[2K')[2].partition('\x1b8')[0]
+    assert Text.from_ansi(painted).plain == shown
+    assert painted.count('38;2;') == len(status.toolbar(width=width - 1))
+
+
+async def test_a_fragment_wider_than_the_terminal_gives_way_to_the_built_in_fields() -> None:
     output = io.StringIO()
     status = Status(model='m', status_segments=(lambda: 'x' * 200,))
     async with StatusLine(Console(file=output, force_terminal=True, width=60, height=24), status):
         pass
-    painted = output.getvalue()
-    assert f'{sgr(MUTED)}m' in painted
-    assert f'{sgr(LITHIUM)}~' in painted
-    assert f'{sgr(MUTED)}x' in painted
+    assert Text.from_ansi(output.getvalue()).plain.endswith('m | context: ?/? tokens | ready')
+
+
+CLAUDE = 'anthropic:claude-sonnet-4-5'
+
+
+@pytest.mark.parametrize(
+    ('selected', 'saved_as', 'saved'),
+    [
+        (CLAUDE, CLAUDE, None),
+        (CLAUDE, CLAUDE, 32_000),
+        ('chain:pair', CLAUDE, 32_000),
+        ('anthropic@work:claude-sonnet-4-5', 'anthropic@work:claude-sonnet-4-5', 32_000),
+        ('anthropic@work:claude-sonnet-4-5', 'anthropic@*:claude-sonnet-4-5', 32_000),
+        ('anthropic@work:claude-sonnet-4-5', CLAUDE, 32_000),
+    ],
+)
+async def test_the_status_row_shows_the_saved_context_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, saved_as: str, saved: int | None
+) -> None:
+    """Before a request, the window saved for the selected model, its accounts or plain name, or a chain's first model."""
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-key')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=[CLAUDE, 'openai:gpt-5'])
+    if saved is not None:
+        store.save_model_settings(saved_as, {'context_window': saved})
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=selected),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+    )
+    try:
+        shell.show_model()
+        assert shell.status.model_window == (saved or infer_model_profile(CLAUDE).get('context_window'))
+    finally:
+        await shell.close('exit')
+
+
+async def test_the_shell_shows_the_saved_window_without_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `compaction` off, the shell reads the request's window itself, the saved one over the model's."""
+    inputs(monkeypatch, ['hello', '/exit'])
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('test', {'context_window': 32_000})
+    shell = create_shell(
+        Agent(TestModel(profile={'context_window': 1_000_000})),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+    )
+    await shell.run()
+    assert shell.status.context_window == 32_000

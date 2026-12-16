@@ -63,6 +63,7 @@ class FakeLogfire:
     )
     projects: Answer = field(default_factory=lambda: httpx.Response(200, json=PROJECTS))
     write_token: Answer = field(default_factory=lambda: httpx.Response(200, json={'token': 'pylf_v1_us_write'}))
+    write_path: str = '/v1/organizations/pydantic/projects/clai2/write-tokens/'
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -77,7 +78,7 @@ class FakeLogfire:
         elif path == '/v1/writable-projects/':
             answer = self.projects
         else:
-            assert path == '/v1/organizations/pydantic/projects/clai2/write-tokens/'
+            assert request.url.raw_path.decode() == self.write_path
             answer = self.write_token
         return answer if isinstance(answer, httpx.Response) else answer(request)
 
@@ -181,7 +182,7 @@ async def test_sign_in_pick_a_project_and_save_its_write_token(set_up: SetUp) ->
         'Send traces to which project?',
         (Option(value='0', label='pydantic/clai2'), Option(value='1', label='mike/my-stuff')),
     )
-    assert project.description == 'CLAI creates a write token for this project and saves it in /keys.'
+    assert project.description == 'Pax creates a write token for this project and saves it in /keys.'
     assert load_keys()['LOGFIRE_TOKEN_PYDANTIC_CLAI2'].get_secret_value() == 'pylf_v1_us_write'
     saved = host.settings(LogfireSettings)
     assert saved.token == KeyReference(name='LOGFIRE_TOKEN_PYDANTIC_CLAI2')
@@ -218,7 +219,7 @@ async def test_the_terminal_menu_runs_setup_from_the_project_row(
     host = make_host(terminal=True)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, host)
     try:
-        assert plugin.plugin.has_configure
+        assert plugin.plugin.settings_menu() is not None
         message = await plugin.plugin.configure()
     finally:
         await plugin.dispatch(SessionEnd(reason='exit'))
@@ -499,3 +500,13 @@ def test_credentials_in_an_address_are_rejected_without_echoing_them() -> None:
     with pytest.raises(ValueError, match='Leave credentials out of the address') as error:
         parse_destination('https://mike:hunter2@logfire.example.com')
     assert 'hunter2' not in str(error.value)
+
+
+async def test_the_write_token_path_escapes_project_names(set_up: SetUp) -> None:
+    """Not a VCR test: the Logfire API is scripted and no model request is made."""
+    server = FakeLogfire(
+        projects=httpx.Response(200, json=[{'organization_name': 'a b', 'project_name': 'x/y?z'}]),
+        write_path='/v1/organizations/a%20b/projects/x%2Fy%3Fz/write-tokens/',
+    )
+    ran = await set_up(make_host(), Harness(server=server), SET_UP)
+    assert ran.messages[0].startswith('Logfire traces now go to a b/x/y?z.')

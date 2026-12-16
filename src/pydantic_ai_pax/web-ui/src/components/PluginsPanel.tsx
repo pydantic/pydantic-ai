@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { PluginAction, PluginRow } from '../protocol'
+import { ToggleSwitch } from './FormControls'
 import { MenuForm } from './MenuForm'
 import { SettingsForm } from './SettingsForm'
 import { SearchIcon, TerminalIcon } from './icons'
+import { errorMessage } from '../format'
 
 const STATUS: Record<PluginRow['status'], string> = {
   on: 'On',
@@ -11,10 +13,6 @@ const STATUS: Record<PluginRow['status'], string> = {
   idle: 'Not loaded',
   failed: 'Failed',
   included: 'Included',
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 /** Whether the plugin's declaration is on, whatever happened when it loaded. */
@@ -48,7 +46,7 @@ export function PluginsPanel({
       const found = await api.plugins()
       if (id === request.current) setRows(found)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     }
   }, [onError])
 
@@ -62,7 +60,7 @@ export function PluginsPanel({
     try {
       await api.plugin(row.name, action)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     } finally {
       setPending(null)
       void load()
@@ -73,7 +71,7 @@ export function PluginsPanel({
     try {
       await api.pluginMenu(row.name)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     }
   }
 
@@ -89,7 +87,12 @@ export function PluginsPanel({
         <aside className="plugin-list">
           <label className="search">
             <SearchIcon size={14} />
-            <input value={query} placeholder="Search plugins" onChange={(event) => setQuery(event.target.value)} />
+            <input
+              value={query}
+              placeholder="Search plugins"
+              aria-label="Search plugins"
+              onChange={(event) => setQuery(event.target.value)}
+            />
           </label>
           <nav>
             {rows === null && <div className="empty-list">Loading plugins…</div>}
@@ -104,10 +107,9 @@ export function PluginsPanel({
                     <span className="plugin-name">{row.name}</span>
                     <span className="plugin-origin">{row.origin}</span>
                   </button>
-                  <button
-                    className={`toggle small ${on ? 'on' : ''} ${pending === row.name ? 'busy' : ''}`}
-                    role="switch"
-                    aria-checked={on}
+                  <ToggleSwitch
+                    on={on}
+                    className={`small ${pending === row.name ? 'busy' : ''}`}
                     aria-label={`${on ? 'Turn off' : 'Turn on'} ${row.name}`}
                     disabled={locked}
                     title={
@@ -120,9 +122,7 @@ export function PluginsPanel({
                             : 'Turn on'
                     }
                     onClick={() => void act(row, on ? 'disable' : 'enable')}
-                  >
-                    <span />
-                  </button>
+                  />
                 </div>
               )
             })}
@@ -244,7 +244,7 @@ function Detail({
   )
 }
 
-/** Where the plugin's own menu, for sign-ins, keys, and the like, opens: the terminal, which `clai2 --web` lacks. */
+/** Where the plugin's own menu, for sign-ins, keys, and the like, opens: the terminal, which `pax --web` lacks. */
 function MenuNote({ row }: { row: PluginRow }) {
   return (
     <p className="plugin-note">
@@ -254,7 +254,7 @@ function MenuNote({ row }: { row: PluginRow }) {
         </>
       ) : (
         <>
-          Sign-ins, keys, and other steps live in its own menu, which needs CLAI running in a terminal: start CLAI
+          Sign-ins, keys, and other steps live in its own menu, which needs Pax running in a terminal: start Pax
           there and run <code>/plugins configure {row.name}</code>, or open this page with <code>/web</code>.
         </>
       )}

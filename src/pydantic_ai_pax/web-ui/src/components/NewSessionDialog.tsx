@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
+import { basename, errorMessage, tilde } from '../format'
 import type { Project } from '../protocol'
 import { BranchIcon, CheckIcon, ChevronIcon, FolderIcon } from './icons'
+import { useEscape } from '../hooks'
 
 interface Place {
   /** Unique among the rows: a project's key, or a worktree's root under it. */
@@ -18,14 +20,6 @@ interface Place {
   branch?: string
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function tilde(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, '~')
-}
-
 /** A row per project, the current one first, which starts in its current checkout, else its main one, else its first;
  * an unfolded project's checkouts, including Git worktrees without sessions, follow it, leaving out removed ones. The
  * current directory comes first on its own when no project holds it. */
@@ -34,7 +28,7 @@ function places(projects: Project[], unfolded: (key: string) => boolean, current
   const holds = (project: Project) =>
     project.worktrees.some((worktree) => !worktree.missing && worktree.root === current)
   if (current !== undefined && !projects.some(holds)) {
-    const label = current.split('/').filter(Boolean).pop() ?? current
+    const label = basename(current)
     found.push({ key: current, path: current, label, detail: tilde(current), repo: false, worktrees: 0 })
   }
   for (const project of [...projects.filter(holds), ...projects.filter((project) => !holds(project))]) {
@@ -72,7 +66,7 @@ function places(projects: Project[], unfolded: (key: string) => boolean, current
   return found
 }
 
-/** Where a new session runs: a project CLAI has sessions in, by default the current one, or one of its worktrees, which
+/** Where a new session runs: a project Pax has sessions in, by default the current one, or one of its worktrees, which
  * its chevron unfolds; a new worktree of the highlighted place's repository; or any other directory by its path,
  * completed as it is typed, with each repository's worktrees unfolded. */
 export function NewSessionDialog({
@@ -117,7 +111,7 @@ export function NewSessionDialog({
     api
       .checkouts()
       .then(setProjects)
-      .catch((error: unknown) => setProblem(message(error)))
+      .catch((error: unknown) => setProblem(errorMessage(error)))
   }, [])
 
   useEffect(() => {
@@ -157,21 +151,9 @@ export function NewSessionDialog({
     list.current?.focus()
   }, [])
 
-  // Registered once, so a re-render during the key press cannot drop it. In the New worktree… form, it goes back to the list.
-  const close = useRef(onClose)
-  // Not while its request runs, as Back is disabled then: its outcome belongs to the form.
-  close.current = worktreeOf ? () => !sending && setWorktreeOf(null) : onClose
-  useEffect(() => {
-    const cancel = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      // Esc is the dialog's alone, not the page's, which would interrupt a turn.
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      close.current()
-    }
-    window.addEventListener('keydown', cancel, true)
-    return () => window.removeEventListener('keydown', cancel, true)
-  }, [])
+  // Esc is the dialog's alone, not the page's, which would interrupt a turn. In the New worktree… form, it goes back to
+  // the list, but not while its request runs, as Back is disabled then: its outcome belongs to the form.
+  useEscape(worktreeOf ? () => !sending && setWorktreeOf(null) : onClose, { alone: true })
 
   /** Start a session in `where`, or in the folder it makes first, as New worktree… does. */
   const start = async (where: string | (() => Promise<string>)) => {
@@ -184,7 +166,7 @@ export function NewSessionDialog({
       onOpened(id)
       onClose()
     } catch (error) {
-      setProblem(message(error))
+      setProblem(errorMessage(error))
       setSending(false)
     }
   }
@@ -336,7 +318,7 @@ export function NewSessionDialog({
                 spellCheck={false}
                 autoFocus
                 value={branch}
-                placeholder="Generated, as with clai2 --worktree"
+                placeholder="Generated, as with pax --worktree"
                 disabled={sending}
                 onChange={(event) => {
                   setBranch(event.target.value)

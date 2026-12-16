@@ -1,6 +1,7 @@
 """Separate terminal interrupts from cancellation of the application task."""
 
 import asyncio
+import contextlib
 import signal
 import socket
 import threading
@@ -10,6 +11,8 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TypeAlias
 
+import anyio
+
 
 class Interrupts:
     """Cancel one operation, or request exit on a second press within two seconds."""
@@ -17,17 +20,19 @@ class Interrupts:
     def __init__(self, *, signals: bool = True, clock: Callable[[], float] = time.monotonic) -> None:
         """Use a monotonic clock so wall-clock changes cannot alter the window.
 
-        With `signals`, as for the session the terminal shows, Ctrl-C cancels the operation `run` awaits.
-        Other sessions leave the process's Ctrl-C handler alone, so overlapping runs cannot restore each
+        With `signals`, as for the session the terminal shows, Ctrl+C cancels the operation `run` awaits.
+        Other sessions leave the process's Ctrl+C handler alone, so overlapping runs cannot restore each
         other's, and are cancelled with `cancel` only.
         """
         self.signals = signals
         self._clock = clock
         self._last: float | None = None
         self.exit_requested = False
-        self._cancel: Callable[[bool], None] | None = None
-        self._handler: _Handler | None = None
-        """The Ctrl-C handler of the operation `run` awaits now."""
+        self._runs: list[tuple[Callable[[bool], None], float, _Handler]] = []
+        """How to cancel each operation `run` awaits, when it started, and its Ctrl+C handler, newest last.
+
+        Runs can end in any order; the newest still running is the one `cancel`, `elapsed` and `focus` act on.
+        """
 
     def press(self) -> bool:
         """Share the double-press window between running and input modes."""
@@ -39,20 +44,26 @@ class Interrupts:
     @property
     def active(self) -> bool:
         """Whether an operation currently accepts editor cancellation."""
-        return self._cancel is not None
+        return bool(self._runs)
+
+    @property
+    def elapsed(self) -> float:
+        """Seconds the operation `run` awaits now has been running; `0` when none is."""
+        return self._clock() - self._runs[-1][1] if self._runs else 0
 
     def cancel(self, *, exit_on_repeat: bool = True) -> bool:
         """Interrupt active work from an editor key without sending a process signal."""
-        if self._cancel is None:
+        if not self._runs:
             return False
-        self._cancel(exit_on_repeat)
+        self._runs[-1][0](exit_on_repeat)
         return True
 
     def focus(self, *, signals: bool) -> None:
-        """Take Ctrl-C, or give it up, also for the operation `run` awaits now: the terminal moved to or from it."""
+        """Take Ctrl+C, or give it up, also for the operation `run` awaits now: the terminal moved to or from it."""
         self.signals = signals
-        if self._handler is not None:
-            self._take(self._handler) if signals else self._give(self._handler)
+        if self._runs:
+            handler = self._runs[-1][2]
+            self._take(handler) if signals else self._give(handler)
 
     async def run(self, operation: Awaitable[None]) -> bool:
         """Return false for user cancellation; propagate external task cancellation."""
@@ -78,9 +89,9 @@ class Interrupts:
             # Cancelling from the loop keeps those steps whole and also wakes an idle selector.
             loop.call_soon_threadsafe(cancel, True)
 
-        outer, self._handler = self._handler, _Handler(handle=on_signal, loop=loop)
-        handler = self._handler
-        self._cancel = cancel
+        handler = _Handler(handle=on_signal, loop=loop)
+        entry = (cancel, self._clock(), handler)
+        self._runs.append(entry)
         try:
             self._take(handler)
             try:
@@ -88,17 +99,21 @@ class Interrupts:
                 # `CancelledError` here is always external and must propagate.
                 await asyncio.wait({task})
             except asyncio.CancelledError:
-                task.cancel()
-                await asyncio.wait({task})
+                cancel(False)
+                # Wait out its cleanup without cancelling it again, which would pierce a shield it holds. The shield
+                # stops anyio re-cancelling this wait on every await; a plain `Task.cancel` still lands and is absorbed.
+                with anyio.CancelScope(shield=True):
+                    while not task.done():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.wait({task})
                 raise
             if interrupted and task.cancelled():
                 return False
             await task  # Re-raise the operation's failure, or a cancellation that was not ours.
             return True
         finally:
-            self._cancel = None
+            self._runs.remove(entry)
             self._give(handler)
-            self._handler = outer
 
     def _take(self, handler: '_Handler') -> None:
         global _stop_waking
@@ -123,7 +138,7 @@ class Interrupts:
         if signal.getsignal(signal.SIGINT) is handler.handle:
             signal.signal(signal.SIGINT, handler.previous)
         else:
-            # Another took Ctrl-C over this one, which ends first: that one gives it back to what this one replaced.
+            # Another took Ctrl+C over this one, which ends first: that one gives it back to what this one replaced.
             for other in _TAKEN:
                 if other.previous is handler.handle:
                     other.previous = handler.previous
@@ -138,13 +153,13 @@ class _Handler:
     loop: asyncio.AbstractEventLoop
     """The loop of the operation `handle` cancels."""
     previous: '_SignalHandler' = signal.SIG_DFL
-    """What Ctrl-C did before `handle` took it."""
+    """What Ctrl+C did before `handle` took it."""
 
 
 def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
     """Make a signal wake `loop` until the returned function is called.
 
-    Python runs a signal handler only between bytecodes, so Ctrl-C landing as the loop blocks in its
+    Python runs a signal handler only between bytecodes, so Ctrl+C landing as the loop blocks in its
     selector, or on another thread, would wait for the loop's next event, such as a quiet command
     ending. A wakeup fd lets the signal itself wake the selector. One already set, such as the one
     asyncio sets for `add_signal_handler` or the Windows proactor's, wakes the loop instead, for as
@@ -158,7 +173,6 @@ def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
         reader.close()
         writer.close()
         return _no_wakeup
-    loop.add_reader(reader, reader.recv, 4096)
 
     def stop() -> None:
         if (current := signal.set_wakeup_fd(-1)) != writer.fileno():
@@ -168,13 +182,24 @@ def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
         reader.close()
         writer.close()
 
+    try:
+        loop.add_reader(reader, _drain, reader)
+    except BaseException:
+        stop()
+        raise
     return stop
+
+
+def _drain(reader: socket.socket) -> None:
+    """Empty the wakeup socket; a spurious wakeup finds it empty."""
+    with contextlib.suppress(BlockingIOError):
+        reader.recv(4096)
 
 
 _SignalHandler: TypeAlias = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
 
 _TAKEN: list[_Handler] = []
-"""The handlers holding Ctrl-C, oldest first, for every `Interrupts`: the process has one SIGINT handler."""
+"""The handlers holding Ctrl+C, oldest first, for every `Interrupts`: the process has one SIGINT handler."""
 
 
 def _no_wakeup() -> None:

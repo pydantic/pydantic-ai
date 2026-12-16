@@ -65,6 +65,7 @@ def test_env_is_not_shown_in_repr() -> None:
         ({'sandbox_timeout': 1.5}, 'sandbox_timeout must be an integer of at least 1, got 1.5'),
         ({'sandbox_timeout': True}, 'sandbox_timeout must be an integer of at least 1, got True'),
         ({'sandbox_timeout': 86_401}, 'sandbox_timeout must be at most 86400 seconds, got 86401'),
+        ({'desktop': (0, 0)}, '`desktop` must be a `(width, height)` of at least 1 pixel each, got (0, 0)'),
         (
             {'defer_loading': True, 'id': 'render'},
             (
@@ -98,6 +99,14 @@ async def test_settings_shape_a_new_sandbox(
     assert backend is not None
     assert (await backend.working_dir()) == str(workspace_harness.root)
     assert workspace_harness.create_calls['sb-1'] == CreateCall(120, policy, idle_timeout_seconds=0)
+
+
+@posix_only
+async def test_new_sandbox_lives_a_day_by_default(workspace_harness: WorkspaceHarness) -> None:
+    backend = RenderSandbox(client=workspace_harness.client).get_workspace(_ctx(), ref=None)
+    assert backend is not None
+    await backend.working_dir()
+    assert workspace_harness.create_calls['sb-1'].timeout_seconds == 86_400
 
 
 @posix_only
@@ -235,6 +244,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
         'authority',
         'defer_loading',
         'description',
+        'desktop',
         'env',
         'id',
         'path_authority',
@@ -251,5 +261,6 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'env': {'FOO': 'bar'},
         'allow_internet_access': False,
         'sandbox_timeout': 120,
+        'desktop': (1440, 900),
     }
     assert RenderSandbox[None].from_spec(**spec_fields) == RenderSandbox[None](**spec_fields)

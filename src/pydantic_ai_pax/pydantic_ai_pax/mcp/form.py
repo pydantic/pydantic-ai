@@ -21,6 +21,7 @@ from pydantic_ai_pax.mcp.settings import OAUTH_TIMEOUT, Server, ServerName, Serv
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
+from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.text_editor import editor_command, run_editor
@@ -184,7 +185,7 @@ class ServerForm:
         self._update('on-demand loading', defer_loading=False if self.on_demand else None)
 
     def set_description(self, text: str) -> None:
-        """Write the catalog description; empty text removes it, so the server's own one is used."""
+        """Write the catalog description; empty text removes it, so the catalog names the server."""
         self._update('description', description=text.strip() or None)
 
     def _field(self, key: str) -> JsonValue:
@@ -230,6 +231,7 @@ class ServerForm:
         if self.editing and self.original and name != self.original:
             self.store.delete(self.original)
             TokenStore(self.original).forget()  # Tokens belong to the old name; the renamed server signs in again.
+            self.store.forget_log(self.original)
         self.name = name
         return True
 
@@ -301,7 +303,7 @@ class ServerForm:
             rows.append(Option(value=OAUTH, label=f'OAuth sign-in: {"on" if self.oauth else "off"}'))
         rows.append(Option(value=ON_DEMAND, label=f'On demand: {"on" if self.on_demand else "off"}'))
         if self.on_demand:
-            rows.append(Option(value=DESCRIPTION, label=f'Description: {self.description or "(from the server)"}'))
+            rows.append(Option(value=DESCRIPTION, label=f'Description: {self.description or "(server name)"}'))
         return [
             *rows,
             Option(value=CONFIG, label=f'JSON Configuration ({"INVALID" if self.problem() else "valid"})'),
@@ -337,16 +339,17 @@ class ServerForm:
 def _json_problem(text: str) -> str | None:
     try:
         json.loads(text)
-    except json.JSONDecodeError as exc:
-        return f'Invalid JSON: {exc.msg}'
+    except (ValueError, RecursionError) as exc:  # also integers past the digit limit, and deeply nested JSON
+        return f'Invalid JSON: {exc.msg if isinstance(exc, json.JSONDecodeError) else exc}'
     return None
 
 
 def edit_in_editor(initial: str) -> str | None:
     """Open `$VISUAL` or `$EDITOR` (default `vi`) on the JSON; `None` when it could not run."""
     try:
-        return run_editor(editor_command(default='vi'), initial, prefix='mcp_server_', suffix='.json')
-    except (OSError, ValueError):  # ValueError: an unparsable $EDITOR; the text dialog takes over.
+        program, *args = editor_command(default='vi')
+        return run_editor([program_executable(program), *args], initial, prefix='mcp_server_', suffix='.json')
+    except (OSError, ValueError):  # ValueError: an unparsable or blank $EDITOR; the text dialog takes over.
         return None
 
 
@@ -354,7 +357,7 @@ async def run_form(form: ServerForm, dialogs: Dialogs, editor: Editor | None = N
     """The field-edit loop, until Save succeeds (`True`) or Cancel or backing out (`False`).
 
     `editor` edits the JSON on the terminal, as `edit_in_editor` does; without one, or when it cannot
-    run, a text dialog asks for it. The web UI passes none: an editor would open on CLAI's terminal.
+    run, a text dialog asks for it. The web UI passes none: an editor would open on Pax's terminal.
     """
     while True:
         row = await dialogs.choose(title=form.title, options=form.options(), description=form.preview())
@@ -391,7 +394,7 @@ async def _edit_row(form: ServerForm, row: str, dialogs: Dialogs, editor: Editor
         description = await dialogs.text(
             title='Description',
             label='Description',
-            placeholder="what it is for; empty uses the server's own",
+            placeholder='what it is for; empty names the server',
             initial=form.description,
         )
         if description is not None:
@@ -438,7 +441,7 @@ async def _edit_json(form: ServerForm, dialogs: Dialogs, editor: Editor | None) 
 def _one_line(config: str) -> str:
     try:
         return json.dumps(json.loads(config))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         return config
 
 
@@ -446,8 +449,13 @@ def saved_message(form: ServerForm, server: Server) -> str:
     """Next steps after saving, plus anything that will stop the server from connecting."""
     verb = 'Updated' if form.editing else 'Added'
     lines = [f'{verb} {form.name}. The agent can use it on your next prompt; /mcp start {form.name} connects now.']
-    if isinstance(server, StdioServer) and shutil.which(server.command) is None:
-        lines.append(f'{server.command} is not on PATH; install it before starting {form.name}.')
+    if isinstance(server, StdioServer):
+        try:
+            found = shutil.which(program_executable(server.command, pathext=True))
+        except FileNotFoundError:  # the lookup `/mcp start` makes
+            found = None
+        if found is None:
+            lines.append(f'{server.command} is not on PATH; install it before starting {form.name}.')
     unset = missing(server)
     if unset:
         lines.append(f'Set {", ".join(unset)} in your environment; the saved file only holds the reference.')

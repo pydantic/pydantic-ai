@@ -33,7 +33,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     SettingsChanged,
 )
 from pydantic_ai_pax.config import PluginSettings, api_keys
-from pydantic_ai_pax.config.credential_store import has_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, key_profiles
 from pydantic_ai_pax.models.accounts import Account, accounts, remember
@@ -44,6 +44,7 @@ from pydantic_ai_pax.ui.menus.accounts_menu import ADD, AccountsSource, account_
 from pydantic_ai_pax.ui.menus.key_menu import KeysSource, keys_menu
 from pydantic_ai_pax.ui.prompt.line_input import read_line
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs, Type
+from tests.pax.test_accounts import recorder
 from tests.pax.test_auth import CREDENTIALS, fake_browser, never_called_back, never_pasted, serve_codex_models
 from tests.pax.test_github_copilot import device_flow as device_flow
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web as make_web, receive_until
@@ -85,7 +86,7 @@ def test_bare_keys_login_and_accounts_open_the_page_menu(make_web: MakeWeb) -> N
 
 def test_the_keys_menu_adds_renames_and_deletes_without_sending_secrets(make_web: MakeWeb) -> None:
     api_keys.save_key(name='USED', value='sk-used-secret')
-    save_codex_credentials(account='vllm', value='{"token":{"name":"USED"}}')
+    save_credentials(account='vllm', value='{"token":{"name":"USED"}}')
     web_ = make_web(Agent(TestModel()))
     rows = fields(web_, 'keys')
     assert list(rows) == ['USED', ADD]
@@ -117,33 +118,41 @@ def test_the_keys_menu_adds_renames_and_deletes_without_sending_secrets(make_web
     assert 'Add an API key' in web_.post('/api/commands/keys/fields/add', {'value': 'x'}).json()['detail']
 
 
-async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatch, store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
-    menu = keys_menu()
+    menu = keys_menu(store=store)
     assert list(menu.actions) == ['KEY', ADD]
     replaced = await menu.actions['KEY'](ScriptedDialogs([Pick(value='replace'), Type(text='new-secret')]))
     assert replaced == ['Saved KEY in the OS keyring.']
     assert await menu.actions['KEY'](ScriptedDialogs([Pick(value='replace'), Back()])) == []
     renamed = await menu.actions['KEY'](ScriptedDialogs([Pick(value='rename'), Type(text='other')]))
     assert renamed == ['Renamed KEY to OTHER.']
-    assert await key_menu.rename_key('OTHER', ScriptedDialogs([Back()])) == ''
+    assert await key_menu.rename_key('OTHER', ScriptedDialogs([Back()]), store=store) == ''
     assert await key_menu.add_key(ScriptedDialogs([Back()])) == ''
     names = key_menu._name_problem  # pyright: ignore[reportPrivateUsage]
     assert names('bad-name') is not None and names('fine') is None
-    source = KeysSource()
+    source = KeysSource(store=store)
     add = source.rows()[-1]
     assert (add.key, source.current(add)) == (ADD, '')
     # A credential store that fails says so, without the error's text, which could hold a secret.
 
-    def broken(*, name: str, value: str) -> str:
+    def broken(*, name: str, value: str, replace: bool = True) -> str:
         raise KeyringError('secret-in-error')
 
     monkeypatch.setattr(api_keys, 'save_key', broken)
     with pytest.raises(ValueError, match='Check your credential backend'):
-        await keys_menu().actions['OTHER'](ScriptedDialogs([Pick(value='replace'), Type(text='x')]))
+        await keys_menu(store=store).actions['OTHER'](ScriptedDialogs([Pick(value='replace'), Type(text='x')]))
     # A connection that cannot be read is named instead of where the key is used.
-    save_codex_credentials(account='vllm', value='not json')
+    save_credentials(account='vllm', value='not json')
     assert 'Reconfigure the invalid vllm connection' in source.rows()[0].description
+
+
+async def test_the_keys_menu_checks_the_session_store(store: SettingsStore) -> None:
+    api_keys.save_key(name='KEY', value='secret')
+    store.save_model_settings('openai:gpt-6', {'api_key': 'KEY'})
+    assert KeysSource(store=store).rows()[0].description == 'Used by model openai:gpt-6.'
+    with pytest.raises(ValueError, match='used by model openai:gpt-6'):
+        await keys_menu(store=store).actions['KEY'](ScriptedDialogs([Pick(value='rename'), Type(text='NEW')]))
 
 
 def store_at(tmp_path: Path) -> SettingsStore:
@@ -152,9 +161,9 @@ def store_at(tmp_path: Path) -> SettingsStore:
 
 async def test_the_accounts_menu_signs_in_renames_reorders_and_signs_out(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
-    save_codex_credentials(account='gateway/openai@team', value='{}')
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='gateway/openai@team', value='{}')
     claude = PluginLogin(name='claude', handler=lambda: asyncio.sleep(0, 'unused'), models=('claude-code:opus',))
     remember(store, login='claude', profile='work', plugin=claude)
     signed: list[tuple[str, Dialogs]] = []
@@ -168,7 +177,7 @@ async def test_the_accounts_menu_signs_in_renames_reorders_and_signs_out(tmp_pat
 
     def menu_for() -> Callable[[str], Action]:
         menu = accounts_settings_menu(
-            store, sign_in=sign_in, plugins=lambda: {'claude': claude}, forget=forgotten.append
+            store, sign_in=sign_in, plugins=lambda: {'claude': claude}, forget=recorder(forgotten)
         )
         return lambda key: menu.actions[key]
 
@@ -218,7 +227,7 @@ async def test_the_accounts_menu_signs_in_renames_reorders_and_signs_out(tmp_pat
     # Adding one picks a provider and a free name, then signs in to it.
     # No default account any more: it is the one to sign in to, with no name to type.
     assert await action(ADD)(ScriptedDialogs([Pick(value='openai-codex')])) == ['Signed in as openai-codex.']
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     with pytest.raises(ValueError, match='Codex login timed out'):
         await action(ADD)(ScriptedDialogs([Pick(value='openai-codex'), Type(text='broken')]))
     assert await action(ADD)(ScriptedDialogs([Back()])) == []
@@ -273,7 +282,7 @@ async def test_codex_sign_in_cancelled_failed_or_timed_out(monkeypatch: pytest.M
     monkeypatch.setattr(OpenAICodexOAuthFlow, 'exchange_code_from_callback', port_in_use)
     with pytest.raises(UserError, match='in the terminal to paste the URL instead'):
         await auth.login([], dialogs=ScriptedDialogs([Finish()]))
-    assert load_codex_credentials() is None
+    assert load_credentials() is None
 
 
 async def test_copilot_shows_its_code_on_the_waiting_screen(device_flow: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,7 +311,7 @@ async def test_login_with_dialogs_saves_api_keys_in_keys_and_sends_the_rest_to_t
     message = await login_command(['openai@work'], codex=auth, dialogs=dialogs)
     assert message.startswith('openai@work connected')
     assert api_keys.load_keys()['OPENAI_WORK'].get_secret_value() == 'sk-typed', 'kept in /keys'
-    assert json.loads(load_codex_credentials(account='openai@work') or '') == {'token': {'name': 'OPENAI_WORK'}}
+    assert json.loads(load_credentials(account='openai@work') or '') == {'token': {'name': 'OPENAI_WORK'}}
     picked = await login_command(['openai@side'], codex=auth, dialogs=ScriptedDialogs([Pick(value='OPENAI_WORK')]))
     assert picked.startswith('openai@side connected')
     cancelled = await key_profiles.login(
@@ -415,4 +424,4 @@ def test_login_typed_after_the_web_ui_unloads_refuses(make_web: MakeWeb, monkeyp
         for text in ('/plugins disable web', '/login paste', '/exit'):
             assert web_.post('/api/input', {'text': text}).json() == {'menu': None}
         assert running.result(timeout=10) == 'exit'
-    assert '/login paste opens a terminal menu or prompt, and this CLAI has no terminal' in terminal(web_)
+    assert '/login paste opens a terminal menu or prompt, and this Pax has no terminal' in terminal(web_)

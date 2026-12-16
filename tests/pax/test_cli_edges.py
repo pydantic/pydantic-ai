@@ -1,21 +1,33 @@
 """Exercise the command line: one installed entry point smoke test, the rest in-process."""
 
+import argparse
 import asyncio
+import gc
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Coroutine
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
 import pydantic_ai_pax.ui.rendering.splash
+from pydantic_ai.models import infer_model_profile
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_pax.__main__ import main
-from pydantic_ai_pax.cli import cli
+from pydantic_ai_pax.cli import cli, self_update
+from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import config_dir
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
 
 
@@ -36,7 +48,7 @@ def test_installed_entry_point_starts_and_exits(tmp_path: Path, monkeypatch: pyt
         text=True,
         capture_output=True,
         env=env,
-        timeout=15,
+        timeout=READINESS_WAIT_TIMEOUT,
         check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -48,6 +60,54 @@ def test_installed_entry_point_starts_and_exits(tmp_path: Path, monkeypatch: pyt
 def test_cli_startup(tmp_path: Path, run_cli: CliRunner, args: list[str], returncode: int) -> None:
     result = run_cli('--database', str(tmp_path / 'config.db'), *args, cwd=tmp_path)
     assert result.returncode == returncode, result.stderr
+
+
+@pytest.mark.parametrize(
+    ('running', 'printed'),
+    [
+        (Installed(version='0.73.0'), 'pax 0.73.0'),
+        (Installed(version='0.74.0.dev3', commit='0123456789abcdef'), 'pax 0.74.0.dev3 (012345678)'),
+    ],
+    ids=['release', 'main'],
+)
+def test_version_prints_and_exits(
+    tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch, running: Installed, printed: str
+) -> None:
+    monkeypatch.setattr(self_update, 'installed', lambda: running)
+    # Other arguments are ignored, as with argparse's own `version` action: no prompt runs, no database is made.
+    result = run_cli('--version', '--database', str(tmp_path / 'config.db'), '-p', 'hello', cwd=tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, f'{printed}\n', '')
+    assert not (tmp_path / 'config.db').exists()
+
+
+def test_version_names_the_legacy_clai2_command(
+    tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `uv tool install pydantic-clai2` environment runs Pax as `clai2`, so `--version` says so."""
+    monkeypatch.setattr(sys, 'prefix', str(tmp_path / 'tools' / 'pydantic-clai2'))
+    monkeypatch.setattr(self_update, 'installed', lambda: Installed(version='0.73.0'))
+    assert run_cli('--version').stdout == 'clai2 0.73.0\n'
+
+
+def test_version_reads_the_installed_distribution(run_cli: CliRunner) -> None:
+    # A `git+` or `main` install appends its short commit, so only the start is fixed.
+    assert run_cli('--version').stdout.startswith(f'pax {self_update.installed().version}')
+
+
+def test_first_model_window_lookup_runs_off_the_event_loop(
+    tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first lookup imports the model's provider SDK: on the event loop, keys typed at the new prompt would wait."""
+    on_event_loop: list[bool] = []
+
+    def recorded(model: str) -> ModelProfile:
+        on_event_loop.append(threading.current_thread() is threading.main_thread())
+        return infer_model_profile(model)
+
+    monkeypatch.setattr(session_runtime, 'infer_model_profile', recorded)
+    result = run_cli('--database', str(tmp_path / 'config.db'), '--model', 'openai:gpt-5', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert on_event_loop[0] is False
 
 
 @pytest.mark.parametrize('args', [[], ['config', 'show']])
@@ -92,12 +152,46 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
         ['--web', 'sessions'],
         ['--request-limit', '3', 'sessions'],
         ['--database', 'unused.db', 'sessions'],
+        ['sessions', '--', 'foo'],
     ],
 )
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '`sessions` does not accept arguments or chat/settings options' in result.stderr
+    assert (
+        '`sessions` takes only `send`, or `prune` with `--database`, and no chat or settings options' in result.stderr
+    )
+
+
+@pytest.mark.parametrize('database_at', [None, 'before', 'after'])
+def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
+    run_cli: CliRunner, tmp_path: Path, database_at: Literal['before', 'after'] | None
+) -> None:
+    """It prunes the sessions beside the default or a `--database` settings database.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    database = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
+    folder = tmp_path / 'custom' if database_at else config_dir()
+    steps = SqliteStepStore(database=folder / 'sessions.db')
+
+    async def finish(run_id: str, age: int) -> None:
+        await steps.register_run(RunRecord(run_id=run_id))
+        at = datetime.now(UTC) - timedelta(days=age)
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_completed', step_index=0, timestamp=at))
+
+    for run_id, age in (('oldest', 40), ('older', 40), ('old', 31), ('new', 29)):
+        asyncio.run(finish(run_id, age))
+    for days, deleted in (('35', '2 finished runs'), ('30', '1 finished run'), ('30', '0 finished runs')):
+        prune = ['sessions', 'prune', '--older-than', days]
+        result = run_cli(*(prune + database if database_at == 'after' else database + prune))
+        assert result.returncode == 0
+        assert f'Deleted the step data of {deleted}.' in result.stdout
+    assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
+    for days in ('-1', '36501'):
+        result = run_cli('sessions', 'prune', '--older-than', days)
+        assert result.returncode == 2
+        assert 'DAYS is a whole number of days, from 0 to 36500' in result.stderr
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,11 +207,12 @@ def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: 
 def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, enabled: bool) -> None:
     """A bare launch reads `display.splash` before the heavy imports, and a corrupt database turns it off."""
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    monkeypatch.delenv('PAX_NO_SPLASH', raising=False)
     monkeypatch.delenv('CLAI_NO_SPLASH', raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')  # `main` sets it; this restores it after the test.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, 'argv', ['clai2'])
-    path = tmp_path / 'pydantic-clai2' / 'config.db'
+    path = tmp_path / 'pydantic-ai-pax' / 'config.db'
     store = SettingsStore(path)
     if state == 'corrupt':
         path.write_text('not sqlite')
@@ -130,10 +225,80 @@ def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
     monkeypatch.setattr(cli, 'run', run)
     main()
     assert requested == [enabled]
+
+
+@pytest.mark.parametrize(
+    ('pax_value', 'clai_value', 'expected_enabled'),
+    [
+        ('1', None, False),
+        (None, '1', False),
+        ('1', '', False),
+        ('', '1', False),
+        ('', '', True),
+    ],
+)
+def test_no_splash_env_prefers_pax_and_accepts_clai(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pax_value: str | None,
+    clai_value: str | None,
+    expected_enabled: bool,
+) -> None:
+    """`PAX_NO_SPLASH` and fallback `CLAI_NO_SPLASH` both disable the startup splash."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    monkeypatch.delenv('PAX_NO_SPLASH', raising=False)
+    monkeypatch.delenv('CLAI_NO_SPLASH', raising=False)
+    if pax_value is not None:
+        monkeypatch.setenv('PAX_NO_SPLASH', pax_value)
+    if clai_value is not None:
+        monkeypatch.setenv('CLAI_NO_SPLASH', clai_value)
+    monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
+    requested: list[bool] = []
+
+    class RecordingSplash(Splash):
+        def __init__(self, *, enabled: bool = True) -> None:
+            requested.append(enabled)
+            super().__init__(enabled=enabled)
+
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+        assert isinstance(splash, RecordingSplash)
+
+    monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
+    monkeypatch.setattr(cli, 'run', run)
+    main()
+    assert requested == [expected_enabled]
+
+
+def test_a_launch_imports_with_the_collector_off_and_stops_its_splash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Stopped(Exception):
+        pass
+
+    calls: list[str] = []
+
+    class StoppedSplash(Splash):
+        def stop(self) -> None:
+            calls.append('stop')
+
+    def resolve_paths(args: argparse.Namespace) -> None:
+        calls.append('resolve')
+        raise Stopped
+
+    for name in ('disable', 'freeze', 'enable'):
+        monkeypatch.setattr(gc, name, lambda name=name: calls.append(name))
+    monkeypatch.setattr(cli, '_resolve_paths', resolve_paths)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
+    with pytest.raises(Stopped):
+        cli.run(splash=StoppedSplash(enabled=False))
+    # The imports ran between `disable` and `freeze`; the paths resolve with the collector back on.
+    assert calls == ['disable', 'freeze', 'enable', 'stop', 'resolve']

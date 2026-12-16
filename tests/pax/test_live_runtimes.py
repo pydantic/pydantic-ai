@@ -1,4 +1,4 @@
-"""Several live sessions in one CLAI process: `LiveRuntimes` opens, runs, and closes them, each in its own folder."""
+"""Several live sessions in one Pax process: `LiveRuntimes` opens, runs, and closes them, each in its own folder."""
 
 import gc
 import io
@@ -10,7 +10,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import anyio
 import anyio.lowlevel
@@ -18,12 +18,16 @@ import httpx
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
+from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
+from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
+from pydantic_ai_pax.auth import CodexAuth
+from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.cli import cli, web as web_module
 from pydantic_ai_pax.cli.web import run_web
@@ -32,15 +36,23 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, state_dir
 from pydantic_ai_pax.plugins import LiveSession, LiveSessions, Plugin, PluginHost, SessionEnd, SessionEndReason
 from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime, handling
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.live_registry import (
     ControlProtocolError,
     LiveProcess,
     LiveRegistry,
+    discovery_directories,
     listing as live_listing,
 )
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_permissions import COMMAND, removing_agent
+from tests.pax.test_plugin_flag import PROBE
+from tests.pax.test_tasks import task
 
 
 class Recorder(Plugin):
@@ -49,7 +61,7 @@ class Recorder(Plugin):
     ended: ClassVar[list[tuple[str, SessionEndReason]]] = []
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        Recorder.ended.append((self.host.workspace.name, event.reason))
+        Recorder.ended.append((self.host.directory.name, event.reason))
 
 
 RECORDER = PluginSettings(id='recorder', factory=f'{__name__}:Recorder')
@@ -62,7 +74,7 @@ class Gate(Plugin):
     release: ClassVar[anyio.Event] = anyio.Event()
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        if self.host.workspace.name == 'held':
+        if self.host.directory.name == 'held':
             Gate.ending.set()
             await Gate.release.wait()
 
@@ -75,7 +87,7 @@ class _Output(io.StringIO):
         self.ready = anyio.Event()
 
     def write(self, s: str) -> int:
-        if 'Press Ctrl-C to quit.' in s:
+        if 'Press Ctrl+C to quit.' in s:
             self.ready.set()
         return super().write(s)
 
@@ -89,7 +101,7 @@ class Fleet:
         Recorder.ended.clear()
         self.root = root
         self.load_plugins = load_plugins
-        self.process = ClaiProcess[None].open(SettingsStore(root / 'config.db'), builtin_plugins=builtin)
+        self.process = PaxProcess[None].open(SettingsStore(root / 'config.db'), builtin_plugins=builtin)
         self.agents: dict[str, Agent[None, str]] = {}
         self.projects: dict[str, ProjectSettings] = {}
         self.runtimes: dict[str, SessionRuntime[None, str]] = {}
@@ -168,7 +180,7 @@ async def test_registry_tracks_open_sessions(
     """The real session lifecycle advertises fresh sessions without rewriting process discovery metadata."""
     fleet = Fleet(tmp_path)
     async with fleet.live.serving():
-        home = await fleet.live.new(workspace=fleet.folder('home'))
+        home = await fleet.live.new(directory=fleet.folder('home'))
         records = await live_listing()
         assert len(records) == 1
         assert [(session.id, session.name) for session in records[0].sessions] == [(home.id, 'home')]
@@ -190,7 +202,7 @@ async def test_registry_tracks_open_sessions(
         await anyio.to_thread.run_sync(cli.run)
         assert (
             capsys.readouterr().out
-            == f'ID\tName\tStatus\tTitle\tWorkspace\n{home.id[:8]}\thome\tidle\t\t{home.workspace}\n'
+            == f'ID\tName\tStatus\tTitle\tWorkspace\n{home.id[:8]}\thome\tidle\t\t{home.directory}\n'
         )
         host = PluginHost[None](name='observer', console=Console(file=io.StringIO()), settings={}, live=fleet.live)
         live = host.live
@@ -230,7 +242,7 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
 ) -> None:
     def session(identifier: str) -> LiveRuntime:
         host = PluginHost[None](
-            name='peer', console=Console(file=io.StringIO()), settings={}, workspace=lambda: tmp_path / name
+            name='peer', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path / name
         )
         return LiveRuntime(live_id=identifier, host=host, running=lambda: False)
 
@@ -254,7 +266,7 @@ def test_cli_unsafe_registry_error_is_visible(monkeypatch: pytest.MonkeyPatch) -
     directory.mkdir(parents=True, mode=0o755)
     directory.chmod(0o755)
     monkeypatch.setattr(sys, 'argv', ['pax', 'sessions'])
-    with pytest.raises(SystemExit, match='Unsafe CLAI directory'):
+    with pytest.raises(SystemExit, match='Unsafe Pax directory'):
         cli.run()
 
 
@@ -279,7 +291,7 @@ async def test_unsafe_socket_folder_does_not_stop_chat(tmp_path: Path, monkeypat
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
     fleet = Fleet(tmp_path)
     async with fleet.live.serving():
-        home = await fleet.live.new(workspace=fleet.folder('home'))
+        home = await fleet.live.new(directory=fleet.folder('home'))
         assert home.id in [session.id for session in fleet.live.listing()]
         await fleet.live.close(home.id)
 
@@ -295,6 +307,9 @@ async def test_no_unix_sockets_serves_silently(
     monkeypatch.setattr(os, 'name', 'nt')
     async with fleet.live.serving():
         assert fleet.live.registry.socket_path is None
+        assert not (fleet.live.registry.directory / f'{os.getpid()}.json').exists()
+        assert await live_listing(directory=fleet.live.registry.directory) == []
+        assert discovery_directories() is None
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')
@@ -324,7 +339,7 @@ async def test_question_status_follows_answer_and_turn_end(tmp_path: Path, cance
     fleet.agents['home'] = Agent(FunctionModel(stream_function=respond), capabilities=[AskUser(answerer=answer)])
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             home.send_input('go')
             await until(fleet.live, lambda: home.running)
             await started.wait()
@@ -338,6 +353,77 @@ async def test_question_status_follows_answer_and_turn_end(tmp_path: Path, cance
             assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
 
 
+async def test_programmatic_approval_does_not_report_a_user_wait(tmp_path: Path) -> None:
+    """A programmatic deferred-tool handler does not report a user wait through `waiting_for`."""
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        del ctx
+        started.set()
+        await release.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'rm -rf doomed'}))}
+        else:
+            yield 'done'
+
+    fleet = Fleet(tmp_path)
+    tool = Tool[None](lambda command: command, name='run_command', requires_approval=True)
+    fleet.agents['home'] = Agent(
+        FunctionModel(stream_function=respond),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[HandleDeferredToolCalls(approve)],
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            home.send_input('go')
+            await until(fleet.live, lambda: home.running)
+            await started.wait()
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'running'
+            release.set()
+            await until(fleet.live, lambda: not home.running)
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_asked_approval_status_follows_decision_and_turn_end(tmp_path: Path, cancel: bool) -> None:
+    """A Pax-asked tool approval reports `waiting_for` and clears it on answer or cancellation."""
+    ran: list[str] = []
+    web_plugin = PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web')
+    fleet = Fleet(tmp_path, builtin=(RECORDER, web_plugin))
+    fleet.agents['home'] = removing_agent(tmp_path, ran)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            (web,) = [entry.loaded.plugin for entry in runtime.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            home.send_input('/permissions auto')
+            await until(fleet.live, lambda: runtime.idle)
+            home.send_input('clean up')
+            await until(fleet.live, lambda: bool(answerer.questions))
+            assert home.waiting_for == TOOL_APPROVAL_WAIT
+            assert fleet.live.registry.snapshot().sessions[0].status == 'waiting'
+            if cancel:
+                assert home.interrupt()
+            else:
+                (card,) = answerer.questions
+                question = answerer.request(card.id).questions[0]
+                answerer.reply(card.id, [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+            await until(fleet.live, lambda: not home.running)
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
+            assert ran == ([] if cancel else [COMMAND])
+
+
 async def test_sessions_stream_at_once_and_an_interrupt_stops_only_its_own(tmp_path: Path) -> None:
     """Two turns overlap; input sent meanwhile is queued; interrupting A leaves B running to completion."""
     fleet = Fleet(tmp_path)
@@ -348,11 +434,11 @@ async def test_sessions_stream_at_once_and_an_interrupt_stops_only_its_own(tmp_p
     launched_in = Path.cwd()
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            a = await fleet.live.new(workspace=fleet.folder('a'))
-            b = await fleet.live.new(workspace=fleet.folder('b'))
+            a = await fleet.live.new(directory=fleet.folder('a'))
+            b = await fleet.live.new(directory=fleet.folder('b'))
             assert [session.id for session in fleet.live.listing()] == [a.id, b.id]
             assert fleet.live.get(b.id) is b
-            assert (a.workspace, b.workspace) == ((tmp_path / 'a').resolve(), (tmp_path / 'b').resolve())
+            assert (a.directory, b.directory) == ((tmp_path / 'a').resolve(), (tmp_path / 'b').resolve())
             a.send_input('go')
             b.send_input('go')
             await started['a'].wait()
@@ -370,7 +456,7 @@ async def test_sessions_stream_at_once_and_an_interrupt_stops_only_its_own(tmp_p
             release['b'].set()
             second = fleet.runtimes[b.id]
             await until(fleet.live, lambda: calls['b'] == 2 and second.idle)
-    assert 'Turn cancelled' in fleet.outputs['a'].getvalue()
+    assert 'Interrupted. Type what to do instead.' in fleet.outputs['a'].getvalue()
     assert 'a answered' not in fleet.outputs['a'].getvalue()
     assert fleet.outputs['b'].getvalue().count('b answered') == 2
     assert not fleet.live.listing()
@@ -404,7 +490,7 @@ async def test_a_conversation_is_live_in_one_session(tmp_path: Path) -> None:
             assert await fleet.live.open(saved.id) is first
             assert fleet.live.holding(saved.id) is first
             assert first.conversation.conversation_id == saved.id
-            assert first.workspace == (tmp_path / 'a').resolve()
+            assert first.directory == (tmp_path / 'a').resolve()
             assert fleet.runtimes[first.id].session.messages == history
 
             other = await fleet.live.new()
@@ -434,10 +520,10 @@ async def test_a_conversation_is_live_in_one_session(tmp_path: Path) -> None:
                     assert len(opened) == 2
                     await fleet.runtimes[other.id].session.resume(later.id)
             assert opened[2] is other and fleet.built == ['a', 'home']
-            # Commands that restart CLAI belong to the session CLAI started with.
+            # Commands that restart Pax belong to the session Pax started with.
             other.send_input('/reload')
             other.send_input('/update')
-            await until(fleet.live, lambda: fleet.outputs['home'].getvalue().count('restart CLAI.') == 2)
+            await until(fleet.live, lambda: fleet.outputs['home'].getvalue().count('restart Pax.') == 2)
             assert other in fleet.live.listing()
             # `/exit` closes only the session it is entered in.
             other.send_input('/exit')
@@ -490,7 +576,7 @@ async def test_opening_and_closing_refuse_what_they_cannot_do(tmp_path: Path, ca
         with pytest.raises(ValueError, match='does not exist'):
             await fleet.live.open(gone.id)
         with pytest.raises(ValueError, match='does not exist'):
-            await fleet.live.new(workspace=tmp_path / 'missing')
+            await fleet.live.new(directory=tmp_path / 'missing')
         with pytest.raises(LookupError):
             await fleet.live.close('unknown')
         with pytest.raises(ValueError, match='runs under its own driver'):
@@ -552,11 +638,11 @@ async def test_a_session_that_fails_leaves_the_others_running(
     with anyio.fail_after(20):
         async with fleet.live.serving():
             with pytest.raises(RuntimeError, match='early broke'):
-                await fleet.live.new(workspace=fleet.folder('early'))
-            await fleet.live.new(workspace=fleet.folder('late'))
+                await fleet.live.new(directory=fleet.folder('early'))
+            await fleet.live.new(directory=fleet.folder('late'))
             await until(fleet.live, lambda: not fleet.live.listing())
             fleet.live.build = build
-            survivor = await fleet.live.new(workspace=fleet.folder('survivor'))
+            survivor = await fleet.live.new(directory=fleet.folder('survivor'))
             survivor.send_input('hello')
             await until(fleet.live, lambda: bool(fleet.runtimes[survivor.id].session.messages))
     assert 'late broke' in caplog.text
@@ -564,7 +650,7 @@ async def test_a_session_that_fails_leaves_the_others_running(
 
 
 async def test_each_session_works_in_its_own_folder(tmp_path: Path) -> None:
-    """Each session's plugins read its own folder's `AGENTS.md`; CLAI's working directory never changes."""
+    """Each session's plugins read its own folder's `AGENTS.md`; Pax's working directory never changes."""
     fleet = Fleet(
         tmp_path, builtin=(PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),)
     )
@@ -580,16 +666,19 @@ async def test_each_session_works_in_its_own_folder(tmp_path: Path) -> None:
     for name in ('alpha', 'beta'):
         (fleet.folder(name) / 'AGENTS.md').write_text(f'Rules of {name}.')
         fleet.agents[name] = reader(name)
+    # Only a folder you trust has its `AGENTS.md` in the instructions; an untrusted one's is named, for the file tools.
+    WorkspaceTrust.saved(fleet.process.store, fleet.folder('alpha')).decide(fleet.process.store, trusted=True)
     launched_in = Path.cwd()
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            sessions = [await fleet.live.new(workspace=fleet.folder(name)) for name in ('alpha', 'beta')]
+            sessions = [await fleet.live.new(directory=fleet.folder(name)) for name in ('alpha', 'beta')]
             for session in sessions:
                 session.send_input('read the rules')
             await until(fleet.live, lambda: len(seen) == 2 and all(fleet.runtimes[s.id].idle for s in sessions))
             assert Path.cwd() == launched_in
     assert 'Rules of alpha.' in seen['alpha'] and 'Rules of beta.' not in seen['alpha']
-    assert 'Rules of beta.' in seen['beta'] and 'Rules of alpha.' not in seen['beta']
+    assert 'Rules of beta.' not in seen['beta'] and 'Rules of alpha.' not in seen['beta']
+    assert 'The working directory has an instruction file that is not loaded here' in seen['beta']
     assert Path.cwd() == launched_in
 
 
@@ -605,7 +694,7 @@ async def test_idle_sessions_close_after_the_timeout(tmp_path: Path) -> None:
     with anyio.fail_after(20):
         async with fleet.live.serving():
             idle, watched, busy, focused = [
-                await fleet.live.new(workspace=fleet.folder(name)) for name in ('idle', 'watched', 'busy', 'focused')
+                await fleet.live.new(directory=fleet.folder(name)) for name in ('idle', 'watched', 'busy', 'focused')
             ]
             idle.send_input('hello')
             await until(
@@ -653,8 +742,8 @@ async def test_a_session_that_ends_while_another_closes_is_skipped(tmp_path: Pat
     fleet.live.idle_after = 10
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            await fleet.live.new(workspace=fleet.folder('held'))
-            other = await fleet.live.new(workspace=fleet.folder('other'))
+            await fleet.live.new(directory=fleet.folder('held'))
+            other = await fleet.live.new(directory=fleet.folder('other'))
             now[0] = 11
             async with anyio.create_task_group() as group:
                 group.start_soon(fleet.live.close_idle)
@@ -692,7 +781,7 @@ async def test_a_conversation_another_process_runs_opens_one_copy(tmp_path: Path
 
 
 async def test_a_conversation_another_process_runs_has_one_copy_across_processes(tmp_path: Path) -> None:
-    """A CLAI started later, or another `--web`, continues the copy an earlier one made rather than another."""
+    """A Pax started later, or another `--web`, continues the copy an earlier one made rather than another."""
     store = Fleet(tmp_path, builtin=()).process.conversations
     busy = await store.save(
         summary=ConversationSummary(
@@ -759,10 +848,70 @@ async def test_a_session_runs_as_the_one_being_handled(tmp_path: Path, monkeypat
     fleet.live.build = recording
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            opener = await fleet.live.new(workspace=fleet.folder('opener'))
+            opener = await fleet.live.new(directory=fleet.folder('opener'))
             with handling(fleet.runtimes[opener.id].live_session):
-                opened = await fleet.live.new(workspace=fleet.folder('opened'))
+                opened = await fleet.live.new(directory=fleet.folder('opened'))
     assert current == [opener, opened]
+
+
+async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resuming a task, as the browser does from another session, runs it as the session that owns it.
+
+    Not a VCR test: the task run is replaced; what is pinned is the session handled around it.
+    """
+    fleet = Fleet(tmp_path, builtin=())
+    opener, owner = fleet.build(fleet.folder('opener')), fleet.build(fleet.folder('owner'))
+    fleet.live.add(opener)
+    fleet.live.add(owner)
+    current: list[LiveSession | None] = []
+
+    async def prompt_task(**_: object) -> None:
+        current.append(fleet.live.current())
+
+    monkeypatch.setattr(owner.session, 'prompt_task', prompt_task)
+    with handling(opener.live_session):
+        await owner.prompt_task(task(), 'resume')
+    assert current == [owner.live_session]
+    await opener.close('exit')
+    await owner.close('exit')
+
+
+async def test_run_web_starts_the_web_ui_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The startup `/web` runs as the launching session, as the same command typed there would.
+
+    Not a VCR test: it pins the session handled during local web startup; no model request is made.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', list[str]().append)
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[None, str]] = []
+    current: list[LiveSession | None] = []
+    serve, start = web_module._serve_web, WebPlugin.start  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[None, str], **kwargs: object) -> None:
+        shells.append(shell)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    async def starting(self: WebPlugin) -> str:
+        current.append(shells[0].process.live.current())
+        return await start(self)
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    monkeypatch.setattr(WebPlugin, 'start', starting)
+    output = _Output()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=lambda project: Settings(model='test'),
+                    store=SettingsStore(tmp_path / 'config.db'),
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    port=0,
+                )
+            )
+            await output.ready.wait()
+            group.cancel_scope.cancel()
+    assert current == [shells[0].live_session]
 
 
 async def test_the_registry_counts_each_session_once(tmp_path: Path) -> None:
@@ -786,8 +935,8 @@ async def test_a_closed_session_is_freed(tmp_path: Path) -> None:
     fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            kept = await fleet.live.new(workspace=fleet.folder('kept'))
-            closed = await fleet.live.new(workspace=fleet.folder('closed'))
+            kept = await fleet.live.new(directory=fleet.folder('kept'))
+            closed = await fleet.live.new(directory=fleet.folder('closed'))
             runtime = weakref.ref(fleet.runtimes.pop(closed.id))
             assert len(fleet.process.namer.listeners) == 2
             await fleet.live.close(closed.id)
@@ -805,7 +954,7 @@ async def test_the_idle_check_runs_on_its_own(tmp_path: Path) -> None:
     fleet.live.idle_after = fleet.live.check_every = 0
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            await fleet.live.new(workspace=fleet.folder('brief'))
+            await fleet.live.new(directory=fleet.folder('brief'))
             await until(fleet.live, lambda: not fleet.live.listing())
     assert Recorder.ended == [('brief', 'exit')]
 
@@ -830,7 +979,7 @@ async def test_settings_other_than_the_model_and_run_reach_every_live_session(
     assert other.context.settings.thinking == Settings().thinking
 
     # A session that fails to follow is logged; the setting stays saved, and the others still follow.
-    def broken(key: str, source: Settings) -> None:
+    def broken(key: str) -> None:
         raise RuntimeError('cannot follow')
 
     monkeypatch.setattr(other.context, 'adopt', broken)
@@ -878,11 +1027,17 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             await output.ready.wait()
             live = shells[0].process.live
             here = await live.new()
-            there = await live.new(workspace=other)
-            assert (here.workspace, there.workspace) == (launch.resolve(), other.resolve())
+            there = await live.new(directory=other)
+            assert (here.directory, there.directory) == (launch.resolve(), other.resolve())
             assert [session.id for session in live.listing()] == [shells[0].live_session.id, here.id, there.id]
             there.send_input('hello')
             await until(live, lambda: not there.running and bool(there.conversation.messages))
+            # A browser session logs to /dev/null, so the input it drops is named on the launching console.
+            assert here.session_id is not None
+            hidden = cast(SessionRuntime[None, str], live.runtime(here.session_id))
+            hidden.session.unread_steering = ['left in the browser']
+            await live.close(here.id)
+            assert f'in session {here.session_id} is dropped:\n  left in the browser (steering)' in output.getvalue()
             found = re.search(r'Web UI running at (http://[^/\s]+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: 'secret'}) as client:
@@ -890,3 +1045,214 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             assert Path.cwd() == launch
             group.cancel_scope.cancel()
     assert Path.cwd() == launch
+
+
+async def test_run_web_loads_launched_plugins_in_every_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax --web -x NAME` loads `NAME` in the sessions the browser opens too, and saves it as disabled as it was."""
+    opened: list[str] = []
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
+    monkeypatch.setattr(web_module, 'STOCK_PLUGINS', [*web_module.STOCK_PLUGINS, PROBE])
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[object, object]] = []
+    build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
+
+    def recorded(**kwargs: object) -> SessionRuntime[object, object]:
+        shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
+        shells.append(shell)
+        return shell
+
+    monkeypatch.setattr(web_module, '_web_session', recorded)
+    store = SettingsStore(tmp_path / 'config.db')
+    output = _Output()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=lambda project: Settings(model='test'),
+                    store=store,
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    token='secret',
+                    port=0,
+                    launch_plugins=['probe'],
+                )
+            )
+            await output.ready.wait()
+            await shells[0].process.live.new()
+            assert [
+                [entry.name for entry in shell.loader.entries() if entry.name == 'probe' and entry.loaded is not None]
+                for shell in shells
+            ] == [['probe'], ['probe']]
+            group.cancel_scope.cancel()
+    assert [plugin.enabled for plugin in store.plugins() if plugin.id == 'probe'] == [False]
+
+
+def test_session_listeners_follow_user_waits_and_a_failing_one_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A listener runs where a run, a sign-in, or a command changes the session, so its error must not end that."""
+    host = PluginHost[None](name='', console=Console(file=io.StringIO()), settings={})
+    session = LiveRuntime(live_id='x', host=host, running=lambda: False)
+    seen: list[str | None] = []
+
+    def fail() -> None:
+        raise RuntimeError('listener failed')
+
+    session.listen(fail)
+    unlisten = session.listen(lambda: seen.append(session.waiting_for))
+    finished = session.wait_for_user('a sign-in')
+    unlisten()
+    unlisten()
+    finished()
+    assert seen == ['a sign-in']
+    assert 'A live session listener failed' in caplog.text
+
+
+async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`run_web` closes its process's cached Codex providers when the web session fails to start.
+
+    Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[object, object]] = []
+    providers: list[OpenAICodexProvider] = []
+    serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        shells.append(shell)
+        providers.append(
+            CodexAuth(Console(file=io.StringIO()), providers=shell.process.codex_providers).account_provider(
+                'openai-codex'
+            )
+        )
+
+        async def fail_load(name: str, **kwargs: object) -> None:
+            raise RuntimeError('stop before server')
+
+        monkeypatch.setattr(shell.loader, 'load', fail_load)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    created: list[SessionRuntime[object, object]] = []
+    build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
+
+    def seeded(**kwargs: object) -> SessionRuntime[object, object]:
+        shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
+        created.append(shell)
+        return shell
+
+    monkeypatch.setattr(web_module, '_web_session', seeded)
+    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
+        await run_web(
+            settings_for=lambda project: Settings(model='test'),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+            console=Console(file=io.StringIO(), force_terminal=False, width=500),
+            token='secret',
+            port=0,
+        )
+    assert len(providers) == 1 and providers[0].client.is_closed()
+    assert len(shells) == 1 and shells == created, 'run_web builds the session it then serves'
+
+
+async def test_a_session_that_fails_to_build_leaves_nothing_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session failing before `create_shell` returns stays out of the process's live sessions, naming and tasks (#17925).
+
+    Not a VCR test: it fails in local session construction, before any model request.
+    """
+    fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError('no terminal')
+
+    monkeypatch.setattr(session_runtime, '_show_in_terminal', fail)
+    with pytest.raises(RuntimeError, match='no terminal'):
+        create_shell(
+            Agent(TestModel()),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=None,
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            workspace=fleet.folder('failed'),
+            process=fleet.process,
+            signals=False,
+            load_plugins=False,
+        )
+    assert fleet.live.listing() == []
+    assert fleet.process.namer.listeners == [] and fleet.process.tasks.views == []
+
+
+async def test_a_closing_session_forgets_its_naming_and_closes_once_torn_down(tmp_path: Path) -> None:
+    """Closing drops the naming a session queued, and still leaves the live sessions after its parts closed (#17925).
+
+    Not a VCR test: it checks local teardown bookkeeping, which sends no model request.
+    """
+    fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
+    namer = fleet.process.namer
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            kept = await fleet.live.new(directory=fleet.folder('kept'))
+            closed = await fleet.live.new(directory=fleet.folder('closed'))
+            runtime = fleet.runtimes[closed.id]
+            assert namer.submit('queued', client=runtime.sessions.naming)
+            assert namer.submit('kept', client=fleet.runtimes[kept.id].sessions.naming)
+            runtime.sessions.close()
+            runtime.tasks.close()
+            await fleet.live.close(closed.id)
+            assert list(namer._pending) == ['kept']  # pyright: ignore[reportPrivateUsage]
+            assert [live.id for live in fleet.live.listing()] == [kept.id]
+
+
+async def test_run_web_closes_its_session_once_naming_has_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pax --web` closes the session it started with only after the naming worker has stopped (#17925).
+
+    Not a VCR test: it checks the order of local shutdown, which fails before any model request.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.chdir(tmp_path)
+    naming: list[str] = []
+    serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        run, close = shell.process.namer.run, shell.close
+        started = anyio.Event()
+
+        async def fail_load(name: str, **kwargs: object) -> None:
+            await started.wait()
+            raise RuntimeError('stop before server')
+
+        async def naming_run() -> None:
+            naming.append('running')
+            started.set()
+            try:
+                await run()
+            finally:
+                naming.append('stopped')
+
+        async def closing(reason: SessionEndReason) -> None:
+            naming.append('closing')
+            await close(reason)
+
+        monkeypatch.setattr(shell.loader, 'load', fail_load)
+        monkeypatch.setattr(shell.process.namer, 'run', naming_run)
+        monkeypatch.setattr(shell, 'close', closing)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
+        await run_web(
+            settings_for=lambda project: Settings(model='test'),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+            console=Console(file=io.StringIO(), force_terminal=False, width=500),
+            token='secret',
+            port=0,
+        )
+    assert naming == ['running', 'stopped', 'closing']

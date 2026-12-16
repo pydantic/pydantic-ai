@@ -17,7 +17,7 @@ a task of the session it descends from, rather than listed as a session itself.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast
@@ -40,6 +40,7 @@ from pydantic_ai_pax.runtime.imported_history import (
     HEAD_LINES,
     Header,
     HistoryBuilder,
+    ImportedFraming,
     JsonObject,
     final_answer,
     framed,
@@ -47,6 +48,7 @@ from pydantic_ai_pax.runtime.imported_history import (
     imported_kind,
     imported_summary,
     is_typed_prompt,
+    next_task_report,
     number,
     obj,
     objects,
@@ -55,6 +57,7 @@ from pydantic_ai_pax.runtime.imported_history import (
     timestamp,
     title_text,
 )
+from pydantic_ai_pax.runtime.imported_parts import CODEX, CodexContextPart, codex_part, import_note
 
 PROVIDER = 'openai-codex'
 """Codex's model provider, signed in with a ChatGPT subscription, which can read what Codex's models encrypted."""
@@ -85,40 +88,44 @@ CONTEXT_PREFIXES = (
 """How user messages Codex adds itself start, for versions that do not tag their content with its kind."""
 
 _TASK_NAMESPACE = UUID('6a3e1f0c-2b7d-4e59-8c14-9d0b5f7a3e21')
-"""Derives a CLAI task ID from a Codex session and sub-agent ID, so importing again finds the same task."""
+"""Derives a Pax task ID from a Codex session and sub-agent ID, so importing again finds the same task."""
 
 _SELF = 'self'
-"""The agent name CLAI runs Codex's default sub-agents under: itself."""
+"""The agent name Pax runs Codex's default sub-agents under: itself."""
 
 _ENCRYPTED = "[Encrypted by Codex for OpenAI's models, and left out.]"
 
 _RETAINED_USER = 'compaction_retained:user'
 """The kind of a prompt compaction kept, which Codex counts as the turn it started."""
+_RETAINED_USER_CONTINUED = 'compaction_retained:user_continued'
+"""The kind of what the user typed in a kept message after context Codex added to it, which starts no turn of its own."""
 _RETAINED_AGENT_MESSAGE = 'compaction_retained:agent_message'
 _RETAINED_CONTEXT = 'compaction_retained:context'
 """The kind of the context compaction kept on the user's channel, which starts no turn."""
 
-_OPENING = (
-    '{subject} was imported from Codex session {session_id}. Up to the note at its end, it ran in '
-    "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
-    'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
-    "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
-)
-_CLOSING = (
-    'The conversation above was imported from Codex, and continues here in CLAI, a different harness. The '
-    "tools, context and instructions above came from Codex's harness and no longer apply: use the tools and "
-    'instructions you have now, whose names and arguments may differ.'
+_FRAMING = ImportedFraming(
+    harness='Codex',
+    opening=(
+        '{subject} was imported from {source}. Up to the note at its end, it ran in '
+        "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
+        'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
+        "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
+    ),
+    closing=(
+        'The conversation above was imported from Codex, and continues here in Pax, a different harness. The '
+        "tools, context and instructions above came from Codex's harness and no longer apply: use the tools and "
+        'instructions you have now, whose names and arguments may differ.'
+    ),
+    stopped='Stopped in Codex before it answered. Its history is saved: resume it to continue.',
 )
 _COMPACTED = (
-    'Codex compacted the conversation above at this point: from here on, its model saw only the summary that '
-    'follows, which only OpenAI can read, and the messages after it.'
+    "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+    'which only OpenAI can read, the messages Codex kept with it, and the conversation after them.'
 )
 _COMPACTED_LOCALLY = (
-    'Codex compacted the conversation above at this point: from here on, its model saw only the summary that '
-    'follows, and the messages after it.'
+    "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+    'the messages Codex kept with it, and the conversation after them.'
 )
-_STOPPED = 'Stopped in Codex before it answered. Its history is saved: resume it to continue.'
-"""The output of a sub-agent that never finished in Codex."""
 
 
 def home() -> Path:
@@ -186,24 +193,27 @@ def messages(path: Path) -> list[ModelMessage]:
     """The history the session's model saw, as Pydantic AI messages, framed by notes on the change of harness.
 
     History compacted away is kept ahead of the compaction. A summary Codex wrote itself is an
-    `imported_summary`, which CLAI's compaction builds on. An encrypted one is for a model of the
+    `imported_summary`, which Pax's compaction builds on. An encrypted one is for a model of the
     `openai-codex` provider to continue from, as Codex's did, and for other models to read past.
     """
     # Task IDs derive from the session alone, and a report names no conversation, so none is needed here.
     session_id, agents = _agents(path, conversation_id='')
     lines = [f'- Codex sub-agent {agent.name} is task {agent.task.id}' for agent in agents.values()]
-    closing = _CLOSING + (
+    listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
+    closing = _FRAMING.closing + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        'before it answered:\n' + '\n'.join(lines)
-        if lines
+        f'before it answered; the accompanying `<{listing.rendering.tag}>` lists them.'
+        if listing
         else ''
     )
-    opening = _OPENING.format(subject='This conversation', session_id=session_id)
-    return framed(_history(list(records(path)), agents), source=SOURCE, opening=opening, closing=closing)
+    opening = _FRAMING.opening.format(subject='This conversation', source=_FRAMING.source(session_id))
+    return framed(
+        _history(list(records(path)), agents), scope=session_id, opening=opening, closing=closing, listing=listing
+    )
 
 
 def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
-    """The session's sub-agents, and theirs, as finished CLAI tasks of `conversation_id`, with their own histories.
+    """The session's sub-agents, and theirs, as finished Pax tasks of `conversation_id`, with their own histories.
 
     One that answered is delivered already, in its parent's history; one that never finished is `cancelled`.
     """
@@ -211,22 +221,15 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     found: list[DelegationTask] = []
     for agent in agents.values():
         entries = list(records(agent.path))
-        opening = _OPENING.format(subject=f'This sub-agent conversation ({agent.name})', session_id=session_id)
         history = _history(entries, agents)
-        task = agent.task
-        output = final_answer(history)
-        times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
-        if output is None:
-            # Codex stopped it before it answered, when the session ended or was imported mid-run. Still
-            # delivered, so opening the session starts no turn of its own; the closing note tells the parent.
-            task = replace(task, outcome='cancelled')
         found.append(
-            replace(
-                task,
-                messages=framed(history, source=SOURCE, opening=opening, closing=_CLOSING),
-                output=_STOPPED if output is None else output,
-                started_at=times[0].timestamp() if times else task.started_at,
-                finished_at=times[-1].timestamp() if times else None,
+            _FRAMING.task(
+                agent.task,
+                session_id=session_id,
+                name=agent.name,
+                entries=entries,
+                history=history,
+                output=final_answer(history),
             )
         )
     return found
@@ -314,7 +317,7 @@ def _sub_agent(
         role = text(meta.get('agent_role')) or text(spawn.get('agent_role'))
         name = _SELF if role in ('', 'default') else role
     else:
-        # A review, or another kind of sub-agent CLAI has no counterpart for, keeps its kind as its name.
+        # A review, or another kind of sub-agent Pax has no counterpart for, keeps its kind as its name.
         name = text(subagent) or next(iter(obj(subagent)), 'subagent')
     nickname = text(meta.get('agent_nickname')) or text(spawn.get('agent_nickname'))
     address = text(meta.get('agent_path')) or text(spawn.get('agent_path'))
@@ -445,16 +448,21 @@ def _compacted(history: HistoryBuilder, payload: JsonObject, *, at: datetime, mo
     ]
     # Without an encrypted summary, Codex compacted the history itself, its summary a readable message.
     note = _COMPACTED if sealed else _COMPACTED_LOCALLY
-    history.request(imported_context(note, source=SOURCE, kind='compaction', at=at), at=at)
+    history.request(import_note(note, moment='compaction', at=at), at=at)
     for item in sealed:
         # A boundary for the provider that can read it, which sends nothing before it; others skip it.
-        details = {'type': 'compaction', 'encrypted_content': text(item.get('encrypted_content'))}
-        part = CompactionPart(None, id=text(item.get('id')) or None, provider_name=PROVIDER, provider_details=details)
+        part = CompactionPart(
+            None,
+            id=text(item.get('id')) or None,
+            encrypted_content=text(item.get('encrypted_content')),
+            provider_name=PROVIDER,
+            provider_details={'type': 'compaction'},
+        )
         history.respond(part, at=at, model_name=model, provider_name=PROVIDER)
     retained: list[JsonObject] = []
     for item in replacement:
         if summary := _local_summary(item):
-            # Ahead of the messages it kept, where CLAI's compaction puts its own summary.
+            # Ahead of the messages it kept, where Pax's compaction puts its own summary.
             history.request(imported_summary(summary, source=SOURCE, at=at), at=at)
         elif item not in sealed:
             retained.append(item)
@@ -476,9 +484,47 @@ def _retained_context(history: HistoryBuilder, retained: list[JsonObject], *, at
         content = _retained(item)
         body = '\n\n'.join(entry for entry in content if isinstance(entry, str))
         files = [entry for entry in content if not isinstance(entry, str)]
-        if body or files:
-            kind = _retained_kind(item)
-            history.request(imported_context(body, source=SOURCE, kind=kind, files=files, at=at), at=at)
+        if not (body or files):
+            continue
+        kind = _retained_kind(item)
+        if kind == _RETAINED_USER:
+            _retained_prompt(history, item, at=at)
+        else:
+            history.request(codex_part(body, files, kind=kind, role=text(item.get('role')), at=at), at=at)
+
+
+def _retained_prompt(history: HistoryBuilder, item: JsonObject, *, at: datetime) -> None:
+    """A user message compaction kept, block by block as `_message` reads it: what the user typed stays theirs.
+
+    The model may see only this copy, past an encrypted summary. Context Codex added to the same message stays data.
+    """
+    kinds = _kinds(item)
+    typed: list[str] = []
+    files: list[UserContent] = []
+    kind = _RETAINED_USER
+
+    def prompt() -> None:
+        nonlocal kind
+        if typed or files:
+            part = imported_context('\n\n'.join(typed), source=SOURCE, kind=kind, files=files, at=at)
+            history.request(part, at=at)
+            # The message is one turn to Codex, however much context it holds between what the user typed.
+            kind = _RETAINED_USER_CONTINUED
+        typed.clear()
+        files.clear()
+
+    for index, block in enumerate(objects(item.get('content'))):
+        body = text(block.get('text'))
+        if block.get('type') == 'input_image' and (url := text(block.get('image_url'))):
+            files.append(_image(url))
+        elif not body:
+            continue
+        elif _typed(body, kinds[index] if index < len(kinds) else ''):
+            typed.append(body)
+        else:
+            prompt()
+            history.request(codex_part(body, kind=_RETAINED_CONTEXT, role='user', at=at), at=at)
+    prompt()
 
 
 def _retained_kind(item: JsonObject) -> str:
@@ -583,7 +629,7 @@ def _message(history: HistoryBuilder, item: JsonObject, *, role: str, at: dateti
         else:
             typed()
             context_kind = _context_kind(body, kind, role=role)
-            history.request(imported_context(body, source=SOURCE, kind=context_kind, at=at), at=at)
+            history.request(codex_part(body, kind=context_kind, role=role, at=at), at=at)
     typed()
 
 
@@ -634,11 +680,11 @@ def _agent_message(
     task = by_path.get(text(item.get('author')))
     part: ModelRequestPart
     if task is not None and 'Message Type: FINAL_ANSWER' in header:
-        reports[task.id] = generation = reports.get(task.id, 0) + 1
-        part = replace(replace(task, output=answer.strip(), generation=generation).report(), timestamp=at)
+        part = next_task_report(task, answer.strip(), reports, at=at)
     elif body:
         message_type = header.partition('Message Type: ')[2].partition('\n')[0].strip().lower()
-        part = imported_context(body, source=SOURCE, kind=f'agent_message:{message_type or "message"}', at=at)
+        kind = f'agent_message:{message_type or "message"}'
+        part = codex_part(body, kind=kind, role='', at=at)
     else:
         return
     history.request(part, at=at)

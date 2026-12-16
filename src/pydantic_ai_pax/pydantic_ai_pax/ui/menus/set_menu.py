@@ -1,19 +1,23 @@
-"""The `/set` menu: CLAI's own settings, edited through the shared field editor."""
+"""The `/set` menu: Pax's own settings, edited through the shared field editor."""
 
 from collections.abc import Callable, Collection
 
-from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import SETTING_FIELDS, TOOL_CALL_DISPLAYS, UPDATE_CHANNELS, Settings
+from pydantic_ai_pax.commands import setting_choices
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings
 from pydantic_ai_pax.config.api_keys import set_api_key
-from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.menus import ChoicePreview, FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
-from pydantic_ai_pax.ui.menus.field_menu import ChoicePreview, FieldMenu, FieldRow, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, first_error, shown
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, footer_settings_menu
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.tool_calls_preview import tool_calls_preview
-from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS
-from pydantic_ai_pax.ui.rendering.theme import names
+from pydantic_ai_pax.ui.menus.transcript_preview import transcript_preview
+
+_PREVIEWS: dict[str, ChoicePreview] = {
+    'display.transcript': transcript_preview,
+    'display.tool_calls': tool_calls_preview,
+}
 
 
 class SettingsSource:
@@ -28,37 +32,22 @@ class SettingsSource:
     def rows(self) -> list[FieldRow]:
         """Every `/set` key with its description, default, and fixed choices if it has any.
 
-        `run.instructions` is left to `/system_prompt`: a one-line input would lose its line breaks.
+        `run.instructions` is left to `/system-prompt`: a one-line input would lose its line breaks.
         """
         rows: list[FieldRow] = []
+        defaults = Settings().model_dump(mode='json')
+        models = (*self._context.plugin_models(), *self._context.models())
         for key, field in SETTING_FIELDS.items():
             if key == 'run.instructions' or (self._keys and key not in self._keys):
                 continue
-            info = Settings.model_fields[field]
-            preview: ChoicePreview | None = None
-            if info.annotation is bool:
-                choices: tuple[str, ...] = ('true', 'false')
-            elif key == 'display.theme':
-                choices = names()
-            elif key == 'display.spinner':
-                choices = tuple(BUILTIN_SPINNERS)
-            elif key == 'model':
-                choices = tuple(known_model_names())
-            elif key == 'display.tool_calls':
-                choices = TOOL_CALL_DISPLAYS
-                preview = tool_calls_preview
-            elif key == 'updates.channel':
-                choices = UPDATE_CHANNELS
-            else:
-                choices = ()
             rows.append(
                 FieldRow(
                     key=key,
-                    description=info.description or '',
-                    default=shown(info.default),
-                    choices=choices,
+                    description=Settings.model_fields[field].description or '',
+                    default=shown(defaults[field]),
+                    choices=setting_choices(key, models=models),
                     note='project' if self._context.from_project(key) else '',
-                    preview=preview,
+                    preview=_PREVIEWS.get(key),
                 )
             )
         return rows

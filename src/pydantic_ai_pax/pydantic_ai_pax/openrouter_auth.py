@@ -18,6 +18,8 @@ import httpx
 from anyio import fail_after
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from rich.console import Console
+from rich.style import Style
+from rich.text import Text
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.auth import ReadLine
@@ -101,7 +103,7 @@ class OpenRouterAuth:
                         'Sign in to OpenRouter in your browser. Waiting up to five minutes.',
                         style=theme.color(theme.INFO),
                     )
-                    self.console.print(url, markup=False, highlight=False)
+                    self.console.print(Text(url, style=Style(link=url)), highlight=False)
                     try:
                         opened = await anyio.to_thread.run_sync(self.open_browser, url, abandon_on_cancel=True)
                     except webbrowser.Error:
@@ -147,9 +149,9 @@ class OpenRouterAuth:
                     except UserError as exc:
                         if 'error' in parse_qs(urlparse(line[1]).query) and not code.done():
                             code.set_exception(exc)
-                        status, message = '400 Bad Request', 'Authorization failed. Return to CLAI and try again.'
+                        status, message = '400 Bad Request', 'Authorization failed. Return to Pax and try again.'
                     else:
-                        status, message = '200 OK', 'Authorization received. Return to CLAI to finish connecting.'
+                        status, message = '200 OK', 'Authorization received. Return to Pax to finish connecting.'
                         if not code.done():
                             code.set_result(received)
                 body = message.encode()

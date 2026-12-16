@@ -54,7 +54,7 @@ export interface Chat {
   queue: QueuedItem[]
 }
 
-export const initialChat: Chat = {
+const initialChat: Chat = {
   session: null,
   entries: [],
   running: false,
@@ -107,21 +107,24 @@ export interface State {
   watched: string[]
   /** The watched sessions' chats, by conversation ID; one that was just shown has none until its snapshot comes. */
   chats: Record<string, Chat>
-  /** The sessions live in this CLAI, by conversation ID, with what each is doing. */
+  /** The sessions live in this Pax, by conversation ID, with what each is doing. */
   live: Record<string, LiveEntry>
   /** What open settings menus ask, oldest first; they belong to the page, not to one session. */
   dialogs: Dialog[]
   sessionsVersion: number
+  /** Bumped once a session in the shown session's workspace, the shown one included, has saved a turn, which may have
+   * changed its files, so its changes are asked for again. */
+  savedVersion: number
   /** Bumped after every command, which may have changed a plugin; an open plugins panel lists them again. */
   pluginsVersion: number
-  /** Bumped after every command, or edit of a command's menu, which may have changed CLAI's settings. */
+  /** Bumped after every command, or edit of a command's menu, which may have changed Pax's settings. */
   settingsVersion: number
   theme: ThemeInfo | null
   /** Whether each session runs in its own directory, so a new one asks where. */
   followsWorkspace: boolean
-  /** The CLAI this page talks to, by version; `null` until it connects. */
+  /** The Pax this page talks to, by version; `null` until it connects. */
   version: string | null
-  /** `/update` installing a newer CLAI, until the install ends or the new build is back. */
+  /** `/update` installing a newer Pax, until the install ends or the new build is back. */
   update: UpdateInfo | null
   /** The versions the last `/update` this page followed went from and to, once the new build is back. */
   updated: { from: string; to: string } | null
@@ -138,6 +141,7 @@ export const initial: State = {
   live: {},
   dialogs: [],
   sessionsVersion: 0,
+  savedVersion: 0,
   pluginsVersion: 0,
   settingsVersion: 0,
   theme: null,
@@ -178,7 +182,7 @@ function update(entries: Entry[], id: string, change: (item: Item) => Item): Ent
 }
 
 /** Apply one message to a transcript's entries, the session's or a delegated task's. */
-export function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
+function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
   if (message.type === 'item') return [...entries, message.item]
   const change = (edit: (item: Item) => Item) => update(entries, message.id, edit)
   switch (message.type) {
@@ -238,7 +242,7 @@ function taskChanged(chat: Chat, task: TaskEntry): Chat {
  * Apply one message about a conversation; every change makes new objects, so memoized rows re-render only when theirs
  * changed.
  */
-export function reduceChat(chat: Chat, message: SessionMessage): Chat {
+function reduceChat(chat: Chat, message: SessionMessage): Chat {
   switch (message.type) {
     case 'item':
     case 'text_delta':
@@ -332,12 +336,12 @@ function snapshotChat(message: Snapshot, previous: Chat | undefined, notice: Not
 /** Show a snapshot: its session's chat starts over from it, and it carries the page-wide state too. */
 function applySnapshot(state: State, message: Snapshot): State {
   const id = message.session.id
-  // A CLAI that `/update` restarted comes back as a new version, whose bundle the page loaded again for: say so once.
+  // A Pax that `/update` restarted comes back as a new version, whose bundle the page loaded again for: say so once.
   const updated = state.version === null && message.version === reloadedFor
   const notice: NoticeEntry = {
     id: nextId('notice'),
     kind: 'notice',
-    text: `Updated CLAI to ${message.version}.`,
+    text: `Updated Pax to ${message.version}.`,
     level: 'info',
     command: null,
     usage: null,
@@ -387,6 +391,9 @@ function giveUp(state: State): State {
   const chats = keptChats(state.chats, watched)
   return { ...state, shown: back, awaiting: null, confirmed: false, previous: null, watched, chats }
 }
+
+/** The shown session's workspace, which a turn saved there must match to ask for its changes again. */
+const shownWorkspace = (state: State) => (state.shown === null ? undefined : state.chats[state.shown]?.session?.workspace)
 
 /** Apply one server message or page action to the page's state. */
 export function reduce(state: State, action: Action): State {
@@ -443,7 +450,12 @@ export function reduce(state: State, action: Action): State {
     case 'theme':
       return { ...state, theme: action.theme }
     case 'sessions':
-      return { ...state, sessionsVersion: state.sessionsVersion + 1 }
+      return {
+        ...state,
+        sessionsVersion: state.sessionsVersion + 1,
+        savedVersion:
+          state.savedVersion + (action.saved_in !== null && action.saved_in === shownWorkspace(state) ? 1 : 0),
+      }
     case 'plugins':
       return { ...state, pluginsVersion: state.pluginsVersion + 1 }
     case 'settings':
@@ -452,7 +464,7 @@ export function reduce(state: State, action: Action): State {
       // The orchestrator chat keeps its own state, with `reduceOrchestrator`.
       return state
     default: {
-      // An older CLAI names no session: its messages are the shown one's.
+      // An older Pax names no session: its messages are the shown one's.
       const id = action.session ?? state.shown
       const chat = id === null ? undefined : state.chats[id]
       // Messages still on their way about a session the page never showed have no chat to change.
@@ -464,7 +476,7 @@ export function reduce(state: State, action: Action): State {
 
 /** The orchestrator chat: a transcript of its own, kept by the same reducer as a session's. */
 export interface OrchestratorView {
-  /** Whether the `workspaces` plugin is on, which the orchestrator needs; `null` until the server says. */
+  /** Whether the `worktrees` plugin is on, which the orchestrator needs; `null` until the server says. */
   enabled: boolean | null
   /** The saved default model, which the orchestrator runs on; `null` when there is none. */
   model: string | null

@@ -1,16 +1,14 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { SessionContext } from '../api'
 import type { CompletionInfo } from '../protocol'
 import { SearchIcon } from './icons'
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { useEscape, useListNavigation } from '../hooks'
+import { errorMessage } from '../format'
 
 interface Entry {
   name: string
   description: string
-  /** The arguments its description shows after `/NAME`, such as `[@model] PROMPT`. */
+  /** The arguments its description shows after `/NAME`, such as `[$model] PROMPT`. */
   hint: string
   /** Whether it needs one of them, so Enter puts it in the composer instead of running it. */
   needsArguments: boolean
@@ -19,12 +17,12 @@ interface Entry {
 /** What a description shows after `/NAME `, such as `[VALUE|reset]` in `/effort [VALUE|reset]`; empty when none.
  *
  * Only arguments count, in brackets or capitals: `add [NAME]` in `/model add [NAME]` names a subcommand. */
-export function argumentHint(name: string, description: string): string {
+function argumentHint(name: string, description: string): string {
   const hint = new RegExp(`/${name} ([^,;:()]+)`).exec(description)?.[1]?.trim() ?? ''
   return /^[[A-Z]/.test(hint) ? hint : ''
 }
 
-/** Whether a hint names an argument outside brackets, as `PROMPT` in `[@model] PROMPT` is. */
+/** Whether a hint names an argument outside brackets, as `PROMPT` in `[$model] PROMPT` is. */
 const required = (hint: string) => /\b[A-Z][A-Z_]+\b/.test(hint.replace(/\[[^\]]*\]/g, ''))
 
 function entry(completion: CompletionInfo): Entry {
@@ -33,7 +31,7 @@ function entry(completion: CompletionInfo): Entry {
   return { name: completion.text, description, hint, needsArguments: required(hint) }
 }
 
-/** Every command this CLAI offers, from its own registry, filterable: Enter runs one as typing it bare would. */
+/** Every command this Pax offers, from its own registry, filterable: Enter runs one as typing it bare would. */
 export function CommandPalette({
   onRun,
   onInsert,
@@ -49,8 +47,6 @@ export function CommandPalette({
 }) {
   const [commands, setCommands] = useState<Entry[] | null>(null)
   const [query, setQuery] = useState('')
-  const [cursor, setCursor] = useState(0)
-  const list = useRef<HTMLDivElement>(null)
   // The shown session's commands: its plugins' and skills' come from its own folder.
   const session = useContext(SessionContext)
 
@@ -59,7 +55,7 @@ export function CommandPalette({
     session
       .complete('/')
       .then((found) => current && setCommands(found.map(entry).sort((a, b) => a.name.localeCompare(b.name))))
-      .catch((error: unknown) => current && onError(message(error)))
+      .catch((error: unknown) => current && onError(errorMessage(error)))
     return () => {
       current = false
     }
@@ -78,21 +74,8 @@ export function CommandPalette({
     return matches.sort((a, b) => rank(a) - rank(b))
   }, [commands, needle])
 
-  useEffect(() => {
-    list.current?.querySelector<HTMLElement>('.palette-item.active')?.scrollIntoView({ block: 'nearest' })
-  }, [cursor, shown])
-
   // Esc is the palette's alone, before the page's own handler can interrupt a turn.
-  useEffect(() => {
-    const close = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || document.querySelector('.dialog-overlay')) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onClose()
-    }
-    window.addEventListener('keydown', close, true)
-    return () => window.removeEventListener('keydown', close, true)
-  }, [onClose])
+  useEscape(onClose, { alone: true, underDialogs: true })
 
   const choose = (command: Entry | undefined, insert = false) => {
     if (!command) return
@@ -101,18 +84,13 @@ export function CommandPalette({
     else onRun(command.name)
   }
 
+  const { cursor, setCursor, list, keys: navigate } = useListNavigation(shown, (command) => choose(command), {
+    followItems: true,
+  })
   const keys = (event: React.KeyboardEvent) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault()
-      const step = event.key === 'ArrowDown' ? 1 : -1
-      setCursor((current) => (shown.length ? (current + step + shown.length) % shown.length : 0))
-    } else if (event.key === 'Enter') {
-      event.preventDefault()
-      choose(shown[cursor])
-    } else if (event.key === 'Tab') {
-      event.preventDefault()
-      choose(shown[cursor], true)
-    }
+    if (event.key !== 'Tab') return navigate(event)
+    event.preventDefault()
+    choose(shown[cursor], true)
   }
 
   return (
@@ -124,6 +102,7 @@ export function CommandPalette({
             autoFocus
             value={query}
             placeholder="Search commands"
+            aria-label="Search commands"
             spellCheck={false}
             aria-controls="palette-list"
             aria-activedescendant={shown[cursor] ? `palette-${shown[cursor].name}` : undefined}

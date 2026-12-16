@@ -2,13 +2,14 @@
 
 import asyncio
 import signal
+import socket
 import sys
 import threading
 
 import anyio
 import pytest
 
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
 
 
 def wakeup_fd() -> int:
@@ -34,7 +35,7 @@ async def test_worker_thread_does_not_install_signals() -> None:
 
 
 async def test_overlapping_runs_give_ctrl_c_back_whichever_ends_first() -> None:
-    """Three runs take Ctrl-C in turn and the first ends first: Ctrl-C ends where it started, not with a finished run."""
+    """Three runs take Ctrl+C in turn and the first ends first: Ctrl+C ends where it started, not with a finished run."""
     original = signal.getsignal(signal.SIGINT)
     original_wakeup_fd = wakeup_fd()
     interrupts = Interrupts()
@@ -53,16 +54,18 @@ async def test_overlapping_runs_give_ctrl_c_back_whichever_ends_first() -> None:
     runs = [asyncio.create_task(run(index)) for index in range(3)]
     await started[2].wait()
     for index in (0, 2, 1):
-        # A run still holding Ctrl-C keeps the loop waking for it.
+        # A run still holding Ctrl+C keeps the loop waking for it.
         assert wakeup_fd() != -1
         finish[index].set()
         assert await runs[index]
+        # Ctrl+C cancels whichever run is still going, as long as one is.
+        assert interrupts.active == (index != 1)
     assert signal.getsignal(signal.SIGINT) is original
     assert wakeup_fd() == original_wakeup_fd
 
 
 async def test_a_replaced_run_takes_ctrl_c_again_on_focus() -> None:
-    """The terminal moves back to a session whose Ctrl-C another took meanwhile: each gives it back once."""
+    """The terminal moves back to a session whose Ctrl+C another took meanwhile: each gives it back once."""
     original = signal.getsignal(signal.SIGINT)
     first, second = Interrupts(), Interrupts()
     started = [asyncio.Event(), asyncio.Event()]
@@ -117,7 +120,7 @@ async def test_interrupt_cleans_up_and_preserves_parent(double: bool) -> None:
 
 
 async def test_signal_cancels_from_the_loop() -> None:
-    """Ctrl-C can land inside an asyncio callback, such as `asyncio.shield` settling its result, which must finish first."""
+    """Ctrl+C can land inside an asyncio callback, such as `asyncio.shield` settling its result, which must finish first."""
 
     async def operation() -> None:
         current = asyncio.current_task()
@@ -131,7 +134,7 @@ async def test_signal_cancels_from_the_loop() -> None:
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='`signal.pthread_kill` is POSIX-only')
 async def test_signal_wakes_an_idle_loop() -> None:
-    """Ctrl-C must wake a loop with nothing else to do, as while a quiet `!command` runs.
+    """Ctrl+C must wake a loop with nothing else to do, as while a quiet `!command` runs.
 
     Python runs a signal handler on the main thread between bytecodes, so a signal that does not
     interrupt the selector, such as one handled on another thread or just before the loop blocks,
@@ -203,6 +206,186 @@ async def test_external_cancellation_propagates() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned.is_set()
+
+
+async def test_repeated_external_cancellation_waits_for_cleanup() -> None:
+    """A further cancellation, as anyio delivers on every await, neither ends `run` early nor pierces a shielded cleanup."""
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            with anyio.CancelScope(shield=True):
+                await release.wait()
+            cleaned.append(True)
+
+    task = asyncio.create_task(Interrupts().run(operation()))
+    ended_cleaned: list[bool] = []
+    task.add_done_callback(lambda _: ended_cleaned.append(bool(cleaned)))
+    await started.wait()
+    task.cancel()
+    await cleaning.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ended_cleaned == [True]
+
+
+async def test_an_anyio_cancel_scope_waits_for_cleanup_without_spinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cancelled anyio scope re-cancels on every await; `run` waits out the cleanup once rather than in a loop."""
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
+    waits: list[set[asyncio.Task[None]]] = []
+    wait = asyncio.wait
+
+    async def counted(tasks: set[asyncio.Task[None]]) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+        waits.append(tasks)
+        return await wait(tasks)
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.append(True)
+
+    monkeypatch.setattr(asyncio, 'wait', counted)
+    async with anyio.create_task_group() as group:
+        group.start_soon(Interrupts().run, operation())
+        await started.wait()
+        group.cancel_scope.cancel()
+        with anyio.CancelScope(shield=True):
+            await cleaning.wait()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            release.set()
+    assert cleaned == [True]
+    assert len(waits) == 2, 'one wait for the operation, one for its cleanup'
+
+
+async def test_external_cancellation_after_an_interrupt_cancels_once() -> None:
+    """Cancelled from outside while its interrupted operation cleans up, `run` does not cancel the cleanup again."""
+    interrupts = Interrupts(signals=False)
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            with anyio.CancelScope(shield=True):
+                await release.wait()
+            cleaned.append(True)
+
+    task = asyncio.create_task(interrupts.run(operation()))
+    await started.wait()
+    assert interrupts.cancel(exit_on_repeat=False)
+    await cleaning.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned == [True]
+
+
+async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
+    now = 0.0
+    interrupts = Interrupts(clock=lambda: now)
+
+    async def inner() -> None:
+        assert interrupts.elapsed == 0
+
+    async def outer() -> None:
+        nonlocal now
+        now = 1.0
+        assert await interrupts.run(inner())
+        now = 3.0
+        assert interrupts.active
+        assert interrupts.elapsed == 3
+        assert interrupts.cancel(exit_on_repeat=False)
+        await asyncio.Event().wait()
+
+    assert not await interrupts.run(outer())
+    assert not interrupts.active
+    assert interrupts.elapsed == 0
+
+
+async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = wakeup_fd()
+    made: list[socket.socket] = []
+    pair = socket.socketpair
+
+    def recording() -> tuple[socket.socket, socket.socket]:
+        sockets = pair()
+        made.extend(sockets)
+        return sockets
+
+    def refuse(*args: object) -> None:
+        raise RuntimeError('no reader')
+
+    monkeypatch.setattr(socket, 'socketpair', recording)
+    monkeypatch.setattr(asyncio.get_running_loop(), 'add_reader', refuse)
+
+    async def operation() -> None:
+        return
+
+    with pytest.raises(RuntimeError, match='no reader'):
+        await Interrupts().run(operation())
+    assert wakeup_fd() == original
+    assert [sock.fileno() for sock in made] == [-1, -1]
+
+
+def test_a_spurious_wakeup_finds_the_wakeup_socket_empty() -> None:
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    with reader, writer:
+        _drain(reader)
+
+
+async def test_an_overlapping_run_that_ends_first_leaves_the_other_in_charge() -> None:
+    """Run A starts, then B; A ends first: B is the one cancelled and timed, and once it ends `focus` takes nothing."""
+    original = signal.getsignal(signal.SIGINT)
+    original_wakeup_fd = wakeup_fd()
+    now = 0.0
+    interrupts = Interrupts(clock=lambda: now)
+    started = [asyncio.Event(), asyncio.Event()]
+    finish = asyncio.Event()
+
+    async def first() -> None:
+        started[0].set()
+        await finish.wait()
+
+    async def second() -> None:
+        started[1].set()
+        await asyncio.Event().wait()
+
+    one = asyncio.create_task(interrupts.run(first()))
+    await started[0].wait()
+    now = 1.0
+    two = asyncio.create_task(interrupts.run(second()))
+    await started[1].wait()
+    finish.set()
+    assert await one
+    now = 3.0
+    assert interrupts.active
+    assert interrupts.elapsed == 2
+    assert interrupts.cancel(exit_on_repeat=False)
+    assert not await two
+    interrupts.focus(signals=True)
+    assert signal.getsignal(signal.SIGINT) is original
+    assert wakeup_fd() == original_wakeup_fd
 
 
 def test_double_press_window() -> None:

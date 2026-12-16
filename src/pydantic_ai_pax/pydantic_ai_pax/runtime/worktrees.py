@@ -12,13 +12,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.git_command import git_options
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
 
 @dataclass(frozen=True, kw_only=True)
 class Worktree:
-    """The linked checkout CLAI starts in, as it was at launch."""
+    """The linked checkout Pax starts in, as it was at launch."""
 
     path: Path
     branch: str
@@ -47,7 +49,7 @@ class Worktree:
 
 
 def open_worktree(*, name: str) -> Worktree:
-    """Reopen `.worktrees/NAME`, or check it out on `clai-NAME`, reusing that branch if it exists."""
+    """Reopen `.worktrees/NAME`, or check it out on `pax-NAME`, reusing that branch (or a former `clai-NAME`) if it exists."""
     name = name or _generated_name()
     if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) is None:
         raise ValueError('Worktree names must start with a letter or digit and contain only letters, digits, - or _.')
@@ -112,7 +114,7 @@ def new_worktree(*, repo: Path, branch: str, base: str) -> Worktree:
     """Check out a new `branch` from `base` in `.worktrees/` of the checkout `repo` is in, where `pax --worktree` puts them.
 
     The folder is the branch with anything but letters, digits, `.`, `-`, and `_` turned into `-`. Without
-    a branch, the name is generated and the branch is `clai-NAME`, as with `--worktree` without NAME; without
+    a branch, the name is generated and the branch is `pax-NAME`, as with `--worktree` without NAME; without
     a base, it is the checkout's `HEAD`. Raises `ValueError` outside Git, or when the folder exists or Git refuses.
     """
     root = repository_root(repo)
@@ -130,7 +132,7 @@ def new_worktree(*, repo: Path, branch: str, base: str) -> Worktree:
         folder = re.sub(r'[^A-Za-z0-9._-]+', '-', branch)
     else:
         folder = _generated_name()
-        branch = f'clai-{folder}'
+        branch = f'pax-{folder}'
     path = root / '.worktrees' / folder
     if path.exists():
         raise ValueError(f'Cannot create worktree: {path} already exists. Pick another name.')
@@ -180,21 +182,33 @@ def commit_of(*, repo: Path, ref: str, remote: bool) -> str:
     raise ValueError(f'{ref or "HEAD"} is not a branch, tag, or commit in {repo}.')
 
 
-def remove_worktree(*, path: Path) -> None:
-    """Remove the linked worktree at `path` and its uncommitted changes, keeping its branch; `ValueError` if Git refuses."""
+def remove_worktree(*, path: Path, branch: str | None = None) -> None:
+    """Remove the linked worktree at `path` and its uncommitted changes, then `branch` if given; `ValueError` if Git refuses."""
     try:
         common = _common_directory(path=path)
         _git('-C', str(common), 'worktree', 'remove', '--force', '--', str(path))
+        if branch is not None:
+            _git('-C', str(common), 'branch', '-D', '--', branch)
     except subprocess.CalledProcessError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc.stderr.strip()}') from exc
     except OSError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
+def holds_work(repo: Path) -> bool:
+    """Whether `repo` has linked worktrees, or commits only its own refs reach; `True` when Git fails."""
+    try:
+        return '\nworktree ' in _git('-C', str(repo), 'worktree', 'list', '--porcelain') or bool(
+            _git('-C', str(repo), 'rev-list', '-n1', '--all', 'HEAD', '--not', '--remotes')
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return True
+
+
 def _check_out(*, path: Path, name: str) -> Worktree:
-    """Add the checkout on `clai-NAME`, creating that branch from `HEAD` only if it is missing."""
-    # Flat on purpose: Git refs are paths, so a nested `clai/NAME` cannot coexist with a user's `clai` branch.
-    branch = f'clai-{name}'
+    """Add the checkout on `pax-NAME`, or an existing `clai-NAME` from before, creating `pax-NAME` from `HEAD` if neither exists."""
+    # Flat on purpose: Git refs are paths, so a nested `pax/NAME` cannot coexist with a user's `pax` branch.
+    branch = next((b for b in (f'pax-{name}', f'clai-{name}') if _git('branch', '--list', b)), f'pax-{name}')
     new_branch = not _git('branch', '--list', branch)
     if new_branch:
         _git('branch', branch, 'HEAD')
@@ -254,13 +268,14 @@ def offer_worktree_cleanup(
     if worktree is None or not sys.stdin.isatty():
         return
     root = str(worktree.path)
+    options = git_options()
     try:
-        clean = not _git('-C', root, 'status', '--porcelain')
-        unchanged = clean and _git('-C', root, 'rev-parse', 'HEAD') == worktree.head
+        clean = not _git(*options, '--no-optional-locks', '-C', root, 'status', '--porcelain')
+        unchanged = clean and _git(*options, '-C', root, 'rev-parse', 'HEAD') == worktree.head
         removable = (
             clean
             and worktree.remove_if_pushed
-            and not _git('-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes')
+            and not _git(*options, '-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes')
         )
     except (OSError, subprocess.CalledProcessError):
         return
@@ -422,7 +437,7 @@ def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]
 
 def _git(*args: str) -> str:
     return subprocess.run(
-        ['git', *args],
+        [git_executable(), *args],
         check=True,
         capture_output=True,
         text=True,

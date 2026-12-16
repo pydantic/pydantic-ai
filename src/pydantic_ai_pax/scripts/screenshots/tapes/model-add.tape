@@ -2,21 +2,22 @@
 Source tapes/common.tape
 Output shots/model-add.txt
 Hide
-Type 'clai-demo' Enter
+Type 'pax-demo' Enter
 Wait+Screen /\| ready/
 Type '/model add' Enter
 Wait+Screen /Enter browse models/
-Type 'anthropic'
+Type '/anthropic'
 Sleep 500ms
 Enter
 Wait+Screen /claude-/
-Type 'sonnet'
+Type '/sonnet'
 Sleep 500ms
 Down 6
 Show
 Sleep 1s
 Screenshot shots/model-add.png
 Hide
+Escape
 Escape
 Escape
 Hide
