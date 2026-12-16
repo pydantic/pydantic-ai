@@ -151,6 +151,7 @@ def _stored_part(content: Any, **record: Any) -> list[dict[str, Any]]:
 # Data stays data, files stay files
 
 
+@pytest.mark.slow(reason='round-trips 50 generated outputs through history, deferred results and both durable codecs')
 @_PROPERTY_SETTINGS
 @given(output=_json_values)
 async def test_any_json_output_round_trips_as_equal_json(output: JsonValue):
@@ -172,6 +173,7 @@ async def test_any_json_output_round_trips_as_equal_json(output: JsonValue):
         assert loaded == output
 
 
+@pytest.mark.slow(reason='round-trips 50 generated outputs with files through history and both durable codecs')
 @_PROPERTY_SETTINGS
 @given(output=_outputs_with_files)
 async def test_any_output_keeps_its_files_at_any_depth(output: Any):
@@ -308,7 +310,8 @@ def test_binary_item_in_an_earlier_record_still_loads_as_a_file(position: str):
     with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
         loaded = ModelMessagesTypeAdapter.validate_python(_stored_part(output, content_file_digests=[]))
 
-    assert message_part(loaded, ToolReturnPart).content != output
+    file = BinaryContent(b'hello', media_type='text/plain', identifier='note')
+    assert message_part(loaded, ToolReturnPart).content == _place(file, position)
 
 
 @pytest.mark.parametrize('position', _POSITIONS)
