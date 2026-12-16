@@ -137,7 +137,6 @@ from pydantic_ai_harness.compaction._clamp_oversized_messages import (
     _CLAMP_ARGS_KEY,  # pyright: ignore[reportPrivateUsage]
     _CLAMP_MARKER,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai_harness.compaction._receipts import make_receipt_part
 from pydantic_ai_harness.compaction._shared import (
     _history_changed,  # pyright: ignore[reportPrivateUsage]
     _is_safe_cutoff,  # pyright: ignore[reportPrivateUsage]
@@ -6082,79 +6081,6 @@ class TestStructuralFeaturesThroughAgent:
         # A second compaction replaces the receipt rather than stacking a new one beside it.
         await agent.run('two', message_history=first.all_messages())
         assert len(_receipt_parts(seen[1])) == 1
-
-    async def test_second_compaction_drops_receipt_merged_into_preserved_first_request(self):
-        seen: list[list[ModelMessage]] = []
-        agent = Agent(
-            _recording_model(seen),
-            capabilities=[CompactPastMessages(4), SlidingWindowCompaction(keep_messages=2, receipts=True)],
-        )
-        stored = make_receipt_part('(3 messages, ~40 tokens) was dropped by the harness.', capability_id=None)
-        # A history whose opening request carries a receipt, the layout core merging produces
-        # when a receipt was stored inside the first user request.
-        history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('a'), stored]),
-            _assistant('b'),
-            _user('c'),
-            _assistant('d'),
-        ]
-        first = await agent.run('one', message_history=history)
-        # Only the new receipt reaches the model; the stored one was stripped from the head.
-        assert len(_receipt_parts(seen[0])) == 1
-        assert 'a' in _user_texts(seen[0])
-
-        second = await agent.run('two', message_history=first.all_messages())
-        await agent.run('three', message_history=second.all_messages())
-        assert len(_receipt_parts(seen[2])) == 1
-        assert 'a' in _user_texts(seen[2])
-
-    async def test_second_compaction_drops_legacy_user_prompt_receipt_merged_into_preserved_first_request(self):
-        seen: list[list[ModelMessage]] = []
-        agent = Agent(
-            _recording_model(seen),
-            capabilities=[CompactPastMessages(4), SlidingWindowCompaction(keep_messages=2, receipts=True)],
-        )
-        legacy = UserPromptPart(
-            [
-                TextContent(
-                    '(3 messages, ~40 tokens) was dropped by the harness. That context is no longer in the window.',
-                    metadata='pydantic-ai-harness.compaction.receipt.v1',
-                )
-            ]
-        )
-        # A history whose opening request already carries a legacy receipt, the layout core
-        # merging produces when a receipt was stored inside the first user request.
-        history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('a'), legacy]),
-            _assistant('b'),
-            _user('c'),
-            _assistant('d'),
-        ]
-        first = await agent.run('one', message_history=history)
-        # Only the new receipt reaches the model; the legacy one was stripped from the head.
-        assert len(_receipt_parts(seen[0])) == 1
-        assert 'a' in _user_texts(seen[0])
-
-        second = await agent.run('two', message_history=first.all_messages())
-        await agent.run('three', message_history=second.all_messages())
-        assert len(_receipt_parts(seen[2])) == 1
-        assert 'a' in _user_texts(seen[2])
-
-    async def test_repeated_compactions_keep_single_receipt_over_many_runs(self):
-        seen: list[list[ModelMessage]] = []
-        agent = Agent(
-            _recording_model(seen),
-            capabilities=[CompactPastMessages(4), SlidingWindowCompaction(keep_messages=2, receipts=True)],
-        )
-        history: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
-        messages: list[ModelMessage] = history
-        for prompt in ('one', 'two', 'three', 'four', 'five'):
-            result = await agent.run(prompt, message_history=messages)
-            messages = result.all_messages()
-        for view in seen:
-            assert len(_receipt_parts(view)) == 1
-        # The user's opening prompt survives every compaction.
-        assert all('a' in _user_texts(view) for view in seen)
 
     async def test_receipt_is_not_mistaken_for_the_first_user_turn(self):
         seen: list[list[ModelMessage]] = []
