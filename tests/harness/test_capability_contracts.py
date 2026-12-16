@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     InstructionId,
     InstructionPart,
+    InstructionSource,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -49,6 +50,7 @@ from pydantic_ai.messages import (
     ModelSource,
     OperatorSource,
     OperatorText,
+    RunInstructionSource,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -842,9 +844,10 @@ def _read_request(
     """Add what `request`'s parameters and the text a hook or history processor added to it say it sent."""
     parameters = request.model_request_parameters
     for instruction in parameters.instruction_parts or []:
-        # Only what a capability or a toolset wrote: the agent's and the run's own instructions are not its.
-        if instruction.id is not None and isinstance(
-            instruction.id.source, (CapabilityInstructionSource, ToolsetInstructionSource)
+        # The agent's and the run's own instructions are not the capability's. A part with no id came from a
+        # capability or toolset with no `id`, since the cases' agent and run have no instructions of their own.
+        if instruction.id is None or not isinstance(
+            instruction.id.source, (AgentInstructionSource, RunInstructionSource)
         ):
             sent.streams.add(('instructions', 'operator', 'operator'))
     if not _offers_only_the_stand_in(parameters, echo=echo):
@@ -1123,20 +1126,49 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
 def test_only_instructions_a_capability_or_toolset_wrote_are_its_instructions_stream() -> None:
     """The application's own instructions are not a capability's `instructions` stream.
 
-    A unit test because no capability case runs with agent-level instructions, so this is the one place an
-    `AgentInstructionSource` part reaches `_read_request`; the run-based C7 test covers the capability and toolset sides.
+    A unit test because no capability case runs with agent-level or run instructions, so this is the one place an
+    `AgentInstructionSource` or `RunInstructionSource` part reaches `_read_request`; the run-based C7 test covers the
+    capability and toolset sides. A part with no id is one a capability or toolset with no `id` wrote, as
+    `test_an_id_less_capability_sends_instructions` shows.
     """
 
-    def sent_with(source: AgentInstructionSource | CapabilityInstructionSource | ToolsetInstructionSource) -> _Sent:
-        parameters = ModelRequestParameters(instruction_parts=[InstructionPart('Be brief.', id=InstructionId(source))])
+    def sent_with(source: InstructionSource | None) -> _Sent:
+        instruction_id = None if source is None else InstructionId(source)
+        parameters = ModelRequestParameters(instruction_parts=[InstructionPart('Be brief.', id=instruction_id)])
         sent = _Sent(set(), set())
         _read_request(RecordedRequest(TestModel(), [], None, parameters), sent)
         return sent
 
     instructions: set[Sent] = {('instructions', 'operator', 'operator')}
     assert sent_with(AgentInstructionSource()).streams == set()
+    assert sent_with(RunInstructionSource()).streams == set()
     assert sent_with(CapabilityInstructionSource('notifier')).streams == instructions
     assert sent_with(ToolsetInstructionSource('notifier')).streams == instructions
+    assert sent_with(None).streams == instructions
+
+
+@dataclass
+class _IdLessInstructor(AbstractCapability[None]):
+    """Sends the model instructions without an `id`, so its parts carry none either."""
+
+    def get_instructions(self) -> str:
+        return 'Be brief.'
+
+
+async def test_an_id_less_capability_sends_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A capability or toolset with no `id` can't keep its instructions out of what C7 says it sent."""
+    recorder = RequestRecorder()
+    patch_models(monkeypatch, recorder)
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))
+    toolset = FunctionToolset[None](instructions='Answer in English.')
+    for capability in (_IdLessInstructor(), Toolset[None](toolset)):
+        recorder.requests.clear()
+        result = await Agent(model, deps_type=type(None), capabilities=[capability]).run(RUN_PROMPT)
+        [request] = recorder.requests
+        assert [part.id for part in request.model_request_parameters.instruction_parts or []] == [None]
+        assert (await _sent(recorder.requests, result.all_messages())).streams == {
+            ('instructions', 'operator', 'operator')
+        }
 
 
 KEYWORD_ONLY_AFTER_THE_SUBJECT = (
