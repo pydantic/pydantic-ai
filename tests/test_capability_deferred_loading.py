@@ -4758,7 +4758,9 @@ async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Lit
         assert 'load_capability' in [tool.name for tool in info.function_tools]
         return ModelResponse(parts=[TextPart('ok')])
 
-    plugin = Capability[object](id='catalog_demo', defer_loading=True, description='Catalog marker').with_authority(level)
+    plugin = Capability[object](id='catalog_demo', defer_loading=True, description='Catalog marker').with_authority(
+        level
+    )
     await Agent(FunctionModel(respond), capabilities=[plugin]).run('hi')
 
 
