@@ -100,7 +100,8 @@ def _check_dict_limits(
         item_properties += _item_property_count(node)
         if item_properties > _MAX_ITEM_PROPERTIES:
             raise ValueError(
-                f'array item schemas have more than {_MAX_ITEM_PROPERTIES} properties and required entries'
+                f'array item and additionalProperties schemas have more than {_MAX_ITEM_PROPERTIES} properties and '
+                'required entries'
             )
     return options, enum_values, item_properties
 
@@ -134,8 +135,9 @@ def _check_size(schema: object) -> None:
 
     A script can reuse one dict at many places, so a schema that is small in the sandbox can expand into
     exponentially many values once copied on the host. Every `anyOf`, `allOf` and `oneOf` option is checked
-    against the same output value, each `enum` scans its entries per value, and array `items` re-check their
-    `properties` and `required` entries per element, so their caps bound the validation work per value.
+    against the same output value, each `enum` scans its entries per value, and array `items` and
+    `additionalProperties` re-check their `properties` and `required` entries per element or extra property, so
+    their caps bound the validation work per value.
     """
     stack: list[tuple[object, int, bool]] = [(schema, 0, False)]
     seen = 1

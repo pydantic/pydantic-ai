@@ -641,7 +641,7 @@ async def test_output_schema_is_shown_only_for_agents_that_allow_it() -> None:
     assert 'A sub-agent with an `output_schema` overload can return a result in a shape you choose' in desc
     assert (
         'Keep it within 1,000 values, 64,000 bytes, 32 levels deep, 16 `anyOf`/`allOf`/`oneOf` options in total,\n'
-        '64 `enum` entries in total, and 64 `properties`/`required` entries under `items`.'
+        '64 `enum` entries in total, and 64 `properties`/`required` entries under `items` and `additionalProperties`.'
     ) in desc
     assert desc.split('Available sub-agents:\n\n')[1] == snapshot("""\
 ```python
@@ -823,19 +823,22 @@ await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'allOf
             """\
 props = {f'k{i}': {'type': 'string'} for i in range(65)}
 await sub(task='x', output_schema={'type': 'object', 'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'properties': props}}}})""",
-            'output_schema is not usable: array item schemas have more than 64 properties and required entries',
+            'output_schema is not usable: array item and additionalProperties schemas have more than 64 properties and '
+            'required entries',
         ),
         (
             """\
 req = [f'k{i}' for i in range(65)]
 await sub(task='x', output_schema={'type': 'object', 'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'required': req}}}})""",
-            'output_schema is not usable: array item schemas have more than 64 properties and required entries',
+            'output_schema is not usable: array item and additionalProperties schemas have more than 64 properties and '
+            'required entries',
         ),
         (
             """\
 req = [f'k{i}' for i in range(65)]
 await sub(task='x', output_schema={'type': 'object', 'additionalProperties': {'type': 'object', 'required': req}})""",
-            'output_schema is not usable: array item schemas have more than 64 properties and required entries',
+            'output_schema is not usable: array item and additionalProperties schemas have more than 64 properties and '
+            'required entries',
         ),
     ],
     ids=[
