@@ -98,7 +98,10 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
-from ..harness._recording_durability import RecordingDurability as HarnessRecordingDurability
+from ..harness._recording_durability import (
+    RecordingDurability as HarnessRecordingDurability,
+    SerializedContextDurability,
+)
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -2696,6 +2699,79 @@ async def test_decorated_process_history_runs_as_one_durable_operation_per_step(
     assert isinstance(first, ModelRequest)
     assert isinstance(first.parts[0], UserPromptPart)
     assert first.parts[0].content == 'latest'
+
+
+class DurableProcessHistoryReadingRequest(AbstractCapability[Any]):
+    """A durable `process_history` that reads a field describing the request the history is processed for."""
+
+    id = 'reads_request'
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        self.seen: list[object] = []
+
+    @durable_operation('process_history')
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        self.seen.append(getattr(ctx, self.field))
+        return messages
+
+
+@pytest.mark.parametrize('field', ['model_request_parameters', 'model_settings'])
+async def test_durable_process_history_reads_the_request_only_where_the_run_context_is_not_serialized(
+    field: str,
+) -> None:
+    """A durable `process_history` reads the request in a unit that shares the run's context, as DBOS and Prefect run.
+
+    An engine that serializes the run context into the unit, as Temporal and Hatchet do, doesn't carry these fields, so
+    reading one raises, as the hook's docs say.
+    """
+    shared = DurableProcessHistoryReadingRequest(field)
+    agent = Agent(TestModel(call_tools=[]), name='reads_request', capabilities=[shared, HarnessRecordingDurability()])
+    await agent.run('hi')
+    assert [type(value) for value in shared.seen] == [
+        ModelRequestParameters if field == 'model_request_parameters' else dict
+    ]
+
+    serialized = DurableProcessHistoryReadingRequest(field)
+    agent = Agent(
+        TestModel(call_tools=[]), name='reads_request', capabilities=[serialized, SerializedContextDurability()]
+    )
+    with pytest.raises(UserError, match=rf"^'{field}' is not available on 'DurableRunContext' inside a durable unit"):
+        await agent.run('hi')
+    assert serialized.seen == []
+
+
+@requires_temporal
+async def test_temporal_durable_process_history_activity_cannot_read_model_request_parameters() -> None:
+    """In a Temporal activity, a durable `process_history` reading `ctx.model_request_parameters` raises."""
+    model = TestModel()
+    agent = Agent(
+        model,
+        name='temporal_reads_request',
+        capabilities=[DurableProcessHistoryReadingRequest('model_request_parameters'), TemporalDurability()],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    declaration = durability._capability_declarations[('reads_request', 'process_history')]  # pyright: ignore[reportPrivateUsage]
+    transport = _CapabilityOperationTransport(durability, declaration)
+    ctx = RunContext(
+        deps=None, agent=agent, model=model, usage=RunUsage(), model_request_parameters=ModelRequestParameters()
+    )
+    wire, deps = transport.dump(
+        CapabilityOperationParams(ctx, arguments={'messages': [ModelRequest(parts=[UserPromptPart('hi')])]})
+    )
+    registration = next(
+        activity
+        for activity in durability.temporal_activities
+        if ActivityDefinition.must_from_callable(activity).name  # pyright: ignore[reportUnknownMemberType]
+        == 'agent__temporal_reads_request__capability__reads_request__process_history'
+    )
+
+    with pytest.raises(
+        UserError,
+        match=r"^'model_request_parameters' is not available on 'TemporalRunContext' inside a Temporal activity",
+    ):
+        await registration(wire, deps)
 
 
 @dataclass

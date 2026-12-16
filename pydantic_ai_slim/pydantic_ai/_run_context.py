@@ -394,6 +394,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
     processed for, before any [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request]
     hook has changed it. Treat it as read-only: it's the object the request is built from, so a change made here
     would change the request.
+
+    In a `process_history` that is itself a [`durable_operation`][pydantic_ai.capabilities.durable_operation], an
+    engine that serializes the run context into the durable unit, such as Temporal, doesn't carry it, so reading it
+    there raises a [`UserError`][pydantic_ai.exceptions.UserError].
     """
     workspace: Workspace = field(default_factory=no_workspace)
     """The run's [`Workspace`](../workspace.md): the one passed as `workspace=`, else the first a capability supplies.

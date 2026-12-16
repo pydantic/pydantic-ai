@@ -1515,7 +1515,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `before_model_request`, so it runs again on replay and has to be deterministic. For I/O, such as a model
         that summarizes, decorate the hook itself with
         [`durable_operation`][pydantic_ai.capabilities.durable_operation], which makes it one durable unit per step,
-        or call a `durable_operation` from it.
+        or call a `durable_operation` from it. A decorated hook's `ctx` is the one the unit gets: an engine that
+        serializes the run context into the unit, such as Temporal, carries neither `ctx.model_settings` nor
+        `ctx.model_request_parameters`, and reading them raises a [`UserError`][pydantic_ai.exceptions.UserError].
+        To use them there, read them in an undecorated hook and pass what the work needs to a `durable_operation`
+        it calls.
         """
         return messages
 
