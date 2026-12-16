@@ -8731,7 +8731,8 @@ def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[A
 
     For a `ToolReturn` a deferred call was answered with in JSON form: whoever answers the call types its files,
     so only `http(s)` URLs are kept, with `force_download` reset, and uploaded files and provider file URLs are
-    dropped, in the return value, in `content` and in `attachments`.
+    dropped, in the return value, in `content` and in `attachments`. As for user prompts, text metadata
+    is removed from `content` and `attachments`.
     """
     schemes = {'http', 'https'}
     keep, return_value = _sanitize_tool_return_content(
@@ -8739,7 +8740,8 @@ def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[A
     )
     content = tool_return.content
     if content is not None and not isinstance(content, str):
-        content = _filter_user_content(content, schemes, set(), False, set(), set(), set(), [])
+        filtered = _filter_user_content(content, schemes, set(), False, set(), set(), set(), [])
+        content = _without_text_metadata(filtered, [])
     attachments = _sanitize_attachments(tool_return.attachments, schemes, set(), False, set(), set(), set(), [], [])
     return replace(tool_return, return_value=return_value if keep else None, content=content, attachments=attachments)
 

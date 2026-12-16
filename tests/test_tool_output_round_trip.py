@@ -18,7 +18,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_json
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import (
@@ -38,6 +38,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     MultiModalContent,
+    StructuredContent,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturn,
@@ -264,7 +266,7 @@ def test_sibling_file_positions_copy_the_container_once():
 def test_a_listed_path_without_a_file_loads_as_data():
     """A listed path that names nothing in the output, or something that isn't a file, leaves the data as it is."""
     content = ['x', {'kind': 'image-url'}, {'n': 1}, [_FILE_SHAPES['image-url']]]
-    positions: list[Any] = [
+    positions: list[JsonValue] = [
         ['content', 9],
         ['content', 0],
         ['content', 1],
@@ -584,6 +586,7 @@ def test_a_deferred_tool_return_lists_its_positions_whatever_the_dump():
 
 def test_a_deferred_answer_without_positions_survives_a_durable_payload_round_trip():
     """An answer an earlier version journaled, decoded by Temporal's payload converter, keeps its files and warns once."""
+    pytest.importorskip('temporalio')
     from temporalio.api.common.v1 import Payload
 
     from pydantic_ai.durable_exec.temporal import _payload_converter as temporal_payload_converter
@@ -616,6 +619,19 @@ def test_a_deferred_answer_without_positions_survives_a_durable_payload_round_tr
     )
 
 
+def test_deferred_json_content_keeps_text_and_values_without_client_metadata():
+    text = TextContent('summary', metadata={'source': 'app'})
+    structured = StructuredContent(value={'count': 3}, metadata={'source': 'app'})
+    results = DeferredToolResults(calls={'c': ToolReturn('ok', content=[text, 'and', structured])})
+
+    loaded = _RESULTS_ADAPTER.validate_json(_RESULTS_ADAPTER.dump_json(results))
+
+    assert loaded.calls['c'] == ToolReturn(
+        'ok', content=[TextContent('summary'), 'and', StructuredContent(value={'count': 3})]
+    )
+    assert text.metadata == structured.metadata == {'source': 'app'}
+
+
 def test_deferred_results_round_trip_their_values():
     """Results built in Python round-trip through the adapter: plain values as equal data, files capped."""
     plain: JsonValue = [_FILE_SHAPES['document-url'], {'row': _FILE_SHAPES['binary']}]
@@ -643,7 +659,7 @@ def _deferring_agent(answer: JsonValue, seen: list[ModelMessage]) -> Agent[None,
         seen.extend(messages)
         return ModelResponse(parts=[TextPart('done')])
 
-    async def ask(ctx: Any, requests: DeferredToolRequests, token: str) -> None:
+    async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
         resolve_external_event(token, {'calls': {'call-1': answer}})
 
     agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](ask)])
