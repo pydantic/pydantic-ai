@@ -4281,6 +4281,8 @@ class ReloadGroupWorkflow:
 
 @pytest.mark.moves_cache_prefix(reason='the loaded group leaves at step two and returns at step three')
 async def test_wrapped_group_drop_and_reload_replay_each_child_once_per_activation(client: Client):
+    """Not a VCR test: it pins which activation hooks a Temporal replay runs for a wrapped group, which no provider
+    exchange shows, so the model is a `FunctionModel`."""
     _group_hooks.clear()
     async with Worker(
         client,
