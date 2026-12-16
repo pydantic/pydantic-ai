@@ -205,7 +205,7 @@ Each event has `event.name = 'gen_ai.evaluation.result'` and a short human-reada
 - `gen_ai.evaluation.name` — the evaluator class name when `evaluate()` returns a scalar, or the mapping key when it returns `{'accuracy': ..., 'score': ...}`. Source: [`EvaluationResult.name`][pydantic_evals.evaluators.EvaluationResult] / [`EvaluatorFailure.name`][pydantic_evals.evaluators.EvaluatorFailure].
 - `gen_ai.evaluation.score.value` — populated for `bool` (`True`→`1.0`, `False`→`0.0`) and numeric returns. Omitted for `str` returns.
 - `gen_ai.evaluation.score.label` — populated for `bool` (`True`→`'pass'`, `False`→`'fail'`) and `str` returns (used directly as the label). Omitted for numeric returns.
-- `gen_ai.evaluation.explanation` — `EvaluationResult.reason` on success or `EvaluatorFailure.error_message` on failure. Omitted when absent. Set via `reason=...` when constructing an `EvaluationResult` inside a custom evaluator.
+- `gen_ai.evaluation.explanation` — `EvaluationResult.reason` on success or `EvaluatorFailure.error_message` on failure. Omitted when absent, or when the run [excludes content](#excluding-content). Set via `reason=...` when constructing an `EvaluationResult` inside a custom evaluator.
 - `error.type` (failure events only) — the exception class name (e.g. `'ValueError'`) when the failure was built from a caught exception; falls back to `'pydantic_evals.EvaluatorFailure'` for `EvaluatorFailure` instances constructed without it. Absent on successful evaluations. Source: `EvaluatorFailure.error_type`.
 - `gen_ai.evaluation.target` — `@evaluate(target=...)` or agent `name`. See [Target](#target).
 - `gen_ai.evaluation.evaluator.version` — the return value of [`get_evaluator_version`][pydantic_evals.evaluators.Evaluator.get_evaluator_version]; omitted when it returns `None`, which is the default. See [Evaluator Versioning](#evaluator-versioning).
@@ -239,6 +239,16 @@ from pydantic_evals.online import OnlineEvalConfig
 
 config = OnlineEvalConfig(emit_otel_events=False)
 ```
+
+#### Excluding content
+
+An explanation or a failure message can quote what the evaluator judged: [`Contains`][pydantic_evals.evaluators.Contains] puts part of the output in its reason, and an exception's message often repeats the value it rejected. When [`OnlineEvaluation`][pydantic_evals.online_capability.OnlineEvaluation] evaluates an agent run that is instrumented with [`include_content=False`](../logfire.md#excluding-prompts-and-completions), its events leave out `gen_ai.evaluation.explanation`, a failure event's body leaves out the error message (`evaluation: accuracy failed`), and the `evaluator: <name>` span of an evaluator that raised records only the exception's type. Under [durable execution](#durable-execution), an engine can run the evaluators on another worker, as Temporal does. Then a run instrumented with `include_content=True` keeps content in its evaluation telemetry only if that worker isn't instrumented or includes content too.
+
+Everything else is emitted as usual, including:
+
+- A categorical `gen_ai.evaluation.score.label`, which the body repeats: it's whatever string the evaluator returns, so an evaluator that returns text from the run exports that text.
+- The events of an agent run that isn't instrumented, such as one whose agent has `instrument=False` while `Agent.instrument_all()` sets `include_content=False`, and of a function decorated with [`@evaluate`][pydantic_evals.online.evaluate]: neither has an `include_content` to follow. To keep explanations out of those, set `emit_otel_events=False` and send results to a [sink](#sinks).
+- The spans of [`LLMJudge`][pydantic_evals.evaluators.LLMJudge]'s judge agent, which follow [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] rather than the evaluated run's instrumentation.
 
 #### Evaluator Versioning
 

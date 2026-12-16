@@ -13,8 +13,10 @@ from typing import ClassVar, Literal, Self, cast
 import anyio
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console
+from typing_extensions import deprecated
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, PartDeltaEvent, PartStartEvent
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -28,6 +30,7 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
 )
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
@@ -35,8 +38,10 @@ from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPIN
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
 
-TEXT_TIME = 'clai2_last_text_at'
+TEXT_TIME = 'pax_last_text_at'
 """Local text-observation time stored in response metadata, not sent to the provider."""
+FORMER_TEXT_TIME = 'clai2_last_text_at'
+"""`TEXT_TIME` in histories saved before the `pax_` name."""
 
 LINK_MARK = '↗'
 """Follows a link's text in the status row, so it reads as clickable."""
@@ -95,6 +100,8 @@ class Status:
     """Whether commands run straight in the session's directory, with no sandbox around them; `auto` says so."""
     plan_mode: Callable[[], bool] = lambda: False
     """Whether plan mode is active, painted in the permissions slot while on."""
+    permissions_managed: Callable[[], bool] = lambda: False
+    """Whether the managed settings file holds `permissions` to a stricter mode than the stored one; painted `(managed)`."""
     context_tokens: int | None = None
     context_estimated: bool = False
     """`context_tokens` is a character estimate, made before any response reported usage; painted with `~`."""
@@ -115,7 +122,7 @@ class Status:
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
     """The sub-agent these figures belong to, named after the activity; empty for the main conversation."""
-    subagent: 'Callable[[], Status | None]' = lambda: None
+    sub_agent: 'Callable[[], Status | None]' = lambda: None
     """The running sub-agent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
     FIT_STEPS: ClassVar[tuple[tuple[Literal['shorten', 'hide'], FooterField], ...]] = (
@@ -179,11 +186,23 @@ class Status:
         if response is None:
             self.last_text_at = None
             return
-        saved = response.metadata.get(TEXT_TIME) if response.metadata else None
+        saved = saved_metadata(response.metadata, TEXT_TIME, FORMER_TEXT_TIME)
         if isinstance(saved, (int, float)) and not isinstance(saved, bool) and math.isfinite(saved):
             self.last_text_at = float(saved)
         else:
             self.last_text_at = response.timestamp.timestamp()
+
+    # TODO(1.0): remove.
+    @property
+    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
+    def subagent(self) -> 'Callable[[], Status | None]':
+        """Deprecated alias of `sub_agent`."""
+        return self.sub_agent
+
+    @subagent.setter
+    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
+    def subagent(self, value: 'Callable[[], Status | None]') -> None:
+        self.sub_agent = value
 
     @property
     def agent_activity(self) -> str:
@@ -261,7 +280,7 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.subagent() or self
+        shown = self.sub_agent() or self
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
@@ -305,7 +324,10 @@ class Status:
             'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
             'permissions': _permission_fragments(
-                self.permissions(), plan_mode=self.plan_mode(), unwrapped=self.unwrapped
+                self.permissions(),
+                plan_mode=self.plan_mode(),
+                unwrapped=self.unwrapped,
+                managed=self.permissions_managed(),
             ),
         }, shorter
 
@@ -461,20 +483,24 @@ _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 
 
 
 def _permission_fragments(
-    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False
+    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False, managed: bool = False
 ) -> list[tuple[str, str]]:
     """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning.
 
     `auto` adds `(no sandbox)` while commands run straight in the session's directory: the commands it runs
-    without asking then reach the whole machine.
+    without asking then reach the whole machine. A mode your organization's managed settings hold you to is marked
+    `(managed)`.
     """
     if plan_mode:
         return [(theme.ACCENT, 'plan mode')]
     if mode is None:
         return []
+    label = _PERMISSION_LABELS[mode]
     if mode == 'auto' and unwrapped():
-        return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
-    return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
+        label = f'{label} (no sandbox)'
+    if managed:
+        label = f'{label} (managed)'
+    return [(theme.WARNING if mode == 'full' else theme.MUTED, label)]
 
 
 def _workspace_with_trust(path: str, trust: list[tuple[str, str]]) -> list[tuple[str, str]]:

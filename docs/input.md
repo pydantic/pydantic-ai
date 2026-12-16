@@ -236,7 +236,7 @@ Support for file URLs varies depending on type and provider:
 | Model | Send URL directly | Download and send bytes | Unsupported |
 |-------|-------------------|-------------------------|-------------|
 | [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] | `ImageUrl` | `AudioUrl` (audio models only), `DocumentUrl` | `VideoUrl`. `DocumentUrl` [not supported with `AzureProvider`](models/azure.md#using-azure-with-the-responses-api) or [`AlibabaProvider`](models/compatible-apis.md#alibaba-cloud-model-studio-dashscope) |
-| [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] | `ImageUrl`, `AudioUrl`, `DocumentUrl` | — | `VideoUrl` |
+| [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] | `ImageUrl`, `DocumentUrl` | `AudioUrl` (audio models only) | `VideoUrl` |
 | [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] | `ImageUrl`, `DocumentUrl` (PDF) | `DocumentUrl` (`text/plain`) | `AudioUrl`, `VideoUrl` |
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Google Cloud) | All URL types | — | — |
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Gemini API) | [YouTube](models/google.md#document-image-audio-and-video-input), [Files API](models/google.md#document-image-audio-and-video-input) | All other URLs | — |
@@ -306,6 +306,8 @@ async def fetch_robots_txt(site: str) -> str:
 ```
 
 A refused URL raises a `ValueError`, as does a body larger than `max_bytes`, which defaults to the same 50 MiB that file URL downloads are limited to. While `max_bytes` is set, `safe_download` sends `Accept-Encoding: identity, gzip` (unless overridden in `headers`) and raises a `ValueError` if the server returns any encoding other than `identity`, `gzip`, or `x-gzip`, since other encodings cannot be size-bounded while streaming. Keep `max_bytes` bounded for untrusted URLs; pass `max_bytes=None` to read any encoding without a size limit only when buffering an arbitrary response from the destination (and its redirects) is safe. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked. A relative `Location` header resolves as [RFC 3986 section 5](https://datatracker.ietf.org/doc/html/rfc3986#section-5) defines, keeping any `;params` and the parts the reference does not restate.
+
+Pass `per_request_headers` to add headers that have to be computed for each request, such as an HTTP message signature. See [Signing each request](common-tools.md#signing-each-request), which describes it for `web_fetch_tool`.
 
 ## Uploaded Files
 

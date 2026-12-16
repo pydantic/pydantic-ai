@@ -121,7 +121,7 @@ detectors.redact_personal_data  # rewrites emails, card numbers, IBANs, US SSNs
 detectors.blocked_keywords(['internal-only'])  # refuses text containing any of them
 ```
 
-The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
+The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. Text NFKC normalization lengthens by more than `max_added_chars` is blocked instead (see below). They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
 
 ```python
 from pydantic_ai_harness.guardrails.detectors import secret_data
@@ -175,7 +175,9 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 
 **What these do not do.** A regex finds credentials by shape. It does not find prompt injection, which is ordinary language, or understand context, so a redactor will sometimes take a string that only looks like a key. Use detectors as one layer among other controls.
 
-Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
+Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A combining mark that would make more than 30 in a row, counted after decomposition, does not compose with its letter ([Unicode's Stream-Safe Text Format](https://www.unicode.org/reports/tr15/#Stream_Safe_Text_Format)), which keeps folding linear. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
+
+Each detector blocks, without scanning, text that NFKC normalization lengthens by more than its `max_added_chars`, 1,000,000 by default: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. The added length is measured in slices, so it can come out a little high. Text that does not grow, or grows less, is scanned whatever its length. Pass a larger `max_added_chars` to the factory if you expect more.
 
 ## `GuardrailResult`
 
@@ -540,6 +542,7 @@ Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model reque
 In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once and cannot decide differently on recovery.
 
 - The guarded value and the verdict cross the engine's serializer, so keep them serializable.
+- An `InputGuardrail(parallel=True)` guard runs in a [unit of its own](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution) on DBOS, Absurd and pgtask, which number steps in the order they start, so recovery can't swap its steps with the model request's. On AWS Lambda and Hatchet, which can't, it runs before the model request, as in sequential mode.
 - On a JSON transport such as Temporal, a structured output or tool result (including a `ToolReturn`) reaches the guard as plain JSON data, so serialize it with `pydantic_core.to_json(value)`, not a model method. A replacement of the original value's type is rebuilt as that type.
 - Under Temporal the guard's `RunContext` carries only its serialized fields, without `messages` or `prompt`.
 - `GuardrailError`, `InputBlocked`, `OutputBlocked`, `ToolBlocked`, `ApprovalRequired` and `ModelRetry` raised by a guard reach the run on every engine; only these exact types are carried, not subclasses. Under Temporal any other exception type, including a subclass, fails the activity, which is retried under its retry policy (unbounded by default).

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -33,6 +34,7 @@ from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapabili
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     Plugin,
     PluginHost,
     SessionEnd,
@@ -157,8 +159,10 @@ def nested(pane_pid: int) -> bool:
         fields = line.split(None, 2)
         if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
             processes[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) == 3 else '')
-    pid = os.getpid()
-    while pid != pane_pid and pid in processes:
+    pid, seen = os.getpid(), set[int]()
+    # `ps` on macOS and BSD lists PID 0 as its own parent, so stop at the first PID seen twice.
+    while pid != pane_pid and pid in processes and pid not in seen:
+        seen.add(pid)
         pid = processes[pid][0]
         if pid in processes and _is_pax(processes[pid][1]):
             return True
@@ -276,6 +280,13 @@ class Mappings:
             _write_at(descriptor, instance_id, conversation_id + '\n')
         finally:
             os.close(descriptor)
+
+    def forget(self, conversation_id: str) -> None:
+        """Remove each instance's record of `conversation_id`."""
+        for path in self.directory.iterdir() if self.directory.is_dir() else ():
+            with suppress(OSError):
+                if path.read_text(encoding='utf-8').strip() == conversation_id:
+                    path.unlink()
 
 
 class _CurrentSession(BaseModel):
@@ -467,7 +478,14 @@ class AoePlugin(Plugin[AoeSettings]):
             self.reporter.titles = settings.titles
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return () if self.reporter is None else (RunWaitsCapability(self.reporter.waits), _Reporting(self.reporter))
+        return () if self.reporter is None else (self._waits, self._reporting)
+
+    def _waits(self, ctx: RunContext[None]) -> RunWaitsCapability | None:
+        # Per run, as `on_session_start` drops the reporter outside an AoE session.
+        return None if self.reporter is None else RunWaitsCapability(self.reporter.waits)
+
+    def _reporting(self, ctx: RunContext[None]) -> _Reporting | None:
+        return None if self.reporter is None else _Reporting(self.reporter)
 
     async def on_session_start(self, event: SessionStart) -> None:
         reporter, pane = self.reporter, self.pane
@@ -500,7 +518,7 @@ class AoePlugin(Plugin[AoeSettings]):
         if conversation_id is None or conversation.messages or conversation.title is not None:
             return
         try:
-            notice = await conversation.resume(conversation_id, allow_other_workspace=True)
+            notice = await conversation.resume(conversation_id, allow_other_directory=True)
         except (LookupError, ValueError, RuntimeError) as exc:
             _LOGGER.debug('aoe: could not resume %s', conversation_id, exc_info=True)
             notice = f'Could not resume conversation {conversation_id} of this AoE session: {exc}'
@@ -514,6 +532,11 @@ class AoePlugin(Plugin[AoeSettings]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if self.reporter is not None:
             self.reporter.update()
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        # A reused ID is in use again, so a mapping to it is current.
+        if event.reason == 'deleted':
+            await run_sync(Mappings(state_directory()).forget, event.conversation_id)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # Failed loads also call this, so it must tolerate a session that never started.
