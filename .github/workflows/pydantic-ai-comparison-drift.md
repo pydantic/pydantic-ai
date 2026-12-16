@@ -42,11 +42,17 @@ network:
     - livekit.com # vs-livekit: LiveKit Cloud
     - docs.pipecat.ai # vs-pipecat
     - elevenlabs.io # vs-livekit and vs-pipecat: the cascaded voice rows
+    - learn.microsoft.com # vs-microsoft-agent-framework
+    - docs.openhands.dev # vs-openhands
+    - strandsagents.com # vs-strands
+    - docs.aws.amazon.com # vs-strands: Bedrock AgentCore docs
+    - aws.amazon.com # vs-strands: AWS product pages
     # vs-pi: Pi's docs live in earendil-works/pi, read through the GitHub tools.
 safe-outputs:
   footer: false
   activation-comments: false
   report-failure-as-issue: false
+  report-failed-jobs: false
   noop:
     report-as-issue: false
   missing-tool:
@@ -70,7 +76,6 @@ env:
   # never reaches the agent container, hence this duplicate; `agentic_workflow_guard.py`
   # fails the build if the two ever diverge.
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: "60"
-# Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
 engine:
   model: openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}
 # Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
