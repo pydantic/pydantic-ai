@@ -106,7 +106,13 @@ from pydantic_ai.durable_exec._utils import (
     StreamedModelRequestResult,
     TimedStreamResult,
 )
-from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ModelRetry,
+    PydanticAIDeprecationWarning,
+    RunCancelled,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     CapabilityEvent,
     DocumentUrl,
@@ -3334,9 +3340,10 @@ def test_journal_written_before_records_loads_like_any_other_history(shape: str)
     }[shape]
     journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=content), mode='json')
     assert journaled['content_file_digests']
-    del journaled['content_file_digests']
+    del journaled['content_file_digests'], journaled['file_positions']
 
-    loaded = JSON_CODEC.load(CallToolResult, journaled).result
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = JSON_CODEC.load(CallToolResult, journaled).result
 
     expected_local = ImageUrl('https://example.com/chart.png', media_type='image/png', identifier=local.identifier)
     if shape == 'top-level':

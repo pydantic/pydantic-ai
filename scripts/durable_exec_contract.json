@@ -6728,7 +6728,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace._ensure"
       ]
     },
-    "_FILE_DIGESTS_KEY": {
+    "_FILE_POSITIONS_KEY": {
       "engines": [
         "absurd"
       ],

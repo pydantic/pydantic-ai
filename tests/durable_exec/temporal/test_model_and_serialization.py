@@ -4640,6 +4640,70 @@ def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
     assert raised.value is activity_error
 
 
+@pytest.mark.parametrize('file_index', [0, 1])
+def test_payload_converter_distinguishes_an_upload_from_its_identical_mapping(file_index: int):
+    """A digest matches both siblings. Only the recorded position identifies the upload."""
+    upload = UploadedFile('file-1', 'openai')
+    mapping = TypeAdapter(UploadedFile).dump_python(upload, mode='json')
+    items = [upload, mapping] if file_index == 0 else [mapping, upload]
+    converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
+    payload = converter.to_payload(_ToolReturn(result={'items': items}))
+    assert payload is not None
+    wire = json.loads(payload.data)
+    assert wire['result']['items'] == [mapping, mapping]
+    assert wire['file_positions'] == [['result', 'items', file_index]]
+    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result['items']
+    assert loaded[file_index] == upload
+    assert loaded[1 - file_index] == mapping
+
+
+_JOURNALED_UPLOAD = {
+    'file_id': 'file-1',
+    'provider_name': 'openai',
+    'vendor_metadata': None,
+    'kind': 'uploaded-file',
+    'media_type': 'application/octet-stream',
+    'identifier': 'c86d26',
+}
+_JOURNALED_UPLOAD_DIGEST = '4e7368ccd2a7b41036e06f9045fa5f6a33a2c478fe3f6e3c3af738f86b0edae5'
+
+
+@pytest.mark.parametrize('with_positions', [False, True], ids=['digests-only', 'positions'])
+@pytest.mark.parametrize('sibling', ['twin', 'extra-key'])
+def test_payload_converter_reads_upload_siblings_journaled_by_earlier_workers(sibling: str, with_positions: bool):
+    """Payloads a worker journaled before and after `file_positions`, frozen as they were written.
+
+    A digests-only payload is the same for either order of an upload and its identical mapping, so
+    the twin comes back as two uploads: recovering it needs the original typed result. A mapping
+    with an extra key doesn't match the digest and stays a mapping either way.
+    """
+    mapping = _JOURNALED_UPLOAD if sibling == 'twin' else {**_JOURNALED_UPLOAD, 'extra': 'keep'}
+    journaled: dict[str, Any] = {
+        'result': {'items': [_JOURNALED_UPLOAD, mapping]},
+        'kind': 'tool_return',
+        'content_file_digests': [_JOURNALED_UPLOAD_DIGEST],
+    }
+    if with_positions:
+        journaled['file_positions'] = [['result', 'items', 0]]
+    payload = temporalio.api.common.v1.Payload(
+        metadata={'encoding': b'json/plain'}, data=json.dumps(journaled, separators=(',', ':')).encode()
+    )
+
+    converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter('always')
+        loaded = converter.from_payload(payload, cast(type, CallToolResult)).result['items']
+    assert [str(w.message).startswith('A stored tool result saved before `file_positions`') for w in seen] == (
+        [] if with_positions else [True]
+    )
+    upload = UploadedFile('file-1', 'openai', identifier='c86d26')
+    assert loaded[0] == upload
+    if sibling == 'twin' and not with_positions:
+        assert loaded[1] == upload
+    else:
+        assert loaded[1] == mapping
+
+
 def test_payload_converter_decodes_journal_entries_written_before_records():
     """A tool-call result an earlier worker journaled has no file record, and decodes like other such history.
 
@@ -4652,13 +4716,14 @@ def test_payload_converter_decodes_journal_entries_written_before_records():
         ImageUrl('https://example.com/chart.png', force_download=True),
     ]
     journaled = TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json')
-    del journaled['content_file_digests']
+    del journaled['content_file_digests'], journaled['file_positions']
     payload = temporalio.api.common.v1.Payload(
         metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
     )
 
     converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
-    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
     assert loaded == [
         journaled['result'][0],
         journaled['result'][1],
