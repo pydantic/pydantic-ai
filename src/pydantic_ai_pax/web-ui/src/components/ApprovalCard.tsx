@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { AnswerBody, ApprovalInfo, Questions } from '../protocol'
 import { DiffView } from './DiffView'
 import { ShieldIcon } from './icons'
+import { errorMessage } from '../format'
 
 interface Props {
   request: Questions
@@ -30,7 +31,7 @@ export function ApprovalCard({ request, approval, asker, answer, onError }: Prop
     try {
       await answer(request.id, [body])
     } catch (error) {
-      onError(String(error instanceof Error ? error.message : error))
+      onError(errorMessage(error))
       setBusy(false)
     }
   }

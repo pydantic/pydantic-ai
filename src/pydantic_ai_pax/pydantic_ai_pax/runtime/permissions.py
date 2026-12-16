@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, Self, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -63,6 +63,7 @@ from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETT
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
+from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
@@ -103,6 +104,8 @@ PROTECTED_COMMANDS = (
             'plugins remove',
             # It can start a turn in another session, with that session's permissions.
             'sessions send',
+            # It deletes saved runs' recovery checkpoints.
+            'sessions prune',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
@@ -147,18 +150,20 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     """Globs for Pax's own settings and the web orchestrator's state, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
-    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
-    project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
-    Git config files, including a submodule's, and the folders `pax sessions` finds live processes through, each as
-    written and resolved. In Pax's state folder, the orchestrator's chat file, which `workspace_destroy` reads the
-    user's consent from, and the workspace registry, which it acts on. Apart from `live/`, which the discovery
-    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
+    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, as typed and
+    resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's
+    `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings
+    database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
+    `pax sessions` finds live processes through, each as written and resolved. In Pax's state folder, the
+    orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace registry,
+    which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder stays
+    open, as the checkouts of a cloned workspace are under it.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
-        directories.append(store.plugins_dir)
+        directories += [store.plugins_dir, *(typed.parent / 'plugins' for typed in store.typed_paths)]
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
     # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
@@ -169,8 +174,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     directories += discovery_directories() or ()
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
-        # The database's `-wal`, `-shm`, and `-journal` files too.
-        patterns += [f'{form}*' for form in _spellings(store.path)]
+        patterns += _store_patterns(store)
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
@@ -183,6 +187,26 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         for leaf in ('config', 'config.worktree', 'hooks')
     ]
     return tuple(dict.fromkeys(patterns))
+
+
+def _store_patterns(store: SettingsStore) -> list[str]:
+    """The `store`'s settings database and the files Pax keeps beside it, as typed and as resolved."""
+    databases = dict.fromkeys((store.path, *store.typed_paths))
+    # The database's `-wal`, `-shm`, and `-journal` files too.
+    patterns = [f'{form}*' for database in databases for form in _spellings(database)]
+    # Named one by one, since the folder `--database` names can be the project's own.
+    siblings = (
+        'sessions.db*',
+        'plan.db*',
+        'sessions.repl',
+        'work-logs',
+        'input-history',
+        'telemetry.log*',
+        'asyncio.log*',
+    )
+    for database in databases:
+        patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
+    return patterns
 
 
 def _spellings(path: Path) -> list[str]:
@@ -331,6 +355,25 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Availability check run on capability load; `None` skips the check."""
     upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None
     """Why a call's uploads are held for approval in every mode, or `None` when they aren't."""
+
+    @classmethod
+    def for_host(
+        cls,
+        host: PluginHost[AgentDepsT],
+        *,
+        capability_id: str,
+        reason: str,
+        check_available: Callable[[], Awaitable[str | None]] | None = None,
+        upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None,
+    ) -> Self:
+        """A guard reading the permission mode from `host`'s `run.permissions` setting."""
+        return cls(
+            capability_id=capability_id,
+            permission_mode=lambda: host_permission_mode(host.setting),
+            reason=reason,
+            check_available=check_available,
+            upload_hold=upload_hold,
+        )
 
     async def before_tool_execute(
         self,

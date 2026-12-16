@@ -54,6 +54,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
@@ -100,6 +101,7 @@ from pydantic_ai_pax.plugins import (
     HistoryReplaced,
     InstallProgress,
     MessageDelivery,
+    PluginError,
     QueuedInput,
     Renderer,
     SessionEndReason,
@@ -112,7 +114,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
-from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
@@ -151,6 +153,7 @@ from pydantic_ai_pax.runtime.session import (
     Session,
     StockAgent,
     agent_capabilities,
+    attach_conversation_workspace,
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
@@ -211,7 +214,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -396,7 +399,7 @@ async def _trust_command(session: Session[DepsT, OutputT], process: PaxProcess[D
 async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
     """Delete a conversation's work logs and `/diffs` checkpoint ref, whether or not their plugins are loaded."""
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
-    for folder in {event.workspace, event.repository, workspace}:
+    for folder in {event.directory, event.repository, workspace}:
         if folder is not None:
             await delete_checkpoint(folder, event.conversation_id)
 
@@ -505,13 +508,6 @@ def create_shell(
     models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
 
-    def effort_menu() -> SettingsMenu:
-        # Model settings load provider SDKs; keep them off the startup path.
-        from pydantic_ai_pax.ui.menus.model_menu import model_settings_menu
-
-        model = session.model or _model_label(agent)
-        return model_settings_menu(store, model, settings_as=context.settings_model(model))
-
     sessions = Sessions(
         session=session,
         store=conversations,
@@ -521,237 +517,21 @@ def create_shell(
         tasks=process.tasks,
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
-    commands.register_many(
-        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
-    )
-    commands.register(
-        Command(
-            name='effort',
-            description='View or set reasoning effort: /effort [VALUE|reset]',
-            handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
-            complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
-            during_turn=True,
-            args_during_turn=True,
-            menu=effort_menu,
-        )
-    )
-    commands.register(
-        Command(
-            name='fast',
-            description='Set the Codex speed: /fast [on|off|ultrafast] (faster uses more ChatGPT credits)',
-            handler=partial(_fast_command, session=session, agent=agent, context=context, store=store),
-            complete=lambda args: ('on', 'off', 'ultrafast') if len(args) <= 1 else (),
-            available=lambda: (
-                provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
-            ),
-            during_turn=True,
-            args_during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='resume',
-            description='Browse or restore a saved session; claude or codex imports theirs',
-            handler=sessions.command,
-            complete=lambda args: IMPORT_SOURCES if len(args) <= 1 else (),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='keys',
-            description='Manage saved API keys',
-            handler=partial(keys_command, store=store),
-            during_turn=True,
-            menu=partial(keys_menu, store=store),
-        )
-    )
-    commands.register(
-        Command(
-            name='login',
-            description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
-            ),
-            handler=models.login,
-            complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
-            during_turn=True,
-            menu=models.accounts_menu,
-        )
-    )
-    commands.register(
-        Command(
-            name='accounts',
-            description='Add, rename, reorder, and sign out of accounts; MODEL@* tries them all in order',
-            handler=models.accounts,
-            during_turn=True,
-            menu=models.accounts_menu,
-        )
-    )
-    set_ = Command(
-        name='set',
-        description='Change settings; no arguments opens the menu',
-        handler=lambda args: set_command(context, args),
-        complete=lambda args: set_completions(
-            args, plugin_models=context.plugin_models(), saved_models=context.models()
-        ),
-        during_turn=True,
-        menu=lambda: settings_menu(context),
-    )
-    commands.register(set_)
-    commands.register(replace(set_, name='settings', description='Alias of /set'))
-    commands.register(
-        Command(
-            name='project',
-            description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
-            handler=context.project_command,
-            complete=context.project_completions,
-            during_turn=True,
-            during_turn_subcommands=('list',),
-        )
-    )
-    commands.register(
-        Command(
-            name='theme',
-            description='Select a Termflow palette; no arguments opens the picker',
-            handler=lambda args: theme_command(context, args),
-            complete=lambda args: theme.names() if len(args) <= 1 else (),
-            during_turn=True,
-            menu=lambda: settings_menu(context, keys=('display.theme',), title='Theme'),
-            args_during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='permissions',
-            description='Choose what runs without asking: /permissions [full|auto|read-only]',
-            handler=lambda args: permissions_command(context, args),
-            complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
-            during_turn=True,
-            args_during_turn=True,
-            menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
-        )
-    )
-    commands.register(
-        Command(
-            name='system_prompt',
-            description='View the system prompt and edit your own instructions, sent after the built-in ones',
-            handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
-            during_turn=True,
-            menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
-        )
-    )
-    commands.register(
-        Command(
-            name='model',
-            description=(
-                'Select any model or fallback chain, or open the picker; also /model add [NAME], '
-                '/model settings [NAME], and /model chains'
-            ),
-            handler=lambda args: model_command(context, args, console=console),
-            complete=lambda args: model_completions(context, args),
-            during_turn=True,
-            during_turn_subcommands=MODEL_SUBCOMMANDS,
-            menu=lambda: models_menu(context),
-        )
-    )
-    # Deprecated spellings of `/model add`, `/model settings`, and `/model chains`, kept working for existing habits.
-    commands.register(
-        Command(
-            name='add_model',
-            description='Deprecated: use /model add',
-            handler=lambda args: model_command(context, ['add', *args], console=console),
-            complete=lambda args: model_completions(context, ['add', *args]),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='model_settings',
-            description='Deprecated: use /model settings',
-            handler=lambda args: model_command(context, ['settings', *args], console=console),
-            complete=lambda args: model_completions(context, ['settings', *args]),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='chain',
-            description='Alias of /model chains: fallback chains live in the /model picker',
-            handler=lambda args: model_command(context, ['chains', *args], console=console),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='help',
-            description='Show commands',
-            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
-            during_turn=True,
-            args_during_turn=True,
-        )
-    )
 
     def reset_screen() -> None:
         _clear_screen(console, shell.transcript)
         print_welcome(project, console)
 
-    async def clear(_: list[str]) -> str:
-        await session.clear()
-        reset_screen()
-        return ''
-
-    clear_ = Command(
-        name='clear',
-        description='Start a new session on a clear screen; the previous session stays saved',
-        handler=clear,
-    )
-    commands.register(clear_)
-    commands.register(replace(clear_, name='new', description='Alias of /clear'))
-    commands.register(
-        Command(
-            name='usage',
-            description='Show tokens and cost per turn',
-            handler=lambda _: sessions.usage(console=console),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='cost',
-            description='Show retained history and auxiliary cost and tokens',
-            handler=lambda _: sessions.cost(),
-            during_turn=True,
-        )
-    )
-    commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
-    updates = Updates(channel=lambda: context.settings.update_channel, current=running())
-
-    commands.register(
-        Command(
-            name='update',
-            description='Show whether a newer Pax is out on updates.channel (stable or main); /update now installs it',
-            handler=lambda args: shell.update(args),
-            complete=lambda args: ('now',) if len(args) <= 1 else (),
-            menu=lambda: update_menu(
-                context,
-                updates,
-                # Whichever session's page asks, the install runs in the session Pax restarts from.
-                run=lambda text: shell.restarter().send_input(text),
-                refusal=lambda: shell.restarter().restart_refusal(),
-                # Every `host.command_menu('update')` caller is a remote UI; the terminal builds its own menu.
-                raise_refusal=True,
-            ),
-        )
-    )
-    commands.register(
-        Command(
-            name='config',
-            description='show|get|set|reset settings',
-            handler=context.config_command,
-            complete=config_completions,
-            during_turn=True,
-            during_turn_subcommands=('show',),
-        )
+    updates = _register_builtin_commands(
+        commands,
+        session=session,
+        sessions=sessions,
+        context=context,
+        models=models,
+        agent=agent,
+        console=console,
+        reset_screen=reset_screen,
+        shell=lambda: shell,
     )
     screen = Screen()
 
@@ -877,17 +657,290 @@ def create_shell(
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
+        shell.shell_jobs.wake_if_waiting()
         await shell.speculation.close()
 
     footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
+        shell.shell_jobs.clear(conversation_id=event.conversation_id)
         # Plugins first, so `compaction` stops a running task writing to a log being deleted.
         await loader.fire(event)
         await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
 
     session.on_delete = on_delete
+    _register_session_commands(commands, shell)
+
+    async def show_resumed(messages: Sequence[ModelMessage]) -> None:
+        # The live panel swaps to the restored conversation; startup output above it stays.
+        if shell.editor is not None:
+            reset_screen()
+        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
+        await render_history(messages, console=console, renderer=renderer)
+
+    sessions.on_resume = show_resumed
+    sessions.show_live = shell.show_live
+    shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
+    _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
+    return shell
+
+
+def _register_builtin_commands(
+    commands: Commands,
+    *,
+    session: Session[DepsT, OutputT],
+    sessions: Sessions[DepsT, OutputT],
+    context: CommandContext,
+    models: ModelResolver,
+    agent: AbstractAgent[DepsT, OutputT],
+    console: Console,
+    reset_screen: Callable[[], None],
+    shell: Callable[[], 'SessionRuntime[DepsT, OutputT]'],
+) -> Updates:
+    """Register the commands that need no session runtime yet (`shell` returns it later); return `/update`'s `Updates`."""
+    store = context.store
+
+    def effort_menu() -> SettingsMenu:
+        # Model settings load provider SDKs; keep them off the startup path.
+        from pydantic_ai_pax.ui.menus.model_menu import model_settings_menu
+
+        model = session.model or _model_label(agent)
+        return model_settings_menu(store, model, settings_as=context.settings_model(model))
+
+    commands.register_many(
+        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
+    )
+    commands.register(
+        Command(
+            name='effort',
+            description='View or set reasoning effort: /effort [VALUE|reset]',
+            handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
+            complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
+            during_turn=True,
+            args_during_turn=True,
+            menu=effort_menu,
+        )
+    )
+    commands.register(
+        Command(
+            name='fast',
+            description='Set the Codex speed: /fast [on|off|ultrafast] (faster uses more ChatGPT credits)',
+            handler=partial(_fast_command, session=session, agent=agent, context=context, store=store),
+            complete=lambda args: ('on', 'off', 'ultrafast') if len(args) <= 1 else (),
+            available=lambda: (
+                provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
+            ),
+            during_turn=True,
+            args_during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='resume',
+            description='Browse or restore a saved session; claude or codex imports theirs',
+            handler=sessions.command,
+            complete=lambda args: IMPORT_SOURCES if len(args) <= 1 else (),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='keys',
+            description='Manage saved API keys',
+            handler=partial(keys_command, store=store),
+            during_turn=True,
+            menu=partial(keys_menu, store=store),
+        )
+    )
+    commands.register(
+        Command(
+            name='login',
+            description=(
+                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+            ),
+            handler=models.login,
+            complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
+            during_turn=True,
+            menu=models.accounts_menu,
+        )
+    )
+    commands.register(
+        Command(
+            name='accounts',
+            description='Add, rename, reorder, and sign out of accounts; MODEL@* tries them all in order',
+            handler=models.accounts,
+            during_turn=True,
+            menu=models.accounts_menu,
+        )
+    )
+    set_ = Command(
+        name='set',
+        description='Change settings; no arguments opens the menu',
+        handler=lambda args: set_command(context, args),
+        complete=lambda args: set_completions(
+            args, plugin_models=context.plugin_models(), saved_models=context.models()
+        ),
+        during_turn=True,
+        menu=lambda: settings_menu(context),
+    )
+    commands.register(set_)
+    commands.register(replace(set_, name='settings', description='Alias of /set'))
+    commands.register(
+        Command(
+            name='project',
+            description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
+            handler=context.project_command,
+            complete=context.project_completions,
+            during_turn=True,
+            during_turn_subcommands=('list',),
+        )
+    )
+    commands.register(
+        Command(
+            name='theme',
+            description='Select a Termflow palette; no arguments opens the picker',
+            handler=lambda args: theme_command(context, args),
+            complete=lambda args: theme.names() if len(args) <= 1 else (),
+            during_turn=True,
+            menu=lambda: settings_menu(context, keys=('display.theme',), title='Theme'),
+            args_during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='permissions',
+            description='Choose what runs without asking: /permissions [full|auto|read-only]',
+            handler=lambda args: permissions_command(context, args),
+            complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
+            during_turn=True,
+            args_during_turn=True,
+            menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
+        )
+    )
+    system_prompt = Command(
+        name='system-prompt',
+        description='View the system prompt and edit your own instructions, sent after the built-in ones',
+        handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
+        during_turn=True,
+        menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
+    )
+    commands.register(system_prompt)
+    commands.register(replace(system_prompt, name='system_prompt', description='Deprecated: use /system-prompt'))
+    commands.register(
+        Command(
+            name='model',
+            description=(
+                'Select any model or fallback chain, or open the picker; also /model add [NAME], '
+                '/model settings [NAME], and /model chains'
+            ),
+            handler=lambda args: model_command(context, args, console=console),
+            complete=lambda args: model_completions(context, args),
+            during_turn=True,
+            during_turn_subcommands=MODEL_SUBCOMMANDS,
+            menu=lambda: models_menu(context),
+        )
+    )
+    # Deprecated spellings of `/model add`, `/model settings`, and `/model chains`, kept working for existing habits.
+    commands.register(
+        Command(
+            name='add_model',
+            description='Deprecated: use /model add',
+            handler=lambda args: model_command(context, ['add', *args], console=console),
+            complete=lambda args: model_completions(context, ['add', *args]),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='model_settings',
+            description='Deprecated: use /model settings',
+            handler=lambda args: model_command(context, ['settings', *args], console=console),
+            complete=lambda args: model_completions(context, ['settings', *args]),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='chain',
+            description='Alias of /model chains: fallback chains live in the /model picker',
+            handler=lambda args: model_command(context, ['chains', *args], console=console),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='help',
+            description='Show commands',
+            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
+            during_turn=True,
+            args_during_turn=True,
+        )
+    )
+
+    async def clear(_: list[str]) -> str:
+        await session.clear()
+        reset_screen()
+        return ''
+
+    clear_ = Command(
+        name='clear',
+        description='Start a new session on a clear screen; the previous session stays saved',
+        handler=clear,
+    )
+    commands.register(clear_)
+    commands.register(replace(clear_, name='new', description='Alias of /clear'))
+    commands.register(
+        Command(
+            name='usage',
+            description='Show tokens and cost per turn',
+            handler=lambda _: sessions.usage(console=console),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='cost',
+            description='Show retained history and auxiliary cost and tokens',
+            handler=lambda _: sessions.cost(),
+            during_turn=True,
+        )
+    )
+    commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
+    updates = Updates(channel=lambda: context.settings.update_channel, current=running())
+
+    commands.register(
+        Command(
+            name='update',
+            description='Show whether a newer Pax is out on updates.channel (stable or main); /update now installs it',
+            handler=lambda args: shell().update(args),
+            complete=lambda args: ('now',) if len(args) <= 1 else (),
+            menu=lambda: update_menu(
+                context,
+                updates,
+                # Whichever session's page asks, the install runs in the session Pax restarts from.
+                run=lambda text: shell().restarter().send_input(text),
+                refusal=lambda: shell().restarter().restart_refusal(),
+                # Every `host.command_menu('update')` caller is a remote UI; the terminal builds its own menu.
+                raise_refusal=True,
+            ),
+        )
+    )
+    commands.register(
+        Command(
+            name='config',
+            description='show|get|set|reset settings',
+            handler=context.config_command,
+            complete=config_completions,
+            during_turn=True,
+            during_turn_subcommands=('show',),
+        )
+    )
+    return updates
+
+
+def _register_session_commands(commands: Commands, shell: 'SessionRuntime[DepsT, OutputT]') -> None:
+    """Register the commands `shell` handles itself."""
     commands.register(
         Command(
             name='plan',
@@ -913,7 +966,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [$model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -939,19 +992,6 @@ def create_shell(
             live=True,
         )
     )
-
-    async def show_resumed(messages: Sequence[ModelMessage]) -> None:
-        # The live panel swaps to the restored conversation; startup output above it stays.
-        if shell.editor is not None:
-            reset_screen()
-        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
-        await render_history(messages, console=console, renderer=renderer)
-
-    sessions.on_resume = show_resumed
-    sessions.show_live = shell.show_live
-    shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
-    _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
-    return shell
 
 
 def _go_live(
@@ -1032,7 +1072,6 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
 
 
 _DROPPED_SHOWN = 20
-_PREVIEW_CHARS = 200
 
 
 def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
@@ -1046,12 +1085,6 @@ def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None
     console.clear()
     if transcript is not None:
         transcript.clear()
-
-
-def _preview(text: str) -> str:
-    """One line of dropped input, cut to `_PREVIEW_CHARS`."""
-    line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
-    return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
 async def _no_switch() -> None:
@@ -1147,6 +1180,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    shell_jobs: ShellJobWatcher = field(init=False)
+    """Per-session watcher for background shell jobs launched by this conversation's runs."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1276,7 +1311,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._closing = True
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
-            *((str(part.content), f' (from {_preview(part.sender)})') for part, _ in self.session.peer_input.pending),
+            *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
         shown = self.process.live.shown_console
@@ -1285,7 +1320,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if dropped:
             lines = [
                 f'Input that never ran{where} is dropped:',
-                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
+                *(f'  {one_line(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
             ]
             if len(dropped) > _DROPPED_SHOWN:
                 lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
@@ -1388,6 +1423,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
             delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
         )
+
+        def wake() -> None:  # the watcher schedules only; `can_wake` above is the gate
+            self.wake()
+
+        self.shell_jobs = ShellJobWatcher(
+            conversation_id=lambda: self.session.summary.id,
+            can_wake=lambda: self.can_wake,
+            wake=wake,
+        )
         self.status.sub_agent = self.tasks.focused
         self.session.runs_task = self.tasks.runs
 
@@ -1406,6 +1450,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             fire=self.loader.fire,
             models=self.context.store.models,
             branch=lambda: fork_conversation(self.session),
+            model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
@@ -1489,6 +1534,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Report that a failing settings-built capability is left out of later turns."""
         self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
 
+    async def _fork_model(self, word: str) -> str | None:
+        """The model a `/fork $MODEL` word names, resolved as in a prompt; `/fork` has no `+EFFORT`."""
+        found = await parse_prompt_overrides(
+            word,
+            session_model=self.session.model or _model_label(self.agent),
+            expand_model=self.session.expand_model,
+            resolve_model=self.session.resolve_model,
+            settings_model=self.context.settings_model,
+            known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+        )
+        if found.effort is not None:
+            raise ValueError("/fork takes no +EFFORT: a fork runs at its model's saved effort.")
+        return found.model
+
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""
         child = Session(
@@ -1505,6 +1564,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
         child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
@@ -1775,9 +1835,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner:
+                async with self.process.tasks.opened(view=self.tasks) as owner, self.shell_jobs.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
+                    self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
                     if self.editor is not None and self.tasks.waiting(self.session.summary.id):
                         self.editor.wake()
@@ -1789,6 +1850,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     return reason
         finally:
             self.session.delegations = None
+            self.session.shell_jobs = None
             await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
@@ -1849,7 +1911,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Input a plugin entered while the editor read for another session, or did not exist yet.
         for entry in self._inbox.take():
             editor.submit(entry)
-        if self._inbox.take_wake() or self._wake_requested or self.tasks.waiting(self.session.summary.id):
+        if (
+            self._inbox.take_wake()
+            or self._wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             editor.wake()
 
     async def show_live(self, conversation_id: str) -> str | None:
@@ -1964,8 +2031,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 menus.start_soon(self._run_mid_turn, text)
 
     def background_running(self) -> bool:
-        """Whether a background fork or a delegated task of this session runs, using the plugins loaded now."""
-        return any(record.status == 'running' for record in self.forks.records) or self.tasks.running()
+        """Whether a background fork, delegated task or watched shell job of this session runs or awaits delivery."""
+        return (
+            any(record.status == 'running' for record in self.forks.records)
+            or self.tasks.running()
+            or self.shell_jobs.busy(self.session.summary.id)
+        )
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
@@ -2092,10 +2163,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return 'exit' if exiting else None
 
     async def _automated_turn(self) -> SessionEndReason | None:
-        """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""
+        """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
-        if not wake_requested and not self.tasks.waiting(self.session.summary.id):
+        if not (
+            wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             return None
         with self._handling_input():
             async with self.forks.busy():
@@ -2163,6 +2238,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         run_level = self.run_plugins()
         configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
+            await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
             if place is None:
@@ -2574,16 +2650,14 @@ def _report_muted(text: str, console: Console) -> None:
 
 async def _execute_command(commands: Commands, text: str, *, console: Console) -> CommandEnd:
     """Run a command and show its result; the caller tells plugins, outside the scope that Esc cancels."""
-    ended = CommandEnd(text=text)
     try:
         result = await commands.execute_async(text)
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
-        if not is_silent(result):
-            ended.output = result
-            console.print(linkify_text(terminal_plain_text(result)), highlight=False)
-            console.print()
+        if is_silent(result):
+            return CommandEnd(text=text)
+        console.print(linkify_text(terminal_plain_text(result)), highlight=False)
+        console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
-        ended.error = exc
         console.print(
             terminal_plain_text(redact_echoed_header_value(str(exc))),
             style=theme.color(theme.ERROR),
@@ -2591,7 +2665,8 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
             highlight=False,
         )
         console.print()
-    return ended
+        return CommandEnd(text=text, error=exc)
+    return CommandEnd(text=text, output=result)
 
 
 def _select_default(context: CommandContext, model: str) -> bool:

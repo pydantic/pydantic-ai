@@ -1,6 +1,6 @@
 """`Workspaces`: make, list, and destroy workspaces of the configured kinds, keeping the registry current.
 
-This is what the `/workspaces` command and the web UI's orchestrator both call. A workspace's sessions run
+This is what the `/worktrees` command and the web UI's orchestrator both call. A workspace's sessions run
 in the Pax that opens them, in its checkout, as any other session does.
 """
 
@@ -39,7 +39,7 @@ async def close_sessions_in(live: LiveSessions, folder: Path) -> None:
     Raises `ValueError`, closing none, when the session asking is one of them, since closing it would cancel
     the asking itself, and `ValueError` for one only its own driver closes, such as the terminal's.
     """
-    inside = [session for session in live.listing() if works_in(session.workspace, folder)]
+    inside = [session for session in live.listing() if works_in(session.directory, folder)]
     current = live.current()
     if current is not None and any(session.id == current.id for session in inside):
         raise ValueError(f'This session works in {folder}. Run this from a session outside it.')

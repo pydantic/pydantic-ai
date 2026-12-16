@@ -122,7 +122,8 @@ def shell_for(tmp_path: Path, model: Model, output: io.StringIO):
     ('text', 'expected'),
     [
         ('fix the bug', (None, 'fix the bug')),
-        ('@openai:gpt-5  fix it ', ('openai:gpt-5', 'fix it')),
+        ('$openai:gpt-5  fix it ', ('openai:gpt-5', 'fix it')),
+        ('$test', ('test', '')),
         ('@test', ('test', '')),
         ('@ fix it', (None, 'fix it')),
         ('@test\tfix it', ('test', 'fix it')),
@@ -173,9 +174,18 @@ async def test_fork_without_history_starts_fresh_with_model_override(tmp_path: P
     await shell.commands.execute_async('/fork @test hello')
     (record,) = shell.forks.records
     await record.task
-    assert model.seen == {}  # `@test` replaced the agent's FunctionModel.
+    assert model.seen == {}  # The deprecated `@test` replaced the agent's FunctionModel.
     assert record.model == 'test'
     assert 'success (no tool calls)' in output.getvalue()
+
+
+async def test_a_dollar_word_that_names_no_model_stays_in_the_prompt(tmp_path: Path) -> None:
+    model, output = Model(), io.StringIO()
+    shell = shell_for(tmp_path, model, output)
+    await shell.commands.execute_async('/fork $HOME is wrong here, fix it')
+    (record,) = shell.forks.records
+    await record.task
+    assert (record.model, model.seen) == ('agent default', {'$HOME is wrong here, fix it': 1})
 
 
 async def test_snapshot_failure_forks_fresh(tmp_path: Path) -> None:
@@ -203,9 +213,9 @@ async def test_cancel_status_and_failures(tmp_path: Path) -> None:
     shell = shell_for(tmp_path, model, output)
     execute = shell.commands.execute_async
 
-    assert await execute('/forks') == 'No forks yet. Start one with /fork [@model] PROMPT.'
+    assert await execute('/forks') == 'No forks yet. Start one with /fork [$model] PROMPT.'
     assert await execute('/fork') == (
-        'Nothing to fork yet. Send a prompt first, or use /fork [@model] PROMPT to run in the background.'
+        'Nothing to fork yet. Send a prompt first, or use /fork [$model] PROMPT to run in the background.'
     )
     assert (
         await Forks(console=Console(file=io.StringIO()), history=lambda: [], spawn=shell.fork_session).fork_command([])
@@ -505,7 +515,7 @@ async def test_a_fork_that_cannot_start_closes_its_turn() -> None:
 
     forks = Forks(console=Console(file=io.StringIO()), history=lambda: [], spawn=spawn, fire=fire)
     with pytest.raises(ValueError, match='Unknown model nope'):
-        await forks.fork_command(['@nope hello'])
+        await forks.fork_command(['$nope hello'])
     assert forks.records == ()
     start, end = events
     assert isinstance(start, TurnStart)
@@ -529,8 +539,8 @@ def test_completion(tmp_path: Path) -> None:
         headless=True,
     )
     forks = shell.forks
-    assert list(forks.complete([''])) == ['cancel', *(f'@{name}' for name in store.models())]
-    assert list(forks.complete(['@test', ''])) == []
+    assert list(forks.complete([''])) == ['cancel', *(f'${name}' for name in store.models())]
+    assert list(forks.complete(['$test', ''])) == []
 
 
 class Script:

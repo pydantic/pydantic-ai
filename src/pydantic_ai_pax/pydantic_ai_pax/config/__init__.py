@@ -64,11 +64,13 @@ CodeModeBackend = Literal['monty', 'ipython']
 CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
-INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md')
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
 """Per directory, the first that exists: Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory.
 
-https://learn.chatgpt.com/docs/agent-configuration/agents-md
+https://learn.chatgpt.com/docs/agent-configuration/agents-md and https://code.claude.com/docs/en/memory
 """
+CLAUDE_GLOBAL_FILE = '~/.claude/CLAUDE.md'
+"""Claude Code's user-global file: only `global_files` loads it, never the walk-up as `~`'s `.claude/CLAUDE.md`."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',
@@ -276,7 +278,7 @@ class Settings(BaseModel):
         default='',
         description=(
             "Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. "
-            '/system_prompt edits them.'
+            '/system-prompt edits them.'
         ),
     )
     repo_context_walk_up_roots: list[_UserPath] = Field(
