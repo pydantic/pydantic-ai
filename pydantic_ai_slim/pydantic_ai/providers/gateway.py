@@ -389,7 +389,7 @@ class _GatewayRequestHook:
         request.headers.update(headers)
 
         # Read per request, so a client shared across runs sends each run's own end user.
-        if (user_id := _run_user.resolve_user_id(None)) is not None:
+        if (user_id := _run_user.USER_ID_VAR.get()) is not None:
             if _GATEWAY_END_USER_ID.fullmatch(user_id):
                 request.headers['X-Pydantic-End-User-Id'] = user_id
             else:

@@ -296,7 +296,8 @@ def get_agent_run_baggage_attributes() -> dict[str, Any]:
     """Return the current agent run's name, run ID, conversation IDs and end user as span attributes.
 
     The name, run ID and `conversation_id` come from OTel baggage. The top-level run's
-    `conversation_id` comes from `_top_level_conversation_id` instead (see there for why).
+    `conversation_id` comes from `_top_level_conversation_id` instead (see there for why). `user.id` comes
+    from the run's `user_id`, not baggage, which incoming request headers also fill.
     """
     attrs: dict[str, Any] = {}
     agent_name = get_baggage(AGENT_NAME_BAGGAGE_KEY)
@@ -309,8 +310,7 @@ def get_agent_run_baggage_attributes() -> dict[str, Any]:
     if conversation_id is not None:
         attrs[CONVERSATION_ID_BAGGAGE_KEY] = conversation_id
     attrs.update(root_conversation_attributes(conversation_id))
-    # Not from baggage, which is also filled from the headers of incoming requests, so any HTTP client could set it.
-    if (user_id := _run_user.resolve_user_id(None)) is not None:
+    if (user_id := _run_user.USER_ID_VAR.get()) is not None:
         attrs['user.id'] = user_id
     return attrs
 

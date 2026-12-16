@@ -24,6 +24,7 @@ from pydantic_ai import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai._run_user import bind_user_id
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, Instrumentation
 from pydantic_ai.models import ModelRequestContext, infer_model
@@ -497,7 +498,7 @@ async def test_gateway_hook_only_changes_requests_to_the_gateway(
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler), follow_redirects=True) as http_client:
         gateway_provider(provider_name, http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
-        with TracerProvider().get_tracer(__name__).start_as_current_span('caller'):
+        with bind_user_id('user-1'), TracerProvider().get_tracer(__name__).start_as_current_span('caller'):
             await http_client.get('https://example.com/data')
             await http_client.get('http://gateway.pydantic.dev/proxy')
             await http_client.get('https://gateway.pydantic.dev:8443/proxy')
@@ -505,15 +506,24 @@ async def test_gateway_hook_only_changes_requests_to_the_gateway(
             await http_client.get(f'{GATEWAY_BASE_URL}/redirect')
 
     # The redirect keeps the Gateway request's `traceparent` because HTTPX copies every header onto a
-    # redirect except `Authorization`, which it drops when the scheme, host or port changes.
-    assert [(str(r.url), r.headers.get('Authorization'), 'traceparent' in r.headers) for r in requests] == snapshot(
+    # redirect except `Authorization`, which it drops when the scheme, host or port changes. The hook drops
+    # the end-user header itself.
+    assert [
+        (
+            str(r.url),
+            r.headers.get('Authorization'),
+            'traceparent' in r.headers,
+            r.headers.get('X-Pydantic-End-User-Id'),
+        )
+        for r in requests
+    ] == snapshot(
         [
-            ('https://example.com/data', None, False),
-            ('http://gateway.pydantic.dev/proxy', None, False),
-            ('https://gateway.pydantic.dev:8443/proxy', None, False),
-            ('https://gateway.pydantic.dev/proxy/openai/models', 'Bearer gw-key', True),
-            ('https://gateway.pydantic.dev/proxy/redirect', 'Bearer gw-key', True),
-            ('https://elsewhere.example.com/landing', None, True),
+            ('https://example.com/data', None, False, None),
+            ('http://gateway.pydantic.dev/proxy', None, False, None),
+            ('https://gateway.pydantic.dev:8443/proxy', None, False, None),
+            ('https://gateway.pydantic.dev/proxy/openai/models', 'Bearer gw-key', True, 'user-1'),
+            ('https://gateway.pydantic.dev/proxy/redirect', 'Bearer gw-key', True, 'user-1'),
+            ('https://elsewhere.example.com/landing', None, True, None),
         ]
     )
 
