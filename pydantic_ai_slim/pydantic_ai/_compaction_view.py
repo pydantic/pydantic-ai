@@ -155,14 +155,7 @@ def _standing_originals(
     A compaction keeps the standing system prompt ahead of its part in a request of its own, so it can't be told
     apart by the message holding it, only by its parts.
     """
-    originals = _leading_standing_system_prompt(history)
-    shown = _leading_standing_system_prompt(messages)
-    aligned = _align(originals, shown)
-    return {
-        id(part): originals[item.start]
-        for part, item in zip(shown, aligned)
-        if item.kind == 'substitute' and item.end - item.start == 1 and aligned.count(item) == 1
-    }
+    return _part_substitutes(_leading_standing_system_prompt(history), _leading_standing_system_prompt(messages))
 
 
 def _substituted_parts(original: ModelMessage, version: ModelMessage) -> dict[int, ModelRequestPart]:
@@ -174,10 +167,15 @@ def _substituted_parts(original: ModelMessage, version: ModelMessage) -> dict[in
     """
     if not isinstance(original, ModelRequest) or not isinstance(version, ModelRequest):
         return {}
-    aligned = _align(original.parts, version.parts)
+    return _part_substitutes(original.parts, version.parts)
+
+
+def _part_substitutes(originals: Sequence[T], shown: Sequence[T]) -> dict[int, T]:
+    """The originals that `shown` has a one-for-one substitute for, by the substitute's `id`."""
+    aligned = _align(originals, shown)
     return {
-        id(part): original.parts[item.start]
-        for part, item in zip(version.parts, aligned)
+        id(part): originals[item.start]
+        for part, item in zip(shown, aligned)
         if item.kind == 'substitute' and item.end - item.start == 1 and aligned.count(item) == 1
     }
 
@@ -200,10 +198,9 @@ class CompactionView:
     """The persistent original of a message in `messages` that stands for one history message, by `id`."""
     _sent: dict[int, ModelMessage]
     """This request's version of a message in `messages` that stands for one history message, by `id`."""
-    _standing: dict[int, SystemPromptPart]
-    """The persistent original of a standing system prompt part this request substituted, by the substitute's `id`."""
-    _substituted: dict[int, ModelRequestPart]
-    """The persistent original of a part of a history message this request substituted, by the substitute's `id`."""
+    _part_originals: dict[int, ModelRequestPart]
+    """The persistent original of a part this request substituted, by the substitute's `id`: a part of a history
+    request, or of the standing system prompt."""
 
     @classmethod
     def of(cls, history: Sequence[ModelMessage], view: Sequence[ModelMessage]) -> CompactionView:
@@ -251,8 +248,7 @@ class CompactionView:
             aligned,
             persistent,
             sent,
-            _standing_originals(history, messages),
-            substituted,
+            {**substituted, **_standing_originals(history, messages)},
         )
 
     def _kept_start(self, kept: int) -> int:
@@ -281,7 +277,7 @@ class CompactionView:
     def _persistent_original(self, message: ModelMessage) -> ModelMessage:
         if (original := self._persistent.get(id(message))) is not None:
             return original
-        originals: dict[int, ModelRequestPart] = {**self._substituted, **self._standing}
+        originals = self._part_originals
         if isinstance(message, ModelRequest) and any(id(part) in originals for part in message.parts):
             return replace(message, parts=[originals.get(id(part), part) for part in message.parts])
         return message
