@@ -22,7 +22,7 @@ class SkillListingPart(
     `SKILL.md` is at `'user'` [authority][pydantic_ai.workspaces.Workspace.authority_of].
 
     Framed data on the user channel, with a note attributing it to the user's file, never in the instructions or a tool
-    definition. Find them in history by this type.
+    definition.
     """
 
     skill: str
@@ -43,7 +43,7 @@ class SkillPart(
     [authority][pydantic_ai.workspaces.Workspace.authority_of].
 
     Framed data on the user channel, with a note attributing it to the user's file, never in the instructions or a tool
-    result. Find them in history by this type.
+    result.
     """
 
     skill: str

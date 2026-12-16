@@ -50,7 +50,8 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.skills import DuplicateNames, SkillListingPart, SkillPart, Skills, SkippedSkill
+from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill
+from pydantic_ai_harness.skills._parts import SkillListingPart, SkillPart
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._recording_durability import RecordingDurability

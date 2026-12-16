@@ -207,14 +207,12 @@ workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry o
 `'user'`), works without the model calling `list_skills` first. It still stays
 out of the catalog, the instructions and every tool definition, but:
 
-- Each such skill is listed in the conversation as a
-  `SkillListingPart`: its name, description and
+- Each such skill is listed in the conversation: its name, description and
   `when_to_use`, framed on the user channel with a note attributing it to the
   user's `SKILL.md`. A conversation lists a skill once, again when its listing
   changes, and again after a compaction drops it.
 - `load_skill` adds the skill's instructions to the conversation right after its
-  result, as a `SkillPart` framed the same way, rather than returning them as
-  tool output.
+  result, framed the same way, rather than returning them as tool output.
 
 `list_skills` lists these skills as well, and `read_skill_file` returns their
 files as tool output, as for any skill below `'operator'`. Like all framing, this

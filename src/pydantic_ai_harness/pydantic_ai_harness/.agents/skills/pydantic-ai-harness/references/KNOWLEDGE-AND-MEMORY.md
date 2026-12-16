@@ -427,9 +427,8 @@ Gotchas:
   with; skips warn once, at run start. With `read_files=True`, `read_skill_file` reads a listed skill's files
   without a `load_capability` first, also as tool output; an `'operator'` skill must still be loaded.
   A skill at `'user'` authority (e.g. `LocalWorkspace(..., authority='user')`) is additionally listed in the
-  conversation as a `SkillListingPart`, and `load_skill` adds its body after its result as a `SkillPart` instead of
-  returning it: framed data on the user channel attributed to the user's `SKILL.md`, never in instructions or tool
-  definitions. Find them in history by type (`from pydantic_ai_harness.skills import SkillListingPart, SkillPart`).
+  conversation, and `load_skill` adds its body after its result instead of returning it: framed data on the user
+  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions.
 - Instructions that are not `SKILL.md` packages in a directory go in a core deferred
   `Capability(id=..., description=..., instructions=..., defer_loading=True)` instead: ones defined
   in Python, files in a custom format

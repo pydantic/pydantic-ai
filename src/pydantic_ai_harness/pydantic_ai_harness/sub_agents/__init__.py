@@ -59,7 +59,6 @@ from pydantic_ai_harness.sub_agents._parent_message import (
     ParentMessagePart,
     TaskAuthority,
 )
-from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from pydantic_ai_harness.sub_agents._tasks import (
     DelegationReports,
     DelegationSnapshot,
@@ -119,8 +118,6 @@ __all__ = [
     'SavedTaskProblem',
     'SavedTasks',
     'SubAgent',
-    'SubAgentDefinitionPart',
-    'SubAgentListingPart',
     'SubAgentMessageEvent',
     'SubAgentToolset',
     'SubAgentTransport',

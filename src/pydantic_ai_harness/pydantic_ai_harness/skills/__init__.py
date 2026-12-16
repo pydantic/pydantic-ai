@@ -10,15 +10,12 @@ from pydantic_ai_harness.skills._loader import (
     SkipReason,
     UnknownNames,
 )
-from pydantic_ai_harness.skills._parts import SkillListingPart, SkillPart
 
 __all__ = [
     'DuplicateNames',
     'MissingDirectories',
     'SkillCatalog',
     'SkillDefinition',
-    'SkillListingPart',
-    'SkillPart',
     'SkipReason',
     'SkippedSkill',
     'Skills',

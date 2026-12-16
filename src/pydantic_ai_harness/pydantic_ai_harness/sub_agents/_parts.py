@@ -19,7 +19,7 @@ class SubAgentListingPart(
 
     Its content is the agent's name, then its description. Its definition file is at `'user'`
     [authority][pydantic_ai.workspaces.Workspace.authority_of], so neither goes in the parent's instructions or the
-    delegation tool's definition. Find them in history by this type.
+    delegation tool's definition.
     """
 
     agent_name: str
@@ -37,7 +37,7 @@ class SubAgentDefinitionPart(
     """The instructions of a disk sub-agent at `'user'` authority, as its own run states them in its user turn.
 
     Its definition file is at `'user'` [authority][pydantic_ai.workspaces.Workspace.authority_of], so its body goes in
-    the conversation, framed, rather than in the sub-agent's instructions. Find them in history by this type.
+    the conversation, framed, rather than in the sub-agent's instructions.
     """
 
     agent_name: str

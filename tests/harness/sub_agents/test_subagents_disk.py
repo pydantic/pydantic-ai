@@ -46,12 +46,12 @@ from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.sub_agents import (
     AgentOverride,
     SubAgent,
-    SubAgentListingPart,
     SubAgents,
     TaskAssignedEvent,
     TaskControl,
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
+from pydantic_ai_harness.sub_agents._parts import SubAgentListingPart
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
 
