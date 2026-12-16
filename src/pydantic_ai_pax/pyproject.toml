@@ -69,7 +69,8 @@ dependencies = [
     "uvicorn>=0.38.0",
     "genai-prices>=0.1.7",
     # Pinned exactly: a single maintainer publishes this small package, so no new release reaches Pax installs
-    # without a reviewed PR. 1.1's `ScreenBuffer` measures grapheme clusters, as the transcript panel's wrapping does with `wcwidth`.
+    # without a reviewed PR. 1.1's `ScreenBuffer` measures grapheme clusters, as the transcript panel's wrapping
+    # does with `wcwidth`.
     "termflow-md==1.1.0",
     # 0.3.0 adds `iter_graphemes`, which the transcript panel folds rows with.
     "wcwidth>=0.3.0",
