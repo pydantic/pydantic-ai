@@ -573,6 +573,10 @@ class TestFromLogfireConfiguration:
     def owned_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import logfire.query_client
 
+        # `logfire.configure()` reads these when an argument is `None`, so a developer's shell or `.env` would
+        # otherwise decide what each test configures.
+        for name in ('LOGFIRE_API_KEY', 'LOGFIRE_SERVICE_NAME', 'LOGFIRE_ENVIRONMENT'):
+            monkeypatch.delenv(name, raising=False)
         OwnedClient.made = []
         monkeypatch.setattr(logfire.query_client, 'AsyncLogfireQueryClient', OwnedClient)
 
