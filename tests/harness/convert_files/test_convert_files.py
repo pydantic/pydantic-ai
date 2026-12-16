@@ -207,13 +207,13 @@ class TestConvertFiles:
 
         def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             requests.append(messages)
+            if len(requests) == 1:
+                return ModelResponse(parts=[ToolCallPart('screenshot', {}, tool_call_id='call-1')])
             last = messages[-1]
             assert isinstance(last, ModelRequest)
-            if any(isinstance(part, UserPromptPart) and not isinstance(part.content, str) for part in last.parts):
-                return ModelResponse(parts=[TextPart('done')])
-            if any(isinstance(part, ToolReturnPart) for part in last.parts):
-                return ModelResponse(parts=[TextPart('waiting')])
-            return ModelResponse(parts=[ToolCallPart('screenshot', {}, tool_call_id='call-1')])
+            # The result may arrive with the tool's acknowledgement or in a later request, depending on scheduling.
+            framed = any(isinstance(part, UserPromptPart) and not isinstance(part.content, str) for part in last.parts)
+            return ModelResponse(parts=[TextPart('done' if framed else 'waiting')])
 
         bmp = BinaryContent(_image('BMP'), media_type='image/bmp', identifier='shot-1')
         agent = Agent(
