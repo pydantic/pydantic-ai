@@ -1154,7 +1154,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         extra_headers, timeout = self._build_request_options(settings)
         # The SDK types `count`'s `input` and `tools` as narrower unions than `create`'s (no media user message,
         # no `clock` tool), but the endpoint accepts the `clock` tool of a persistent reasoning request, which
-        # `tests/models/test_openai_responses.py::test_responses_count_tokens_with_clock` pins. Sending both in the
+        # `tests/models/test_openai_persistent.py::test_persistent_reasoning_count_tokens` pins. Sending both in the
         # body keeps the request identical to what `create` sends; the user's `extra_body` still wins.
         body: dict[str, object] = {'input': request_params.input}
         if not isinstance(request_params.tools, Omit):

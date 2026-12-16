@@ -11,7 +11,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "213"
+      - "202"
       content-type:
       - application/json
       host:
@@ -28,7 +28,7 @@ interactions:
         tool_choice: auto
         input:
         - role: user
-          content: What time is it?
+          content: start
         tools:
         - type: clock
   response:
@@ -43,7 +43,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "810"
+      - "91"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -54,5 +54,5 @@ interactions:
       type: json
       content:
         object: response.input_tokens
-        input_tokens: 270
-  recorded_at: 2026-12-15T21:28:35.431936+00:00
+        input_tokens: 266
+  recorded_at: 2026-12-16T02:26:48.260938+00:00

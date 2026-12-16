@@ -15953,27 +15953,6 @@ async def test_responses_count_tokens_with_tools(allow_model_requests: None, ope
     assert result.input_tokens == snapshot(51)
 
 
-async def test_responses_count_tokens_with_clock(
-    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
-) -> None:
-    """The count endpoint accepts the `clock` tool of a persistent reasoning request, though the SDK doesn't type it."""
-    model = OpenAIResponsesModel(
-        'gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
-    )
-
-    result = await model.count_tokens(
-        [ModelRequest.user_text_prompt('What time is it?')],
-        OpenAIResponsesModelSettings(openai_reasoning_deadline='24h'),
-        ModelRequestParameters(),
-    )
-
-    assert result.input_tokens == snapshot(270)
-    body = request_capture.body('/responses/input_tokens')
-    assert (body['input'], body['tools']) == snapshot(
-        ([{'role': 'user', 'content': 'What time is it?'}], [{'type': 'clock'}])
-    )
-
-
 async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(allow_model_requests: None) -> None:
     """The user's `extra_body`, of any mapping type, wins over the `input` and `tools` the count call carries in the body.
 

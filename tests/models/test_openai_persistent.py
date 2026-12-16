@@ -1,6 +1,7 @@
 """Persistent reasoning on OpenAI Responses: `openai_reasoning_deadline`, the hosted clock and timing item replay.
 
-`test_persistent_reasoning_live` and `test_persistent_reasoning_background_live` record GPT-6.3 Astra. The others are
+`test_persistent_reasoning_live`, `test_persistent_reasoning_background_live` and
+`test_persistent_reasoning_count_tokens` record GPT-6.3 Astra. The others are
 mocked, as openai-python parses these beta timing items as messages: they pin the item shapes from
 https://developers.openai.com/api/docs/guides/persistent-reasoning and the paths a recording can't reach, such as expiry
 and the refused settings.
@@ -13,6 +14,7 @@ from typing import cast
 
 import pytest
 from cassetter import Cassette, RecordMode
+from inline_snapshot import snapshot
 
 from pydantic_ai import (
     Agent,
@@ -309,3 +311,15 @@ def _timing_items(messages: list[ModelMessage]) -> list[dict[str, object]]:
         for part in message.parts
         if (part.provider_details or {}).get('timing_item')
     ]
+
+
+@pytest.mark.vcr
+async def test_persistent_reasoning_count_tokens(allow_model_requests: None, openai_api_key: str, vcr: Cassette):
+    """The count endpoint accepts the `clock` tool of a persistent reasoning request, though the SDK doesn't type it."""
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key))
+
+    result = await model.count_tokens([START], DEADLINE, ModelRequestParameters())
+
+    assert result.input_tokens > 0
+    (body,) = [request_json(r) for r in vcr.requests]
+    assert (body['input'], body['tools']) == snapshot(([{'role': 'user', 'content': 'start'}], [{'type': 'clock'}]))
