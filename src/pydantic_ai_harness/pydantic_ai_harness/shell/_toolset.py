@@ -14,19 +14,28 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import anyio
+from pydantic import AliasChoices, Field
 
 from pydantic_ai import RunContext
-from pydantic_ai.exceptions import ModelRetry, ToolFailed
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
-from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._code_tools import NATIVE_IN_CODE_MODE
+from pydantic_ai_harness._events import event_ctx
+from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._events import (
+    CommandBackgroundedEvent,
+    CommandCollectedEvent,
+)
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans, settle_job, track_job
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
     format_exit_code,
@@ -35,8 +44,15 @@ from pydantic_ai_harness.shell._limits import (
     validate_byte_limit,
     validate_file_limit,
 )
-from pydantic_ai_harness.shell._persistent import MAX_FOREGROUND_WAIT, CommandMode, run_persistent_command
+from pydantic_ai_harness.shell._persistent import (
+    MAX_FOREGROUND_WAIT,
+    CommandMode,
+    backgrounded_event,
+    run_persistent_command,
+    stop_failed_call,
+)
 from pydantic_ai_harness.shell._policy import is_interactive_command, recoverable, run_model_command
+from pydantic_ai_harness.shell._temporal import unit_abandoned
 
 RUN_SCOPED_TOOL_NAMES: tuple[str, ...] = ('run_command', 'start_command', 'check_command', 'stop_command')
 """The default tools. Background commands keep running until they exit, `stop_command` stops them, or the workspace ends."""
@@ -127,6 +143,9 @@ _WINDOWS_JOB_HINT = (
 )
 """`_POSIX_JOB_HINT` for a `'windows'` workspace."""
 
+NO_JOB_NOTIFICATION_HINT = 'No notification arrives when a background job finishes.'
+"""What the `shell` description says about finished jobs; a watcher replaces it when it notifies automatically."""
+
 
 class ShellToolset(FunctionToolset[AgentDepsT]):
     """Gives an agent the ability to execute shell commands in the run's workspace.
@@ -199,8 +218,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         self._register_tools()
 
     def _register_tools(self) -> None:
-        command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
-        registrations: dict[str, Callable[..., Awaitable[str]]] = {
+        command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell', NATIVE_IN_CODE_MODE: True}
+        registrations: dict[str, Callable[..., Awaitable[str | ToolReturn[str]]]] = {
             'run_command': self.run_command,
             'start_command': self.start_command,
             'check_command': self.check_command,
@@ -212,6 +231,11 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 metadata: dict[str, Any] = (
                     command_metadata.copy() if name in ('run_command', 'start_command', PERSISTENT_TOOL_NAME) else {}
                 )
+                if name == 'start_command':
+                    metadata['starts_background_command'] = True
+                if name in ('check_command', 'stop_command'):
+                    # Native beside `start_command`, so a command's id never crosses into `run_code`.
+                    metadata[NATIVE_IN_CODE_MODE] = True
                 if name in ('run_command', PERSISTENT_TOOL_NAME):
                     metadata['temporal'] = {'start_to_close_timeout': timedelta(seconds=MAX_FOREGROUND_WAIT + 30)}
                 self.add_function(registrations[name], name=name, metadata=metadata or None)
@@ -267,9 +291,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if ctx.workspace.platform == 'windows':
             # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
-            if (shell := tools.get('shell')) is not None and shell.tool_def.description is not None:
+            if (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None and shell.tool_def.description is not None:
                 description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
-                tools['shell'] = replace(shell, tool_def=replace(shell.tool_def, description=description))
+                tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
         return tools
 
     async def call_tool(
@@ -283,21 +307,33 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
         Tools place control metadata (status, exit code, `start_command`'s ID
         line) at the end of their responses, so keeping the tail preserves it
-        without any per-tool cases here. Only `str` results, `ModelRetry` and
-        `ToolFailed` messages are masked and capped; a future tool returning rich
-        content (e.g. `ToolReturn`) needs this seam extended.
+        without any per-tool cases here. `str` results, `ToolReturn` string
+        `return_value`s, and `ModelRetry`/`ToolFailed` messages are masked and
+        capped; a future tool returning rich `ToolReturn.content` needs this
+        seam extended.
         """
         try:
-            result = await super().call_tool(name, tool_args, ctx, tool)
+            result: object = await super().call_tool(name, tool_args, ctx, tool)
         except (ModelRetry, ToolFailed) as exc:
             if (masked := self._redact(exc.message)) == exc.message:
                 raise
             raise type(exc)(masked) from None
-        if not isinstance(result, str):
+        text = result.return_value if is_tool_return(result) else result
+        if not isinstance(text, str):
             return result
         if self._secret_values:
-            result = self._redact_tail(result)
-        return truncate_tail(result, self._max_output_chars)
+            text = self._redact_tail(text)
+        capped = truncate_tail(text, self._max_output_chars)
+        # A cap too small for the marker leaves a bare tail, which reads as a command's own output.
+        bare_tail = capped != text and not capped.startswith(TRUNCATION_MARKER_START)
+        if is_tool_return(result):
+            if bare_tail:
+                kept: dict[str, object] = {**(result.metadata or {}), TRUNCATED_METADATA_KEY: True}
+                return replace(result, return_value=capped, metadata=kept)
+            return replace(result, return_value=capped)
+        if bare_tail:
+            return ToolReturn(capped, metadata={TRUNCATED_METADATA_KEY: True})
+        return capped
 
     def _redact_tail(self, text: str) -> str:
         """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.
@@ -511,20 +547,25 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     @recoverable
     async def run_command(
-        self, ctx: RunContext[AgentDepsT], command: str, *, timeout_seconds: float | None = None
+        self,
+        ctx: RunContext[AgentDepsT],
+        command: str,
+        *,
+        # `timeout_seconds`, the former name, still validates so calls recorded before the rename do too.
+        timeout: Annotated[float | None, Field(validation_alias=AliasChoices('timeout', 'timeout_seconds'))] = None,
     ) -> str:
         """Execute a shell command and return its output.
 
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout_seconds: Maximum seconds to wait (default: 30).
+            timeout: Maximum seconds to wait (default: 30).
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
         """
         self._check_command(command)
-        timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
+        timeout = timeout if timeout is not None else self._default_timeout
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False
@@ -560,7 +601,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         *,
         mode: CommandMode = 'foreground',
         timeout: float | None = None,
-    ) -> str:
+    ) -> ToolReturn[str]:
         """Run a shell command and return its output.
 
         Foreground (the default) waits up to `timeout` seconds (at most 270) and
@@ -623,7 +664,20 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             job_id=_job_id(ctx),
         )
-        return f'Started background command: {command!r}\nID: {ctx.workspace.paths.basename(job.directory)}'
+        command_id = ctx.workspace.paths.basename(job.directory)
+        track_job(ctx, command_id, command)
+        try:
+            await _emit_best_effort(
+                ctx,
+                backgrounded_event(ctx, job, command_id, command, 'start_command'),
+            )
+        except BaseException as error:
+            # No ID can be returned, so the launch must not outlive the call (mirrors `run_persistent_command`).
+            if not unit_abandoned(ctx):  # pragma: no branch
+                await stop_failed_call(job, error)
+                settle_job(ctx, command_id)
+            raise
+        return f'Started background command: {command!r}\nID: {command_id}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
@@ -648,6 +702,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        if not running:
+            settle_job(ctx, command_id)
         stdout, stderr = await self._read_bg_output(job)
 
         parts = [
@@ -656,6 +712,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ]
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
+        if not running:
+            await _emit_best_effort(ctx, CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
 
     @recoverable
@@ -681,6 +739,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 # A group that ignored SIGTERM is killed with SIGKILL, which its wrapper cannot
                 # outlive to publish a status: the command is stopped, with no exit code to report.
                 _, exit_code = await job.status()
+        settle_job(ctx, command_id)
 
         stdout, stderr = await self._read_bg_output(job)
         parts = [_labelled(stdout, stderr, empty='(no output)'), '[stopped]']
@@ -694,7 +753,26 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
+        await _emit_best_effort(ctx, CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
+
+
+async def _emit_best_effort(
+    ctx: RunContext[AgentDepsT], event: CommandBackgroundedEvent | CommandCollectedEvent
+) -> None:
+    """Emit a shell lifecycle event when it can reach the run's event stream.
+
+    Best-effort: a bare `ShellToolset`, a durable unit whose events can't reach the stream now, or a
+    hand-built `RunContext` with no stream skips silently instead of failing the tool call. Core's
+    `emit` raises `UserError` when there's no stream to emit into, so catch that rather than probing
+    core's private buffer.
+    """
+    try:
+        gated = event_ctx(ctx, 'Shell')
+        if gated is not None:
+            await gated.emit(event)
+    except UserError:
+        return
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:
