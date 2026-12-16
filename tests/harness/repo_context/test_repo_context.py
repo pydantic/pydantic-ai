@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -2252,10 +2252,10 @@ NESTED BODY
         retarget_once = functools.cache(retarget)
 
         async def retarget_before_the_lookup(
-            workspace: Workspace, directory: Path, filenames: Sequence[str]
+            workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
         ) -> ContextFile | None:
             await anyio.to_thread.run_sync(retarget_once)
-            return await original(workspace, directory, filenames)
+            return await original(workspace, directory, filenames, exclude)
 
         monkeypatch.setattr(
             'pydantic_ai_harness.repo_context._capability.find_dir_context_file', retarget_before_the_lookup
