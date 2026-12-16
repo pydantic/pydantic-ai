@@ -4056,7 +4056,7 @@ class CountedRequestsWorkflow:
 async def test_durability_capability_state_is_refused_inside_an_activity(client: Client):
     """The hook reads the state in the workflow; the tool's activity can't reach it, so reading it there raises.
 
-    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    Not a VCR test: it checks what a Temporal activity can read; the model is a `FunctionModel`.
     """
     async with Worker(
         client,
@@ -4125,7 +4125,9 @@ class CopyCallsWorkflow:
 async def test_durability_copy_capability_state_crosses_into_activities(client: Client):
     """Each tool activity gets the value the workflow holds, and its change comes back in the activity's result.
 
-    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    A replay takes the change from the recorded result, so it reproduces the run without a conflict.
+
+    Not a VCR test: it pins what Temporal records and replays for copied state; the model is a `FunctionModel`.
     """
     async with Worker(
         client,
@@ -4133,11 +4135,25 @@ async def test_durability_copy_capability_state_crosses_into_activities(client: 
         workflows=[CopyCallsWorkflow],
         plugins=[AgentPlugin(_copy_calls_agent)],
     ):
-        output = await client.execute_workflow(
+        handle = await client.start_workflow(
             CopyCallsWorkflow.run, args=['hi'], id=CopyCallsWorkflow.__name__, task_queue=TASK_QUEUE
         )
-    # The second activity started from the change the first one recorded.
-    assert output == 'counted 2'
+        # The second activity started from the change the first one recorded.
+        assert await handle.result() == 'counted 2'
+        history = await handle.fetch_history()
+
+    activities = [name.rsplit('__', 2)[-2:] for name in scheduled_activity_types(history)]
+    assert activities == snapshot(
+        [
+            ['copy_calls', 'model_request'],
+            ['copy_calls', 'call_tool'],
+            ['copy_calls', 'model_request'],
+            ['copy_calls', 'call_tool'],
+            ['copy_calls', 'model_request'],
+        ]
+    )
+    replay = await Replayer(workflows=[CopyCallsWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 # --- A per-step drop, deactivated at the step that drops it ---
