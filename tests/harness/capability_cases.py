@@ -110,7 +110,6 @@ from pydantic_ai_harness.conversation_search import ConversationSearch, Snapshot
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
-from pydantic_ai_harness.memory import InMemoryMemoryStore, Memory
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_harness.plan_mode import PlanModeGuard
@@ -381,11 +380,6 @@ def _check_reset(merged: ResetCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
-def _seeded_memory(_: Path) -> list[AbstractCapability[None]]:
-    # Seeded under the agent's scope, as an empty store's snapshot is skipped and its stream would never be sent.
-    return [Memory(store=InMemoryMemoryStore({'main/MEMORY.md': 'The user prefers tabs.'}))]
-
-
 def _report_remaining_budget(_: Path) -> list[AbstractCapability[None]]:
     # A daily budget gives it a figure to report, as it reports nothing while there is no limit to count down.
     spend = SpendLimits[None](budgets=[Budget(tokens=100_000, window='day')])
@@ -513,7 +507,7 @@ CASES: dict[str, CapabilityCase] = {
             'one notebook per id, and its store and namespace are a tenant boundary; two that differ need their own ids',
             lambda cls: (cls(namespace='first'), cls(namespace='second')),
         ),
-        calls=replace(CALLS['Memory'], build=_seeded_memory),
+        calls=CALLS['Memory'],
         durable_steps=DurableSteps(
             requests=('memory.write',),
             dbos=(
@@ -537,7 +531,13 @@ CASES: dict[str, CapabilityCase] = {
             Stream('tool_definitions', 'operator', 'operator', None),
             Stream('tool_returns', 'tool-result', 'none', None),
             # The snapshot of what an earlier run wrote, enqueued at the start of a run.
-            Stream('capability_parts', 'model', 'none', None),
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent="the public calls' store starts empty, and an empty store's snapshot is skipped",
+            ),
             # The same snapshot from a `FileMemoryStore` whose `MEMORY.md` is below 'operator' authority in its
             # workspace, attributed to that file's author.
             Stream(

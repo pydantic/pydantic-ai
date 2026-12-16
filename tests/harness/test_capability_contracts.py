@@ -734,12 +734,16 @@ def test_effective_authority_reads_an_instruction_delta_from_its_source() -> Non
 
 @pytest.mark.parametrize('name', _cases(DECLARES_STREAMS))
 def test_a_capability_declares_its_streams(name: str) -> None:
+    """Not a VCR test: reads the cases table, with no provider request."""
     declared = CASES[name].streams is not None
     _assert_holds(DECLARES_STREAMS, name, [] if declared else ['it declares no `streams`'])
 
 
 def test_pending_streams_backfill() -> None:
-    """The cases whose `streams` are still to be declared: a PR that declares one lowers the count, and none raises it."""
+    """The cases whose `streams` are still to be declared: a PR that declares one lowers the count, and none raises it.
+
+    Not a VCR test: reads the cases table, with no provider request.
+    """
     pending = sorted(
         name for name, exempt in DECLARES_STREAMS.exempt.items() if exempt.reason.startswith(PENDING_STREAMS)
     )
