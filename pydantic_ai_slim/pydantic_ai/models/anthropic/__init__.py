@@ -111,6 +111,7 @@ from .. import (
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
+    _fit_tool_call_ids,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
@@ -1163,6 +1164,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
         other models served over the same API, unless the provider's profile already sets it.
 
+        `restricts_tool_call_id_characters` is on for the `AsyncAnthropic` client itself, where the rejection it avoids
+        is verified, and off for every other client, its subclasses included, unless the provider's profile already
+        sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1248,6 +1253,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
             profile = merge_profile(
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
+            )
+
+        if 'restricts_tool_call_id_characters' not in profile:
+            profile = merge_profile(
+                profile,
+                # Absent from `DEFAULT_PROFILE` on purpose: the `not in profile` check above needs it unset.
+                # The rejection of a `tool_use.id` outside `^[a-zA-Z0-9_-]+$` was reproduced on the Claude API,
+                # directly and through the Gateway, and not on the other clients:
+                # https://github.com/pydantic/pydantic-ai/issues/14062
+                AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
             )
         return profile
 
@@ -3263,6 +3278,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
+        # `Model.prepare_messages` fits the IDs first, and this pass then changes nothing. A request it didn't
+        # prepare, like the continuation of a suspended response or a direct `Model.request`, is fitted here.
+        messages = _fit_tool_call_ids(messages, self.profile)
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
