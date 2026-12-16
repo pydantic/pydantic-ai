@@ -1110,6 +1110,49 @@ async def test_no_content_reaches_telemetry_from_an_argument_a_validation_hook_w
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_an_argument_a_validation_hook_writes_on_a_rejected_call(
+    include_content: bool,
+) -> None:
+    """The `gen_ai.tool.call.arguments` of a rejected call shows `[REDACTED]` for a value a `before_tool_validate` hook wrote.
+
+    Only that attribute is asserted: the validation error text and the retry prompt repeat the rejected input, which is
+    a separate topic from the arguments attribute.
+    """
+    settings, exporter = redacted_setup(include_content)
+
+    class WriteArgument(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+        ) -> str | dict[str, Any]:
+            assert isinstance(args, dict)
+            return {**args, 'count': SECRETS['hook_added_args']}
+
+    requests = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'count': 1})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings), WriteArgument()])
+
+    @agent.tool_plain
+    def lookup(count: int) -> str:  # pragma: no cover
+        raise AssertionError('the arguments do not validate')
+
+    await agent.run('plain prompt')
+
+    arguments = [
+        span.attributes['gen_ai.tool.call.arguments']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.arguments' in span.attributes
+    ]
+    assert arguments == (['{"count":"[REDACTED]"}'] if include_content else [])
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_deferred_capability_catalog(include_content: bool) -> None:
     """A deferred capability's description, in the catalog instructions and in the request parameters' catalog."""
     settings, exporter = redacted_setup(include_content)
