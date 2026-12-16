@@ -996,14 +996,14 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
             if mode == 'next-checkpoint':
                 # Older entries keep their own timing and never hold the new draft back.
                 assert live.buffer.text == ''
-                check_checkpoint('Checkpoint queued: 1')
+                check_checkpoint('Steering at next checkpoint: 1')
                 assert delivered == [] and len(seen) == 1
             release.set()
             await completed.wait()
             await anyio.wait_all_tasks_blocked()
             assert len(seen) == 1 and not other_completed.is_set()
             assert not delivered
-            assert ('Checkpoint queued: 1' in '\n'.join(live.frame())) is (mode == 'next-checkpoint')
+            assert ('Steering at next checkpoint: 1' in '\n'.join(live.frame())) is (mode == 'next-checkpoint')
             other_release.set()
         assert completed.is_set() and other_completed.is_set() and not session.running
         assert len(seen) == 2
@@ -1019,8 +1019,8 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
         if expected:
             assert not live.interrupts.active
             live.paint()
-            check_checkpoint('Delivered to history: 1')
-            assert 'Checkpoint queued' not in '\n'.join(live.frame())
+            check_checkpoint('Steering delivered: 1')
+            assert 'Steering at next checkpoint' not in '\n'.join(live.frame())
             assert live.buffer.text == ''
         assert 'older' not in prompts
         assert any(

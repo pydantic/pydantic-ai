@@ -1867,9 +1867,9 @@ approval questions, then reaches the next feasible model request. If a response
 would end the run, native enqueue requests another response. It cannot change a
 request already sent. Older queued entries keep their after-turn timing: Enter never
 opens a menu or waits for them. The line below the draft shows checkpoint status without
-replacing the model footer. **Checkpoint queued** counts accepted prompts still
-waiting for inclusion. **Delivered to history** means they joined the run history, not that
-the provider acknowledged them. If the run stops first, **Not delivered** tells
+replacing the model footer. **Steering at next checkpoint** counts accepted messages still
+waiting for the next model request. **Steering delivered** counts those the turn's run included in its history,
+which is not an acknowledgement from the provider; it stays until the next turn starts. If the run stops first, **Not delivered** tells
 you to recall and retry. A draft the run does not take, because it has already ended
 while the turn finishes or is not accepting steering, is queued once after any older
 entries to run when the turn ends, and the footer says why (`Run was ending; queued to

@@ -2442,11 +2442,11 @@ class Session(Generic[DepsT, OutputT]):
     def steering_status(self) -> str:
         """Core delivery means inclusion in history, not an acknowledgement from the provider."""
         if count := len(self._pending_steering) + len(self._steering_ids):
-            return f'Checkpoint queued: {count}'
+            return f'Steering at next checkpoint: {count}'
         if self.unread_steering and not self.running:
             return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
         if self._delivered_steering:
-            return f'Delivered to history: {self._delivered_steering}'
+            return f'Steering delivered: {self._delivered_steering}'
         return ''
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:

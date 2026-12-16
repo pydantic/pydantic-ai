@@ -350,7 +350,7 @@ async def test_checkpoint_and_peer_reply_arrive_before_deferred_work(tmp_path: P
             assert runtime.send_message('later', sender='bob') == 'queued'
             assert runtime.send_message('reply', sender='bob', steer=True) == 'steered'
             assert runtime.steer('correction')
-            assert len(seen) == 1 and runtime.session.steering_status() == 'Checkpoint queued: 1'
+            assert len(seen) == 1 and runtime.session.steering_status() == 'Steering at next checkpoint: 1'
             release.set()
             await until(fleet.live, lambda: runtime.idle and not home.queued)
     initial, checkpoint, continued, deferred, first, second = seen

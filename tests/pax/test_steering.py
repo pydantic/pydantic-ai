@@ -92,10 +92,10 @@ async def test_checkpoint_refusal_queues_the_draft_once_after_the_turn() -> None
                 live.buffer.replace('steer me')
                 live.feed('enter')
                 assert live.buffer.text == '' and not live.queued_messages
-                assert session.steering_status() == 'Checkpoint queued: 1'
+                assert session.steering_status() == 'Steering at next checkpoint: 1'
                 release.set()
                 live.feed('escape')
-        assert session.steering_status() == 'Delivered to history: 1'
+        assert session.steering_status() == 'Steering delivered: 1'
 
 
 @pytest.mark.parametrize('retry', [False, True])
@@ -138,14 +138,14 @@ async def test_checkpoint_between_tool_and_request(retry: bool) -> None:
             await preparing.wait()
             assert len(requests) == 1
             assert session.steer('correction')
-            assert session.steering_status() == 'Checkpoint queued: 1'
+            assert session.steering_status() == 'Steering at next checkpoint: 1'
             release.set()
     assert calls == (2 if retry else 1)
     assert [
         sum(isinstance(p, UserPromptPart) and p.content == 'correction' for m in request for p in m.parts)
         for request in requests
     ] == ([0, 1, 1] if retry else [0, 1])
-    assert session.steering_status() == 'Delivered to history: 1'
+    assert session.steering_status() == 'Steering delivered: 1'
     assert session.unread_steering == []
     assert [
         part.content for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)
@@ -455,7 +455,7 @@ async def test_steering_before_model_resolution_and_cancellation(cancel: bool) -
         await started.wait()
         assert session.steer('early direction')
         assert session.steer('early image', images=[BinaryContent(data=b'image', media_type='image/png')])
-        assert session.steering_status() == 'Checkpoint queued: 2'
+        assert session.steering_status() == 'Steering at next checkpoint: 2'
         if cancel:
             tasks.cancel_scope.cancel()
         else:
@@ -1537,7 +1537,7 @@ async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(wh
         part.content for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)
     ] == ['start', 'late']
     assert session.unread_steering == [] and not session.steering_closed
-    assert session.steering_status() == 'Delivered to history: 1'
+    assert session.steering_status() == 'Steering delivered: 1'
 
 
 async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Path) -> None:
@@ -1569,7 +1569,7 @@ async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Pat
                     await started.wait()
                 live.buffer.replace('change direction')
                 live.feed('enter')
-                assert shell.session.steering_status() == 'Checkpoint queued: 1'
+                assert shell.session.steering_status() == 'Steering at next checkpoint: 1'
                 assert live.interrupts.cancel(exit_on_repeat=False)
             assert live.queued_messages == ()
             assert 'Steering not delivered: change direction' in transcript.getvalue()
