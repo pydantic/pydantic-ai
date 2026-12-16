@@ -124,16 +124,20 @@ class DurabilityEngineSpec:
     [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop] to `False`.
     """
 
-    replays_orchestrator_code: bool = False
+    replays_orchestrator_code: bool = True
     """Whether the engine replays durable-container code and needs each replay to take the recorded path.
 
     This tells a capability that runs its own code in the durable container whether that code must not
     branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
     replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd,
-    and pgtask set it: each re-runs the container's code on recovery and matches its durable units to
-    the recorded ones by position, or for Absurd by name and occurrence count. Prefect keeps the
-    default because it caches task results by input rather than by position, and Render because a
+    and pgtask replay: each re-runs the container's code on recovery and matches its durable units to
+    the recorded ones by position, or for Absurd by name and occurrence count. Prefect sets it to
+    `False` because it caches task results by input rather than by position, and Render because a
     retried run starts over with no recorded progress.
+
+    `True` by default, the safe assumption for an engine that doesn't declare it: such code then
+    behaves as it does under every durable engine that replays. Set it to `False` only for an engine
+    that runs container code once.
     """
 
     thread_wakeable_loop: bool = True
@@ -149,14 +153,36 @@ class DurabilityEngineSpec:
     field existed keeps its default of `True`.
     """
 
-    _steps_identified_by_start_order: bool = False
-    """Private: whether the engine identifies each recorded unit by the order units start in, and a replay returns
-    recorded units without reproducing when they completed.
+    steps_identified_by_start_order: bool = False
+    """Whether the engine identifies each recorded unit by the order units start in, rather than by a name the caller
+    gives it, and a replay returns recorded units without reproducing when they completed.
 
-    Work running alongside such a run, through [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight], could then
-    start its units in a different order on recovery than the run's own, and read their recorded results, so
-    `ctx.in_flight` refuses it (#14500). Set on DBOS, AWS Lambda, Absurd and pgtask. The last three also suspend a
-    run by ending it, which would stop such work too (#14493).
+    Set it on such an engine: concurrent work could otherwise start its units in another order on recovery and read
+    another unit's recorded result (#14500). Features then give that work units of their own where the engine can
+    scope them (see [`dispatch_concurrent_unit`][pydantic_ai.durable_exec.BaseDurabilityCapability.dispatch_concurrent_unit]),
+    run it one at a time where it can't, and [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] refuses (#16537).
+    Set on DBOS, Hatchet, AWS Lambda, Absurd and pgtask. The last three also suspend a run by ending it, which would
+    stop in-flight work too (#14493).
+    """
+
+    _records_unit_failures: bool = False
+    """Private: whether a durable unit that fails, once the engine has stopped retrying it, is recorded, so a replay
+    raises the recorded failure instead of running the unit again.
+
+    Code in the durable container that turns a unit's failure into something the model sees, such as a deferred
+    capability's failed load, relies on it: without it, a replay could run the unit again, have it succeed, and take
+    the other branch against the model responses recorded for the failure. Set on Temporal, DBOS, Hatchet, Azure
+    Durable Task and AWS Lambda. Absurd and pgtask don't record a failure that a retry of the task could fix.
+    """
+
+    _suspends_by_ending_run: bool = False
+    """Private: whether the engine parks a run, for a durable sleep or a wait for an external event, by ending it.
+
+    The run is then started again once the wait is over and replays its recorded units up to the wait, so a task it
+    still had running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, is cancelled rather
+    than kept running across the wait, which
+    [`RunDurability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] reports.
+    Set on AWS Lambda, Absurd and pgtask.
     """
 
     def __post_init__(self) -> None:

@@ -2,8 +2,9 @@
 
 Every Pax on a machine shares one settings database, whatever code it runs: other worktrees,
 branches, and installs. A plugin setting whose valid values or meaning depend on code another
-build may lack is tagged with a feature name when it is saved (see `PLUGINS.md`). A build that
-does not list that name here ignores the setting and uses the default instead.
+build may lack is tagged with a feature name when it is saved (see "Settings that need a feature"
+in `docs/writing-plugins.md`). A build that does not list that name here ignores the setting and
+uses the default instead.
 
 Names are descriptive, stable, lowercase words joined by hyphens, such as
 `stock-bound-delegation`. Never reuse or rename one: other builds compare them as plain strings.
@@ -25,12 +26,18 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-cache-notices',
         'coder-report-stale-files',
         'logfire-variables-key',
-        'compaction-background',
+        # `compaction-background` is retired with background compaction: never list or reuse it, so every
+        # build ignores the `background_compaction` and `background_start` that older builds saved with it.
         'compaction-threshold-tokens',
+        'compaction-search-history',
+        'compaction-reset',
+        'compaction-native',
         'mcp-defer-loading',
+        'mcp-authority',
         'aoe-titles',
         'sandbox-bubblewrap',
         'repo-context-global-files',
+        'terminal-status-osc',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""

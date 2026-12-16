@@ -45,6 +45,8 @@ from ._compat import (
     model_settings_to_json,
     prepare_function_call_params,
     resolve_mcp_tool_for_definition,
+    serialized_with_history_processed,
+    split_history_processed,
     to_json_object,
 )
 
@@ -83,6 +85,20 @@ class _CallToolPayload:
     run_context: JSONObject
     tool_def: ToolDefinition | None = None
     original_name: str | None = None
+
+
+@dataclass(kw_only=True)
+class _DynamicCallToolPayload(_CallToolPayload):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the child task inputs of function and MCP tool calls stay what they were before it existed.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from an input recorded before it existed, which skips the check.
+    """
 
 
 @dataclass(kw_only=True)
@@ -234,22 +250,24 @@ class RenderDynamicCallTransport(Generic[AgentDepsT], RenderJSONTransport[Dynami
         self._context_codec = context_codec
 
     def dump(self, params: DynamicToolsetCallToolParams) -> JSONObject:
-        payload = _CallToolPayload(
+        payload = _DynamicCallToolPayload(
             name=params.name,
             tool_args=dump_json_object(dict[str, object], params.tool_args),
             run_context=self._context_codec.dump(params.ctx),
             tool_def=params.tool_def,
+            discovered_fingerprint=params.discovered_fingerprint,
         )
-        return dump_json_object(_CallToolPayload, payload)
+        return dump_json_object(_DynamicCallToolPayload, payload)
 
     def load(self, payload: JSONObject, *, runtime: object) -> DynamicToolsetCallToolParams:
         del runtime
-        decoded = load_json_type(_CallToolPayload, payload)
+        decoded = load_json_type(_DynamicCallToolPayload, payload)
         return DynamicToolsetCallToolParams(
             decoded.name,
             tool_args=load_json_object(decoded.tool_args),
             ctx=self._context_codec.load(decoded.run_context),
             tool_def=decoded.tool_def,
+            discovered_fingerprint=decoded.discovered_fingerprint,
         )
 
 
@@ -265,7 +283,8 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
     def dump(self, params: CapabilityOperationParams) -> JSONObject:
         payload = _CapabilityOperationPayload(
             arguments=dump_json_object(dict[str, object], params.arguments),
-            run_context=self._context_codec.dump(params.run_context),
+            # The flag sits beside the codec's own keys, which `load` splits off before the codec reads them.
+            run_context=serialized_with_history_processed(self._context_codec.dump(params.run_context), params),
             model_id=params.model_id,
         )
         return dump_json_object(_CapabilityOperationPayload, payload)
@@ -273,10 +292,12 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
     def load(self, payload: JSONObject, *, runtime: object) -> CapabilityOperationParams:
         del runtime
         decoded = load_json_type(_CapabilityOperationPayload, payload)
+        run_context, history_processed = split_history_processed(decoded.run_context)
         return CapabilityOperationParams(
-            self._context_codec.load(decoded.run_context),
+            self._context_codec.load(run_context),
             arguments=load_json_object(decoded.arguments),
             model_id=decoded.model_id,
+            history_processed=history_processed,
         )
 
 
@@ -434,6 +455,7 @@ class RenderParameterTransports(ParameterTransports):
 
     # `RenderFunctionCallTransport` dumps the arguments by alias.
     _function_args_by_alias = True
+    _function_args_round_trip = True
 
     def __init__(self, codec: Callable[[], RenderRunContextCodec[Any]], *, engine_spec: DurabilityEngineSpec) -> None:
         self._codec = codec

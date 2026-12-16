@@ -116,6 +116,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -126,11 +127,13 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     server_history_agent,
     tool_return_identities,
     try_import,
@@ -3602,6 +3605,7 @@ async def test_canonical_system_stream_round_trip() -> None:
             {'signature': 'sig', 'provider_name': 'stamped', 'canonical_system': 'stamp-system'},
             {'signature': 'other', 'provider_name': 'other'},
             {
+                'kind': 'summary',
                 'id': 'cmp-1',
                 'provider_name': 'stamped',
                 'provider_details': {'blob': 'x'},
@@ -7240,6 +7244,49 @@ async def test_tool_call_delta_dict_args_are_serialized_compactly():
     ]
 
 
+async def _dispatch_recording_user_id(body: dict[str, Any], *, user_id: str | None = None) -> list[str | None]:
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, user_id=user_id)
+    assert isinstance(response, StreamingResponse)
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    await response.stream_response(send)
+    return seen
+
+
+async def test_dispatch_request_user_id_is_set_by_the_server():
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    seen = await _dispatch_recording_user_id(run_input.model_dump(mode='json'), user_id='u-server')
+    assert seen == ['u-server']
+
+
+async def test_dispatch_request_ignores_client_supplied_user_id():
+    run_input = create_input(
+        UserMessage(id='msg_1', content='Hello'),
+        forwarded_props={'user_id': 'u-forwarded'},
+    )
+    body = {**run_input.model_dump(mode='json'), 'user_id': 'u-body'}
+    assert await _dispatch_recording_user_id(body) == [None]
+    # The server's own value stands against every client-supplied one.
+    assert await _dispatch_recording_user_id(body, user_id='u-server') == ['u-server']
+
+
 async def test_dispatch_request():
     agent = Agent(model=TestModel())
     run_input = create_input(
@@ -10681,6 +10728,19 @@ async def test_from_request_forwards_include_usage() -> None:
     assert adapter.include_usage
 
 
+async def test_from_request_forwards_keepalive_interval() -> None:
+    """`from_request()` sets `keepalive_interval` on the adapter; no model request is made, so there is nothing to record."""
+    body = create_input(UserMessage(id='m1', content='hi')).model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    headers = [(b'content-type', b'application/json')]
+    request = Request(scope={'type': 'http', 'method': 'POST', 'headers': headers}, receive=receive)
+    adapter = await AGUIAdapter.from_request(request, agent=Agent(model=TestModel()), keepalive_interval=None)
+    assert adapter.keepalive_interval is None
+
+
 def _three_response_agent() -> Agent:
     """An agent whose run makes three model calls: two tool calls, then text.
 
@@ -12371,13 +12431,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -12388,7 +12449,7 @@ def test_capability_load_record_ui_round_trip():
 
 
 def test_capability_load_delta_payload_hygiene():
-    """A malformed or empty load from the client is dropped, and a blank tool call id is cleared."""
+    """A malformed or empty load or unload from the client is dropped, and a blank tool call id is cleared."""
     loaded = AGUIAdapter.load_messages(
         [
             UserMessage(id='user-1', content='Hi'),
@@ -12399,6 +12460,7 @@ def test_capability_load_delta_payload_hygiene():
                         {'loaded': 'refunds'},
                         {'loaded': ['']},
                         {'loaded': ['refunds'], 'tool_call_id': '  '},
+                        {'loaded': [], 'unloaded': ['']},
                     ]
                 )
             ),
@@ -12480,6 +12542,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                 'activity_type': 'pydantic_ai_compaction',
                 'content': {
                     'content': 'Summary of the conversation.',
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'openai',
                     'provider_details': {
@@ -12503,6 +12566,39 @@ def test_compaction_ui_round_trip_and_sanitization():
         id='cmp-1',
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
+    )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+
+    parts = [part for message in reloaded for part in message.parts if isinstance(part, CompactionPart)]
+    assert [(part.kind, part.content, part.encrypted_content) for part in parts] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    activity = ActivityMessage(id='opaque', activity_type='pydantic_ai_compaction', content={'kind': 'opaque'})
+
+    loaded = AGUIAdapter.load_messages([activity, UserMessage(id='user-1', content='hi')])
+
+    assert not any(
+        isinstance(part, CompactionPart)
+        for message in loaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
     )
 
 
@@ -13531,6 +13627,46 @@ async def test_server_message_history_frontend_tool_result_from_a_new_turn_only_
     )
 
 
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one and the turn is
+    appended. AG-UI has no regenerate trigger, so there is no refused regenerate to assert.
+    """
+    agent, requests, _ = server_history_agent()
+    location = Tool(name='get_location', description='Where the user is', parameters={'type': 'object'})
+    stored = await _server_history_turn(
+        agent, create_input(UserMessage(id='u1', content='where am I?'), tools=[location]), None
+    )
+    stored = await _server_history_turn(
+        agent,
+        create_input(ToolMessage(id='t1', content='Paris', tool_call_id='loc-1'), tools=[location]),
+        stored,
+    )
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+
+    persisted = await _server_history_turn(
+        agent, create_input(UserMessage(id='r1', content='and now?'), tools=[location]), stored
+    )
+
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok', 'user-prompt: and now?']
+    )
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+
 async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
     """A result for a call the stored history isn't waiting on is dropped with a warning, not a failed load."""
     agent, requests, _ = server_history_agent()
@@ -13543,6 +13679,56 @@ async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
         await _server_history_turn(agent, run_input, stored)
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
+
+
+@requires_ag_ui('0.1.11')
+async def test_client_held_history_drops_provider_part_state():
+    """A client's history reaches the model without native tool parts, part provider ids or unlisted `provider_details`.
+
+    AG-UI round-trips native tool calls and results, and a reasoning message's provider fields in `encrypted_value`
+    (from 0.1.11, which added `ReasoningMessage`), so the model would otherwise be sent the native call's container
+    and the reasoning item the provider stored.
+    """
+    agent, requests, _ = server_history_agent()
+    ag_ui_history = AGUIAdapter.dump_messages(history_with_provider_part_state())
+    adapter = AGUIAdapter(agent, create_input(*ag_ui_history, UserMessage(id='u2', content='and now?')))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [('ThinkingPart', None, {'type': 'reasoning.text'}), ('ToolCallPart', None, None), ('TextPart', None, None)]
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: You are in Paris.',
+            'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_server_held_history_keeps_provider_part_state():
+    """With the history on the server, the model is sent the stored native tool parts and provider state as they are."""
+    agent, requests, _ = server_history_agent()
+    stored = history_with_provider_part_state()
+    run_input = create_input(*AGUIAdapter.dump_messages(stored), UserMessage(id='u2', content='and now?'))
+
+    await _server_history_turn(agent, run_input, stored)
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', 'rs_1', {'type': 'reasoning.text', 'container_id': 'cntr_1'}),
+            ('NativeToolCallPart', 'ci_1', {'container_id': 'cntr_1'}),
+            ('NativeToolReturnPart', None, {'container_id': 'cntr_1'}),
+            ('ToolCallPart', 'fc_1', {'extra_content': {'item': 'fc_1'}}),
+            ('TextPart', 'msg_1', {'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]}),
+        ]
+    )
 
 
 @pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])

@@ -17,26 +17,39 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    ApprovalRequired,
     BinaryImage,
     CostCalculationFailedWarning,
     CostNotFoundWarning,
+    DeferredToolRequests,
+    DeferredToolResults,
     FilePart,
     ModelMessage,
     ModelRequest,
     ModelRequestContext,
     ModelResponse,
     ModelResponseStreamEvent,
+    RequestLimitApproachingWarning,
     RetryInfo,
     RunContext,
     TextPart,
+    ToolApproved,
     ToolCallPart,
     ToolReturnPart,
     UsageLimitExceeded,
     UserPromptPart,
     capture_run_messages,
 )
+from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
-from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    HandleDeferredToolCalls,
+    WrapModelRequestHandler,
+)
+from pydantic_ai.durable_exec import replay_scope
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -73,6 +86,143 @@ def test_response_token_limit() -> None:
         test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5))
 
 
+def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
+    """Not a VCR test: the refusal happens before any request is sent, so there is no provider exchange to record."""
+    test_agent = Agent(TestModel(custom_output_text='This response exceeds the response tokens limit by a few!'))
+
+    usage = RunUsage(output_tokens=11)
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    assert usage.requests == 0
+
+
+def test_output_tokens_limit_allows_carried_in_usage_at_the_limit() -> None:
+    """Not a VCR test: pins the strict `>` boundary with a stub response that reports zero output tokens, which a recorded response cannot."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1))
+
+    usage = RunUsage(output_tokens=5)
+    result = Agent(FunctionModel(respond)).run_sync(
+        'Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage
+    )
+
+    assert result.output == 'ok'
+    assert usage.requests == 1
+
+
+def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
+    """Not a VCR test: the parent's second request must never be sent, so there is nothing to record for it."""
+    delegate_agent = Agent(TestModel(custom_output_text='this response has more than five tokens!'))
+    parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))
+
+    @parent_agent.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        await delegate_agent.run('go', usage=ctx.usage)
+        return 'delegated'
+
+    usage = RunUsage()
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=9)'),
+    ):
+        parent_agent.run_sync('go', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    # One request each for the parent and the delegate: the parent's second request is never sent.
+    assert usage.requests == 2
+
+
+async def test_output_tokens_limit_refuses_compact_history_before_compaction() -> None:
+    """Not a VCR test: the refusal happens before the compaction hook, so there is no provider exchange to record."""
+    compacted: list[CompactionRequest] = []
+
+    class DeclineCompaction(AbstractCapability[object]):
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+            compacted.append(request)  # pragma: no cover
+
+    agent = Agent(TestModel(), capabilities=[DeclineCompaction()])
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('a')]), ModelResponse(parts=[TextPart('b')])]
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        await agent.compact_history(
+            history, usage=RunUsage(output_tokens=11), usage_limits=UsageLimits(output_tokens_limit=5)
+        )
+
+    assert compacted == []
+
+
+class SubmittedValue(BaseModel):
+    value: str
+
+
+class SubmitOutputIn(AbstractCapability[object]):
+    def __init__(self, hook: str):
+        self.hook = hook
+        self.submitted: list[str] = []
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        if self.hook == 'before_run':
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
+
+    async def before_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object, object]
+    ) -> AgentNode[object, object]:
+        if self.hook == 'before_node_run' and isinstance(node, UserPromptNode):
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
+        return node
+
+
+@pytest.mark.parametrize(
+    'hook, streamed',
+    [
+        ('before_run', False),
+        ('before_run', True),
+        ('before_node_run', False),
+        ('before_node_run', True),
+    ],
+)
+async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, streamed: bool) -> None:
+    """Not a VCR test: the run must refuse before sending any request, so there is no provider exchange to record."""
+    sent: list[int] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(1)  # pragma: no cover
+        return ModelResponse(parts=[TextPart('hi')])  # pragma: no cover
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.append(1)  # pragma: no cover
+        yield 'hi'  # pragma: no cover
+
+    submit_output = SubmitOutputIn(hook)
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream),
+        output_type=SubmittedValue,
+        capabilities=[submit_output],
+    )
+    limits = UsageLimits(output_tokens_limit=5)
+    match = re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)')
+
+    with pytest.raises(UsageLimitExceeded, match=match):
+        if streamed:
+            async with agent.run_stream('go', usage=RunUsage(output_tokens=11), usage_limits=limits) as result:
+                await result.get_output()  # pragma: no cover
+        else:
+            await agent.run('go', usage=RunUsage(output_tokens=11), usage_limits=limits)
+
+    assert submit_output.submitted == [hook]
+    assert sent == []
+
+
 def test_total_token_limit() -> None:
     test_agent = Agent(TestModel(custom_output_text='This utilizes 4 tokens!'))
 
@@ -93,6 +243,121 @@ def test_retry_limit() -> None:
 
     with pytest.raises(UsageLimitExceeded, match=re.escape('The next request would exceed the request_limit of 1')):
         test_agent.run_sync('Hello', usage_limits=UsageLimits(request_limit=1))
+
+
+# The `RequestLimitApproachingWarning` tests below and `_looping_agent` are not VCR tests: the warning is core's
+# request-count arithmetic, so no provider response observes it and a recording would pin nothing. A `FunctionModel`
+# stands in for the provider to reach the run's 40th request cheaply.
+def _looping_agent(calls_before_output: int) -> Agent[None, str]:
+    """An agent whose model calls a tool `calls_before_output` times, then answers: that many requests plus one."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if sum(isinstance(m, ModelResponse) for m in messages) < calls_before_output:
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if sum(isinstance(m, ModelResponse) for m in messages) < calls_before_output:
+            yield {0: DeltaToolCall(name='ping', json_args='{}')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(model_function, stream_function=stream_function))
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    return agent
+
+
+async def test_request_limit_approaching_warning_default_limits() -> None:
+    agent = _looping_agent(44)  # 45 requests
+    with pytest.warns(RequestLimitApproachingWarning, match=r'model request 40 of the 50 the default') as record:
+        result = await agent.run('go')
+    assert result.output == 'done'
+    assert len(record) == 1
+    assert 'UsageLimits(request_limit=50)' in str(record[0].message)
+    assert 'UsageLimits(request_limit=200)' in str(record[0].message)
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 50'):
+            agent_forever = _looping_agent(1000)
+            await agent_forever.run('go')
+    assert len(record) == 1
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        async with agent.run_stream('go') as stream:
+            await stream.get_output()
+    assert len(record) == 1
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        async with agent.iter('go') as agent_run:
+            async for _ in agent_run:
+                pass
+    assert len(record) == 1
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        async with agent.run_stream_events('go') as events:
+            async for _ in events:
+                pass
+    assert len(record) == 1
+
+
+def test_request_limit_approaching_warning_run_sync() -> None:
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        _looping_agent(44).run_sync('go')
+    assert len(record) == 1
+
+
+async def test_request_limit_approaching_warning_not_emitted() -> None:
+    # Fewer than 40 requests with the default limits
+    await _looping_agent(38).run('go')  # 39 requests
+
+    # An explicit limit is the caller's choice, even when it equals the default
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        await agent.run('go', usage_limits=UsageLimits())
+        await agent.run('go', usage_limits=UsageLimits(request_limit=50))
+        await agent.run('go', usage_limits=UsageLimits(request_limit=None))
+
+
+async def test_request_limit_approaching_warning_skipped_while_the_engine_replays() -> None:
+    """A durable engine that reports replaying, like Temporal, doesn't warn again for a request that already warned."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter('always')
+        with replay_scope(is_replaying=lambda: True):
+            result = await agent.run('go')
+    assert result.output == 'done'
+    assert not [w for w in record if issubclass(w.category, RequestLimitApproachingWarning)]
+
+
+async def test_request_limit_approaching_warning_as_error_does_not_fail_a_durable_run() -> None:
+    """An error filter would fail a Temporal workflow task, which is retried forever, so a run in a replay scope drops it."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        with replay_scope():
+            result = await agent.run('go')
+    assert result.output == 'done'
+
+
+async def test_request_limit_approaching_warning_as_error_fails_a_run_outside_a_durable_run() -> None:
+    """The counterpart of the durable case: outside a replay scope, an error filter raises at the 40th request."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        with pytest.raises(RequestLimitApproachingWarning, match='model request 40'):
+            await agent.run('go')
+
+
+async def test_request_limit_approaching_warning_warns_in_a_durable_run_that_is_not_replaying() -> None:
+    agent = _looping_agent(44)
+    with pytest.warns(RequestLimitApproachingWarning) as record, replay_scope(is_replaying=lambda: False):
+        await agent.run('go')
+    assert len(record) == 1
 
 
 async def test_streamed_text_limits() -> None:
@@ -1219,6 +1484,376 @@ async def test_parallel_tool_calls_limit_enforced():
     assert len(executed_tools) == 5
 
 
+async def test_tool_calls_limit_counts_calls_approved_inline():
+    """Calls a `HandleDeferredToolCalls` handler approves count against `tool_calls_limit` before they run.
+
+    Approving on resume with `deferred_tool_results` already counted them, and calls without `requires_approval`
+    are counted before any runs, so none of the approved calls run either.
+
+    This is about the framework's own deferred-call accounting, which is deterministic and independent of any provider,
+    so a `FunctionModel` stands in for a recorded run.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Deleted.')])  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id=f'call_{i}') for i in range(3)])
+
+    def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(approve_all)])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 2 (tool_calls=3).'),
+    ):
+        await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert executed == []
+
+
+async def test_tool_calls_limit_counts_plain_and_inline_approved_calls_together():
+    """In a batch mixing plain calls and calls approved inline, the approved calls count on top of the plain ones.
+
+    The plain calls run first and are counted as they run, so the check before the approved calls sees them: two of
+    each under a limit of 3 runs the plain calls and none of the approved ones.
+
+    This is the framework's own tool-call accounting, with no provider-specific request to record, so a
+    `FunctionModel` stands in for a recorded run.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])  # pragma: no cover
+        return ModelResponse(
+            parts=[
+                *(ToolCallPart('read', {}, tool_call_id=f'read_{i}') for i in range(2)),
+                *(ToolCallPart('delete', {}, tool_call_id=f'delete_{i}') for i in range(2)),
+            ]
+        )
+
+    def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(approve_all)])
+
+    @agent.tool_plain
+    def read() -> str:
+        executed.append('read')
+        return 'read'
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 3 (tool_calls=4).'),
+    ):
+        await agent.run('Read, then delete', usage_limits=UsageLimits(tool_calls_limit=3))
+    assert executed == ['read', 'read']
+
+
+@pytest.mark.parametrize(('approve', 'tool_calls_limit', 'expected_executed'), [(True, 3, 3), (False, 1, 0)])
+async def test_tool_calls_limit_inline_approvals_within_limit(
+    approve: bool, tool_calls_limit: int, expected_executed: int
+):
+    """Approved calls that fit under the limit run and are counted once; denied calls aren't counted.
+
+    The limit check for deferred calls runs in the run loop before any request is sent, independent of any provider,
+    so a `FunctionModel` stands in for a recorded run.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id=f'call_{i}') for i in range(3)])
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: approve for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(handler)])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')
+        return 'deleted'
+
+    result = await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
+    assert result.output == 'Done.'
+    assert len(executed) == expected_executed
+    assert result.usage.tool_calls == expected_executed
+
+
+async def _assert_no_tool_calls_reserved(usage: RunUsage) -> None:
+    """A run sharing `usage` can still make the one call left under its limit, so no call is left reserved."""
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    def noop() -> None:
+        pass
+
+    await agent.run('Go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=usage.tool_calls + 1))
+
+
+def _delegating_agent(*, delegations: int, child_tool_calls: int) -> Agent[object, str]:
+    """A parent that delegates `delegations` tasks in parallel to a child run sharing its usage and limits."""
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls_made = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        if calls_made < child_tool_calls:
+            return ModelResponse(parts=[ToolCallPart('work', tool_call_id=f'work_{calls_made}')])
+        return ModelResponse(parts=[TextPart('worked')])
+
+    child = Agent(FunctionModel(child_model))
+
+    @child.tool_plain
+    async def work() -> str:
+        await asyncio.sleep(0)  # let the sibling delegates interleave
+        return 'done'
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate', tool_call_id=f'delegate_{i}') for i in range(delegations)]
+            )
+        return ModelResponse(parts=[TextPart('all delegated')])
+
+    parent = Agent(FunctionModel(parent_model))
+
+    @parent.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        result = await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return result.output
+
+    return parent
+
+
+@pytest.mark.parametrize(
+    ('delegations', 'child_tool_calls', 'tool_calls_limit'),
+    [
+        pytest.param(2, 1, 4, id='parallel'),
+        pytest.param(1, 2, 3, id='sequential'),
+    ],
+)
+async def test_tool_calls_limit_is_exact_across_runs_sharing_usage(
+    delegations: int, child_tool_calls: int, tool_calls_limit: int
+) -> None:
+    """Delegate runs sharing the parent's usage count the delegating calls and each other's calls in flight.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
+    agent = _delegating_agent(delegations=delegations, child_tool_calls=child_tool_calls)
+    usage = RunUsage()
+    result = await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
+    assert result.output == 'all delegated'
+    assert usage.tool_calls == tool_calls_limit
+    await _assert_no_tool_calls_reserved(usage)
+
+    # One tool call fewer and a delegate's call is refused, where it used to be counted only after it ran.
+    agent = _delegating_agent(delegations=delegations, child_tool_calls=child_tool_calls)
+    usage = RunUsage()
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape(
+            f'The next tool call(s) would exceed the tool_calls_limit of {tool_calls_limit - 1} '
+            f'(tool_calls={tool_calls_limit}).'
+        ),
+    ):
+        await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit - 1))
+    assert usage.tool_calls < tool_calls_limit - 1
+    await _assert_no_tool_calls_reserved(usage)
+
+
+async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
+    """A delegate's own counted call releases only its own reservation, not the delegating call's.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', tool_call_id='work')])
+        return ModelResponse(parts=[TextPart('worked')])
+
+    child = Agent(FunctionModel(child_model))
+
+    @child.tool_plain
+    def work() -> str:
+        return 'done'
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate', tool_call_id='delegate')])
+        return ModelResponse(parts=[TextPart('delegated')])
+
+    parent = Agent(FunctionModel(parent_model))
+
+    @parent.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        # Without limits of its own, the delegate reserves nothing, but its call is still counted.
+        result = await child.run('Work', usage=ctx.usage)
+        # The delegating call is still reserved, so a second delegate's call would take the tree past the limit.
+        with pytest.raises(UsageLimitExceeded):
+            await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return result.output
+
+    usage = RunUsage()
+    await parent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
+    assert usage.tool_calls == 2
+    await _assert_no_tool_calls_reserved(usage)
+
+
+async def test_tool_call_approved_with_override_args_is_released_once_counted() -> None:
+    """An approval's `override_args` replace the call part, but its reservation is still released when it's counted.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', tool_call_id='work')])
+        return ModelResponse(parts=[TextPart('worked')])
+
+    child = Agent(FunctionModel(child_model))
+
+    @child.tool_plain
+    def work() -> str:
+        return 'done'
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('quick', {'value': 'original'}, tool_call_id='quick'),
+                    ToolCallPart('delegate', tool_call_id='delegate'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    parent = Agent(FunctionModel(parent_model), output_type=[str, DeferredToolRequests])
+
+    quick_ran = asyncio.Event()
+
+    @parent.tool_plain(requires_approval=True)
+    def quick(value: str) -> str:
+        quick_ran.set()
+        return value
+
+    @parent.tool(requires_approval=True)
+    async def delegate(ctx: RunContext[object]) -> str:
+        await quick_ran.wait()  # start the delegate once `quick` is counted
+        result = await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return result.output
+
+    first = await parent.run('Go')
+    assert isinstance(first.output, DeferredToolRequests)
+    usage = RunUsage()
+    result = await parent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'quick': ToolApproved(override_args={'value': 'overridden'}), 'delegate': True}
+        ),
+        usage=usage,
+        usage_limits=UsageLimits(tool_calls_limit=3),
+    )
+    assert result.output == 'done'
+    assert usage.tool_calls == 3
+    await _assert_no_tool_calls_reserved(usage)
+
+
+async def test_tool_call_denied_on_resume_is_released_before_it_would_run() -> None:
+    """A call denied on resume never runs, so a delegate running alongside it isn't charged for it.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', tool_call_id='work')])
+        return ModelResponse(parts=[TextPart('worked')])
+
+    child = Agent(FunctionModel(child_model))
+
+    @child.tool_plain
+    def work() -> str:
+        return 'done'
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('denied', tool_call_id='denied'), ToolCallPart('delegate', tool_call_id='delegate')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    parent = Agent(FunctionModel(parent_model), output_type=[str, DeferredToolRequests])
+
+    @parent.tool_plain(requires_approval=True)
+    def denied() -> str:
+        raise AssertionError('denied calls never run')  # pragma: no cover
+
+    @parent.tool(requires_approval=True)
+    async def delegate(ctx: RunContext[object]) -> str:
+        result = await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return result.output
+
+    first = await parent.run('Go')
+    assert isinstance(first.output, DeferredToolRequests)
+    usage = RunUsage()
+    result = await parent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'denied': False, 'delegate': True}),
+        usage=usage,
+        usage_limits=UsageLimits(tool_calls_limit=2),
+    )
+    assert result.output == 'done'
+    assert usage.tool_calls == 2
+    await _assert_no_tool_calls_reserved(usage)
+
+
+async def test_tool_calls_limit_counts_call_approved_inline() -> None:
+    """A call that defers is released from the batch, and counted once it's approved inline and runs.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('guarded', tool_call_id='guarded')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def approve(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), capabilities=[HandleDeferredToolCalls(handler=approve)])
+
+    @agent.tool
+    def guarded(ctx: RunContext[object]) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired
+        return 'ran'
+
+    usage = RunUsage()
+    result = await agent.run('Go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=1))
+    assert result.output == 'done'
+    assert usage.tool_calls == 1
+    await _assert_no_tool_calls_reserved(usage)
+
+
 def test_usage_unknown_provider():
     assert RequestUsage.extract({}, provider='unknown', provider_url='', provider_fallback='') == RequestUsage()
 
@@ -1242,11 +1877,12 @@ def test_usage_limits_explicit_zero():
     ('stream', 'usage_limits'),
     [
         (False, UsageLimits(input_tokens_limit=10)),
+        (False, UsageLimits(output_tokens_limit=1)),
         (False, UsageLimits(cost_limit=Decimal('0.00001'))),
         # Token limits are also checked while a response streams, so only the cost limit reaches the post-stream check.
         (True, UsageLimits(cost_limit=Decimal('0.00001'))),
     ],
-    ids=['input-tokens', 'cost', 'cost-streamed'],
+    ids=['input-tokens', 'output-tokens', 'cost', 'cost-streamed'],
 )
 @pytest.mark.parametrize('prompt', [None, 'Carry on.'], ids=['resume', 'new-prompt'])
 async def test_response_over_limit_is_kept_in_captured_messages(

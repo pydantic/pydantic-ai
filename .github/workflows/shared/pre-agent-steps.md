@@ -4,7 +4,7 @@
 # These steps run after checkout but before the agent container starts, so
 # they still have open-network access.
 #
-# The engine definition `shared/engine-zai.md` imports installs Pax and this
+# The engine definition `shared/engine-refuseless.md` imports installs Pax and this
 # policy's dependencies from its runtime lock. These steps stage the policy
 # after checkout and expose rg and uv before the firewall starts.
 #
