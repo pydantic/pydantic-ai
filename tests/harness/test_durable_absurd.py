@@ -227,7 +227,7 @@ class AbsurdEngine:
 class TestAbsurd(BuiltInEngineSuite):
     support = engine_table('absurd').support
     recovery = engine_table('absurd').recovery
-    cases = suite_cases(DURABLE_ABSURD)
+    cases = suite_cases(DURABLE_ABSURD, 'absurd')
     durable_steps = 'absurd'
     model_request_units = ('model.request', 'model.request_stream')
 

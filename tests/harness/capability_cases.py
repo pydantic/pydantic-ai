@@ -29,6 +29,7 @@ import importlib.util
 import tempfile
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -41,6 +42,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolRetu
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import (
+    AdaptiveReasoning,
     Advisor,
     AnnounceCurrentTime,
     AnnounceWorkingDirectory,
@@ -57,8 +59,10 @@ from pydantic_ai_harness import (
     DayAI,
     FallbackCompaction,
     FileSystem,
+    FirecrawlSearch,
     Goal,
     Grain,
+    InContextCompaction,
     InputGuardrail,
     KeenableSearch,
     LabelCrossModelHistory,
@@ -108,10 +112,11 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegatedTask, DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
@@ -132,6 +137,7 @@ from ..function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
+    FirecrawlClient,
     KeenableClient,
     YouClient,
     counting_aws_cli,
@@ -190,6 +196,13 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
 def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Calls:
     """A call to the hosted stand-in's one tool, under the name `cls` gives it."""
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
+
+
+COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
+"""The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
+
+LAMBDA_COMPACTED_SIZE_STEP = 'pydantic_ai:patch:pydantic_ai:compacted_size'
+"""The same marker as AWS Lambda and Absurd record it, as a step."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -318,7 +331,17 @@ def _check_planning(merged: Planning[None]) -> None:
 
 
 def _check_spend_limits(merged: SpendLimits[None]) -> None:
-    assert merged.expose_tools is False
+    assert tuple(merged.tools) == ('get_spend',)
+
+
+def _spend_steps(*operations: str, separator: str) -> tuple[str, ...]:
+    """The names of `SpendLimits`' durable operations, as an engine that joins them with `separator` records them."""
+    return tuple(f'capability__spend_limits{separator}{operation}' for operation in operations)
+
+
+_SPEND_REQUEST = ('now', 'read', 'now', 'accrue')
+"""What `SpendLimits` records around each model request: the clock and counter read that checks the budget, then the
+clock read and accrual that record the response."""
 
 
 def _check_step_persistence(merged: StepPersistence[None]) -> None:
@@ -332,6 +355,10 @@ def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
 
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
+
+
+def _check_in_context(merged: InContextCompaction[None]) -> None:
+    assert merged.max_quotes == 5
 
 
 def _check_relevance(merged: RelevanceCompaction[None]) -> None:
@@ -358,7 +385,7 @@ def _check_reset(merged: ResetCompaction[None]) -> None:
 def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
     # The reset requires the `WorkLog` it points the model at to be registered on the agent.
     work_log = WorkLog[None](InMemoryWorkLogStore())
-    return [work_log, ResetCompaction[None](work_log, max_messages=6, keep_messages=2)]
+    return [work_log, ResetCompaction[None](work_log, keep_messages=2)]
 
 
 def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
@@ -367,6 +394,10 @@ def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
 
 def _check_tool_bridge(merged: ToolBridge[None]) -> None:
     assert merged.max_results == 5
+
+
+def _check_adaptive_reasoning(merged: AdaptiveReasoning[None]) -> None:
+    assert (merged.deliberate, merged.routine) == ('high', 'low')
 
 
 def _check_advisor(merged: Advisor[None]) -> None:
@@ -414,6 +445,11 @@ def _check_sub_agents(merged: SubAgents[None]) -> None:
     assert [entry.agent.name for entry in merged.agents] == ['alpha', 'beta']
 
 
+def _computer_use(_: Path) -> list[AbstractCapability[None]]:
+    """`ComputerUse` on a fake screen, which never changes, so settling after an action would only wait it out."""
+    return [ScreenProvider().capability(), ComputerUse(settle_seconds=0)]
+
+
 def _check_computer_use(merged: ComputerUse[None]) -> None:
     # One display: the later configuration wins, defaults included.
     assert (merged.settle_seconds, merged.native) == (2, False)
@@ -430,6 +466,15 @@ _DURABILITY = (
 )
 _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
+
+
+_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('first')
+)
+_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
+)
+_SHELL_JOB_WATCHER_WAKES: list[str] = []
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -577,9 +622,36 @@ CASES: dict[str, CapabilityCase] = {
     'SpendLimits': CapabilityCase(
         Combines(
             'one spend authority per agent',
-            lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
+            lambda: (SpendLimits[None](), SpendLimits[None](tools=['get_spend'])),
             _check_spend_limits,
-        )
+        ),
+        calls=CALLS['SpendLimits'],
+        # Each request reads the clock and the counter before it's sent, and accrues its response after.
+        durable_steps=DurableSteps(
+            # Under DBOS, `get_spend` reads the clock and the counter in workflow code too.
+            dbos=_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
+            temporal=(
+                *_spend_steps(*_SPEND_REQUEST, separator='__'),
+                'toolset__spend__call_tool',
+                *_spend_steps(*_SPEND_REQUEST, separator='__'),
+            ),
+            prefect=(
+                *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'Call Tool: get_spend',
+                *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
+            aws_lambda=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool:get_spend',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
+            absurd=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool:get_spend',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
+            requests=('spend.accrue',) * 2,
+        ),
     ),
     'WrapUpAtLimits': CapabilityCase(
         Combines(
@@ -684,23 +756,23 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'two would each judge every step, the second judging what the first already compacted',
             lambda: (
-                RelevanceCompaction[None](TestModel(), max_tokens=50, keep_tokens=3),
-                RelevanceCompaction[None](TestModel(), max_tokens=50, keep_tokens=7),
+                RelevanceCompaction[None](TestModel(), keep_tokens=3),
+                RelevanceCompaction[None](TestModel(), keep_tokens=7),
             ),
             _check_relevance,
         ),
-        build=lambda _: RelevanceCompaction(TestModel(), max_tokens=20, keep_tokens=1),
+        build=lambda _: RelevanceCompaction(TestModel(), keep_tokens=1),
     ),
     'SummarizingCompaction': CapabilityCase(
         Combines(
             'two would each make a model call, the second summarizing the first summary',
             lambda: (
-                SummarizingCompaction[None](max_messages=50, keep_messages=3),
-                SummarizingCompaction[None](max_messages=50, keep_messages=7),
+                SummarizingCompaction[None](keep_messages=3),
+                SummarizingCompaction[None](keep_messages=7),
             ),
             _check_summarizing,
         ),
-        build=lambda _: SummarizingCompaction(TestModel(), max_messages=6, keep_messages=2),
+        build=lambda _: SummarizingCompaction(TestModel(), keep_messages=2),
         calls=CALLS['SummarizingCompaction'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
@@ -712,6 +784,13 @@ CASES: dict[str, CapabilityCase] = {
             absurd=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
         ),
     ),
+    'InContextCompaction': CapabilityCase(
+        Combines(
+            'two would each make a record request, the second compacting the first record',
+            lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
+            _check_in_context,
+        ),
+    ),
     'ComputerUse': CapabilityCase(
         Combines(
             'an agent has one display: the later configuration wins',
@@ -719,8 +798,43 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (ComputerUse[None](native=False, settle_seconds=1), ComputerUse[None](native=False)),
             _check_computer_use,
         ),
-        # The fake screen never changes, so settling after an action would only wait out its interval.
-        build=lambda _: [ScreenProvider().capability(), ComputerUse(settle_seconds=0)],
+        build=_computer_use,
+        calls=Calls(
+            (('computer', {'actions': [{'type': 'click', 'x': 3, 'y': 4}]}),),
+            build=_computer_use,
+        ),
+        # The screen is a provider workspace, which DBOS creates under a replay-stable token, from workflow code.
+        durable_steps=DurableSteps(
+            dbos=(
+                'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
+                'ComputerUse_agent.workspace_create_token',
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
+            temporal=(
+                'capability__workspace__call',
+                'capability__computer_use__display_size',
+                'capability__computer_use__call',
+            ),
+            prefect=(
+                'workspace_create_token',
+                'Capability: workspace.call',
+                'Capability: computer_use.display_size',
+                'Capability: computer_use.call',
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
+            requests=('display.act',),
+        ),
     ),
     'SystemReminders': CapabilityCase(
         Combines(
@@ -739,27 +853,24 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
-            'one `compact_context` tool per agent, and two strategies for one request would compact twice',
-            lambda: (
-                CompactOnRequest[None](SlidingWindowCompaction[None](max_messages=1), max_per_run=1),
-                CompactOnRequest[None](SlidingWindowCompaction[None](max_messages=1), max_per_run=2),
-            ),
+            'one `compact_context` tool per agent, which requests compaction once per call',
+            lambda: (CompactOnRequest[None](max_per_run=1), CompactOnRequest[None](max_per_run=2)),
             _check_compact_on_request,
         ),
-        build=lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
+        build=lambda _: CompactOnRequest(),
         calls=CALLS['CompactOnRequest'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        # Temporal refuses its per-run toolset (a `broken` cell in its support table, #14403), so it records nothing there.
         durable_steps=DurableSteps(
-            dbos=('capability__compact_on_request.compact',),
-            prefect=('Call Tool: compact_context', 'Capability: compact_on_request.compact'),
+            dbos=('capability__summarizing_compaction.summarize',),
+            temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
+            prefect=('Call Tool: compact_context', 'Capability: summarizing_compaction.summarize'),
             aws_lambda=(
                 'function_toolset__compact_on_request.call_tool:compact_context',
-                'capability__compact_on_request.compact',
+                'capability__summarizing_compaction.summarize',
             ),
             absurd=(
                 'function_toolset__compact_on_request.call_tool:compact_context',
-                'capability__compact_on_request.compact',
+                'capability__summarizing_compaction.summarize',
             ),
         ),
     ),
@@ -787,7 +898,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ToolOutputLimits': CapabilityCase(
         Combines(
-            'one output-limit policy; `tool_filter`/`per_tool` are how one instance varies by tool',
+            'one output-limit policy; `tools`/`per_tool` are how one instance varies by tool',
             lambda: (ToolOutputLimits[None](), ToolOutputLimits[None](strip_ansi=True)),
             _check_tool_output_limits,
         ),
@@ -810,6 +921,23 @@ CASES: dict[str, CapabilityCase] = {
                 SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='beta'))]),
             ),
             _check_sub_agents,
+        ),
+        calls=CALLS['SubAgents'],
+        # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
+        # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
+        durable_steps=DurableSteps(
+            temporal=('toolset__sub_agents__call_tool',),
+            prefect=('Call Tool: delegate_task',),
+            aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
+            absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
+            requests=('sub_agents.helper',),
+        ),
+    ),
+    'AdaptiveReasoning': CapabilityCase(
+        Combines(
+            'one effort policy per agent; each sets the same `thinking` setting',
+            lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
+            _check_adaptive_reasoning,
         )
     ),
     'Advisor': CapabilityCase(
@@ -858,6 +986,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['BackgroundTools'],
         durable_steps=ECHO_STEPS,
+        # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
+        # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
+        # `test_foreground_under_agrees_with_the_tables` checks it against them.
+        foreground_under=('dbos', 'aws_lambda', 'absurd'),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
@@ -913,10 +1045,20 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=ECHO_STEPS,
     ),
     'ServingModelRecorder': CapabilityCase(Anonymous('one per sub-agent run, added by the delegating toolset')),
+    'DelegatedTask': CapabilityCase(
+        Rejected(
+            "one per sub-agent run, added by the delegating toolset with that run's task; its `delegated_task` id "
+            'is set in `__init__`, so a second copy raises rather than coexisting'
+        ),
+        build=lambda _: DelegatedTask('Summarize the report.', task_authority='none'),
+    ),
     '_Skill': CapabilityCase(
         Anonymous('one per skill, with the skill name as its id; `Skills` rejects two with one name')
     ),
     'RequireWorkspace': CapabilityCase(Anonymous('the same run-start check; two check the same thing twice')),
+    'WorkingDirWorkspace': CapabilityCase(
+        Anonymous('one per capability given `working_dir`; the same directory is shared, another fails the run')
+    ),
     '_BoundToolOutputs': CapabilityCase(Anonymous('Coder-local truncation composes with standalone output policies')),
     '_CoderGuidance': CapabilityCase(
         Rejected(
@@ -940,15 +1082,16 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(35),
+            # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(37)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
-                *('capability__workspace__call',) * 28,
+                *('capability__workspace__call',) * 30,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 7,
+                *('Capability: workspace.call',) * 9,
                 'Call Tool: write_file',
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: edit_file',
@@ -957,7 +1100,8 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 4,
             ),
             aws_lambda=(
-                *('capability__workspace.call',) * 7,
+                'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -966,7 +1110,8 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 4,
             ),
             absurd=(
-                *('capability__workspace.call',) * 7,
+                'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -996,6 +1141,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -1016,8 +1162,19 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
     ),
     'DelegationReports': CapabilityCase(
-        Anonymous('one per task owner and conversation; each delivers only its own reports, so several coexist'),
-        build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+        Anonymous('one per task owner and conversation; each delivers only its own reports'),
+        build=lambda tmp_path: DelegationReports(
+            owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
+        ),
+    ),
+    'ShellJobReports': CapabilityCase(
+        Narrows(
+            'one watcher per id; two different watchers disagree, so each needs its own id',
+            lambda cls: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
+        ),
+        build=lambda _: ShellJobWatcher(
+            conversation_id=lambda: 'c', can_wake=lambda: False, wake=lambda: None
+        ).reports(),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
     'LocalTaskLink': CapabilityCase(
@@ -1027,12 +1184,25 @@ CASES: dict[str, CapabilityCase] = {
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
+    '_StandaloneSubAgents': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
+    '_CompleteSummary': CapabilityCase(
+        Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
+    ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
-        build=lambda _: ClearToolResults(max_messages=6, keep_pairs=1),
+        build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=ECHO_STEPS,
+        durable_steps=replace(
+            ECHO_STEPS,
+            dbos=(COMPACTED_SIZE_STEP,),
+            aws_lambda=(*ECHO_STEPS.aws_lambda, LAMBDA_COMPACTED_SIZE_STEP),
+            absurd=(*ECHO_STEPS.absurd, LAMBDA_COMPACTED_SIZE_STEP),
+        ),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -1041,18 +1211,20 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DeduplicateFileReads'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(8),
+            dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
             aws_lambda=(
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 'function_toolset__file_system.call_tool:read_file',
+                LAMBDA_COMPACTED_SIZE_STEP,
             ),
             absurd=(
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 'function_toolset__file_system.call_tool:read_file',
+                LAMBDA_COMPACTED_SIZE_STEP,
             ),
         ),
     ),
@@ -1060,9 +1232,18 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per workflow definition'),
         build=Unbuildable('Runs sub-agents a caller supplies, whose requests are their own conversations.'),
     ),
+    'FallbackWindowThreshold': CapabilityCase(
+        Anonymous(
+            'Coder and Pax add one; no default `id`, so each next to a `CompactionThreshold` requests past its own '
+            'threshold and core merges the requests'
+        )
+    ),
+    '_OnTracer': CapabilityCase(
+        Anonymous('`compact_now` wraps the strategy it is given in one for that call; never registered on an agent')
+    ),
     'FallbackCompaction': CapabilityCase(
         Anonymous('drives a fallback chain; several independent chains compose'),
-        build=lambda _: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(max_messages=6, keep_messages=2)]),
+        build=lambda _: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=2)]),
     ),
     'InputGuardrail': CapabilityCase(
         Anonymous('several guards is the design'),
@@ -1073,7 +1254,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: OutputGuardrail(guard=lambda output: True),
     ),
     'PromptInjectionDefender': CapabilityCase(
-        Anonymous('one per `tool_filter`; several scopes compose'),
+        Anonymous('one per `tools`; several scopes compose'),
         requires='stackone_defender',
         calls=CALLS['PromptInjectionDefender'],
         durable_steps=ECHO_STEPS,
@@ -1141,6 +1322,11 @@ CASES: dict[str, CapabilityCase] = {
             absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
     ),
+    '_InheritedPermissions': CapabilityCase(
+        Anonymous(
+            '`SubAgents` adds one per managed parent `Permissions` to a delegate; each holds what its own limits do'
+        )
+    ),
     'ManagedPrompt': CapabilityCase(
         Anonymous(
             'one per prompt name; the name derives its `id`, so two of one prompt are rejected when the agent is built'
@@ -1163,24 +1349,24 @@ CASES: dict[str, CapabilityCase] = {
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(21),
+            dbos=_workspace_steps(27),
             temporal=(
-                *('capability__workspace__call',) * 10,
+                *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 7,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 10,
+                *('Capability: workspace.call',) * 16,
                 'Call Tool: read_file',
                 *('Capability: workspace.call',) * 7,
             ),
             aws_lambda=(
-                *('capability__workspace.call',) * 10,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 7,
             ),
             absurd=(
-                *('capability__workspace.call',) * 10,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 7,
             ),
@@ -1190,13 +1376,16 @@ CASES: dict[str, CapabilityCase] = {
     'ReportRemainingBudget': CapabilityCase(
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
     ),
+    'RestateChangedInstructions': CapabilityCase(
+        Anonymous('only a request hook; two would each enqueue the same restatement')
+    ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
         Combines(
             'two would each clear the history, the second clearing what the first just kept',
             lambda: (
-                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=3),
-                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=7),
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), keep_messages=3),
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), keep_messages=7),
             ),
             _check_reset,
             # The reset requires the `WorkLog` it names to be registered beside it.
@@ -1206,7 +1395,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'SlidingWindowCompaction': CapabilityCase(
         Anonymous('composes as a tier under `TieredCompaction`'),
-        build=lambda _: SlidingWindowCompaction(max_messages=6, keep_messages=2),
+        build=lambda _: SlidingWindowCompaction(keep_messages=2),
     ),
     'GoogleWorkspace': CapabilityCase(
         Anonymous('one per set of products, and `services` is what names it'),
@@ -1220,7 +1409,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'TieredCompaction': CapabilityCase(
         Anonymous('drives other strategies; one per tier list'),
-        build=lambda _: TieredCompaction(tiers=[ClearToolResults(max_messages=6, keep_pairs=1)], target_tokens=10),
+        build=lambda _: TieredCompaction(tiers=[ClearToolResults(keep_pairs=1)], target_tokens=10),
     ),
     'WarnNearLimits': CapabilityCase(
         Anonymous('a passive observer; several thresholds compose'),
@@ -1330,6 +1519,26 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(answerer=_decline), cls(answerer=None)),
         ),
         build=lambda _: AskUser(answerer=None),
+        calls=CALLS['AskUser'],
+        # The answer is an external event the run waits for, which the answerer sends from the `ask` operation.
+        durable_steps=DurableSteps(
+            dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
+            temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
+            prefect=(
+                'Call Tool: ask_user_question',
+                'external_event.ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            aws_lambda=(
+                'function_toolset__ask_user.call_tool:ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            absurd=(
+                'function_toolset__ask_user.call_tool:ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            requests=('ask_user.answer',),
+        ),
     ),
     'Peers': CapabilityCase(
         Narrows(
@@ -1710,20 +1919,26 @@ CASES: dict[str, CapabilityCase] = {
         # launching a kernel process for every provider.
         build=lambda _: _ipython_code_mode(),
         requires='jupyter_client',
+        # Each run of the calls launches its own kernel: a suite builds them from this factory, which no fixture
+        # reaches, and a contract checks a fresh run, which a kernel kept across tests isn't. The voice-wire matrix
+        # runs them once per worker, and the durable cells refuse before any launch. The `ipython_code_mode` route
+        # test, which runs every case through code, shares one kernel instead.
         calls=CALLS['IPythonCodeMode'],
         launches_python='its program runs in the IPython kernel process it launches',
     ),
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
-        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS
-        # cell is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it
-        # records nothing there.
+        # Only the browser-use CI job installs `browser_use`, so only that job runs the durable suites for this case.
+        # Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS cell
+        # is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records
+        # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
         # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
         # run's model as `model.unprompted_request`, numbering each one after the first.
-        durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
+        durable_steps=DurableSteps(
+            prefect=('Call Tool: browse_web',), requests=('model.unprompted_request', 'model.unprompted_request.2')
+        ),
     ),
     'SmartSearch': CapabilityCase(
         Narrows(
@@ -1840,7 +2055,9 @@ CASES: dict[str, CapabilityCase] = {
                 ('get_page', {'url': 'https://a.dev'}),
                 ('deep_search', {'question': 'q'}),
             ),
-            build=lambda _: [pydantic_ai_harness.ExaSearch(client=ExaClient(), include_deep_search=True)],
+            build=lambda _: [
+                pydantic_ai_harness.ExaSearch(client=ExaClient(), tools=['web_search', 'get_page', 'deep_search'])
+            ],
         ),
         durable_steps=DurableSteps(
             requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),
@@ -1930,10 +2147,34 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
     ),
+    'FirecrawlSearch': CapabilityCase(
+        Narrows(
+            'one Firecrawl search configuration per id, and its domain lists are an access boundary',
+            lambda cls: (cls(include_domains=['a.dev']), cls(include_domains=['b.dev'])),
+        ),
+        calls=Calls(
+            (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
+            build=lambda _: [FirecrawlSearch(client=FirecrawlClient())],
+        ),
+        durable_steps=DurableSteps(
+            dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
+            temporal=('toolset__firecrawl_search__call_tool',) * 2,
+            prefect=('Call Tool: web_search', 'Call Tool: get_page'),
+            aws_lambda=(
+                'function_toolset__firecrawl_search.call_tool:web_search',
+                'function_toolset__firecrawl_search.call_tool:get_page',
+            ),
+            absurd=(
+                'function_toolset__firecrawl_search.call_tool:web_search',
+                'function_toolset__firecrawl_search.call_tool:get_page',
+            ),
+            requests=('firecrawl.search', 'firecrawl.scrape'),
+        ),
+    ),
     'KeenableSearch': CapabilityCase(
         Narrows(
             'one Keenable search configuration per id; two that differ need their own ids and PrefixTools',
-            lambda cls: (cls(), cls(num_results=3)),
+            lambda cls: (cls(), cls(max_results=3)),
         ),
         calls=Calls(
             (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),

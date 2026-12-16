@@ -27,13 +27,6 @@ RECOVERY = Recovery()
 """Absurd recovers a task by retrying it, which runs its handler again from the checkpoints stored in PostgreSQL."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BackgroundTools': Support(
-        'broken',
-        'the engine runs tool calls sequentially, so `BackgroundTools` runs the call in the foreground, and warns: no '
-        "follow-up delivers its result, which the suite can't count yet",
-        match=r'the run recorded 2 `model\.request` units',
-        issue=15912,
-    ),
     'BackgroundTools.runs_in_background': Support('limited', _SEQUENTIAL_DEFAULT, check=ran_in_foreground, issue=13206),
     'BackgroundTools.survives_approval_wait': Support(
         'limited',

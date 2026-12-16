@@ -307,6 +307,47 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
     ]
 
 
+async def test_a_unit_named_after_the_model_request_unit_counts_as_a_model_request(tmp_path: Path) -> None:
+    """A unit that starts with the model request unit and a `:` is a model request, such as a fallback model's.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('tool',)
+
+    def model_request_unit(self: DurableEngineSuite, name: str) -> str:
+        return 'model'
+
+    pinned = {'model_request_unit': model_request_unit, 'expected_units': expected_units}
+    fallback = EngineRun('', ANSWER, ['model: step', 'tool', 'model: fallback'])
+    engine = _Engine([fallback, fallback, fallback])
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, overrides=pinned) == []
+    # Only a `:` after the name makes it a model request: a unit that merely shares the prefix is one of the case's.
+    lookalike = EngineRun('', ANSWER, ['model', 'tool', 'model', 'models'])
+    assert await _breaks(
+        _Engine([lookalike, lookalike, lookalike]), {}, {}, {}, directory=tmp_path, overrides=pinned
+    ) == [
+        "the calls record ('tool', 'models'), not ('tool',). A recorded name is what a run from an earlier release "
+        'recovers by: change it only with a compatibility note',
+    ]
+
+
+async def test_pinned_units_need_the_model_request_unit(tmp_path: Path) -> None:
+    """A suite that pins a case's units but not its model request unit fails, rather than pinning nothing.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('tool',)
+
+    suite = _suite(cases={'case': _script()}, expected_units=expected_units)
+    run = EngineRun('', ANSWER, ['model', 'tool', 'model'])
+    with pytest.raises(pytest.fail.Exception, match="`expected_units` pins 'case', but `model_request_unit` returns"):
+        await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
+
+
 async def test_the_first_run_must_observe_what_a_scenario_expects(tmp_path: Path) -> None:
     """A scenario's run, which its recorder watches, must observe what the scenario expects; its request is counted.
 
@@ -377,6 +418,31 @@ async def test_a_pinned_run_must_make_exactly_its_requests(tmp_path: Path) -> No
     assert await breaks({'store.write': 1, 'store.read': 1}) == [
         "the run made {'store.write': 1, 'store.read': 1}, not {'store.write': 1}"
     ]
+
+
+async def test_a_request_pinned_twice_is_no_repeat(tmp_path: Path) -> None:
+    """A case whose run makes a request once per model request pins it at that count, and making it so passes.
+
+    Only the pinned count is checked then: one more is a wrong count, not a repeat. It judges synthetic runs from a
+    stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_requests(self: DurableEngineSuite, name: str) -> dict[str, int]:
+        return {'spend.accrue': 2}
+
+    async def breaks(made: dict[str, int]) -> list[str]:
+        run = EngineRun('', ANSWER, ['model'])
+        return await _breaks(
+            _Engine([run, run]),
+            made,
+            made,
+            made,
+            directory=tmp_path,
+            overrides={'expected_requests': expected_requests},
+        )
+
+    assert await breaks({'spend.accrue': 2}) == []
+    assert await breaks({'spend.accrue': 3}) == ["the run made {'spend.accrue': 3}, not {'spend.accrue': 2}"]
 
 
 async def test_a_replayed_recovery_must_be_the_same_and_repeat_no_request(tmp_path: Path) -> None:
@@ -663,6 +729,23 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
     ]
 
 
+async def test_a_restart_makes_a_nested_request_once_more(tmp_path: Path) -> None:
+    """A restart runs a capability's own run on the run's model again, which counts as making its request once more.
+
+    It runs a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    async def ask(ctx: RunContext[None]) -> None:
+        assert isinstance(ctx.model, FunctionModel)
+        assert (await Agent(ctx.model).run('nested')).output == ANSWER
+
+    run = EngineRun('', ANSWER)
+    restart = Recovery('restart', 'reruns the entry task', issue=1)
+    engine = _Engine([run, run], executes=True, reruns=True)
+    script = _works(ask)
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides={'recovery': restart}) == []
+
+
 async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_key(tmp_path: Path) -> None:
     """A second nested request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
 
@@ -685,3 +768,14 @@ async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_k
     script = _works(ask)
     pinned = {'expected_requests': expected_requests}
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []
+
+
+async def test_concurrent_units_cell_fails_a_recovery_that_answers_differently() -> None:
+    """The concurrent-units cell also breaks when the recovered run doesn't return what the run did.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    engine = _Engine([EngineRun('', ANSWER), EngineRun('', 'other')])
+    with pytest.raises(AssertionError, match="recovery returned 'other', not 'done'"):
+        await _suite().test_concurrent_units_keep_their_results(engine)
+    await _suite().test_concurrent_units_keep_their_results(_Engine([EngineRun('', ANSWER), EngineRun('', ANSWER)]))

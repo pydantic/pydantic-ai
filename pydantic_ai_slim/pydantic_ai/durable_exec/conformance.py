@@ -21,17 +21,19 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
+import anyio.lowlevel
 import anyio.to_thread
 import pytest
 
 from ..agent import Agent
-from ..capabilities import AbstractCapability
+from ..capabilities import AbstractCapability, ValidatedToolArgs, durable_operation
 from ..capabilities.conformance import CALLS, SCENARIO_RUNS, Calls, ScenarioRun, ToolCall
 from ..exceptions import UserError
 from ..messages import (
@@ -48,7 +50,7 @@ from ..messages import (
 from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from ..profiles import ModelProfile
 from ..run import AgentRunResult
-from ..tools import RunContext
+from ..tools import RunContext, Tool, ToolDefinition
 from ..toolsets import AbstractToolset
 from ._base import BaseDurabilityCapability
 from ._support import EngineRun, Recovery, RecoveryMode, Support, SupportLevel
@@ -182,8 +184,98 @@ class _Recorder(AbstractCapability[None]):
         return result
 
 
+CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
+"""The cell of `test_concurrent_units_keep_their_results`, for `support`."""
+
+_CONCURRENT_CALLS = ('first', 'second')
+_second_unit_started = threading.Event()
+"""Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
+_first_unit_returned: list[anyio.Event] = []
+"""Set once the first call's first unit returned, which the second call waits for, for at most half a second."""
+_swapped: list[str] = []
+"""Each unit that returned another unit's recorded result."""
+
+
+class _EchoAfterToolCall(AbstractCapability[None]):
+    """After each tool call, records labels in durable units: two for the first call, one for the second.
+
+    The second call starts its unit once the first call's first unit returned, or after half a second, and that unit
+    only completes once the second call's unit has started: it starts between the first call's two. A replay that
+    returns the first unit without reproducing when it completed starts the first call's second unit first, so an
+    engine that identifies units by start order swaps them.
+    """
+
+    id = 'conformance_echo'
+
+    @durable_operation('echo')
+    async def echo(self, label: str) -> str:
+        if label == f'{_CONCURRENT_CALLS[0]}:1':
+            # A thread-safe event, with a timeout, as an engine may run units on a thread or in a process of its own.
+            await anyio.to_thread.run_sync(_second_unit_started.wait, 5)  # workflow-nondeterminism-ok: in a unit
+        elif label == _CONCURRENT_CALLS[1]:
+            _second_unit_started.set()
+        return label
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if not _first_unit_returned:
+            _first_unit_returned.append(anyio.Event())
+        if call.tool_name == _CONCURRENT_CALLS[0]:
+            await self._check_echo(f'{call.tool_name}:1')
+            _first_unit_returned[0].set()
+            await self._check_echo(f'{call.tool_name}:2')
+        else:
+            with anyio.move_on_after(0.5):
+                await _first_unit_returned[0].wait()
+            # Lets the first call start its second unit first, once its first returned.
+            for _ in range(20):
+                await anyio.lowlevel.checkpoint()
+            await self._check_echo(call.tool_name)
+        return result
+
+    async def _check_echo(self, label: str) -> None:
+        if (echoed := await self.echo(label)) != label:
+            _swapped.append(f'{label!r} returned {echoed!r}')
+
+
+def _no_result() -> None:
+    return None
+
+
+def _concurrent_calls_agent(durability: BaseDurabilityCapability[None]) -> Agent[None, str]:
+    """An agent whose model makes the `_CONCURRENT_CALLS` in one response, then answers `ANSWER`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart(ANSWER)])
+        return ModelResponse(parts=[ToolCallPart(name, {}, tool_call_id=name) for name in _CONCURRENT_CALLS])
+
+    return Agent(
+        FunctionModel(respond),
+        name='concurrent_units_agent',
+        deps_type=type(None),
+        tools=[Tool(_no_result, name=name, takes_ctx=False) for name in _CONCURRENT_CALLS],
+        capabilities=[_EchoAfterToolCall(), durability],
+    )
+
+
 def _describe(output: str | BaseException) -> str:
     return f'{type(output).__name__}: {output}' if isinstance(output, BaseException) else repr(output)
+
+
+def _unnumbered(counts: Counter[str]) -> Counter[str]:
+    """`counts` with each numbered model request a capability's own run made counted as the first one."""
+    unnumbered: Counter[str] = Counter()
+    for key, count in counts.items():
+        unnumbered[_UNPROMPTED_REQUEST if key.startswith(f'{_UNPROMPTED_REQUEST}.') else key] += count
+    return unnumbered
 
 
 def _repeated(counts: Mapping[str, int]) -> dict[str, int]:
@@ -197,11 +289,11 @@ class DurableEngineSuite:
     the agent, recovers the run, and checks the cell's level in `support`. A cell `support` doesn't list is
     `supported`:
 
-    - `supported`: the run returns the answer and makes each counted request once. Recovery from the whole record
-      returns the same, records the same units, observes the same, and makes no counted request again. With
-      `can_fork_mid_run`, recovery from the middle of the record returns and observes the same, and keeps the units
-      before the cut. When `expected_units` names the units, the run records exactly those, and when
-      `expected_requests` names the requests, it makes exactly those.
+    - `supported`: the run returns the answer and makes each counted request once, or as many times as
+      `expected_requests` pins it. Recovery from the whole record returns the same, records the same units, observes
+      the same, and makes no counted request again. With `can_fork_mid_run`, recovery from the middle of the record
+      returns and observes the same, and keeps the units before the cut. When `expected_units` names the units, the
+      run records exactly those.
     - `limited`: the same, and the cell's `check` asserts the limit.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
       refused operation records anything: at build or run start, or mid-run. A refused operation that runs in a unit
@@ -252,7 +344,8 @@ class DurableEngineSuite:
     def expected_units(self, name: str) -> Sequence[str] | None:
         """The units a run of the case `name` records besides its model requests, in order, to pin their names.
 
-        `None`, the default, leaves them unpinned. Pinning needs `model_request_unit` too.
+        `None`, the default, leaves them unpinned. Pinning them needs `model_request_unit` as well: a case this pins
+        fails while `model_request_unit` returns `None` for it.
         """
         return None
 
@@ -262,13 +355,18 @@ class DurableEngineSuite:
         They're counted as `count_requests` counts them, together with the suite's own count of the model requests a
         capability's own run makes (`model.unprompted_request`).
 
-        `None`, the default, only checks that the run makes none twice. Pinning them fails a stand-in that stops making
-        its request, which would otherwise leave recovery nothing to repeat.
+        `None`, the default, only checks that the run makes none twice. Pinned, the run makes exactly those, so a case
+        whose run makes a request once per model request, say, pins it at that count. Pinning them also fails a
+        stand-in that stops making its request, which would otherwise leave recovery nothing to repeat.
         """
         return None
 
     def model_request_unit(self, name: str) -> str | None:
         """The unit the engine records for a model request of the case `name`, which `expected_units` leaves out.
+
+        A unit counts as a model request when it is this name or starts with this name and a `:`, so an engine that
+        names its unit after the model returns the name without it: under `ModelFallback`, the fallback model's
+        request then counts as a model request too, rather than as one of the case's own units.
 
         A run streams its requests when a capability listens for events, which can rename the unit. Pinning needs it.
         """
@@ -308,6 +406,32 @@ class DurableEngineSuite:
         await self._check(
             scenario_name, scenario.calls, scenario.observed, engine, can_fork_mid_run, count_requests, tmp_path
         )
+
+    async def test_concurrent_units_keep_their_results(self, engine: DurableEngine) -> None:
+        """Units of concurrent tool calls, which start in another order on a replay, each return their own result.
+
+        An engine that identifies units by the order they start in swaps them, so it must set
+        [`steps_identified_by_start_order`][pydantic_ai.durable_exec.DurabilityEngineSpec.steps_identified_by_start_order]
+        on its spec, which skips this: the features that run work concurrently then handle it.
+        """
+        durability = engine.durability()
+        if durability.engine_spec.steps_identified_by_start_order:
+            pytest.skip(f'{engine.name} sets `steps_identified_by_start_order`')
+        _swapped.clear()
+        _second_unit_started.clear()
+        _first_unit_returned.clear()
+        run = await engine.run(_concurrent_calls_agent(durability), PROMPT)
+        breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
+        _first_unit_returned.clear()
+        recovered = await engine.recover(run)
+        if recovered.output != run.output:
+            breaks.append(f'recovery returned {_describe(recovered.output)}, not {_describe(run.output)}')
+        if _swapped:
+            breaks.append(
+                f"a unit returned another unit's recorded result ({', '.join(_swapped)}): set "
+                '`steps_identified_by_start_order` on the engine spec'
+            )
+        self._assert_cell(CONCURRENT_UNITS, engine, run, breaks)
 
     async def _check(
         self,
@@ -351,27 +475,45 @@ class DurableEngineSuite:
     ) -> list[str]:
         """How the first run breaks the cell: its answer, its requests, its units and what it observed."""
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        if repeated := _repeated(first):
-            breaks.append(f'a request was made more than once: {repeated}')
         expected_requests = self.expected_requests(name)
-        if expected_requests is not None and first != Counter(expected_requests):
+        if expected_requests is None:
+            if repeated := _repeated(first):
+                breaks.append(f'a request was made more than once: {repeated}')
+        elif first != Counter(expected_requests):
             breaks.append(f'the run made {dict(first)}, not {dict(expected_requests)}')
         if observed is not None and tuple(run.observed) != observed:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')
         expected = self.expected_units(name)
-        if expected is not None and (model_request := self.model_request_unit(name)) is not None:
-            requests = run.units.count(model_request)
-            if requests != len(calls.made) + calls.follow_ups + 1:
-                breaks.append(
-                    f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
-                    'one to answer'
-                )
-            recorded = tuple(unit for unit in run.units if unit != model_request)
-            if recorded != tuple(expected):
-                breaks.append(
-                    f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
-                    'earlier release recovers by: change it only with a compatibility note'
-                )
+        if expected is not None:
+            breaks += self._unit_breaks(name, calls, run, expected)
+        return breaks
+
+    def _unit_breaks(self, name: str, calls: Calls, run: EngineRun, expected: Sequence[str]) -> list[str]:
+        """How the first run's units break the pin of `expected_units`: one model request per response, and the rest."""
+        model_request = self.model_request_unit(name)
+        if model_request is None:
+            pytest.fail(
+                f'`expected_units` pins {name!r}, but `model_request_unit` returns `None`, so the suite cannot tell '
+                'the model requests from the units it pins',
+                pytrace=False,
+            )
+        breaks: list[str] = []
+
+        def is_request(unit: str) -> bool:
+            return unit == model_request or unit.startswith(f'{model_request}:')
+
+        requests = sum(map(is_request, run.units))
+        if requests != len(calls.made) + calls.follow_ups + 1:
+            breaks.append(
+                f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
+                'one to answer'
+            )
+        recorded = tuple(unit for unit in run.units if not is_request(unit))
+        if recorded != tuple(expected):
+            breaks.append(
+                f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
+                'earlier release recovers by: change it only with a compatibility note'
+            )
         return breaks
 
     async def _recovery_breaks(
@@ -387,6 +529,8 @@ class DurableEngineSuite:
         recovered = await _observed(engine.recover(run), observer)
         after = await counts()
         if self.recovery.mode == 'restart':
+            # A restart runs a capability's own run on the model again, which numbers its request as a later one.
+            first, after = _unnumbered(first), _unnumbered(after)
             repeated = after - first
             breaks = (
                 [] if repeated == first else [f'a restart made {dict(repeated)} again, not each of {dict(first)} once']

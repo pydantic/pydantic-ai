@@ -46,7 +46,7 @@ If you want to hand off control to another agent completely, without coming back
 
 Since agents are stateless and designed to be global, you do not need to include the agent itself in agent [dependencies](dependencies.md).
 
-You'll generally want to pass [`ctx.usage`][pydantic_ai.tools.RunContext.usage] to the [`usage`][pydantic_ai.agent.AbstractAgent.run] keyword argument of the delegate agent run so usage within that run counts towards the total usage of the parent agent run.
+You'll generally want to pass [`ctx.usage`][pydantic_ai.tools.RunContext.usage] to the [`usage`][pydantic_ai.agent.AbstractAgent.run] keyword argument of the delegate agent run so usage within that run counts towards the total usage of the parent agent run. Pass [`ctx.usage_limits`][pydantic_ai.tools.RunContext.usage_limits] to `usage_limits` as well to hold the delegate to the parent's limits. A shared [`tool_calls_limit`][pydantic_ai.usage.UsageLimits.tool_calls_limit] then counts the delegating tool call and the calls of delegates running in parallel while they're still in flight, so the runs together stay within it. A shared [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] is checked against the requests already made, so delegates running in parallel can each start a request before any of them is counted and go past it by up to their number.
 
 [Cancellation](agent.md#cancellation-and-sub-agents) is run-scoped: a delegate agent cancelling itself surfaces to the parent as a failed tool return rather than cancelling the parent, and a shared [`CancellationToken`][pydantic_ai.CancellationToken] cancels a whole tree of runs at once.
 
@@ -111,7 +111,7 @@ _(This example is complete, it can be run "as is")_
     The parent agent can still be started with `run_sync()`, as in the example above; only the delegating function has to be `async def`. If it also needs to do blocking work, keep it `async def` and push just that part into [`asyncio.to_thread()`][asyncio.to_thread].
 
 !!! note "Delegation inside a Temporal workflow"
-    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
+    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. A tool running as a [Temporal child workflow](durable_execution/temporal.md#usage-and-usage-limits) does carry it back. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
 
 The control flow for this example is pretty simple and can be summarised as follows:
 

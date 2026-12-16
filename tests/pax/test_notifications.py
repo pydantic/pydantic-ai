@@ -1,4 +1,4 @@
-"""Desktop notifications stay optional and do not expose conversation content."""
+"""Notifications stay optional and carry no conversation content, over the desktop notifier locally and OSC 9 over SSH, tmux, or fallback."""
 
 import io
 import subprocess
@@ -10,32 +10,45 @@ import pytest
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai import Agent, Tool, ToolDefinition
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import notifications
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnEnd, TurnOutcome, TurnStart, load_plugin
+from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.pax.function_models import run_command_model, streamed
+
+
+class _Tty(io.StringIO):
+    """Output that reads as a terminal, as the terminal's console file does."""
+
+    def isatty(self) -> bool:
+        return True
 
 
 @pytest.fixture
 def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     messages: list[str] = []
 
-    async def send(message: str) -> None:
+    async def send(message: str) -> bool:
         messages.append(message)
+        return True
 
     monkeypatch.setattr(notifications, 'notify', send)
     monkeypatch.delenv('SSH_CONNECTION', raising=False)
     monkeypatch.delenv('SSH_TTY', raising=False)
+    monkeypatch.delenv('TMUX', raising=False)
+    monkeypatch.setenv('TERM', 'xterm-256color')
     return messages
 
 
-def host(*, terminal: bool = True) -> PluginHost[None]:
-    return PluginHost(name='notifications', console=Console(file=io.StringIO(), force_terminal=terminal), settings={})
+def host() -> PluginHost[None]:
+    return PluginHost(name='notifications', console=Console(file=io.StringIO(), force_terminal=True), settings={})
 
 
 @pytest.mark.parametrize(
@@ -52,16 +65,16 @@ async def test_turn_outcomes(outcome: TurnOutcome, expected: list[str], sent: li
     assert sent == expected
 
 
-@pytest.mark.parametrize('environment', ['pipe', 'SSH_CONNECTION', 'SSH_TTY'])
-async def test_nonlocal_or_noninteractive_is_quiet(
-    environment: str, sent: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if environment != 'pipe':
-        monkeypatch.setenv(environment, 'remote')
-    plugin = load_plugin(notifications.NotificationsPlugin, host(terminal=environment != 'pipe'))
+async def test_redirected_console_is_quiet(sent: list[str]) -> None:
+    output = io.StringIO()
+    plugin = load_plugin(
+        notifications.NotificationsPlugin,
+        PluginHost(name='notifications', console=Console(file=output, force_terminal=False), settings={}),
+    )
     assert plugin.capabilities == ()
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome='completed'))
     assert sent == []
+    assert output.getvalue() == ''
 
 
 async def test_question_notifies_before_answerer(sent: list[str]) -> None:
@@ -86,6 +99,28 @@ async def test_question_notifies_before_answerer(sent: list[str]) -> None:
     )
     await agent.run('private prompt')
     assert sent == ['Your input is needed.']
+
+
+async def test_approval_notifies_before_approver(sent: list[str]) -> None:
+    plugin = load_plugin(notifications.NotificationsPlugin, host())
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        assert sent == ['Approval needed.']
+        return PermissionDecision(approved=True)
+
+    tool = Tool(
+        lambda command: f'ran {command}',
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(
+        streamed(run_command_model),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *plugin.capabilities],
+    )
+    await agent.run('private prompt')
+    assert sent == ['Approval needed.']
 
 
 async def test_default_plugin_disable_enable(tmp_path: Path, sent: list[str]) -> None:
@@ -169,3 +204,106 @@ async def test_cancellation_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
         await started.wait()
         tasks.cancel_scope.cancel()
     assert cleaned.is_set()
+
+
+@pytest.mark.parametrize('ssh_var', ['SSH_CONNECTION', 'SSH_TTY'])
+async def test_ssh_sends_osc9_notifications_on_tty(
+    ssh_var: str, sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ssh_var, '1.2.3.4 5678 10.0.0.1 22')
+    output = _Tty()
+    plugin = load_plugin(
+        notifications.NotificationsPlugin,
+        PluginHost(name='notifications', console=Console(file=output), settings={}),
+    )
+    assert len(plugin.capabilities) == 1
+    await plugin.dispatch(TurnEnd(text='secret prompt', outcome='completed'))
+    await plugin.dispatch(TurnEnd(text='secret prompt', outcome='failed', error=ValueError('secret error')))
+    await plugin.dispatch(TurnEnd(text='secret prompt', outcome='cancelled'))
+    assert sent == []
+    assert (
+        output.getvalue()
+        == '\x1b]9;Pax: Task finished.\x07\x1b]9;Pax: Task failed. Check the terminal for details.\x07'
+    )
+    assert 'secret' not in output.getvalue()
+
+
+async def test_ssh_question_notifies_with_osc9_and_tmux_passthrough(
+    sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('SSH_CONNECTION', 'remote')
+    monkeypatch.setenv('TMUX', '/tmp/tmux-1000/default,123,0')
+    output = _Tty()
+    plugin = load_plugin(
+        notifications.NotificationsPlugin,
+        PluginHost(name='notifications', console=Console(file=output), settings={}),
+    )
+
+    async def answer(request: AskUserRequest) -> AskUserResponse:
+        assert output.getvalue() == '\x1bPtmux;\x1b\x1b]9;Pax: Your input is needed.\x07\x1b\\'
+        return AskUserResponse(cancelled=True)
+
+    class QuestionModel(TestModel):
+        def gen_tool_args(self, tool_def: ToolDefinition) -> JsonValue:
+            return {
+                'questions': [
+                    {'question': 'secret question', 'header': 'Secret', 'options': [{'label': 'Yes'}, {'label': 'No'}]}
+                ]
+            }
+
+    agent = Agent(
+        QuestionModel(call_tools=['ask_user_question']),
+        deps_type=type(None),
+        capabilities=[AskUser(answerer=answer), *plugin.capabilities],
+    )
+    await agent.run('private prompt')
+    assert sent == []
+    assert output.getvalue() == '\x1bPtmux;\x1b\x1b]9;Pax: Your input is needed.\x07\x1b\\'
+
+
+@pytest.mark.parametrize(
+    ('platform', 'returncode', 'expect_osc9'), [('linux', 0, False), ('linux', 1, True), ('win32', 0, True)]
+)
+async def test_local_falls_back_to_osc9_only_when_native_unavailable(
+    platform: str, returncode: int, expect_osc9: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv('SSH_CONNECTION', raising=False)
+    monkeypatch.delenv('SSH_TTY', raising=False)
+    monkeypatch.delenv('TMUX', raising=False)
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(notifications.sys, 'platform', platform)
+
+    async def run(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(notifications.anyio, 'run_process', run)
+    output = _Tty()
+    plugin = load_plugin(
+        notifications.NotificationsPlugin,
+        PluginHost(name='notifications', console=Console(file=output), settings={}),
+    )
+    await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
+    expected = '\x1b]9;Pax: Task finished.\x07' if expect_osc9 else ''
+    assert output.getvalue() == expected
+
+
+@pytest.mark.parametrize('where', ['redirected', 'forced', 'dumb', 'legacy_windows'])
+async def test_osc9_suppressed_where_escapes_would_show_as_text(
+    where: str, sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('SSH_CONNECTION', 'remote')
+    if where == 'forced':
+        monkeypatch.setenv('FORCE_COLOR', '1')
+    if where == 'dumb':
+        monkeypatch.setenv('TERM', 'dumb')
+    output = io.StringIO() if where in ('redirected', 'forced') else _Tty()
+    plugin = load_plugin(
+        notifications.NotificationsPlugin,
+        PluginHost(
+            name='notifications', console=Console(file=output, legacy_windows=where == 'legacy_windows'), settings={}
+        ),
+    )
+    assert plugin.capabilities == ()
+    await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
+    assert output.getvalue() == ''
+    assert sent == []

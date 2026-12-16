@@ -15,6 +15,7 @@ On Windows, which locks the files of a running program, the install runs in a ne
 Pax exits.
 """
 
+import atexit
 import os
 import re
 import secrets
@@ -25,6 +26,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cache, partial
 from importlib import metadata
@@ -35,6 +37,7 @@ from anyio import CancelScope, open_process, run_process, to_thread
 from pydantic import StringConstraints, TypeAdapter
 from typing_extensions import TypedDict
 
+from pydantic_ai import _version_check
 from pydantic_ai_pax.cli.install import (
     COMMAND,
     DISTRIBUTION,
@@ -72,6 +75,7 @@ MANIFEST = 'clai2-bleeding.json'
 _COMMIT_ARCHIVE = re.compile(r'.*[/-]([0-9a-f]{40})\.tar\.gz')
 """A `main` sdist, or the commit archive earlier builds installed: the full commit ends the file name."""
 PYPI_URL = 'https://pypi.org/pypi/pydantic-ai-pax/json'
+"""Where `stable` looks: every install, and the update status whenever the version check doesn't answer."""
 TIMEOUT = 10.0
 """Seconds a release lookup may take."""
 
@@ -93,12 +97,27 @@ class _PyPIProject(TypedDict):
     info: _ProjectInfo
 
 
+_Version = Annotated[str, StringConstraints(pattern=r'^\d+(\.\d+)*$')]
+"""A final release, the only text from the endpoint the status row prints; anything else falls back to PyPI."""
+
+
+class _Release(TypedDict):
+    latest: _Version
+
+
+class _Registries(TypedDict):
+    pypi: dict[str, object]
+    """Only Pax's entry is read, so another package's never keeps Pax from its answer."""
+
+
 class _Manifest(TypedDict):
     commit: Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{40}$')]
 
 
 _DIRECT_URL = TypeAdapter(_DirectURL)
 _PYPI_PROJECT = TypeAdapter(_PyPIProject)
+_REGISTRIES = TypeAdapter(_Registries)
+_RELEASE = TypeAdapter(_Release)
 _MANIFEST = TypeAdapter(_Manifest)
 
 
@@ -173,6 +192,31 @@ def latest(channel: UpdateChannel, *, transport: 'httpx.BaseTransport | None' = 
             return _PYPI_PROJECT.validate_json(response.content)['info']['version']
         response = client.get(f'{bleeding_url()}/{MANIFEST}').raise_for_status()
     return _MANIFEST.validate_json(response.content)['commit']
+
+
+def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | None:
+    """The newest Pax release from Pydantic AI's version check, or `None` when PyPI should answer instead.
+
+    The check keeps the library's limits: only once a banner has announced it, and at most once per 24 hours
+    shared with the banner, see https://pydantic.dev/docs/ai/production/network-requests/. Every other lookup,
+    and any that fails, goes to PyPI.
+    """
+    import httpx
+
+    if (checked_at := _version_check.claim_due_check()) is None:
+        return None
+    try:
+        with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
+            response = client.get(
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent()}
+            ).raise_for_status()
+        body = response.json()
+        _version_check.record_response(checked_at, body)
+        if (entry := _REGISTRIES.validate_python(body)['pypi'].get(DISTRIBUTION)) is None:
+            return None
+        return _RELEASE.validate_python(entry)['latest']
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -446,6 +490,9 @@ async def tool_build(uv: str) -> Installed | None:
 RUNNING = 'clai2-running'
 """The folder in a `uv tool` environment where each `pax` running from it locks a `PID-NAMESPACE-TOKEN.lock` file."""
 
+_PENDING_MAX_AGE = 60.0
+"""Seconds after which a `.pending` file is one a process left when it crashed before locking it."""
+
 
 def _process_prefix() -> str:
     # Containers sharing the environment can reuse a PID; on Linux, their PID namespaces tell them apart.
@@ -457,7 +504,8 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     """Mark this process as running from the `uv tool` environment at `prefix` while the returned file stays open.
 
     `None` outside a `uv tool` environment, on Windows (whose install waits for Pax to exit), or where the lock
-    cannot be taken. The kernel releases the lock however the process ends; `running_elsewhere` then removes the file.
+    cannot be taken. A normal interpreter exit removes the file; after a crash or the `/update` restart's `execv`, the
+    kernel releases the lock and `running_elsewhere` removes it.
     """
     if sys.platform == 'win32' or not (prefix / RECEIPT).is_file():
         return None
@@ -473,12 +521,19 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Named `.lock` only once locked, so `running_elsewhere` never takes it for one left behind.
-        pending.rename(pending.with_suffix('.lock'))
+        lock = pending.with_suffix('.lock')
+        pending.rename(lock)
     except OSError:
         file.close()
         pending.unlink(missing_ok=True)
         return None
+    atexit.register(_release, file, lock)
     return file
+
+
+def _release(file: IO[bytes], lock: Path) -> None:
+    lock.unlink(missing_ok=True)
+    file.close()
 
 
 def running_elsewhere(environment: Path) -> list[str]:
@@ -487,9 +542,15 @@ def running_elsewhere(environment: Path) -> list[str]:
         return []
     import fcntl
 
+    running = environment / RUNNING
+    stale = time.time() - _PENDING_MAX_AGE
+    for path in running.glob('*.pending'):
+        with suppress(OSError):
+            if path.stat().st_mtime < stale:
+                path.unlink()
     pids: list[str] = []
     own = _process_prefix()
-    for path in (environment / RUNNING).glob('*.lock'):
+    for path in running.glob('*.lock'):
         if path.name.startswith(own):
             continue
         try:
@@ -597,6 +658,8 @@ class Updates:
     channel: Callable[[], UpdateChannel]
     current: Installed = field(default_factory=installed)
     fetch: Callable[[UpdateChannel], str] = latest
+    checked: Callable[[], str | None] = checked_latest
+    """The day's version check, which only `check` uses, for a `uv tool` install: `/update` installs what `fetch` finds."""
     spawn: Callable[[Callable[[], None]], None] = _in_thread
     """Runs the background check; tests run it inline."""
     clock: Callable[[], float] = time.monotonic
@@ -702,9 +765,10 @@ class Updates:
     def segment(self) -> str:
         """A status-row hint once a background check finds an update; checks again on a channel change or after an hour.
 
-        Only `uv tool` installs check, so a source checkout never contacts PyPI or GitHub on its own.
+        Only `uv tool` installs check, so a source checkout never contacts PyPI or GitHub on its own; neither does
+        any install with `PYDANTIC_AI_NO_VERSION_CHECK` or `DO_NOT_TRACK` set. `/update` still looks when asked.
         """
-        if not self.current.tool:
+        if not self.current.tool or not _version_check.version_check_enabled():
             return ''
         found = self.check()
         if found is None or found.update is None:
@@ -732,9 +796,14 @@ class Updates:
 
     def _check(self, channel: UpdateChannel, done: threading.Event) -> None:
         import httpx
+        from packaging.version import Version
 
         try:
-            update = find_update(channel, self.current, self.fetch(channel))
+            # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
+            version = self.checked() if channel == 'stable' and self.current.tool else None
+            if version is None or Version(version) <= Version(self.current.version):
+                version = self.fetch(channel)
+            update = find_update(channel, self.current, version)
             found = UpdateCheck(channel=channel, update=update, checked=self.clock())
         except (httpx.HTTPError, ValueError) as exc:
             # Offline or rate-limited: no footer notice. The menu says why, and `/update now` reports it too.
@@ -769,8 +838,7 @@ class Updates:
             shown = powershell(command) if self.windows else shlex.join(command)
             return update.by_hand(shown)
         if self.windows:
-            # The script removes the overrides file once uv has read it.
-            self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
+            await self._hand_off(command, overrides)
             self.restart_required = True
             return _with_notice(
                 f'Installing Pax {update.label} ({channel}) in a new window once Pax exits. '
@@ -795,9 +863,7 @@ class Updates:
                 await tell('installing')
                 code = await self.run(command, line if report is not None and self.capture() else None)
         finally:
-            if overrides is not None:
-                with CancelScope(shield=True):
-                    await to_thread.run_sync(partial(overrides.unlink, missing_ok=True))
+            await _remove(overrides)
             if code != 0:  # Also when uv could not run at all.
                 await tell('failed')
         if code != 0:
@@ -812,6 +878,20 @@ class Updates:
             return _with_notice(f'{done} Exiting; start {COMMAND} again to use it.')
         # The CLI tells the person about the move to `pax` as it restarts, once it knows the conversation to resume.
         return f'{done} Restarting...'
+
+    async def _hand_off(self, command: Sequence[str], overrides: Path | None) -> None:
+        try:
+            # The script removes the overrides file once uv has read it.
+            self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
+        except BaseException:
+            await _remove(overrides)
+            raise
+
+
+async def _remove(overrides: Path | None) -> None:
+    if overrides is not None:
+        with CancelScope(shield=True):
+            await to_thread.run_sync(partial(overrides.unlink, missing_ok=True))
 
 
 def _with_notice(result: str) -> str:

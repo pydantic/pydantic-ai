@@ -63,7 +63,7 @@ THINKING = {'deepseek-v4-1-flash-1017': 'high'}
 EXPORT = Path('run', 'export.json')
 # `--system-prompt-file` replaces Vibe's own coding-agent instructions.
 SYSTEM_PROMPT = (
-    'You review pull requests. Your only tool is `read_file`, which reads a file, or lists a directory when given one. '
+    'Your only tool is `read_file`, which reads a file, or lists a directory when given one. '
     "You cannot run commands, search, or change files. Follow the user's instructions, and end with the answer they ask "
     'for.\n'
 )

@@ -24,16 +24,23 @@ lane that doesn't install it, and the core suites import this module on every la
 
 from __future__ import annotations
 
+import copy
 import importlib
 import pkgutil
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, Literal, TypeGuard, assert_never, get_args
+from types import ModuleType
+from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
 
+import httpx2
+
+from pydantic_ai import CapabilityEvent, RunContext
+from pydantic_ai._ssrf import ResolvedUrl, extract_host_and_port
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -47,6 +54,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -71,10 +79,22 @@ from pydantic_ai.capabilities import (
     conformance,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.capabilities.conformance import CALLS
+from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
 from pydantic_ai.durable_exec.conformance import Recovery, Support
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import Model, ModelSelectionContext
+from pydantic_ai.messages import (
+    BinaryContent,
+    FileUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UploadedFile,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestContext, ModelSelectionContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
@@ -202,8 +222,10 @@ class DurableSteps:
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
     prefect: tuple[str, ...] = ()
-    """Prefect task names, without the suffix that names a run of one: `Call Tool: <tool name>` for a function tool,
-    `Capability: <id>.<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an MCP server."""
+    """Prefect task names, without the `<agent name>__` prefix of a task named after the agent (such as a workspace's
+    `workspace_create_token`): `Call Tool: <tool name>` for a function tool, `Capability: <id>.<operation>` for a
+    `durable_operation`, and `Get MCP Tools: <toolset id>`, `Get MCP Instructions: <toolset id>` and
+    `Call MCP Tool: <tool name>` for an MCP server."""
     aws_lambda: tuple[str, ...] = ()
     """AWS Lambda step names, without the `<agent name>__` prefix: `function_toolset__<toolset id>.call_tool:<tool
     name>` for a function tool, `capability__<id>.<operation>` for a `durable_operation` or a workspace call, and
@@ -217,8 +239,8 @@ class DurableSteps:
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
     unit flips between the two fails."""
     requests: tuple[str, ...] = ()
-    """The requests the calls make once each, as the built-in engines' suites count them in `REQUESTS`: a case's
-    stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+    """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
+    a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
     def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd']) -> tuple[str, ...]:
         """The units the calls record under `engine`."""
@@ -254,6 +276,9 @@ class CapabilityCase:
     they need a stand-in from the tests."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    foreground_under: tuple[Engine, ...] = ()
+    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
+    arrive inline, so the calls cause no follow-up there, whatever `calls.follow_ups` says."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
@@ -266,6 +291,11 @@ class CapabilityCase:
     def reason(self) -> str:
         """Why two of it mean what `combine` says, which is what classifies the capability."""
         return self.combine.reason
+
+    def follow_ups_under(self, engine: Engine) -> int:
+        """How many follow-up requests the calls cause under `engine`."""
+        assert self.calls is not None, 'only a case with calls causes follow-ups'
+        return 0 if engine in self.foreground_under else self.calls.follow_ups
 
     @property
     def fixture(self) -> Fixture | None:
@@ -303,6 +333,41 @@ def caused_by_missing_dependency(exc: BaseException) -> bool:
     return False
 
 
+def import_package_modules(
+    packages: Sequence[str], *, optional: Sequence[str] = ()
+) -> list[tuple[str, ModuleType | None]]:
+    """Import every module under `packages` and `optional`, returning each name with its module.
+
+    A module whose optional dependency group is not installed has `None` in place of the module, and
+    a package in `optional` that is not installed at all is left out. Any other import error is raised.
+    """
+    imported: list[tuple[str, ModuleType | None]] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        for package_name in (*packages, *optional):
+            try:
+                package = importlib.import_module(package_name)
+            except ModuleNotFoundError as exc:
+                if package_name not in optional or exc.name != package_name:
+                    raise
+                continue
+            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
+                try:
+                    module = importlib.import_module(module_info.name)
+                except Exception as exc:
+                    if not caused_by_missing_dependency(exc):
+                        # A real failure -- a broken module, a bad constant -- has to surface.
+                        # Swallowing it drops the module's contents from the walk, and a check over them
+                        # then passes because what it should have caught is invisible rather than absent.
+                        # That is not hypothetical: it is how `AWSLambdaDurability` reached this branch
+                        # with no policy entry while the exhaustiveness check was green locally.
+                        raise
+                    imported.append((module_info.name, None))
+                else:
+                    imported.append((module_info.name, module))
+    return imported
+
+
 def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[AbstractCapability[None]]], list[str]]:
     """Every capability class in `packages`, public or not, and the modules the walk skipped.
 
@@ -313,31 +378,18 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
     found: dict[str, type[AbstractCapability[None]]] = {}
     classes: set[type[AbstractCapability[None]]] = set()
     skipped: list[str] = []
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        for package_name in packages:
-            package = importlib.import_module(package_name)
-            owner = f'{package_name.split(".")[0]}.'
-            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
-                # A `conformance` module's classes are stand-ins its suites build, not capabilities the package ships.
-                if module_info.name.rsplit('.', 1)[-1] == 'conformance':
-                    continue
-                try:
-                    module = importlib.import_module(module_info.name)
-                except Exception as exc:
-                    if not caused_by_missing_dependency(exc):
-                        # A real failure -- a broken module, a bad constant -- has to surface.
-                        # Swallowing it drops the capability from `found`, and the exhaustiveness check
-                        # then passes because the capability it should have caught is invisible
-                        # rather than absent. That is not hypothetical: it is how `AWSLambdaDurability`
-                        # reached this branch with no policy entry while that check was green locally.
-                        raise
-                    skipped.append(module_info.name)
-                    continue
-                for obj in vars(module).values():
-                    if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
-                        found[obj.__name__] = obj
-                        classes.add(obj)
+    for module_name, module in import_package_modules(packages):
+        # A `conformance` module's classes are stand-ins its suites build, not capabilities the package ships.
+        if module_name.rsplit('.', 1)[-1] == 'conformance':
+            continue
+        if module is None:
+            skipped.append(module_name)
+            continue
+        owner = f'{module_name.split(".")[0]}.'
+        for obj in vars(module).values():
+            if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
+                found[obj.__name__] = obj
+                classes.add(obj)
     # `CASES` is keyed by name, so two classes sharing one would collapse into a single entry and let
     # whichever lost ship with no case at all -- the exact gap this guards.
     assert len(found) == len(classes), (
@@ -641,6 +693,9 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: DynamicCapability(lambda ctx: Thinking()),
     ),
     'ResolvedDynamicCapability': CapabilityCase(Anonymous('the resolved form of a `DynamicCapability`')),
+    'PerStepDynamicCapability': CapabilityCase(
+        Anonymous('the resolved form of a `DynamicCapability(per_run_step=True)`')
+    ),
     'NativeTool': CapabilityCase(
         Anonymous('one per native tool'),
         build=lambda _: NativeTool(CodeExecutionTool()),
@@ -677,6 +732,8 @@ CASES: dict[str, CapabilityCase] = {
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
+        calls=CALLS['HandleDeferredToolCalls'],
+        durable_steps=ECHO_STEPS,
     ),
     'RequestInput': CapabilityCase(
         Anonymous('deprecated alias of `HandleDeferredToolCalls`, chained the same way'),
@@ -693,15 +750,24 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('receives the lower-precedence model; chaining is designed'),
         build=lambda _: SelectModel(_keep_model),
     ),
+    'ModelFromCredentials': CapabilityCase(
+        Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
+        # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
+        build=lambda _: ModelFromCredentials(TestModel()),
+    ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
         # Built alone, the step's model answers, so this fallback model is never sent anything. Its `calls` make
         # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
-        # Under Absurd the fallback model makes the first request under its own unit, ahead of the tool's.
-        durable_steps=replace(
-            ECHO_STEPS, absurd=('model.request.conformance:fallback', 'function_toolset__echo.call_tool:echo')
+        # Prefect, AWS Lambda and Absurd name a model request's unit after its model, so the fallback model's request
+        # is a unit of its own.
+        durable_steps=DurableSteps(
+            temporal=ECHO_STEPS.temporal,
+            prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
+            aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
+            absurd=('model.request.conformance:fallback', *ECHO_STEPS.absurd),
         ),
     ),
     'RetryOnModelErrors': CapabilityCase(
@@ -790,7 +856,11 @@ RENAMED = Contract(
         ),
     },
 )
-"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it."""
+"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it.
+
+A tool return that quotes a tool by the name the model sees, such as `BackgroundTools`' acknowledgement, is the same
+reply under a prefix: the comparison reads `'<prefix>_<tool>'` in it as `'<tool>'`, for every case.
+"""
 
 
 def _buildable(_: str, case: CapabilityCase) -> bool:
@@ -812,10 +882,6 @@ _SKILLS_ID = (
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
-_NO_DURABLE_TOOLSET_ID = (
-    'it declares a default id, but its toolset has none; it refuses durable agents, so no durable unit is '
-    f'named after it: {_ISSUES}13968'
-)
 
 UNSET_ID = Contract(
     'unset_id',
@@ -847,7 +913,6 @@ UNSET_ID = Contract(
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
         'BrowserUse': Exempt(_NO_DEFAULT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
 )
@@ -864,7 +929,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
         'PrefixTools': Exempt(_WRAPPED_TOOLSET),
@@ -873,6 +937,29 @@ CUSTOM_ID = Contract(
 )
 """A capability built with a custom `id` gives it to every toolset it builds, so two with distinct ids never
 share a toolset id, which a durable engine names its units after."""
+
+TOOLSET_ID = Contract(
+    'toolset_id',
+    applies=_buildable,
+    exempt={
+        'MCP': Exempt(_USERS_TOOLSET),
+        'Toolset': Exempt(_USERS_TOOLSET),
+        'PrefixTools': Exempt(_WRAPPED_TOOLSET),
+        'Capability': Exempt(
+            "a bundle of the toolsets and tools the user passes it, which take the id the user gives it; it's "
+            'anonymous, since several per agent is the usual shape'
+        ),
+        'DynamicCapability': Exempt(
+            'the capability its function returns builds the toolset, and is a case of its own; one per capability '
+            'function, so it has no id of its own to give its toolset'
+        ),
+    },
+)
+"""Built with its defaults, every leaf toolset a capability builds has an `id` of its own, the capability's by
+default, since a durable engine names its units after it and Temporal refuses an agent with an id-less leaf.
+
+A hostname-derived MCP id doesn't count: Temporal only names activities after an id that was chosen.
+"""
 
 COMBINE_FIXED_POINT = Contract(
     'combine_fixed_point',
@@ -917,8 +1004,6 @@ DECLARES_CALLS = Contract(
         ),
         **dict.fromkeys(
             (
-                'AskUser',
-                'ComputerUse',
                 'Peers',
                 'Pixeltable',
                 'RequireVerification',
@@ -1003,8 +1088,9 @@ Scenario = Literal[
     'RunContext.emit_in_unit',
     'RunContext.enqueue_in_unit',
     'RunContext.emit_enqueue_from_hook',
+    'FunctionToolset.returns_file_shaped_data',
 ]
-"""A scenario a capability, or `RunContext`, must handle under every engine, named `<owner>.<scenario>`.
+"""A scenario a capability, `RunContext` or a function tool must handle under every engine, named `<owner>.<scenario>`.
 
 A case is D1's bar on a capability's `calls`, run one per response; a scenario is a run of its own, such as a
 background call kept running across a mid-run approval, which its capability's tests script. An engine's support
@@ -1019,9 +1105,152 @@ table has a cell for each that it doesn't support. What each scenario checks:
   `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
   messages, must be the same after recovery or replay, each once. The public `SCENARIO_RUNS`
   (`pydantic_ai.capabilities.conformance`) scripts them, and every `DurableEngineSuite` subclass runs them.
+- `FunctionToolset.returns_file_shaped_data`: a function tool returns plain dicts shaped like serialized file parts
+  (`FILE_SHAPED_DATA`). The result comes back from the engine's durable unit as the same data it is in process: the
+  request after the call holds it unchanged, with no file part anywhere in it, and no file is downloaded.
+  `TEST_SCENARIO_RUNS` scripts it for the built-in engines' suites, and `tests/harness/test_durable_file_shaped_data.py`
+  runs it under the engines still pending.
 """
 
 SCENARIOS: tuple[Scenario, ...] = get_args(Scenario)
+
+
+FILE_SHAPED_DATA: list[dict[str, Any]] = [
+    {'kind': 'image-url', 'url': 'https://files.example.test/chart.png', 'media_type': 'image/png'},
+    {
+        'kind': 'document-url',
+        'url': 'https://files.example.test/report.pdf',
+        'media_type': 'application/pdf',
+        'identifier': 'report',
+    },
+    {'kind': 'uploaded-file', 'file_id': 'file-report', 'provider_name': 'openai', 'media_type': 'application/pdf'},
+    {'rows': [{'kind': 'image-url', 'url': 'https://files.example.test/nested.png', 'media_type': 'image/png'}]},
+]
+"""What the `FunctionToolset.returns_file_shaped_data` tool returns: plain data shaped like serialized `ImageUrl`,
+`DocumentUrl` and `UploadedFile` parts, one of them nested. Its URLs are on a reserved test domain."""
+
+FILE_SHAPED_DATA_KEPT = 'file-shaped data came back as data'
+"""What `file_shaped_data_verdict` says when the tool's data came back unchanged."""
+
+
+def file_shaped_data_tool() -> FunctionToolset[None]:
+    """A toolset with one `work` tool, which returns `FILE_SHAPED_DATA`."""
+    toolset = FunctionToolset[None](id='scenario')
+
+    @toolset.tool_plain
+    def work() -> list[dict[str, Any]]:
+        return copy.deepcopy(FILE_SHAPED_DATA)
+
+    return toolset
+
+
+def _file_parts(value: object) -> Iterator[object]:
+    """The file parts anywhere in `value`, a message part's content."""
+    if isinstance(value, FileUrl | BinaryContent | UploadedFile):
+        yield value
+    elif isinstance(value, dict):
+        for item in cast(dict[str, object], value).values():
+            yield from _file_parts(item)
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            yield from _file_parts(item)
+
+
+def file_shaped_data_verdict(messages: Sequence[ModelMessage]) -> str:
+    """`FILE_SHAPED_DATA_KEPT` when the request `messages` hold what `work` returned unchanged and no file part.
+
+    Otherwise what they hold instead, which a scenario's check shows as the difference.
+    """
+    contents = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart | ToolReturnPart)
+    ]
+    returned = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'work'
+    ]
+    files = [part for content in contents for part in _file_parts(content)]
+    if returned == [FILE_SHAPED_DATA] and not files:
+        return FILE_SHAPED_DATA_KEPT
+    return f'`work` returned {returned!r}, and the request holds the file parts {files!r}'
+
+
+def file_shaped_data_model() -> FunctionModel:
+    """A model that calls `work`, then answers with `file_shaped_data_verdict` of the request it is sent after it.
+
+    For an engine without the suite, whose harness reports the run's output.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='work-call')])
+        return ModelResponse(parts=[TextPart(file_shaped_data_verdict(messages))])
+
+    return FunctionModel(respond)
+
+
+@dataclass(kw_only=True)
+class _FileShapedDataNote(CapabilityEvent, namespace='file_shaped_data'):
+    """What `_ReportsToolData` emits: `file_shaped_data_verdict` of the request after `work`."""
+
+    text: str
+
+
+@dataclass
+class _ReportsToolData(AbstractCapability[None]):
+    """Emits `file_shaped_data_verdict` of the request after `work`, from a hook, in workflow code."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        last = ctx.messages[-1] if ctx.messages else None
+        if isinstance(last, ModelRequest) and any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'work' for part in last.parts
+        ):
+            await ctx.emit(_FileShapedDataNote(text=file_shaped_data_verdict(request_context.messages)))
+        return request_context
+
+
+@contextmanager
+def refusing_file_downloads() -> Generator[list[str]]:
+    """Route every file download to a transport that refuses it, and yield the URLs one was attempted for.
+
+    Host names resolve to themselves, so a download of a URL on a reserved test domain reaches the transport.
+    """
+    attempted: list[str] = []
+
+    def refuse(request: httpx2.Request) -> httpx2.Response:
+        attempted.append(str(request.url))
+        raise AssertionError(f'no file may be downloaded, but {request.url} was')
+
+    def create_http_client(*, timeout: float | httpx2.Timeout) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(refuse))
+
+    async def resolve(url: str, allow_local: bool) -> ResolvedUrl:
+        hostname, path, port, is_https = extract_host_and_port(url)
+        return ResolvedUrl(resolved_ip=hostname, hostname=hostname, port=port, is_https=is_https, path=path)
+
+    with (
+        patch('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client),
+        patch('pydantic_ai._ssrf.validate_and_resolve_url', resolve),
+    ):
+        yield attempted
+
+
+TEST_SCENARIO_RUNS: Mapping[Scenario, ScenarioRun] = {
+    'FunctionToolset.returns_file_shaped_data': ScenarioRun(
+        Calls((('work', {}),), build=lambda _: [file_shaped_data_tool(), _ReportsToolData()]),
+        observed=(f'event:{FILE_SHAPED_DATA_KEPT}',),
+    ),
+}
+"""The scenarios the built-in engines' suites run besides the public `SCENARIO_RUNS`: they check this repository's
+own tool-result handling, so a third-party engine's suite doesn't run them."""
 
 
 @dataclass(frozen=True)
@@ -1143,6 +1372,7 @@ CONTRACTS = (
     RENAMED,
     UNSET_ID,
     CUSTOM_ID,
+    TOOLSET_ID,
     COMBINE_FIXED_POINT,
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,

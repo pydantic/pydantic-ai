@@ -113,7 +113,7 @@ class AWSLambdaEngine:
 class TestAWSLambda(BuiltInEngineSuite):
     support = engine_table('aws_lambda').support
     recovery = engine_table('aws_lambda').recovery
-    cases = suite_cases(DURABLE_AWS_LAMBDA)
+    cases = suite_cases(DURABLE_AWS_LAMBDA, 'aws_lambda')
     durable_steps = 'aws_lambda'
     model_request_units = ('model.request', 'model.request_stream')
 
