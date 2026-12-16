@@ -648,10 +648,12 @@ if the head changes, capture the new SHA and restart the loop.
      without a reply.
 
    Thread mechanics — `gh` has no subcommand for either half, so use the tracked
-   [`review-threads`](review-threads) helper. List the unresolved threads, one JSON object per thread:
+   [`review-threads`](review-threads) helper. Run `main`'s copy, never the one in the PR's checkout,
+   which a contributor could change. List the unresolved threads, one JSON object per thread:
 
    ```bash
-   .agents/skills/pushing-commits-to-the-repo/review-threads list "$PR_NUMBER"
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads | python3 -I - list "$PR_NUMBER"
    ```
 
    Read the whole `comments` list of a thread before deciding — the first comment is the finding,
@@ -660,10 +662,12 @@ if the head changes, capture the new SHA and restart the loop.
    resolve the thread in the same call, unless a person still owes a response:
 
    ```bash
-   .agents/skills/pushing-commits-to-the-repo/review-threads reply "$THREAD_ID" --body-file <file> --resolve
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads |
+     python3 -I - reply "$THREAD_ID" --body-file <file> --resolve
    ```
 
-   `review-threads resolve <id>...` resolves threads you answered earlier.
+   Run `resolve <id>...` the same way to resolve threads you answered earlier.
 
    Resolving is not the same as agreeing: resolve a thread you answered with evidence too. Leave
    one open only while a person still owes a response.

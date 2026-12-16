@@ -6,6 +6,10 @@ Usage:
     review-threads reply <thread-id> --body-file FILE [--resolve]
     review-threads resolve <thread-id>...
 
+Run `main`'s copy, not one from a PR's checkout:
+    (git fetch -q upstream main || git fetch -q origin main) &&
+        git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads | python3 -I - list <pr>
+
 `list` prints one JSON object per thread, unresolved threads only unless `--all` is given:
 `id`, `path`, `line`, `is_outdated`, `is_resolved`, and `comments`, each with `database_id`,
 `author`, `body` and `url`. A thread's `id` is the `PRRT_` node id that `reply` and `resolve` take.
@@ -146,7 +150,7 @@ def resolve(thread_id: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser = argparse.ArgumentParser(prog='review-threads', description=__doc__.split('\n\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
     listing = commands.add_parser('list', help='print the threads of a pull request as JSON lines')
     listing.add_argument('-R', '--repo', default='pydantic/pydantic-ai')
