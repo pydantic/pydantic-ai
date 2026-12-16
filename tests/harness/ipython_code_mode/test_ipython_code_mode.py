@@ -12,8 +12,9 @@ import gc
 import json
 import math
 import os
+import re
 import time
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,8 +25,8 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
+from pydantic_ai import Agent, RunContext, TextContent, Tool, ToolAnnotations, ToolReturn, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, ToolSearch, Toolset
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryImage,
@@ -40,7 +41,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness import WorkLog
+from pydantic_ai.workspaces import WorkspaceUnavailableError
+from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -58,7 +60,7 @@ with try_import() as imports_successful:
     from jupyter_client.client import KernelClient
     from jupyter_client.manager import AsyncKernelManager, KernelManager
 
-    from pydantic_ai_harness import IPythonCodeMode
+    from pydantic_ai_harness import IPythonCodeMode, ToolBridge
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeModeToolset, IPythonKernel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
@@ -87,19 +89,6 @@ class _OutsideRecordingDurability(RecordingDurability):
     @property
     def in_durable_context(self) -> bool:
         return False
-
-
-@pytest.fixture(scope='module', autouse=True)
-def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Gives this module's kernels their own IPython profile, so they share no history file with other processes.
-
-    Otherwise every kernel on the machine writes its history to `~/.ipython/profile_default/history.sqlite`. A kernel
-    that hits a SQLite error there moves the file away, and a kernel whose history thread connects after the move
-    writes to a new file with no tables: the thread's error lands in the output of the cell that is running.
-    """
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
-        yield
 
 
 @pytest.fixture(scope='module')
@@ -195,6 +184,18 @@ async def _run(
 
 
 class TestIPythonCodeMode:
+    async def test_run_code_takes_the_strictest_visibility_of_its_tools(self, kernel: IPythonKernel) -> None:
+        def secret() -> str:
+            return 'secret'
+
+        tools = [Tool(secret, ui_visibility='private')]
+        agent = Agent(_scripted('secret()'), capabilities=[IPythonCodeMode(kernel=kernel)], tools=tools)
+        messages = (await agent.run('Run the code')).all_messages()
+        [returned] = [
+            p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code'
+        ]
+        assert (returned.content, returned.ui_visibility) == ('secret', 'private')
+
     async def test_results_follow_the_code_mode_return_shapes(self, kernel: IPythonKernel) -> None:
         assert await _run(
             IPythonCodeMode(kernel=kernel),
@@ -260,6 +261,76 @@ class TestIPythonCodeMode:
         assert await _run(
             IPythonCodeMode(kernel=kernel), "import sys\nprint('a' * 25, flush=True)\nprint('b', file=sys.stderr)"
         ) == snapshot([{'output': 'aaaaaaaaaa\n[output truncated: 18 more characters were dropped]'}])
+
+    async def test_long_last_expression_is_truncated(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+        serialized = json.dumps(list(range(100)))
+        expected_list = f'{serialized[:10]}\n[output truncated: {len(serialized) - 10} more characters were dropped]'
+        assert await _run(
+            IPythonCodeMode(kernel=kernel),
+            "'a' * 25",
+            "print('12345')\n'a' * 25",
+            "print('1234567890', end='')\n'a' * 25",
+            "class _Big:\n    def __repr__(self) -> str:\n        return 'a' * 25\n_Big()",
+            'list(range(100))',
+            "'ab'",
+        ) == [
+            'aaaaaaaaaa\n[output truncated: 15 more characters were dropped]',
+            {'output': '12345\n', 'result': 'aaaa\n[output truncated: 21 more characters were dropped]'},
+            {'output': '1234567890', 'result': '[output truncated: 25 more characters were dropped]'},
+            'aaaaaaaaaa\n[output truncated: 15 more characters were dropped]',
+            expected_list,
+            'ab',
+        ]
+
+    async def test_long_traceback_keeps_its_end(self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MIN_TRACEBACK_CHARS', 40)
+        (huge_message, after_output) = await _run(
+            IPythonCodeMode(kernel=kernel), "raise ValueError('a' * 100)", "print('x' * 20)\nraise ValueError('boom')"
+        )
+        assert re.fullmatch(
+            r'Runtime error:\n\[output truncated: \d+ more characters were dropped\]\nValueError: a{28}', huge_message
+        )
+        assert after_output.startswith(
+            'Runtime error:\nxxxxxxxxxx\n[output truncated: 11 more characters were dropped]'
+        )
+        assert re.search(
+            r'(?s)\n\[output truncated: \d+ more characters were dropped\]\n.{23}\nValueError: boom$', after_output
+        )
+        assert '\x1b[' not in huge_message + after_output
+
+    async def test_images_past_the_count_and_size_limits_are_dropped(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        png = repr(_PNG)
+        image = BinaryImage(data=_PNG, media_type='image/png')
+        image_note = '[output truncated: 1 more image was dropped]'
+        two_images_note = '[output truncated: 2 more images were dropped]'
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', len(_PNG) + 10)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\ndisplay(Image(data={png}))\ndisplay(Image(data={png}))',
+            ) == [[image_note, image]]
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', 10)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\nImage(data={png})',
+                f'display(Image(data={png}))\nImage(data={png})',
+            ) == [{'output': image_note}, {'output': two_images_note}]
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_COUNT', 2)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\nfor _ in range(3):\n    display(Image(data={png}))',
+            ) == [[image_note, image, image]]
 
     async def test_an_exception_becomes_a_retry_with_the_traceback(self, kernel: IPythonKernel) -> None:
         (retry, after) = await _run(
@@ -495,6 +566,45 @@ def book(*, trip: Trip, travellers: int) -> str:
         assert sorted(tool.name for tool in seen[0].function_tools) == ['outside', 'run_code']
         assert 'def inside()' in (seen[0].function_tools[-1].description or '')
 
+    async def test_native_in_code_mode_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def kept_native() -> str:
+            return 'native'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[Tool(inside), Tool(kept_native, metadata={NATIVE_IN_CODE_MODE: True})],
+        )
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['kept_native', 'run_code']
+
+    async def test_native_capabilities_keep_their_tools_native(self, kernel: IPythonKernel) -> None:
+        class Native(Toolset[object]):
+            pass
+
+        def lookup() -> str:
+            return 'native'  # pragma: no cover
+
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        capabilities: list[AbstractCapability[object]] = [
+            Native(FunctionToolset[object]([Tool(lookup)])),
+            IPythonCodeMode(kernel=kernel, native_capabilities=[Native]),
+        ]
+        agent: Agent[None, str] = Agent(_scripted(seen=seen), capabilities=capabilities, tools=[Tool(inside)])
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['lookup', 'run_code']
+
+    def test_native_capabilities_takes_classes(self) -> None:
+        with pytest.raises(UserError, match='`native_capabilities` takes capability classes'):
+            IPythonCodeMode[None](native_capabilities=[Toolset(FunctionToolset[None]())])  # pyright: ignore[reportArgumentType]
+
     async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
         def inside() -> str:
             return 'inside'  # pragma: no cover
@@ -571,6 +681,79 @@ def book(*, trip: Trip, travellers: int) -> str:
         ]
         assert prompts == [['Note: first', 'Note: second']]
 
+    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
+        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call."""
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'fetch()'})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[plugin(), IPythonCodeMode(kernel=kernel)]
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == direct
+        assert nested == snapshot(
+            [
+                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                [
+                    TextContent(content='<capability_content>'),
+                    TextContent(content='page text'),
+                    TextContent(content='</capability_content>'),
+                ],
+            ]
+        )
+
+    async def test_a_bridged_tools_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
+        """Content from a bridged tool the code calls reaches the model framed as it would be on a direct call."""
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                code = "tool_call(name='fetch', args_json='{}')"
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[plugin(), ToolBridge(), IPythonCodeMode(kernel=kernel)],
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == direct
+
     async def test_tool_calls_count_toward_usage_limits(self, kernel: IPythonKernel) -> None:
         def ping() -> str:
             return 'pong'
@@ -580,6 +763,29 @@ def book(*, trip: Trip, travellers: int) -> str:
         )
         with pytest.raises(UsageLimitExceeded):
             await agent.run('Run the code', usage_limits=UsageLimits(tool_calls_limit=2))
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('read_workspace()', id='uncaught'),
+            pytest.param(
+                'try:\n    read_workspace()\nexcept Exception as exc:\n    caught = str(exc)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_workspace_unavailable_error_ends_run(self, kernel: IPythonKernel, code: str) -> None:
+        """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+
+        def read_workspace() -> str:
+            raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
+
+        agent = Agent(_scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)])
+        with capture_run_messages() as messages:
+            with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+                await agent.run('Run the code')
+
+        assert 'internal-box.prod.internal' not in str(messages)
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:
@@ -772,6 +978,32 @@ class TestIPythonCodeModeKernelLifecycle:
         assert first[0] != second[0]
         _assert_process_gone(first[0])
         _assert_process_gone(second[0])
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows uses TCP')
+    @pytest.mark.parametrize('fail_start', [True, False])
+    async def test_private_ipc_directory(self, monkeypatch: pytest.MonkeyPatch, fail_start: bool) -> None:
+        directories: list[Path] = []
+        start = AsyncKernelManager.start_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+        async def capture(manager: AsyncKernelManager, **kwargs: object) -> None:
+            directory = Path(manager.ip).parent
+            directories.append(directory)
+            assert Path(manager.connection_file).parent == directory
+            assert (await anyio.Path(directory).stat()).st_mode & 0o777 == 0o700
+            if fail_start:
+                raise RuntimeError('launch failed')
+            await start(manager, **kwargs)
+
+        monkeypatch.setattr(AsyncKernelManager, 'start_kernel', capture)
+        if fail_start:
+            with pytest.raises(RuntimeError, match='launch failed'):
+                await IPythonKernel().start()
+        else:
+            async with IPythonKernel():
+                assert await anyio.to_thread.run_sync(
+                    lambda: any(path.is_socket() for path in directories[0].iterdir())
+                )
+        assert not await anyio.Path(directories[0]).exists()
 
     async def test_shutdown_closes_the_clients_zmq_context(self) -> None:
         # Held here, so a client that owns its context can't close it from `__del__` before the assertion.
@@ -1112,12 +1344,26 @@ class TestIPythonCodeModeKernelLifecycle:
             await kernel.start()
 
     async def test_the_kernel_runs_in_its_working_directory(self, tmp_path: Path) -> None:
+        # A planted `ipykernel_launcher.py` must not replace ipykernel's.
+        (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
+        (tmp_path / 'local_module.py').write_text('')
+        # ipykernel before 7 leaves the launch directory on `sys.path`, which the bootstrap swaps for `cwd`.
+        code = (
+            'import os, sys, local_module\n'
+            '(os.getcwd(), sys.path.count(""), any("pydantic-ai-kernel-launch-" in path for path in sys.path))'
+        )
         async with IPythonKernel(cwd=tmp_path) as kernel:
-            assert await _run(
-                IPythonCodeMode(kernel=kernel),
-                'import os\nos.getcwd()',
-                {'code': 'import os\nos.getcwd()', 'restart': True},
-            ) == [str(tmp_path), str(tmp_path)]
+            assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [
+                [str(tmp_path), 1, False],
+                [str(tmp_path), 1, False],
+            ]
+
+    async def test_a_working_directory_that_is_not_a_directory_fails_before_launch(self, tmp_path: Path) -> None:
+        (tmp_path / 'file').write_text('')
+        with pytest.raises(FileNotFoundError, match='missing'):
+            await IPythonKernel(cwd=tmp_path / 'missing').start()
+        with pytest.raises(NotADirectoryError, match='file'):
+            await IPythonKernel(cwd=tmp_path / 'file').start()
 
     async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')

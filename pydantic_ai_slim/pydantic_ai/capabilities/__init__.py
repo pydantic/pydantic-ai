@@ -23,6 +23,7 @@ from .abstract import (
     CapabilityOrdering,
     CapabilityPosition,
     CapabilityRef,
+    DurableTraits,
     ModelSelection,
     ModelSelector,
     NodeResult,
@@ -55,6 +56,7 @@ from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc
 from .model_fallback import ModelFallback
+from .model_from_credentials import ModelFromCredentials
 from .model_instructions import ModelInstructions, ModelInstructionsFunc
 from .native_compaction import NativeCompaction
 from .native_or_local import NativeOrLocalTool
@@ -102,6 +104,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         LocalWorkspace,
         MCP,
         ModelFallback,
+        ModelFromCredentials,
         ModelInstructions,
         NativeCompaction,
         PrefixTools,
@@ -176,6 +179,7 @@ __all__ = [
     'ResolveModelId',
     'RetryOnModelErrors',
     'ModelFallback',
+    'ModelFromCredentials',
     'ModelInstructions',
     'ModelInstructionsFunc',
     'SelectModel',
@@ -200,6 +204,7 @@ __all__ = [
     'CompactionRequest',
     'CompactionResult',
     'CompactionThreshold',
+    'DurableTraits',
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',

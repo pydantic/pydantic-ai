@@ -7,6 +7,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import functools
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from types import TracebackType
@@ -17,6 +18,7 @@ import anyio
 from typing_extensions import TypeVar
 
 from .._http import AsyncHTTPClient
+from .._utils import redact_url
 from ..exceptions import UserError
 from ..profiles import ModelProfile
 
@@ -90,6 +92,18 @@ class Provider(ABC, Generic[InterfaceClient]):
         # it's first used; deferring creation until first access ensures it binds to the correct
         # running loop and avoids issues with Temporal's workflow sandbox.
         return anyio.Lock()
+
+    credential_env_vars: ClassVar[tuple[str, ...]] = ()
+    """The environment variables this provider reads its API key from, in order.
+
+    Declared only when the key alone is enough to use the provider. Empty when it also needs an endpoint or account,
+    or authenticates another way, like a cloud credential chain or a local server.
+    """
+
+    @classmethod
+    def credential_from_env(cls) -> str | None:
+        """The value of the first of `credential_env_vars` that's set and non-empty."""
+        return next((value for name in cls.credential_env_vars if (value := os.getenv(name))), None)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -181,10 +195,13 @@ class Provider(ABC, Generic[InterfaceClient]):
         client tool calls, is sent either way.
 
         Defaults to comparing `provider_url` with [`base_url`][pydantic_ai.providers.Provider.base_url], ignoring
-        the case of the scheme and host, a default port and a trailing `/`. Override this when two URLs reach the
-        same stored state, like a proxy alias for the API.
+        the case of the scheme and host, a default port, a trailing `/` and user info. Query values are compared by
+        the short digests that `provider_url` records in their place, so two values with the same digest count as
+        one endpoint, and a value already in the `REDACTED-<8 hex>` form stands for itself. The path is compared as
+        recorded, and `provider_url` records it as is. Override this when two URLs reach the same stored state, like a
+        proxy alias for the API.
         """
-        return _normalized_url(provider_url) == _normalized_url(self.base_url)
+        return _normalized_url(redact_url(provider_url)) == _normalized_url(redact_url(self.base_url))
 
     @property
     def model_id_namespace(self) -> str:
@@ -284,7 +301,7 @@ class Provider(ABC, Generic[InterfaceClient]):
                     await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}(name={self.name}, base_url={self.base_url})'  # pragma: lax no cover
+        return f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url)})'
 
 
 def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901

@@ -101,6 +101,9 @@ def test_windows_lookup_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv('PATHEXT')
     assert program_executable('tool', pathext=True, windows=True) == str(first.resolve() / 'tool.cmd')
     assert program_executable('tool', pathext=True, windows=False) == 'tool'
+    assert program_executable('C:tool.exe', windows=True) == str(second.resolve() / 'tool.exe'), (
+        'a drive alone is no folder: Windows reads the name from the working directory of that drive'
+    )
 
 
 def test_windows_git_ignores_working_directory_and_relative_path_entries(

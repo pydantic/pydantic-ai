@@ -42,6 +42,18 @@ UNTIL_CLOSED = MenuResult(item=MenuItem('until closed'))
 """A choice left open until its worker is told to stop, as a waiting screen is; it then reads as Esc."""
 
 
+def labels(menu: Menu) -> list[str]:
+    """The menu's row labels."""
+    return [item.label for item in menu._items]  # pyright: ignore[reportPrivateUsage]
+
+
+def preview(menu: Menu, item: MenuItem) -> str:
+    """What the menu's preview pane shows for `item`."""
+    render = menu._preview  # pyright: ignore[reportPrivateUsage]
+    assert render is not None
+    return render(item)
+
+
 class Script:
     """Feed scripted results to the runners, in order, and remember what was shown."""
 

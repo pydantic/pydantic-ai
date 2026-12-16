@@ -31,8 +31,8 @@ from pydantic_ai.providers._oauth import OAuthFlow
 from pydantic_ai_pax.config.credential_store import (
     credential_lock,
     delete_credentials,
-    load_codex_credentials,
-    save_codex_credentials,
+    load_credentials,
+    save_credentials,
 )
 from pydantic_ai_pax.ui.browser import open_browser
 
@@ -263,13 +263,13 @@ class PKCESignIn:
 
     def _load(self) -> Tokens | None:
         try:
-            raw = load_codex_credentials(account=self.account)
+            raw = load_credentials(account=self.account)
             return None if raw is None else Tokens.model_validate_json(raw)
         except (UserError, ValidationError):
             return None  # Unreadable or incomplete tokens mean signing in again.
 
     def _save(self, tokens: Tokens) -> None:
-        save_codex_credentials(account=self.account, value=tokens.stored())
+        save_credentials(account=self.account, value=tokens.stored())
 
     def _lock(self) -> AbstractContextManager[None]:
         return credential_lock(

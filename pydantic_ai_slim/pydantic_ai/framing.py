@@ -20,7 +20,7 @@ See [Framing data in prompt text](../capabilities/custom.md#framing-data-in-prom
 from __future__ import annotations as _annotations
 
 from . import _framing
-from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, register_tag
+from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, register_tag, second_model_prompt
 from ._history_data import HISTORY_AS_DATA_NOTE, render_history_as_data
 
 __all__ = (
@@ -32,6 +32,7 @@ __all__ = (
     'open_tag',
     'register_tag',
     'render_history_as_data',
+    'second_model_prompt',
     'wrap',
 )
 

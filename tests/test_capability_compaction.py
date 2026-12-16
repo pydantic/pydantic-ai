@@ -18,6 +18,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
     CapabilityInstructionSource,
@@ -71,6 +72,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -515,6 +517,47 @@ async def test_streamed_compaction_failure_falls_back():
         assert await result.get_output() == 'hello'
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['fallback']
     assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
+
+
+async def test_compaction_committed_at_handover_stays_when_the_streamed_response_is_rejected():
+    """The compaction a streamed attempt committed when it was handed over stays when its response is rejected.
+
+    The consumer acts on what it streams, so the history is committed at handover, and the compaction request is
+    settled with it. The next attempt is sent the step's messages as `before_model_request` left them, without
+    compacting again, and the run's history keeps the compaction.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield 'hello'
+
+    def is_nope(response: ModelResponse) -> bool:
+        return response.text == 'nope'
+
+    summarize = Summarize()
+    events = RecordEvents()
+    agent = Agent(
+        FunctionModel(stream_function=nope_stream, model_name='primary'),
+        capabilities=[
+            RequestOnce(),
+            summarize,
+            events,
+            ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'), fallback_on=is_nope),
+        ],
+    )
+    async with agent.run_stream_events('hi') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    result = run_result.result
+    assert result.output == 'hello'
+    assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary']
+    assert [type(event).__name__ for event in events.events] == ['CompactionStartEvent', 'CompactionEndEvent']
+    assert not any(isinstance(part, CompactionPart) for message in seen[0] for part in message.parts)
+    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
 
 
 async def test_streamed_request_is_compacted():
@@ -1267,6 +1310,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
@@ -1322,6 +1366,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
@@ -1586,6 +1631,8 @@ async def test_context_overflow_after_the_retry_falls_back_as_before():
     # The primary's compaction was discarded with its attempt, and the fallback was sent the history as it was.
     assert result.compactions == []
     assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+    # Nor does it leave its size record on the request it would have ended with, which the estimate would read.
+    assert not any('compacted_size' in str(message.metadata) for message in result.all_messages())
 
 
 async def test_context_overflow_of_a_compacted_attempt_compacts_again():
@@ -2242,7 +2289,9 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
         async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
             messages, part = summary_window(request, 'summary')
             withdrawal = InstructionDeltaPart(
-                id=InstructionId(CapabilityInstructionSource('weather')), content=None, authority='user'
+                id=InstructionId(CapabilityInstructionSource('weather')),
+                content=None,
+                source=CapabilitySource(capability_id='weather', authority='user'),
             )
             return CompactionResult(
                 messages=[ModelRequest(parts=[part, withdrawal]), *messages[1:]], part=part, handler='h'
@@ -2346,7 +2395,7 @@ class KeepLastLoadWithdrawing(AbstractCapability[None]):
         withdrawn = replace(
             load_return,
             parts=[
-                InstructionDeltaPart(id=part.id, content=None, authority=part.authority)
+                InstructionDeltaPart(id=part.id, content=None, source=part.source)
                 if isinstance(part, InstructionDeltaPart)
                 else part
                 for part in load_return.parts
@@ -2781,6 +2830,42 @@ async def test_prepare_model_request_redactions_of_kept_messages_are_sent_not_co
     assert texts(seen[1]) == ['summarize for function:model:', '[redacted]']
     assert 'the password' in texts(result.all_messages())
     assert '[redacted]' not in texts(result.all_messages())
+
+
+async def test_a_substituted_standing_system_prompt_the_compaction_keeps_is_sent_not_committed():
+    """A compaction keeps the standing system prompt in a request of its own: what's committed is the original."""
+
+    async def variant(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        first, *rest = request_context.messages
+        assert isinstance(first, ModelRequest)
+        parts = [
+            replace(part, content='variant') if isinstance(part, SystemPromptPart) else part for part in first.parts
+        ]
+        request_context.messages = [replace(first, parts=parts), *rest]
+        return request_context
+
+    @dataclass
+    class SummarizeKeepingPrompt(AbstractCapability[Any]):
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+            first = request.messages[0]
+            standing = [part for part in first.parts if isinstance(part, SystemPromptPart)]
+            part = CompactionPart(content='summary')
+            messages = [ModelRequest(parts=[*standing, part]), *request.messages[-2:]]
+            return CompactionResult(messages=messages, part=part, handler='summarize', usage=COMPACTION_USAGE)
+
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(
+        no_files(seen), capabilities=[RequestOnce(), Hooks(prepare_model_request=variant), SummarizeKeepingPrompt()]
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('original'), UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    result = await agent.run('next', message_history=history)
+
+    assert texts(seen[0]) == ['variant', 'summary', 'ok', 'next']
+    assert texts(result.all_messages()) == ['original', 'summary', 'ok', 'next', 'done']
+    assert result.all_messages()[0].parts[0] is history[0].parts[0]
 
 
 async def test_what_a_request_leaves_out_is_never_given_to_the_compaction():

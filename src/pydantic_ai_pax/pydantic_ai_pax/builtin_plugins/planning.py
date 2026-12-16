@@ -45,6 +45,14 @@ _MARKS = {
 """Each status's mark and the theme role its step is painted in; `''` keeps the terminal's colour."""
 
 
+def run_planning(ctx: RunContext[DepsT]) -> Planning[DepsT] | None:
+    """The run's `Planning`, found by type.
+
+    A plan event's `capability_id` is set by whoever emits it, so it doesn't say which `Planning` owns the plan.
+    """
+    return next((cap for cap in ctx.capabilities.values() if isinstance(cap, Planning)), None)
+
+
 @dataclass
 class _TrackedRun:
     """A shown conversation's active run: its store and the plan-changing tool calls queued to render."""
@@ -94,7 +102,7 @@ class PlanPanels(AbstractCapability[DepsT]):
         elif (
             self.fallback_conversation is not None
             and ctx.conversation_id == self.fallback_conversation()
-            and isinstance(owner := ctx.capabilities.get(event.capability_id or ''), Planning)
+            and (owner := run_planning(ctx)) is not None
         ):
             store = owner.resolve_store(ctx)
             self._runs[ctx.run_id] = _TrackedRun(store, {event.tool_call_id})
@@ -102,6 +110,12 @@ class PlanPanels(AbstractCapability[DepsT]):
 
     def take(self, tool_call_id: str) -> Sequence[PlanItem] | None:
         return self._panels.pop(tool_call_id, None)
+
+    def render(self, event: AgentStreamEvent) -> RenderableType | None:
+        """The plan panel to draw after `event`, when it is the result of a call that changed the plan."""
+        if isinstance(event, FunctionToolResultEvent) and (items := self.take(event.part.tool_call_id)) is not None:
+            return render_plan_panel(items)
+        return None
 
 
 def render_plan_panel(items: Sequence[PlanItem]) -> Group:
@@ -163,9 +177,4 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         return store
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
-        if (
-            isinstance(event, FunctionToolResultEvent)
-            and (items := self._panels.take(event.part.tool_call_id)) is not None
-        ):
-            return render_plan_panel(items)
-        return None
+        return self._panels.render(event)

@@ -389,13 +389,17 @@ def _describe(
     # Only the parts that speak for someone carry an `authority`: how the reader tells the user's words from a tool's
     # or the model's, which on those would only read as a reason for suspicion.
     plain: dict[str, str | None] = {}
-    base: dict[str, str | None] = {'authority': effective_authority(part)}  # pyright: ignore[reportArgumentType]
     match part:
         case UserPromptPart() if (text := _text(part.content)) or _files(part):
             omitted = [_file_kind(item) for item in _files(part) if _file_identity(item) not in descriptions]
+            base: dict[str, str | None] = {'authority': effective_authority(part)}
             return 'user', text, {**base, 'omitted': ', '.join(omitted)} if omitted else base
         case SpeechPart() if part.transcript:
-            return part.speaker, part.transcript, base if part.speaker == 'user' else plain
+            return (
+                part.speaker,
+                part.transcript,
+                {'authority': effective_authority(part)} if part.speaker == 'user' else plain,
+            )
         case ToolReturnPart():
             retried = part.outcome == 'retried'
             attributes = {**plain, 'tool': part.tool_name, 'call_id': part.tool_call_id}
@@ -425,13 +429,13 @@ def _describe(
                 {**plain, 'tool': part.tool_name, 'call_id': part.tool_call_id if part.tool_name else None},
             )
         case CompactionPart() if part.content:
-            return 'summary', part.content, base
+            return 'summary', part.content, {'authority': effective_authority(part)}
         case CapabilityPart():
-            return _describe_capability(part, base, include_system=include_system)
+            return _describe_capability(part, {'authority': effective_authority(part)}, include_system=include_system)
         case InstructionDeltaPart() if include_system:
             return _describe_delta(part)
         case SystemPromptPart() if include_system and part.scope != 'request':
-            return 'system', part.content, base
+            return 'system', part.content, {'authority': effective_authority(part)}
         case TextPart() if part.content:
             return 'assistant', part.content, plain
         case ToolCallPart():

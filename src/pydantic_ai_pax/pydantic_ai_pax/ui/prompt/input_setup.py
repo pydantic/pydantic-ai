@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, assert_never
 
-from pydantic_ai_pax.config.input_bindings import InputAction, InputBindings, KeyboardLabels
+from pydantic_ai_pax.config.input_bindings import InputAction, InputBindings, KeyboardLabels, key_label
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 
 SendRoute = Literal['save', 'choose-save', 'question', 'choose', 'send', 'after-turn', 'next-checkpoint']
@@ -64,7 +64,9 @@ class KeyTest:
             self.report += f' {enter}/Ctrl+M share this action; a lost modifier cannot be recovered.'
         if key == 'paste':
             self.report = 'Decoded: bracketed paste (contents hidden); action: insert text, never submit.'
-        self.report += f' Newline fallback: {newline}. Steer: {steer}. Ctrl+G closes.'
+        self.report += (
+            f' Newline fallback: {newline}. Steer: {steer} or {key_label("alt-m", keyboard=keyboard)}. Ctrl+G closes.'
+        )
 
     def observe_unsupported(self) -> None:
         """Report an unsupported terminal key report without echoing raw bytes."""
@@ -75,6 +77,7 @@ class KeyTest:
 
     def frame(self, *, width: int, height: int) -> tuple[str, ...]:
         """Wrap the calibration report to fit the terminal frame."""
+        width = max(1, width)
         return tuple(self.report[start : start + width] for start in range(0, len(self.report), width))[
             : max(1, height - 2)
         ]
@@ -144,6 +147,10 @@ class PromptCalibration:
         if action is not None:
             return self._binding_action(action, state)
         match key:
+            case 'pageup':
+                return 'page up'
+            case 'pagedown':
+                return 'page down'
             case 'ctrl-c':
                 return 'interrupt' if state.turn_active else 'clear draft / exit gesture'
             case 'escape':

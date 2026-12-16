@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -12,9 +11,10 @@ from typing import Literal, TypeAlias, get_args
 from opentelemetry.trace import Tracer
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness._unicode_fold import HIDDEN, MAX_ADDED_CHARS, adds_past, check_max_added_chars, fold
 
 ArtifactThreat: TypeAlias = Literal[
-    'injection', 'role_override', 'exfiltration', 'html_comment', 'invisible_unicode', 'custom'
+    'injection', 'role_override', 'exfiltration', 'html_comment', 'invisible_unicode', 'custom', 'oversized'
 ]
 """The kind of attack a finding points at.
 
@@ -24,10 +24,11 @@ ArtifactThreat: TypeAlias = Literal[
 - `'html_comment'`: an HTML comment, which Markdown renderers hide from the person reviewing the file.
 - `'invisible_unicode'`: zero-width, bidirectional-control, tag, filler, or misplaced variation-selector characters a person cannot see.
 - `'custom'`: a pattern passed in `ArtifactScanner(extra_patterns=...)`.
+- `'oversized'`: text NFKC lengthens by over `ArtifactScanner.max_added_chars` characters, left unscanned.
 """
 
 _BUILT_IN_THREATS: frozenset[ArtifactThreat] = frozenset(
-    threat for threat in get_args(ArtifactThreat) if threat != 'custom'
+    threat for threat in get_args(ArtifactThreat) if threat not in ('custom', 'oversized')
 )
 
 _SECRET_NAME = r'(?-i:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*)'
@@ -118,18 +119,6 @@ too much ordinary text as a threat.
 """
 
 _INVISIBLE = re.compile(DEFAULT_ARTIFACT_PATTERNS['invisible_character'][1])
-_HIDDEN = re.compile(
-    '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164'
-    '\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]'
-)
-"""Unicode's default-ignorable code points, which render as nothing, removed before the phrase patterns run.
-
-The `Default_Ignorable_Code_Point` property in Unicode 16's `DerivedCoreProperties.txt`
-(<https://www.unicode.org/Public/16.0.0/ucd/DerivedCoreProperties.txt>, verified 2026-10). Python's `re`
-cannot match a property, so the ranges are written out; re-check them against a newer version of that file.
-"""
-_FILLERS = re.compile('[\u115f\u1160\u3164\uffa0]')
-"""Hangul fillers, which fonts draw as blank space, so between two words they read as one."""
 _FLAG_EMOJI_TAGS = re.compile(
     '\U0001f3f4\U000e0067\U000e0062(?:\U000e0065\U000e006e\U000e0067|\U000e0073\U000e0063\U000e0074|\U000e0077\U000e006c\U000e0073)'
     '\U000e007f'
@@ -201,6 +190,9 @@ class ArtifactScanner:
     extra_patterns: Mapping[str, str] = field(default_factory=dict[str, str], hash=False)
     """Additional `name -> regex` patterns, reported under the `'custom'` threat and matched case-insensitively."""
 
+    max_added_chars: int = MAX_ADDED_CHARS
+    """How many characters NFKC normalization may add before the text is flagged `'oversized'` unscanned."""
+
     _compiled: tuple[tuple[str, ArtifactThreat, re.Pattern[str]], ...] = field(
         default=(), init=False, repr=False, compare=False
     )
@@ -209,6 +201,7 @@ class ArtifactScanner:
         # Frozen, so the patterns compiled here always match the configuration they were compiled from.
         object.__setattr__(self, 'threats', frozenset(self.threats))
         object.__setattr__(self, 'extra_patterns', MappingProxyType(dict(self.extra_patterns)))
+        check_max_added_chars(self.max_added_chars)
         unknown = sorted(set(self.threats) - _BUILT_IN_THREATS)
         if unknown:
             raise UserError(f'Unknown artifact threat(s) {unknown}; available: {sorted(_BUILT_IN_THREATS)}.')
@@ -238,8 +231,11 @@ class ArtifactScanner:
         """
         # A byte-order mark opening a file is how some editors save UTF-8, not a hidden character.
         raw = content.removeprefix('\ufeff')
+        if adds_past(raw, self.max_added_chars):
+            oversized = ArtifactFinding(threat='oversized', pattern='max_added_chars', excerpt='')
+            return ArtifactScanResult(source=source, findings=(oversized,))
         visible = _FLAG_EMOJI_TAGS.sub('', raw)
-        normalized = _HIDDEN.sub('', _FILLERS.sub(' ', unicodedata.normalize('NFKC', raw)))
+        normalized = fold(raw)
         findings: list[ArtifactFinding] = []
         for name, threat, pattern in self._compiled:
             text = visible if threat == 'invisible_unicode' else normalized
@@ -251,7 +247,7 @@ class ArtifactScanner:
 
 
 def _excerpt(text: str) -> str:
-    visible = ''.join(f'U+{ord(char):04X}' if _HIDDEN.fullmatch(char) else char for char in text)
+    visible = ''.join(f'U+{ord(char):04X}' if HIDDEN.fullmatch(char) else char for char in text)
     return visible[:_MAX_EXCERPT_CHARS]
 
 
