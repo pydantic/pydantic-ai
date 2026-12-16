@@ -28,7 +28,7 @@ the guidance says so only to runs whose state is kept.
 """
 
 from collections import deque
-from collections.abc import AsyncIterable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard
 
@@ -275,6 +275,11 @@ def capability_leaves(
             return None
         capability.apply(leaves.append)
     return leaves
+
+
+def permissions_in(leaves: Iterable[AbstractCapability[AgentDepsT]]) -> tuple[Permissions[AgentDepsT], ...]:
+    """The `Permissions` among `leaves`, also one a chain of `WrapperCapability`s holds."""
+    return tuple(leaf for leaf in map(_unwrapped, leaves) if isinstance(leaf, Permissions))
 
 
 def _unwrapped(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
@@ -747,7 +752,7 @@ def speculative_capabilities(
     """
     leaves = capability_leaves(granted)
     mode = _mount_mode(leaves)
-    permissions = tuple(leaf for leaf in map(_unwrapped, leaves or ()) if isinstance(leaf, Permissions)) or None
+    permissions = permissions_in(leaves or ()) or None
     eager = not any(_holds(permission.managed_rules, _RUN_CODE) for permission in permissions or ())
     speculate = speculate and eager
     return [

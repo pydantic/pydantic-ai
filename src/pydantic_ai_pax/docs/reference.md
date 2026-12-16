@@ -9,7 +9,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
-- [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
+- [The agent](#the-agent): [Your instructions: /system-prompt](#your-instructions-system-prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
 - [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Reviewing diffs: /diffs](#reviewing-diffs-diffs), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
 - [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Terminal status](#terminal-status), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
@@ -39,7 +39,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
 | `/config show\|get\|set\|reset` | Read this session's settings, or write them as `/set` does |
-| `/system_prompt` | View the system prompt and edit your own instructions |
+| `/system-prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
 | `/plugins [...]` | Manage plugins; no arguments opens the menu |
@@ -72,7 +72,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `!COMMAND` | Run a shell command, in the sandbox in a `/workspace` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
 
-Plugins add their own commands, such as `/notion login` or `/google_workspace`. `/help` lists them.
+Plugins add their own commands, such as `/notion login` or `/google-workspace`. `/help` lists them.
 
 ### Command-line options
 
@@ -100,6 +100,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
+| `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -136,7 +137,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
-| `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
+| `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -166,7 +167,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored |
 | `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`) |
 | `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
-| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
+| `VISUAL`, `EDITOR` | The editor `/system-prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
@@ -191,6 +192,7 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
+| `/etc/pax/managed-settings.json` (see the table for other platforms) | [Managed settings](#managed-settings) |
 | `memory/` in the state folder | Notes the model saved with the [`memory` plugin](#memory-across-sessions), a folder per project |
 | `.pax/settings.json` in a repository | [Project settings](#project-settings) (falls back to `.clai/settings.json`) |
 | `.mcp.json` or `.pax/mcp_servers.json` in a repository | Project MCP servers, loaded after `/mcp trust accept` (falls back to `.clai/mcp_servers.json`) |
@@ -409,9 +411,11 @@ works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
 line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. Agent folders do not check it yet, and load as before in both
-cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
-decision yet.
+for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
+whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
+(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
+and load as before in both cases. A `/workspace` conversation works in the sandbox's own workspace,
+which does not take the decision yet.
 
 ### Code in a trusted folder that is not yours
 
@@ -655,13 +659,13 @@ While a turn is running, non-blocking menus, status queries, and quick controls
 run right away instead of queueing:
 
 - Menus and pickers (typed without further arguments): `/set`, `/settings`,
-  `/system_prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
+  `/system-prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
   `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
-  `/auto-compact`, and the `/google_workspace` settings menu.
+  `/auto-compact`, and the `/google-workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/config` (and `/config show`), `/workspaces` (and
-  `/workspaces list`), and bare sign-in status commands (`/linear`, `/day_ai`,
+  `/project list`), `/config` (and `/config show`), `/worktrees` (and
+  `/worktrees list`), and bare sign-in status commands (`/linear`, `/day-ai`,
   `/notion`, `/posthog`, `/logfire`, `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
   `/effort`, `/fast`, `/web`, `/permissions`, `/plan`, `/input`, and
@@ -679,6 +683,11 @@ once the turn ends. With other arguments, commands from the bare-only groups
 queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
 `/cd DIR`, `/trust yes`, `/project approve`, `/workspace ...`,
 `/auto-compact VALUE`, and `/NAME login|logout`).
+
+`/plugins remove NAME` on a built-in, on a plugin added as a module (loaded or not), or on a loaded Git or
+project plugin also signs out of its services and forgets which `/keys` entries it uses (the keys stay). A
+drop-in file is only disabled, so it keeps them. `/plugins disable NAME` keeps both, so turning it on again
+needs no new sign-in.
 
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
@@ -800,7 +809,9 @@ listed as the project plugin `project_hooks` and is off until
 the table, or to a file inside the project that a command runs, such as
 `["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
 turns it off until you enable it again (Pax checks such a file each time it
-starts the command), and removing the table stops
+starts the command; a command that sets `"pin": true` runs its program or
+script from a copy of the bytes checked, see
+[lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings)), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user
@@ -811,7 +822,7 @@ origin. Pax prints the file it found when it starts.
 
 The built-in `repo_context` plugin (harness `RepoContext`), which is separate
 from the project file, reads instruction files automatically: one per directory,
-the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`
+the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, and `.claude/CLAUDE.md`
 (what Codex and Claude Code read), from the launch directory and the directories above
 it. Under your home the walk-up stops at `~`;
 elsewhere it stops at the repository root (see
@@ -854,6 +865,7 @@ shared directory.
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
 As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
 list you save.
+`~/.claude/CLAUDE.md` loads only from this list, never as `~`'s own `.claude/CLAUDE.md`.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
@@ -883,7 +895,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -986,6 +998,10 @@ The currently configured model is kept in the list when upgrading.
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
 
+Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
+provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
+press Enter again to select.
+
 If `NAME` is neither saved nor the configured decision model, `/model settings NAME`
 asks **Create model** or **Cancel**. Creating it saves it to your model list and
 opens its settings without changing the active model. **Cancel** or Esc leaves the
@@ -1012,7 +1028,7 @@ filtered to providers Pydantic AI can run, plus core's own model list, plus
 whatever you have set now. Cloudflare suggestions use a representative verified set of native
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
-prices, and any settings you have saved for that model. Type to filter. Enter
+prices, and any settings you have saved for that model. Enter
 saves it in your model list and makes it the model for the next prompt. `Tab` opens that model's settings:
 the model-aware request and thinking controls described below. They are
 saved per model and passed to every run with that model. Unsupported settings
@@ -1566,7 +1582,9 @@ Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Co
 
 An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
 
-`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
+An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile](https://ai.pydantic.dev/models/compatible-apis/#other-endpoints), picked from the model name.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`. A `vllm:` model keeps vLLM's model profile, which sends no file content parts and sends `include_reasoning: false` when thinking summaries are off.
 
 ### openrouter connection
 
@@ -2224,6 +2242,13 @@ Tool and argument names are pink; argument values and bullet markers are muted g
 Successful file writes and edits also show their diffs, even with `display.tool_output` off.
 A finished shell command always adds one result row under its header, such as
 `⎿ exit 0 · 23 lines`, or `⎿ running in background · log PATH` for a background command.
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model to read the output through
+its normal tools (`check_command` or the job's log file). Watches and pending notices stay
+keyed by conversation across `/new` and `/resume` in the same process; restarting Pax or
+running `/reload` drops in-memory watches, after which the model inspects surviving jobs
+itself.
 A nonzero exit is red. The row shows the path of the command's log when the command keeps
 running or its output was cut. A call of any tool that fails or is refused gets a red row with
 the first line of the reason; a file change you refuse says `refused` and why, and a call whose
@@ -2481,10 +2506,10 @@ fragments move and hide together through `plugins`, not as individual fields.
 
 After a turn that sent the model an instruction file you changed, such as an
 edited `AGENTS.md`, the built-in `repo_context` plugin adds `AGENTS.md updated`
-to the `plugins` group until your next prompt. `/system_prompt` shows the new
+to the `plugins` group until your next prompt. `/system-prompt` shows the new
 text when the file went to the model as instructions. An untrusted folder's
 ancestor file goes as the repository's data instead, so the notice shows and
-`/system_prompt` does not list it. To hide the notice, hide `plugins`, which
+`/system-prompt` does not list it. To hide the notice, hide `plugins`, which
 hides every plugin's fragment, or turn the plugin off with
 `/plugins disable repo_context`, which also stops the instruction files from
 loading.
@@ -2703,13 +2728,13 @@ and why. A saved name that no longer exists, such as a removed plugin's, shows
 
 ## The agent
 
-### Your instructions: `/system_prompt`
+### Your instructions: `/system-prompt`
 
 ```text
-/system_prompt
+/system-prompt
 ```
 
-`/system_prompt` shows what the model is told and lets you add instructions of
+`/system-prompt` shows what the model is told and lets you add instructions of
 your own. Pax builds the system prompt from its built-in coding instructions,
 the repository's instruction files, and the instructions of the plugins
 you turned on. The menu shows those parts but cannot change them; turn a plugin
@@ -2737,9 +2762,9 @@ spaces needs quotes, and a UNC path works only in single quotes.
 
 Your instructions are the `run.instructions` setting, saved with your other
 preferences, so later sessions and `/fork` use them too. They apply from your
-next prompt. During a turn, `/system_prompt` opens right away, and the running
+next prompt. During a turn, `/system-prompt` opens right away, and the running
 turn keeps the instructions it started with. `/set run.instructions TEXT` sets
-them in one go; `/set` on its own leaves them to `/system_prompt`, which keeps
+them in one go; `/set` on its own leaves them to `/system-prompt`, which keeps
 their line breaks.
 
 ### Code mode and speculative execution
@@ -2963,10 +2988,10 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, and `pax sessions send`, which can start a turn in another session; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -2993,6 +3018,65 @@ Approving `exit_plan_mode` turns plan mode off and lets the same run continue im
 `/permissions` mode; declining keeps plan mode on and sends any typed feedback back to the model to revise the plan.
 Plan mode is backed by harness [`PlanMode`](../../../docs/harness/plan-mode.md) and works both on Pax's stock agent
 and with `pax --agent`.
+
+### Managed settings
+
+An organization can set limits on the Pax installs it manages with a file the people running Pax cannot write. Pax reads
+it once, at startup. It is a client-side control on a machine the user controls: it keeps Pax within the organization's
+settings, and does not stop someone who can change the file or the code. A hard lock on models or base URLs
+belongs in a [gateway](../../../docs/gateway.md).
+
+| Platform | Location |
+|---|---|
+| Linux and other POSIX | `/etc/pax/managed-settings.json` |
+| macOS | `/Library/Application Support/Pax/managed-settings.json` |
+| Windows | `%ProgramData%\Pax\managed-settings.json` |
+
+No environment variable moves it. Without the file, nothing changes. A file the current user can write still
+applies, but `pax config show` warns that it is not locked down.
+
+```json
+{
+  "version": "2026-12-01",
+  "requirements": {
+    "max_permission_mode": "auto",
+    "permission_rules": {
+      "deny": ["Bash(curl:*)"],
+      "ask": ["Bash(git push:*)", "web_fetch"]
+    },
+    "locked": ["run.request_limit"]
+  },
+  "defaults": {"run.request_limit": 200, "display.theme": "default"}
+}
+```
+
+- **`requirements.max_permission_mode`**: the widest `/permissions` mode (`full`, `auto`, or `read-only`). A stored
+  mode that is wider applies clamped to it: the footer shows the mode runs follow, marked `(managed)`, and
+  `/permissions` shows it with a line naming the managed file and its ceiling. Every sub-agent is held to it too.
+- **`requirements.permission_rules`**: [`Permissions`](../../../docs/harness/permissions.md#limits-from-outside-the-run)
+  managed rules, as `Tool(pattern)` strings by verdict. A `deny` refuses a call even when approved. An `ask`
+  holds it for you to answer, one call at a time: the question offers no **Approve for this session**, and nothing
+  remembers it. Your own rules and `/permissions` can only make Pax stricter.
+- **`defaults`**: values for settings, by their `/set` keys, that apply under everything you set yourself
+  (your saved settings, a project file, and launch flags).
+- **`requirements.locked`**: `/set` keys whose value is the one in `defaults`, whatever else sets it. Each needs a
+  value in `defaults`. `run.permissions` cannot be locked, since `max_permission_mode` is its limit, and neither can `model`: a later version adds requirements for models. A `model` in `defaults` is only a default.
+- **`version`**: a label you choose for the file's revision.
+
+Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
+`locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
+`max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
+`Managed by your organization (PATH)`.
+
+A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
+string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
+naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
+the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+it or a command naming it asks.
+
+When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
 
 ### A decision model
 
@@ -3066,7 +3150,7 @@ On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure
 models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
 compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
 the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
-`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, with background compaction, or
+`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
@@ -3132,10 +3216,8 @@ You can also redeclare the plugin with your own settings;
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
-| `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
-| `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
-| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; off while `background_compaction` is on, and `/compact` with a focus still summarizes |
+| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -3175,7 +3257,7 @@ whether or not `compaction` is on; a task this session is still running logs in 
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
-`protected_tokens`, `summarization_model`, `background_compaction` and `run.decision_model` don't apply to
+`protected_tokens`, `summarization_model` and `run.decision_model` don't apply to
 `reset`. A Pax build without `reset` ignores a saved `reset` and summarizes. The search of saved steps
 [below](#searching-what-compaction-dropped) is available with `reset` too, and still finds the messages a reset
 cleared, beside the work log's tool calls.
@@ -3209,29 +3291,6 @@ conversation has compacted yet, so turning `search_history` on or off changes th
 follow (while `coder`'s `conversation_search` is on, toggling `search_history` leaves requests unchanged).
 It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
 so what that turn said in earlier steps and then compacted within the same turn may not be found.
-
-#### Background compaction (experimental)
-
-With `background_compaction` set to `true` (in `/plugins configure compaction`), Pax starts the
-summary early instead of waiting for the trigger. Once a request, or the end of a turn, passes
-`background_start` of the trigger (by default 85% of 85%, about 72% of the window; with
-`threshold_tokens`, 85% of that count), the summary is
-written in the background. The turn keeps running, and the summary can finish while you read. A
-turn that ends already over the threshold starts none; the next request compacts as usual.
-
-The summary is held, not applied, so nothing changes until compaction is due. Then the held summary
-replaces the messages it was written from, and everything that came after it is kept word for word,
-with no wait for a model call. When the summary is still being written, compaction waits for it.
-`/compact` without a focus uses a held summary the same way; with a focus, it drops it and writes a
-new one.
-
-Pax drops the held summary and compacts as usual when it no longer fits: the history was changed
-(`/compact`, a rewind), you switched model, the summary failed or was cancelled, or so much arrived
-since it started that the result would still be over the threshold. Leaving the conversation
-(`/new`, `/resume`), exiting Pax, or reloading the plugin cancels it; a delegated task's is dropped
-at the end of the first turn after the task finishes. A summary that is never used still costs its tokens. Like any other summary call,
-it counts toward the usage of the turn that started it, even when it finishes after that turn. It
-only applies with the `summarization` strategy.
 
 ### Loop detection
 
@@ -3710,9 +3769,19 @@ an open question or approval, or carry your approvals. It prints how the session
   messages, as closing the session does, which lists them.
 - `steered`: with `--steer`, the running turn reads it at its next model request.
 
+The transcript shows each message as a muted `message from NAME: ...` row when the session
+takes it, and again after `/resume`.
+
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
+
+`pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
+delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
+database (`--database`, before or after `prune`, picks another). Every saved conversation stays resumable: it keeps conversation
+heads, runs with no recorded end, and the run an interrupted or failed session recovers from. Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps. Outside
+`full`, the agent asks before running it from its shell. The file shrinks only after `VACUUM`; see
+[Storage and recovery limits](#storage-and-recovery-limits).
 
 ### Saved sessions and `/resume`
 
@@ -3737,6 +3806,14 @@ Pax saves accepted prompts before the first model request and saves the retained
 history after successful, failed, and cancelled turns. `/compact` commits its
 replacement immediately, even if you exit before another prompt. `/new` switches
 to a fresh session ID; it does not delete the previous session.
+
+Once a tool call's arguments or a reply pass 1,048,576 characters, each long string in
+them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
+joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
+each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
+server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
+rejects any longer string, so one left in the history would fail every later turn of the
+session.
 
 ```bash
 pax --resume                 # browse saved sessions
@@ -4053,11 +4130,14 @@ undo later file writes or commands. There is no automatic tool replay,
 side-effect deduplication, workspace rollback, or restoration of arbitrary
 plugin state.
 
-Deletion removes the conversation and associated run records in the same SQLite
+Deletion removes the conversation and its run records, delegated tasks' included, in the same SQLite
 transaction. Shared content-addressed media is retained; deletion is not secure
 erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
-latest settled recovery point when needed. There is no whole-session TTL or media
-garbage collection.
+latest settled recovery point when needed. Nothing is deleted by age on its own:
+`pax sessions prune --older-than DAYS` deletes the checkpoints, events and tool effects of runs that
+finished more than DAYS ago, delegated ones included, and keeps every saved conversation resumable.
+Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps.
+There is no media garbage collection.
 
 Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
 it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
@@ -4081,7 +4161,7 @@ keep working while it answers. It follows Code Puppy's `/fork`.
 ```text
 /fork                                   pick a turn and switch into a new forked session
 /fork write tests for the parser        fork with the current model
-/fork @openai:gpt-5 review this         fork with another model
+/fork $openai:gpt-5 review this         fork with another model
 /fork cancel 2                          stop fork #2
 /forks                                  list this session's forks
 ```
@@ -4090,8 +4170,11 @@ The fork copies the retained history at the moment `/fork` runs and continues
 from that copy as its own saved session. Later turns in the foreground do not
 reach it, and it does not change the foreground history. With no history yet, or
 if the copy fails, the fork starts with a fresh context and says so. It uses the
-current model, plugins, and model settings unless `@model` names another model.
-Pax has one agent, so unlike Code Puppy there is no `@agent` argument.
+current model, plugins, and model settings unless a leading `$model` names another
+model. It is read as in a prompt: a `$` word that names no model stays part of the
+prompt, and `+EFFORT` is refused, since a fork runs at its model's saved effort.
+`@model` still works but is deprecated. Pax has one agent, so unlike Code Puppy
+there is no `@agent` argument.
 
 While forks run, the editor shows one row per fork above the prompt, like Code
 Puppy's sub-agent panel: the fork number, its model, your `/spinner`, the elapsed
@@ -4122,9 +4205,9 @@ pax -w
 
 A Git worktree is another checkout of the same repository with its own branch
 and working files. Run these commands inside a repository with at least one
-commit. `--worktree NAME` creates a `clai-NAME` branch from the current `HEAD`
+commit. `--worktree NAME` creates a `pax-NAME` branch from the current `HEAD`
 and starts Pax at `<repository-root>/.worktrees/NAME`. If that worktree already
-exists, Pax reopens it; if only the `clai-NAME` branch exists, Pax checks it out.
+exists, Pax reopens it; if only the `pax-NAME` branch (or a `clai-NAME` one from before) exists, Pax checks it out.
 `-w` is the short form; omit the name to generate one. Names start with a letter
 or digit and contain only ASCII letters, digits, hyphens, and underscores.
 
@@ -4146,7 +4229,7 @@ names the retained branch or checkout for recovery.
 On normal interactive exit, Pax checks the linked worktree for changes:
 uncommitted or untracked files, or a different commit checked out than at launch.
 Ignored files do not count. If nothing changed in a worktree this launch created,
-Pax removes it without asking, and deletes its `clai-NAME` branch too when this
+Pax removes it without asking, and deletes its `pax-NAME` branch too when this
 launch created that branch and Git agrees it is merged (`git branch -d`).
 
 Pax also removes, without asking, a worktree opened with `--worktree`, created or
@@ -4225,14 +4308,14 @@ on exit, Pax warns and offers the existing Git cleanup prompt instead. If Git
 metadata cannot be read to prepare a registered command, Pax keeps the checkout
 and reports the error. `.pax/settings.json` cannot set `worktree_remove_commands`;
 Pax refuses to start if it does. Automatic removal and
-`/workspaces destroy` continue to use Git.
+`/worktrees destroy` continue to use Git.
 
 When you no longer need the checkout, use Git's own cleanup commands from your
 original repository root. Without `--force`, Git refuses to remove a dirty worktree:
 
 ```bash
 git worktree remove .worktrees/my-task
-git branch -d clai-my-task
+git branch -d pax-my-task
 ```
 
 A worktree separates working files, not permissions. Pax's default tools can
@@ -4297,6 +4380,9 @@ Additional keys: **Tab** switches between the file list and diff pane, **Up**/**
 `/` (or **Ctrl+F**) searches the focused pane with **Ctrl+S**/**Ctrl+R** for next/previous match,
 **Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
 and **Ctrl+G** (or `r`) refreshes the diffs in place.
+
+The note and search inputs edit like the prompt (see [Word deletion](#word-deletion) and
+[Undo and redo](#undo-and-redo)), except that **Up**/**Down** and **Ctrl+R** stay the browser's.
 
 ### Sandboxes: `/workspace`
 
@@ -4374,7 +4460,7 @@ Whether a server started in the sandbox can be reached from outside is also up t
 which Docker deployments reject, so on a server whose ingress is reachable, anything listening in the
 sandbox answers without a token.
 
-`daytona` keeps the token in a `CLAI_GITHUB_...` secret of your Daytona organization, which
+`daytona` keeps the token in a `PAX_GITHUB_...` secret of your Daytona organization, which
 `/workspace delete` deletes with the sandbox. If the sandbox was deleted outside Pax, in Daytona's dashboard
 or CLI or by Daytona's auto-delete, run `/workspace delete` in its conversation to delete the secret left
 behind. A sandbox made by an older Pax can't be matched to its secret that way: delete that secret on
@@ -4465,7 +4551,7 @@ shell startup files, run later outside the wrapper. The
 It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
 `/workspace bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
 start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
-fails, and so does a `!` line. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+fails, and so does a `!` line. The setting is the `workspace` plugin's `bubblewrap`, saved for every session on this machine; a Pax
 build that predates it ignores it.
 
 ### Computer use: `/computer-use`
@@ -4481,9 +4567,9 @@ build that predates it ignores it.
   may use it.
 - **Turning it off**: `/computer-use off` removes the `computer` tool from the next turn. The sandbox
   keeps running until `/workspace delete`.
-- **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
-  change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
-  Leaving `full` while a turn runs keeps the tool declared for that turn but refuses its calls.
+- **Permissions**: the `computer` tool works only under `/permissions full`, since the screen can change
+  anything. Under another mode the tool stays declared, so the prompt cache holds, but its calls are refused; the
+  model is told the desktop needs `/permissions full`, and `/computer-use` says so too.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
   or Linux), so not on Windows. `opensandbox` has no desktop.
 
@@ -4528,7 +4614,7 @@ worktrees shown. **New worktree…**, on a row or below the list for the row the
 select, checks out a new branch of that folder's repository
 first, from the base you name (by default its `HEAD`), in `.worktrees/` as
 [`--worktree`](#git-worktrees) does, and starts the session there; without a branch
-name, it makes `clai-NAME` with a generated NAME. The worktree stays when the
+name, it makes `pax-NAME` with a generated NAME. The worktree stays when the
 session closes. With `/web`, New session starts in the folder of the session you are
 looking at.
 Pax never changes its own working directory to do this. There is no limit on how
@@ -4700,6 +4786,12 @@ default, and opens its settings menu (`/plugins configure linear` reopens it). T
 key is picked from `/keys` by name (a new one is saved there as `LINEAR_API_KEY`),
 or choose browser sign-in. See [PLUGINS.md](../PLUGINS.md#linear-issues-and-projects).
 
+`/plugins enable pydantic_ai_docs` gives the agent a `read_pyai_docs` tool that returns
+a Pydantic AI docs page on demand, for writing Pydantic AI code. In a Pydantic AI
+checkout, a repository whose root `docs/` has every page the tool serves, it reads
+that `docs/`; elsewhere it fetches the page from GitHub at the installed release's
+tag. See [PLUGINS.md](../PLUGINS.md#pydantic_ai_docs-pydantic-ai-docs-on-demand).
+
 `/plugins enable web_search` gives the agent web search and page reading through
 [Keenable](https://keenable.ai), with no key or install. It is off by default
 because every search query and every page address the model reads is sent to
@@ -4772,7 +4864,7 @@ permission mode, since a page can send an uploaded file to any site it may reach
 files, not the sandbox's.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
-`repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`)
+`repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
 repo_context` turns that off.
@@ -4812,10 +4904,17 @@ The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
 The built-in `memory` plugin, off until `/plugins enable memory`, lets the model keep notes that
 later sessions in the same project recall; see [Memory across sessions](#memory-across-sessions).
+The disabled built-in `advisor` gives the model an `advisor` tool to consult a second model you
+choose, usually a stronger one. `/plugins enable advisor` opens its settings menu, where you name the
+model as in `/model`; Pax builds it each prompt from your saved keys, sign-ins, accounts, and chains,
+with its saved `/model settings`.
+The advisor usually sees only the question the model writes for it, which goes to the advisor
+model's provider. Its requests count toward `run.request_limit` but not toward `/cost`; see
+[`advisor`](../PLUGINS.md#advisor-consult-a-second-model).
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a
-token kept in `/keys`. `/google_workspace` opens its settings menu: the `/keys`
+token kept in `/keys`. `/google-workspace` opens its settings menu: the `/keys`
 entry to use (`GOOGLE_ACCESS_TOKEN` by default), products, and read-only tools; see
 [its settings](../PLUGINS.md#google_workspace-gmail-calendar-and-drive-tools).
 `/plugins enable logfire_mcp` turns on the Logfire plugin, which lets the agent query
@@ -4829,10 +4928,10 @@ budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and show
 budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
 memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
 `month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
-task is not charged to the budget of the prompt that started it; see
+task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
+`web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
@@ -4863,7 +4962,9 @@ loads them by the server's description. Switch off **On demand**
 repository's Claude Code-style `.mcp.json` (or `.pax/mcp_servers.json`) loads
 once you review it and run `/mcp trust accept`. See
 [Connect MCP servers](../PLUGINS.md#connect-mcp-servers) for storage, secrets, OAuth,
-and project trust. `/plugins disable mcp` removes the command and tools. In the
+and project trust. A server's `authority` setting lowers how much the model trusts what it adds;
+a project file's servers never get more than their folder's trust allows, see
+[How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
 the servers and runs the same form and subcommands in the page.
 
@@ -5271,7 +5372,7 @@ Earlier versions gave every agent the session's folder when it had no workspace;
 Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
 agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
 `id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
-it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
+it (under `--agent`, load its plugin with `-x workspace`). If it also leaves `authority` at its default, your [trust
 answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
 `workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
 kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
@@ -5287,7 +5388,7 @@ with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
 `unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
 your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
-supplied agents. `-x sandbox` enables `/workspace PROVIDER` and lets you resume a sandboxed
+supplied agents. `-x workspace` enables `/workspace PROVIDER` and lets you resume a sandboxed
 conversation; it does not isolate a fresh run. When you need confinement, give the agent a
 [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
@@ -5308,7 +5409,7 @@ Your answer then sets that workspace's authority.
 See [Folder trust](#folder-trust).
 
 To give the agent some of Pax's plugins, name them with `-x`, as in
-`pax --agent my_agents:reviewer -x sandbox -x observability`, in the terminal, with `-p`,
+`pax --agent my_agents:reviewer -x workspace -x observability`, in the terminal, with `-p`,
 or with `--web` (which also loads `web`). Then only those plugins load, whether enabled or
 not: nothing else does, and the stock `coder` and `ask_user` plugins load only if you name
 them. Plugin names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before
@@ -5391,7 +5492,7 @@ The agent has the `coder`, `repo_context`, and `compaction` built-ins,
 configured as in `pax`, except that `coder`'s `task_control` is off: pass
 `plugin_settings={'coder': {'task_control': True}}` to give the model the task
 tools and background delegation. The file and shell tools work in `workspace`,
-and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of `workspace` and its
+and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of `workspace` and its
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
@@ -5425,7 +5526,8 @@ failed tool result instead, pass harness
 
 `pax acp` serves Pax to an [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
-over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
+over stdin and stdout. It negotiates ACP v1 or ACP v2 on the same endpoint (`AgentProtocolRouter`),
+matching the version the client requests. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
 install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
 
 ```json
@@ -5468,7 +5570,7 @@ What it serves:
   fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
   `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
-  plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
+  plugins, and `-x` / `--plugin` launches load per ACP session with `host.directory` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
   apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
   Terminal and shell-owned surfaces do not apply: `ask_user` and `project_hooks` are skipped (and

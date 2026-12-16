@@ -7,7 +7,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from acp import Client, schema, text_block
+from acp import Client, schema
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, Toolset
@@ -86,7 +86,9 @@ async def test_session_toolset_capability_is_scanned_for_approval() -> None:
     adapter.on_connect(client)
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
-    await adapter.prompt(prompt=[text_block('Use the tool')], session_id=session.session_id)
+    await adapter.prompt(
+        prompt=[schema.TextContentBlock(type='text', text='Use the tool')], session_id=session.session_id
+    )
     assert executed == ['approved']
 
 

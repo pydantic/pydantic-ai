@@ -8,7 +8,7 @@ from functools import partial
 from typing import IO
 
 import anyio
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
@@ -35,6 +35,7 @@ from termflow.syntax import LANGUAGE_ALIASES
 from pydantic_ai import (
     AgentStreamEvent,
     CapabilityEvent,
+    EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
@@ -45,6 +46,7 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
@@ -60,6 +62,8 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     ColorSystemName,
     ToolOutput,
     color_system,
+    one_line,
+    render_to_ansi,
     terminal_text,
     tool_arguments_text,
 )
@@ -77,6 +81,12 @@ def prompt_line(text: str) -> Text:
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
     return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
+
+
+def peer_message_row(part: PeerMessagePart) -> Group:
+    """A delivered peer message as one muted row naming its sender; a `Group` keeps `print` from wrapping it."""
+    row = f'message from {one_line(part.sender)}: {one_line(part.content)}'
+    return Group(Text(row, style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis'))
 
 
 def print_prompt(console: Console, text: str) -> None:
@@ -98,9 +108,7 @@ def print_prompt(console: Console, text: str) -> None:
 
 def _prompt_ansi(*, source: str, width: int, colors: ColorSystemName | None) -> str:
     """The prompt's rows at `width`; `colors` must be the stream console's colour system, see `render_markdown`."""
-    output = io.StringIO()
-    _print_prompt_rows(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_prompt_rows(console, source), width=width, colors=colors)
 
 
 def _print_prompt_rows(console: Console, text: str) -> None:
@@ -557,8 +565,17 @@ class StreamRenderer:
                 await self._end_part(event.index)
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
+            case EnqueuedMessagesEvent():
+                await self._render_peer_messages(event)
             case _:
                 pass
+
+    async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
+        """Print a row for each peer message `event` delivered."""
+        for message in event.messages:
+            for part in message.parts:
+                if isinstance(part, PeerMessagePart):
+                    await self.print_renderable(peer_message_row(part))
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
