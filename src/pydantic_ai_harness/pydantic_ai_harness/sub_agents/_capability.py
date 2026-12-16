@@ -418,6 +418,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     engines, and a bound `DelegationTasks` owner under any of them, raise a `UserError`."""
 
     _refuse_in_workflow: bool = field(default=True, init=False, repr=False, compare=False)
+    """The run's `replay_patched` answer for `_REFUSAL_PATCH`, set by `for_run`.
+
+    `False` for the whole of a run recorded before over-budget calls were refused in workflow code, so that run keeps
+    running the delegate tool's durable unit and refusing inside it, as its recorded history expects."""
     _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
     """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
 
