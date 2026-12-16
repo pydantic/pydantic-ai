@@ -109,6 +109,29 @@ class TestSqliteStepStoreProtocol:
         with pytest.raises(sqlite3.IntegrityError):
             await store.register_run(RunRecord(run_id='r1'))
 
+    async def test_agent_registration_preserves_direct_insert_in_another_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SqliteStepStore(database=tmp_path / 'runs.db')
+        other_store = SqliteStepStore(database=tmp_path / 'other.db')
+        original = RunRecord(run_id='r1', conversation_id='other')
+        await other_store.register_run(original)
+        register = store.register_run
+
+        async def register_with_separate_store(record: RunRecord) -> None:
+            with pytest.raises(sqlite3.IntegrityError):
+                await other_store.register_run(record)
+            await register(record)
+
+        monkeypatch.setattr(store, 'register_run', register_with_separate_store)
+        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
+
+        await agent.run('register a run', conversation_id='primary')
+
+        record = await store.get_run(run_id='r1')
+        assert record is not None and record.conversation_id == 'primary'
+        assert await other_store.get_run(run_id='r1') == original
+
     @pytest.mark.parametrize(
         ('sql', 'constraint'),
         [

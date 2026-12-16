@@ -230,13 +230,15 @@ class StepStore(Protocol):
     async def list_unresolved_tool_effects(self, *, run_id: str) -> list[ToolEffectRecord]: ...  # pragma: no cover
 
 
-_registration_attempt: ContextVar[RunRecord | None] = ContextVar('step_persistence_registration_attempt', default=None)
+_registration_attempt: ContextVar[tuple[StepStore, RunRecord] | None] = ContextVar(
+    'step_persistence_registration_attempt', default=None
+)
 
 
 async def register_run(store: StepStore, record: RunRecord) -> RunRecord | None:
     """Register a new run or return the record that won an overlapping registration."""
-    # Scope the SQLite conflict handling to this write while still calling store overrides.
-    token = _registration_attempt.set(record)
+    # Store overrides can reuse the record in another store, which keeps its direct insert behavior.
+    token = _registration_attempt.set((store, record))
     try:
         await store.register_run(record)
     except RunAlreadyRegistered as exc:
@@ -1578,7 +1580,8 @@ class SqliteStepStore:
                 record.started_at.isoformat(),
                 record.registration_id,
             )
-            if _registration_attempt.get() is not record:
+            attempt = _registration_attempt.get()
+            if attempt is None or attempt[0] is not self or attempt[1] is not record:
                 conn.execute(insert, params)
                 return
 
