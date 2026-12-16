@@ -4207,6 +4207,8 @@ def test_structured_dict_validate_keys_unique_numbers_by_randomized_hash():
     """Integers that Python hashes alike get distinct `uniqueItems` keys, so a set of them stays linear to build.
 
     CPython hashes an integer as its value modulo `2**61 - 1`, so every multiple of it would land in one set bucket.
+    How keys spread over hash buckets only shows through the public API as validation time, so this is a unit test
+    of the private `_unique_key`.
     """
     keys = [_unique_key(index * (2**61 - 1)) for index in range(20_000)]
     assert len({hash(key) for key in keys}) == len(keys)
