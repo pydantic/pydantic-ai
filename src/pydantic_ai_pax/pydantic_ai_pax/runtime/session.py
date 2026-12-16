@@ -62,6 +62,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -339,6 +340,20 @@ LocalBackend = LocalWorkspaceBackend | WindowsWorkspaceBackend
 def local_workspace_backend(directory: str | Path) -> LocalBackend:
     """The folder backend Pax gives runs on this platform, in `directory`."""
     return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
+
+
+@dataclass
+class ClampOversizedParts(ClampOversizedMessages[DepsT]):
+    """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
+
+    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
+    """
+
+    max_part_chars: int | None = 1_048_576
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Outermost, so compaction and every other hook sees the clamped history."""
+        return CapabilityOrdering(position='outermost')
 
 
 @dataclass
@@ -1912,6 +1927,9 @@ class Session(Generic[DepsT, OutputT]):
                 models = await self._models()
                 run_model, run_capabilities = self._bind(models)
                 agent_override, _ = await self._add_local_workspace(run_capabilities, extra=capabilities)
+                # As in `_bind_prompt`: beside a sole group, an append makes core flatten it (#16708).
+                if not _would_flatten_group(run_capabilities):
+                    run_capabilities.append(ClampOversizedParts[DepsT]())
                 with agent_override:
                     result = await self.agent.compact_history(
                         self._messages,
@@ -2678,7 +2696,7 @@ class Session(Generic[DepsT, OutputT]):
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-            capabilities.insert(before_workspace, self.peer_input)
+            capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
             if self.shell_jobs is not None:
                 capabilities.append(self.shell_jobs.reports())
             if self.usage_limits is not None:
