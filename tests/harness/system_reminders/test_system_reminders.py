@@ -1485,17 +1485,23 @@ class TestLLMReminder:
     async def test_a_called_reminder_skips_generation_on_a_spent_budget(self) -> None:
         """A wrapper that calls the built-in `__call__` gets `GoalReanchor` text when the parent's request is the last one."""
         generated: dict[str, str] = {}
+        seen: dict[str, list[ModelMessage]] = {}
 
         class Wrapper(LLMReminder[None]):
             async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
                 return await super().__call__(ctx)
 
+        def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            seen['messages'] = messages
+            return ModelResponse(parts=[TextPart('done')])
+
         agent = Agent(
-            FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')])),
+            FunctionModel(model),
             capabilities=[SystemReminders(dynamic_reminders=[Wrapper(interval=1, model=_capture_model(generated))])],
         )
         usage = RunUsage(requests=1)
         await agent.run('ship the fix', usage=usage, usage_limits=UsageLimits(request_limit=2))
+        assert _GOAL_NOTE in _all_text(seen['messages'])
         assert generated == {}
         assert usage.requests == 2
 
