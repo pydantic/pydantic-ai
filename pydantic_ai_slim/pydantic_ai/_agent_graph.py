@@ -2553,6 +2553,26 @@ async def _get_state(
     return list(statements.values()), producers
 
 
+def _state_owners(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> set[str]:
+    """Every id a statement of a capability this run has can name: `record_state` withdraws the live keys of the rest.
+
+    The `lowered_block_id` of each capability in the tree, deferred or loaded, which `_get_state` names a statement's
+    producer by, and the key the run registers each one under, which `ctx.enqueue` stamps on a part.
+    """
+    owners = set(run_context.capabilities)
+    pending: list[AbstractCapability[Any]] = [ctx.deps.root_capability]
+    while pending:
+        capability = pending.pop()
+        owners.add(lowered_block_id(capability))
+        if isinstance(capability, CombinedCapability):
+            pending.extend(capability.capabilities)
+        elif isinstance(capability, WrapperCapability):
+            pending.append(capability.wrapped)
+    return owners
+
+
 def _split_loaded_instruction_parts(
     params: models.ModelRequestParameters,
     resolved: Sequence[_messages.InstructionPart],
@@ -4999,7 +5019,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Recorded before the `before_model_request` hooks, like the content enqueued for this request, so a hook sees
         # every statement it's sent and can redact or remove it: what a hook leaves out isn't stated again after it.
         history = ctx.state.message_history
-        recorded = record_state(history, history, _history_recording_targets(ctx, history), *self._step_state)
+        recorded = record_state(
+            history,
+            history,
+            _history_recording_targets(ctx, history),
+            *self._step_state,
+            owners=_state_owners(ctx, run_context),
+        )
         self._step_state_records = frozenset(part.record_id for part in recorded)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]

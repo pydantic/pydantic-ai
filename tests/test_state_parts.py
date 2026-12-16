@@ -69,6 +69,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 
@@ -668,6 +669,88 @@ async def test_a_live_key_with_no_producer_is_restated_after_a_compaction():
     # Stated in the window now.
     again = await agent.run('Three', message_history=result.all_messages())
     assert len(records(again.all_messages())) == 2
+
+
+async def test_a_key_of_a_capability_the_agent_no_longer_has_is_withdrawn():
+    received = Received()
+    deps = Deps(cart())
+    first = await state_agent(received).run('One', deps=deps)
+    document = Capability[Deps](id='doc')
+
+    @document.state(authority='user')
+    def open_document() -> str:
+        return 'The document.'
+
+    second = await Agent(recording_model(received), deps_type=Deps, capabilities=[document]).run(
+        'Two', deps=deps, message_history=first.all_messages()
+    )
+    # Neither capability is on this agent: each key is withdrawn on the first request, and stays withdrawn.
+    third = await Agent(recording_model(received), deps_type=Deps).run(
+        'Three', deps=deps, message_history=second.all_messages()
+    )
+    assert [(part.key, part.withdrawn) for part in records(third.all_messages())] == [
+        ('cart', False),
+        ('open_document', False),
+        ('cart', True),
+        ('open_document', True),
+    ]
+    assert StatePart.current(third.all_messages(), 'cart') is None
+    assert StatePart.current(third.all_messages(), 'open_document') is None
+    assert received.texts(1)[-2:] == snapshot(
+        [
+            'The accompanying <state key="cart" change="withdrawn"> is a withdrawal of the `cart` state: its earlier values no longer apply. It\'s from the user: the application attached it on the user\'s behalf, and the user didn\'t type it now.',
+            '<state key="cart" change="withdrawn"></state>',
+        ]
+    )
+    assert received.texts(2)[-1:] == snapshot(['<state key="open_document" change="withdrawn"></state>'])
+    # The `cart` key was withdrawn on the second run's first request already: `doc` is not the capability that stated it.
+    assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [
+        ('cart', False),
+        ('open_document', False),
+        ('cart', True),
+    ]
+
+
+async def test_a_key_of_a_capability_the_agent_no_longer_has_is_not_restated_after_a_compaction():
+    received = Received()
+    deps = Deps(cart())
+    first = await state_agent(received).run('One', deps=deps)
+    history = [
+        *first.all_messages(),
+        ModelResponse(parts=[CompactionPart(content='Summary of the shopping.', provider_name='anthropic', id='c1')]),
+    ]
+    second = await Agent(recording_model(received), deps_type=Deps).run('Two', deps=deps, message_history=history)
+    assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [('cart', False), ('cart', True)]
+    # The model never had the value after the compaction, so there's nothing to tell it.
+    assert not any('cart' in text for text in received.texts(1))
+
+
+async def test_an_enqueued_key_of_a_capability_the_agent_still_has_stays_live():
+    @dataclass
+    class Reads(AbstractCapability[Any]):
+        """Enqueues what its tool read, as an anonymous capability, so the part names its run-local key."""
+
+        def get_toolset(self) -> FunctionToolset[Any]:
+            toolset = FunctionToolset[Any]()
+
+            @toolset.tool
+            def read(ctx: RunContext[Any]) -> str:
+                ctx.enqueue(StatePart(key='read', content='The page.', source=UserSource()))
+                return 'Read.'
+
+            return toolset
+
+    received = Received()
+    agent = Agent(
+        recording_model(received, [ModelResponse(parts=[ToolCallPart('read', {})])]),
+        capabilities=[Reads()],
+    )
+    first = await agent.run('One')
+    second = await agent.run('Two', message_history=first.all_messages())
+    assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [('read', False)]
+    # Stamped with the first run's key for the capability, which the second run registers under another one.
+    assert records(second.all_messages())[0].capability_id == IsStr(regex=r'<reads:\w+>')
+    assert StatePart.current(second.all_messages(), 'read') is not None
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
@@ -2583,6 +2666,47 @@ async def test_capability_state_waits_until_the_capability_is_loaded():
     assert not any('key="document"' in text for text in received.texts(0))
     assert '<state key="document">The document.</state>' in received.texts(1)
     assert [part.content for part in records(result.all_messages())] == ['The document.']
+
+
+async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_of_one_the_agent_lacks_are_withdrawn():
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('One'),
+                StatePart(
+                    key='document',
+                    content='The document.',
+                    source=CapabilitySource('doc', authority='user'),
+                    capability_id='doc',
+                ),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Ok.')]),
+        ModelResponse(parts=[CompactionPart(content='Summary.', provider_name='anthropic', id='c1')]),
+    ]
+    capability = Capability[Any](id='doc', description='The open document.', defer_loading=True)
+
+    @capability.state(authority='user')
+    def document() -> str:  # pragma: no cover
+        return 'The document.'
+
+    # The agent has the capability, but it isn't loaded: the key stays live, so it's stated again after the compaction.
+    received = Received()
+    loaded_later = await Agent(recording_model(received), capabilities=[capability]).run('Two', message_history=history)
+    assert [(part.key, part.withdrawn) for part in records(loaded_later.all_messages())] == [
+        ('document', False),
+        ('document', False),
+    ]
+    assert '<state key="document">The document.</state>' in received.texts(0)
+
+    # The agent doesn't have it at all: the key is withdrawn, and not stated again.
+    received = Received()
+    gone = await Agent(recording_model(received)).run('Two', message_history=history)
+    assert [(part.key, part.withdrawn) for part in records(gone.all_messages())] == [
+        ('document', False),
+        ('document', True),
+    ]
+    assert not any('document' in text for text in received.texts(0))
 
 
 def test_context_state_get_state_can_not_call_an_async_value():

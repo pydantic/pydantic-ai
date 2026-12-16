@@ -7,8 +7,8 @@ the model:
 - [`record_state`][pydantic_ai._state_parts.record_state] runs before the `before_model_request` hooks, so they see,
   and can redact or remove, every statement before it's sent. A key whose value and authority are what the history last
   states gets no statement. A changed one is stated in full, with its change against the earlier statement computed
-  once and stored on the record, when that's shorter. A key a capability stopped stating is withdrawn, and every live
-  key the model can't see any more, after a compaction, is stated again.
+  once and stored on the record, when that's shorter. A key a capability stopped stating, or of a capability the agent
+  no longer has, is withdrawn, and every live key the model can't see any more, after a compaction, is stated again.
 - [`record_enqueued_state`][pydantic_ai._state_parts.record_enqueued_state] runs after the hooks, for the `StatePart`s
   enqueued meanwhile, judged against what the request sends. Nothing a hook redacted or removed is stated again.
 - [`restate_state_hooks_dropped`][pydantic_ai._state_parts.restate_state_hooks_dropped] runs after it, for the keys
@@ -402,18 +402,22 @@ def record_state(
     targets: Sequence[ModelRequest],
     statements: Sequence[StateStatement],
     producers: Collection[str],
+    *,
+    owners: Collection[str] | None = None,
 ) -> list[StatePart]:
     """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
-    by id. Besides those, a `StatePart` enqueued during the step and already in `targets` is a statement too, unless its
-    capability states the key itself: the capability's value is current.
+    by id, and `owners` the ids of every capability the agent has, loaded or not, or `None` to take every capability a
+    statement names as still there. Besides those, a `StatePart` enqueued during the step and already in `targets` is a
+    statement too, unless its capability states the key itself: the capability's value is current.
 
     Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
     window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
     shorter, unless it follows `_state.RESTATE_AFTER` changes in a row. A key a producer stated before and no longer
-    does is withdrawn. A key whose latest statement in `persisted` isn't the one the window ends with, because a
-    compaction left it out, is stated again: its value, or its withdrawal.
+    does is withdrawn, and so is one a capability the agent no longer has stated or enqueued: nothing is left to
+    withdraw it, and its tools and instructions are gone with it. A key whose latest statement in `persisted` isn't the
+    one the window ends with, because a compaction left it out, is stated again: its value, or its withdrawal.
 
     Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
@@ -424,8 +428,8 @@ def record_state(
     for key, last in history.parts.items():
         if key in wanted:
             continue
-        if key in live and last.capability_id in producers:
-            # A capability stated it before and doesn't now.
+        if key in live and (last.capability_id in producers or _owner_gone(last.capability_id, owners)):
+            # A capability stated it before and doesn't now, or the agent doesn't have that capability any more.
             wanted[key] = _fresh(last, content=None)
         elif _state.differs(visible.values.statements.get(key), last.text, effective_authority(last)):
             # The latest statement the model has isn't history's, because a compaction left history's out: without
@@ -439,6 +443,20 @@ def record_state(
     for target in targets:
         target.parts = [*target.parts, *changes]
     return changes
+
+
+def _owner_gone(capability_id: str | None, owners: Collection[str] | None) -> bool:
+    """Whether the capability `capability_id` names isn't one of `owners`.
+
+    `False` for a statement no capability made, and for one stamped with the run-local key of a capability without an
+    `id` (`<snake_class_name:suffix>`), which a later run can't match to the capability it registers in its place.
+    """
+    return (
+        owners is not None
+        and capability_id is not None
+        and not capability_id.startswith('<')
+        and capability_id not in owners
+    )
 
 
 def record_enqueued_state(

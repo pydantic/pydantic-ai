@@ -975,7 +975,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`StatePart`][pydantic_ai.messages.StatePart]s, so there's nothing to emit: it leaves out a key whose value didn't
         change, sends a change to a JSON value as a JSON Patch and one to text as a diff when that's shorter, states the
         full value again now and then and after a compaction, and withdraws a key this capability stated before and now
-        leaves out of the mapping, or returns with the value `None`.
+        leaves out of the mapping, or returns with the value `None`, and every key it stated once the agent no longer has
+        it.
 
         State reaches the model with the capability's authority (the `authority` class attribute or
         [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]): at `'operator'` in the
