@@ -3852,6 +3852,38 @@ async def test_dbos_capability_operation_end_to_end(dbos: DBOS) -> None:
 
 
 @requires_dbos
+async def test_dbos_durable_before_model_request_under_a_history_processing_container_processes_once(
+    dbos: DBOS,
+) -> None:
+    """A container's durable `before_model_request` runs as a DBOS step without processing the history again."""
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='dbos_history_processed',
+        capabilities=[_durable_wrapper_under_a_history_processing_container(), DBOSDurability()],
+    )
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow(name=f'capability_history_processed_{workflow_id}')
+    async def workflow() -> None:
+        await agent.run('hi')
+
+    with SetWorkflowID(workflow_id):
+        await workflow()
+
+    assert _prompts(seen[0]) == ['hi', 'x', 'own']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert 'dbos_history_processed__capability__durable_wrapper.before_model_request' in [
+        step['function_name'] for step in steps
+    ]
+
+
+@requires_dbos
 async def test_dbos_capability_operation_uses_for_run_instance_in_registered_step(dbos: DBOS) -> None:
     observations: list[str] = []
     capability = TenantScopedOperation(observations=observations)
