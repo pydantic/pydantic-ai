@@ -19,6 +19,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
+from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
@@ -39,6 +40,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 
 try:
     from pydantic_monty import (
@@ -60,12 +62,14 @@ from pydantic_ai_harness._code_tools import (
     NestedCallOutcome,
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
     sanitize_tool_name,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
@@ -94,6 +98,7 @@ from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     renamed_duration_limit,
+    renamed_selector,
     stacklevel_past_positional_shim,
     warn_argument_renamed,
 )
@@ -136,6 +141,7 @@ _SANDBOX_LIMIT_MARKERS = {
     'max_duration_seconds': 'time limit exceeded',
     'max_memory': 'memory limit exceeded',
     'max_suspensions': 'suspension limit ',
+    'max_recursion_depth': 'maximum recursion depth exceeded',
 }
 
 
@@ -466,6 +472,11 @@ class CodeModeResourceLimits(TypedDict, total=False):
 
     External calls, OS callbacks, name lookups and future resolutions consume this budget.
     Omission keeps Monty's finite default of 1,000; it cannot be disabled.
+    """
+    max_recursion_depth: int
+    """Deepest sandbox call stack before `RecursionError`. Omission keeps Monty's default of 1,000; it cannot be disabled.
+
+    Values passed to or from tools nested deeper than it arrive truncated to `'<deeply nested>'`.
     """
 
 
@@ -932,13 +943,15 @@ class RunCodeExecution:
     nested_returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
     # Nested `ToolReturn.content` never enters the sandbox; it reaches the model on the `run_code` return.
     # Each call reserves its slot when it starts, so concurrent calls keep call order, as core does.
-    user_content: dict[str, list[UserContent]] = field(default_factory=dict[str, list[UserContent]])
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
+        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
+    )
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
     # An error that ends the run, like a usage limit a nested call hit or an output guardrail blocking a
     # submission. Snippet code can catch it at the call site, so the feed re-raises it once it stops.
-    run_ending_error: UsageLimitExceeded | OutputBlocked | None = None
+    run_ending_error: UsageLimitExceeded | OutputBlocked | WorkspaceUnavailableError | None = None
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
@@ -978,7 +991,7 @@ class RunCodeExecution:
             )
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
-        self.user_content[tool_call_id] = []
+        self.user_content[tool_call_id] = (None, [])
         return tool_call_id
 
     def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
@@ -988,8 +1001,8 @@ class RunCodeExecution:
         )
         if outcome.error is not None:
             self.nested_errors[call_part.tool_call_id] = outcome.error
-            if outcome.usage_limit_exceeded is not None:
-                self.run_ending_error = outcome.usage_limit_exceeded
+            if outcome.run_ending_error is not None:
+                self.run_ending_error = outcome.run_ending_error
             raise outcome.error
         # Serialize to JSON-compatible form so Monty receives only plain data, recording the file items in it.
         with _recording_files() as digests:
@@ -1011,7 +1024,7 @@ class RunCodeExecution:
 
         return ToolReturn(
             return_value=return_value,
-            content=[item for items in self.user_content.values() for item in items] or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
             metadata={
                 'code_mode': True,
                 'tool_calls': self.nested_calls,
@@ -1145,7 +1158,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     """Implementation toolset for the `CodeMode` capability.
 
     Exposes a single `run_code` tool alongside any native (non-sandboxed) tools.
-    Tools selected by `tool_selector` are presented to the model as Python
+    Tools selected by `tools` are presented to the model as Python
     function signatures inside the `run_code` tool description and become
     callable from the sandbox at runtime. Non-selected tools remain visible
     to the model as normal tool calls.
@@ -1164,10 +1177,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     explicit selector can sandbox them for an agent with a `HandleDeferredToolCalls` handler.
 
     To keep a Tool Search corpus native even after discovery (e.g. for prompt-cache
-    stability), pass a `tool_selector` that excludes tools with `with_native` set.
+    stability), pass a `tools` selector that excludes tools with `with_native` set.
     """
 
-    tool_selector: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which wrapped tools to sandbox inside `run_code`. Non-matching tools
     are exposed as native tools."""
 
@@ -1177,6 +1190,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     # Keyword-only: `os_access`, `mount`, and `dynamic_catalog` shipped as positional parameters,
     # so inserting these into the positional sequence would silently rebind existing callers'
     # arguments (an `OSAccess` passed fourth would land in `max_tool_calls`).
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
+
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum nested tool calls dispatched by one `run_code` invocation.
 
@@ -1189,8 +1205,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     `None` applies a 30-second execution and 256 MiB heap backstop. `max_duration_seconds` is per
     snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
-    `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
-    applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    `'unlimited'` removes the time and memory caps, but Monty's finite suspension and recursion
+    caps still apply. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
     """
 
     os_access: CodeModeOS | None = None
@@ -1218,6 +1234,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     monty_sandbox_url: str | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: pass `monty_sandbox=url` instead."""
+
+    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
+    """Deprecated: renamed to `tools`."""
 
     dynamic_catalog: bool = False
     """Move the sandboxed-tool catalog out of `run_code.description` and into instructions.
@@ -1283,6 +1302,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     def __post_init__(self) -> None:
         # Converted once here, so the copies `for_run` and `for_run_step` make do not warn again.
+        self.tools, self.tool_selector = (
+            renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
+            None,
+        )
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')
         self.monty_sandbox_url = None
@@ -1503,6 +1526,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
                 capability_id=self._capability_id(ctx),
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,
@@ -1567,10 +1591,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         return 'native'
 
     async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
-        """Whether `tool_selector` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
-        if self.tool_selector == 'all' and tool_def.defer:
+        """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
+        if self.tools == 'all' and tool_def.defer:
             return False
-        return await matches_tool_selector(self.tool_selector, ctx, tool_def)
+        if from_native_capability(ctx, tool_def, self.native_capabilities):
+            return False
+        return await matches_tool_selector(self.tools, ctx, tool_def)
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

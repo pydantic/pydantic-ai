@@ -58,9 +58,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select tool cache key
+        id: tools-key
+        shell: bash
+        run: |
+          echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+          echo "python=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" >> "$GITHUB_OUTPUT"
+      - name: Restore fallback tools
+        id: tools-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/douwebot-tools
+          key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools-key.outputs.image }}-${{ steps.tools-key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json', '.github/scripts/requirements.txt') }}
       - uses: ./.github/actions/setup-douwebot-tools
         with:
-          save-cache: 'true'
+          cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}
+      - name: Save fallback tools
+        if: steps.tools-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/douwebot-tools
+          key: ${{ steps.tools-restore.outputs.cache-primary-key }}
 
   classify:
     name: classify changes
@@ -329,7 +347,7 @@ jobs:
           persist-credentials: false
 
       # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -687,7 +705,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -714,7 +732,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -737,7 +755,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -793,7 +811,7 @@ jobs:
           persist-credentials: false
 
       # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -949,7 +967,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1152,7 +1170,7 @@ jobs:
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
       # requests run every leg.
@@ -1260,7 +1278,7 @@ jobs:
       # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
       # job saves the key, and the cache holds this whole environment. The key includes the runner's
       # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1511,7 +1529,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1717,7 +1735,7 @@ jobs:
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
       # requests run every leg.
@@ -1756,7 +1774,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1875,7 +1893,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1924,7 +1942,7 @@ jobs:
           persist-credentials: false
 
       # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1958,7 +1976,7 @@ jobs:
           persist-credentials: false
 
       # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1985,13 +2003,17 @@ jobs:
       - run: uv run --no-sync coverage run -m pytest -rs tests/harness/browser_use tests/harness/test_spec_conformance.py
       # The capability contracts skip `BrowserUse` on every other job.
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_capability_contracts.py -k BrowserUse
-      # Likewise the durable conformance suites, which `--all-extras` gives DBOS and Temporal (#14802).
+      # Likewise the durable conformance suites, which `--all-extras` gives DBOS, Temporal and Prefect (#14802).
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_tool_io.py -k BrowserUse
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_temporal_replay.py -k BrowserUse
         env:
           # As in `test-durable-exec`, which runs this suite for every other case.
           BLOCKBUSTER_ENABLED: false
           TEMPORAL_DEBUG: '1'
+      - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_prefect.py -k BrowserUse
+        env:
+          # As in `test-durable-exec`: Prefect writes its result cache from inside the event loop.
+          BLOCKBUSTER_ENABLED: false
       - run: uv run --no-sync pyright -p tests/harness/browser_use
         env:
           PYRIGHT_PYTHON_IGNORE_WARNINGS: 1
@@ -2042,7 +2064,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2085,7 +2107,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2166,7 +2188,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2431,11 +2453,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      # Holds a secret, so it runs no local action from the PR checkout, and restores no cache on a pull
+      # request event. It calls `setup-uv` itself, without the local action's retry.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
-          enable-cache: true
+          enable-cache: ${{ github.event_name != 'pull_request' }}
           cache-suffix: harness-localstack
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          download-from-astral-mirror: false
 
       - uses: LocalStack/setup-localstack@7c8a0cb3405bc58be4c8f763f812aa000bc46303 # v0.3.2
         with:
@@ -2478,7 +2504,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2517,7 +2543,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2555,7 +2581,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2600,7 +2626,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2638,7 +2664,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2668,7 +2694,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2726,7 +2752,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: dev
@@ -3039,7 +3065,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Generate app token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0 # zizmor: ignore[github-app] -- limited to `repositories: unified-docs`
         id: app-token
         with:
           client-id: ${{ vars.DOCS_CLIENT_ID }}

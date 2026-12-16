@@ -99,8 +99,8 @@ def test_capability_linked_from_top_readme(package: Path) -> None:
 
 _DOCS_DIR = _ROOT / '../../docs/harness'
 # `media.md` and `conversation-store.md` document storage plumbing (see `_NOT_A_CAPABILITY` above),
-# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `integrations.md` is the overview of the
-# integration capabilities, so the capability-page checks do not apply
+# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, `glossary.md` defines terms, and
+# `integrations.md` is the overview of the integration capabilities, so the capability-page checks do not apply
 # to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
 _NON_CAPABILITY_PAGES = {
     'AGENTS.md',
@@ -109,6 +109,7 @@ _NON_CAPABILITY_PAGES = {
     'pax.md',
     'examples.md',
     'gh-aw.md',
+    'glossary.md',
     'index.md',
     'integrations.md',
     'media.md',
@@ -173,7 +174,7 @@ _CAPABILITY_PAGE_META = {
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
     'kubernetes-sandbox.md': ('kubernetes_sandbox', 'Kubernetes Sandbox'),
-    'render-sandbox.md': ('render_sandbox', 'Render Sandbox'),
+    'render-sandboxes.md': ('render_sandbox', 'Render Sandboxes'),
     'sprites-sandbox.md': ('sprites_sandbox', 'Sprites Sandbox'),
     'model-router.md': ('model_router', 'Model Router'),
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),

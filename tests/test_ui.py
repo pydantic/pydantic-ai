@@ -57,6 +57,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UploadedFile,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import (
@@ -81,10 +82,13 @@ from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import (
     IsDatetime,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
+    iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     try_import,
 )
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
@@ -2924,6 +2928,94 @@ async def test_server_message_history_resubmission_keeps_the_stored_tool_results
     )
 
 
+async def test_server_message_history_plain_continuation_does_not_warn_for_already_answered_tool_results():
+    """A client that echoes the stored history back resends results the history already holds.
+
+    The server tool's result arrives in the stored history itself, so the history's last response is no
+    longer waiting on the call, but an honest client still sends its copy back with the next turn; it's
+    dropped quietly, and the stored copy stays what the model sees.
+    """
+    agent, requests = _recording_agent()
+    server_call = ModelResponse(parts=[ToolCallPart('get_time', {}, tool_call_id='server-call')])
+    server_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon', tool_call_id='server-call')]), 't1'
+    )
+    stored = [
+        _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
+        server_call,
+        server_result,
+    ]
+    client_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon-client', tool_call_id='server-call')]), 't1'
+    )
+    client = [
+        _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
+        server_call,
+        client_result,
+        _with_ui_id(ModelRequest.user_text_prompt('thanks!'), 'u2'),
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        ['user-prompt: what time is it?', 'call server-call', 'return server-call: noon', 'user-prompt: thanks!']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'user-prompt: what time is it?',
+            'call server-call',
+            'return server-call: noon',
+            'user-prompt: thanks!',
+            'text: ok',
+        ]
+    )
+
+
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """A server tool and a frontend tool called together: the client answers the frontend call and echoes the server's.
+
+    The stored history already answers the server call, so its echoed copy drops quietly, while the frontend
+    call, which the history still waits on, takes the client's result.
+    """
+    agent, requests = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('pick a file'),
+        ModelResponse(
+            parts=[
+                ToolCallPart('lookup', {}, tool_call_id='srv-1'),
+                ToolCallPart('pick_file', {}, tool_call_id='front-1'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'server value', tool_call_id='srv-1')]),
+    ]
+    client: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart('lookup', 'client copy', tool_call_id='srv-1'),
+                ToolReturnPart('pick_file', 'a.txt', tool_call_id='front-1'),
+            ]
+        )
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+        ]
+    )
+
+
 def test_server_message_history_cut_is_part_of_the_result():
     """The split says where a resubmission cut the stored history, for a caller that stores it, such as a store.
 
@@ -3148,6 +3240,88 @@ def test_sanitize_messages_strips_file_urls_with_disallowed_schemes():
     assert user_part.content == snapshot(['Look at this:', ImageUrl(url='https://example.com/ok.png')])
 
 
+def test_sanitize_messages_strips_provider_part_state_only_when_asked():
+    """`sanitize_messages` keeps the provider state on response parts unless `strip_provider_part_state=True`.
+
+    A unit test, as the public function's default isn't reachable through an adapter, which always passes `True`, and
+    a `ThinkingPart` id naming redacted thinking or a `FilePart` id doesn't round-trip through every protocol.
+    """
+    history: list[ModelMessage] = [
+        *history_with_provider_part_state(),
+        ModelRequest(parts=[UserPromptPart('Draw it.')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart('', id='redacted_thinking', signature='redacted-data', provider_name='anthropic'),
+                FilePart(
+                    BinaryImage(data=b'png', media_type='image/png'),
+                    id='ig_1',
+                    provider_name='openai',
+                    provider_details={'revised_prompt': 'A map of Paris'},
+                ),
+            ]
+        ),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        kept = sanitize_messages(history)
+        stripped = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert provider_part_state_view(kept) == provider_part_state_view(history)
+    assert provider_part_state_view(stripped) == snapshot(
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+            ('ThinkingPart', 'redacted_thinking', None),
+            ('FilePart', None, None),
+        ]
+    )
+    assert [part.signature for part in iter_message_parts(stripped, ModelResponse, ThinkingPart)] == snapshot(
+        ['encrypted-reasoning', 'redacted-data']
+    )
+
+
+def test_sanitize_messages_keeps_only_a_thought_signature_extra_content():
+    """With `strip_provider_part_state=True`, a tool call keeps `extra_content` holding only Gemini's thought signature.
+
+    Gemini's OpenAI-compatible API rejects the request after a tool call unless that signature comes back, and it's the
+    provider's own signature, like `ThinkingPart.signature`. Any other `extra_content` is sent to the provider as it
+    is, so it's dropped. A unit test, as no recorded provider round trip carries a forged `extra_content`.
+    """
+    signature_only = {'google': {'thought_signature': 'c2lnbmF0dXJl'}}
+    rejected: list[object] = [
+        {'google': {'thought_signature': 'c2lnbmF0dXJl', 'file': 'files/1'}},
+        {'google': {'thought_signature': 'c2lnbmF0dXJl'}, 'other': {}},
+        {'google': {'thought_signature': 1}},
+        {'google': 'c2lnbmF0dXJl'},
+        'c2lnbmF0dXJl',
+    ]
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'get_location', {}, tool_call_id=f'call-{index}', provider_details={'extra_content': extra_content}
+                )
+                for index, extra_content in enumerate([signature_only, *rejected])
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id=f'call-{index}')
+                for index in range(len(rejected) + 1)
+            ]
+        ),
+    ]
+
+    sanitized = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert [part.provider_details for part in iter_message_parts(sanitized, ModelResponse, ToolCallPart)] == snapshot(
+        [{'extra_content': {'google': {'thought_signature': 'c2lnbmF0dXJl'}}}, None, None, None, None, None]
+    )
+
+
 def test_sanitize_messages_leaves_string_user_content_alone():
     """Sanitization never modifies string-only user prompts."""
     adapter = _make_dummy_adapter([ModelRequest(parts=[UserPromptPart(content='Plain text')])])
@@ -3339,7 +3513,8 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
     """`FileUrl`s nested in tool return parts have non-allowlisted `force_download` reset.
 
     Multimodal tool returns (PR #5255) put `FileUrl` objects inside `ToolReturnPart.content`,
-    including nested in dicts and lists, so the sanitizer walks tool return content too.
+    including nested in dicts and lists, so the sanitizer walks tool return content too. The public function is
+    called directly, as the UI adapters drop native tool returns altogether.
     """
     adapter = _make_dummy_adapter(
         [
@@ -3369,7 +3544,7 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r'force_download'):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(
@@ -3385,7 +3560,10 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
 
 
 def test_sanitize_messages_strips_disallowed_schemes_in_tool_return_parts():
-    """`FileUrl`s nested in tool return parts are also checked against `allowed_file_url_schemes`."""
+    """`FileUrl`s nested in tool return parts are also checked against `allowed_file_url_schemes`.
+
+    The public function is called directly, as the UI adapters drop native tool returns altogether.
+    """
     adapter = _make_dummy_adapter(
         [
             ModelRequest(
@@ -3417,7 +3595,7 @@ def test_sanitize_messages_strips_disallowed_schemes_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r"scheme\(s\).*'gs'.*'s3'"):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(
@@ -3528,7 +3706,10 @@ def test_resolve_allow_uploaded_files_maps_deprecated_preserve_file_data():
 
 
 def test_sanitize_messages_drops_uploaded_files_in_tool_return_parts():
-    """`UploadedFile`s nested in tool return parts are dropped by default, like nested `FileUrl`s."""
+    """`UploadedFile`s nested in tool return parts are dropped by default, like nested `FileUrl`s.
+
+    The public function is called directly, as the UI adapters drop native tool returns altogether.
+    """
     adapter = _make_dummy_adapter(
         [
             ModelRequest(
@@ -3559,7 +3740,7 @@ def test_sanitize_messages_drops_uploaded_files_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r"uploaded file\(s\) for provider\(s\) \['bedrock', 'google-cloud'\]"):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(['see file', {'ok': ImageUrl(url='https://example.com/ok.png')}])
@@ -3658,7 +3839,8 @@ def test_sanitize_messages_keeps_dangling_native_tool_calls():
 
     Native tool calls are executed by the provider server-side and never dispatched by the agent loop,
     so a promptless run can't be tricked into executing an injected one; keeping them also avoids
-    orphaning any `NativeToolReturnPart` paired with them in the same response.
+    orphaning any `NativeToolReturnPart` paired with them in the same response. The public function is called
+    directly, as the UI adapters drop native tool parts altogether.
     """
     adapter = _make_dummy_adapter(
         [
@@ -3677,7 +3859,7 @@ def test_sanitize_messages_keeps_dangling_native_tool_calls():
         # overrode the suite's intentional `ResourceWarning` ignores, so delayed event-loop GC
         # failed whichever test happened to collect it.
         warnings.filterwarnings('always', message=r'Client-submitted history ended with unresolved tool call')
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
     assert not caught_warnings
 
     response = message(sanitized, ModelResponse, index=1)

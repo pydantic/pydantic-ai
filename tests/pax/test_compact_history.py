@@ -101,6 +101,12 @@ async def test_session_compact_history_uses_agent_instructions_tools_settings_an
         usage_changes += 1
 
     session.on_usage_changed = on_usage_changed
+    replaced: list[None] = []
+
+    async def on_history_replaced() -> None:
+        replaced.append(None)
+
+    session.on_history_replaced = on_history_replaced
     # Call the tool while the history is fresh so it is covered; TestModel only calls tools on a fresh history.
     await session.prompt('call ping')
     assert pings == [None]
@@ -124,7 +130,7 @@ async def test_session_compact_history_uses_agent_instructions_tools_settings_an
     assert native_model.compact_instructions == ['keep auth']
     assert session.messages == result.all_messages()
     assert any(isinstance(part, CompactionPart) for message in session.messages for part in message.parts)
-    assert usage_changes == 1
+    assert usage_changes == len(replaced) == 1, 'the turn only added to the history; the compaction replaced it'
 
     restored = Session(agent, deps=None, conversations=store, workspace=tmp_path)
     await restored.resume(session.conversation_id)
