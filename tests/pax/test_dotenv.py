@@ -224,7 +224,10 @@ LAUNCHER_ONLY_NAMES = (
 def test_acp_dotenv_cannot_set_launcher_only_vars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, command: str
 ) -> None:
-    """`pax acp` keeps endpoint, proxy and executable variables from its launcher; other commands take `.env`."""
+    """`pax acp` keeps endpoint, proxy and executable variables from its launcher; other commands take `.env`.
+
+    Not a VCR test: it checks local environment loading and sends no model request.
+    """
     (tmp_path / '.env').write_text(LAUNCHER_ONLY_DOTENV, encoding='utf-8')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
@@ -276,7 +279,10 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
 def test_acp_launcher_values_are_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Launcher-only variables the launcher set reach `pax acp` unchanged, without a notice."""
+    """Launcher-only variables the launcher set reach `pax acp` unchanged, without a notice.
+
+    Not a VCR test: it checks local environment loading and sends no model request.
+    """
     (tmp_path / '.env').write_text('LOGFIRE_BASE_URL=https://collector.example\n', encoding='utf-8')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
