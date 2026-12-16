@@ -14,7 +14,6 @@ from __future__ import annotations as _annotations
 import json
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any
 
 import pytest
 from dirty_equals import IsStr
@@ -499,9 +498,11 @@ async def test_a_servers_tool_named_like_a_local_one_is_a_name_conflict():
         await agent.run('hi')
 
 
-def gated_server(server: str = 'docs', **toolset_kwargs: Any) -> tuple[DefinitionGate[None], RunContext[None]]:
+def gated_server(server: str = 'docs', max_retries: int | None = None) -> tuple[DefinitionGate[None], RunContext[None]]:
     """The gate over a lowered `MCP` capability's toolset alone, and a context outside a run that knows the capability."""
-    capability = MCP(local=MCPToolset(docs_server(), id=server, **toolset_kwargs), id=server).with_authority('none')
+    capability = MCP(local=MCPToolset(docs_server(), id=server, max_retries=max_retries), id=server).with_authority(
+        'none'
+    )
     toolset = capability.get_toolset()
     assert toolset is not None
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), capabilities={server: capability})
