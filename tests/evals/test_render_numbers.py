@@ -125,6 +125,10 @@ def test_default_render_duration(value: float, expected: str):
     [
         (3, 3, snapshot(None)),
         (127.3, 127.3, snapshot(None)),
+        (1.5, float('inf'), snapshot(None)),
+        (float('inf'), 1.5, snapshot(None)),
+        (1.5, float('nan'), snapshot(None)),
+        (float('nan'), float('nan'), snapshot(None)),
         (3, 4, snapshot('+1.0s / +33.3%')),
         (4, 3, snapshot('-1.0s / -25.0%')),
         (1.0, 1.7, snapshot('+700.0ms / +70.0%')),
