@@ -5722,9 +5722,12 @@ class _UnrelatedOwner:
     async def start(cls, adapter: VercelAIAdapter[Any, Any]) -> None:
         [chunk async for chunk in adapter.run_stream()]
 
+    async def start_instance(self, adapter: VercelAIAdapter[Any, Any], method_local: Agent[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
 
 async def test_run_stream_leaves_agent_unnamed_when_caller_receiver_is_unrelated():
-    """A caller whose first parameter is not this adapter or its class is not skipped, so no name is inferred. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    """A caller whose first parameter is not this adapter or its class is not skipped: a classmethod or function leaves the agent unnamed, and an instance method of another object names it from its own frame. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
 
     async def start(request: object, *, adapter: VercelAIAdapter[Any, Any]) -> None:
         [chunk async for chunk in adapter.run_stream()]
@@ -5736,6 +5739,10 @@ async def test_run_stream_leaves_agent_unnamed_when_caller_receiver_is_unrelated
     owned = Agent(model=TestModel())
     await _UnrelatedOwner.start(VercelAIAdapter(agent=owned, run_input=_hello_request()))
     assert owned.name is None
+
+    held = Agent(model=TestModel())
+    await _UnrelatedOwner().start_instance(VercelAIAdapter(agent=held, run_input=_hello_request()), held)
+    assert held.name == 'method_local'
 
 
 async def test_dispatch_request_override_does_not_name_agent_after_its_parameter():
