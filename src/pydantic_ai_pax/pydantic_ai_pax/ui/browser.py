@@ -18,7 +18,7 @@ def open_browser(url: str) -> bool:
     only the first browser in `webbrowser`'s order is tried, and one that `webbrowser` would start by bare name,
     such as `$BROWSER=microsoft-edge`, gets its program from `PATH`.
 
-    Returns whether the browser opened, as `webbrowser.open` does, and `False` where it would raise `webbrowser.Error`.
+    Returns whether the browser opened, as `webbrowser.open` does, and `False` where `webbrowser` raises its `Error`.
     """
     try:
         return _open(url)

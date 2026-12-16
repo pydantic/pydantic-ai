@@ -60,7 +60,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when it has nothing to shorten. List request-only injectors such as `Memory` after it so they apply to the clamped request.
+`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their request-only edits, and the same messages in the persisted run history.
 
 ## Searching compacted history
 
@@ -385,7 +385,7 @@ A part is clamped only when oversized *and* the clamp shrinks it, so keep `keep_
 It clamps two kinds of part in each `ModelResponse`:
 
 - **Response text** (`TextPart`): the critical case, a runaway text part.
-- **Tool-call args** (`ToolCallPart`), when `clamp_tool_call_args=True` (the default), such as a runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid function arguments; the call already executed, so only the history copy shrinks. Set `clamp_tool_call_args=False` to clamp response text only. Core's framework-typed `search_tools` and `load_capability` calls are never clamped: their typed args are validated when persisted history is restored (for example a `StepPersistence` resume), which the `_clamped` object would fail.
+- **Tool-call args** (`ToolCallPart`), when `clamp_tool_call_args=True` (the default), such as a runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid function arguments; the call already executed, so only the history copy shrinks. Set `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`, `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when persisted history is restored (for example a `StepPersistence` resume), which the `_clamped` object would fail: each long string in them is clamped. Args that aren't a JSON object, such as a call cut off mid-stream, are cut as one raw string, and valid args that would still be oversized are left as they are.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input should not be rewritten, and oversized tool returns are for [`ToolOutputLimits`](tool-output-limits.md), which reduces a return when the tool produces it. `ClearToolResults` keeps the newest `keep_pairs` results intact, and with `keep_pairs=0` blanks a fresh return rather than shrinking it.
 

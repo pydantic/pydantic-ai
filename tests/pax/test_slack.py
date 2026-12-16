@@ -171,7 +171,7 @@ async def test_a_shared_name_is_replaced_only_when_confirmed(replace: bool, expe
         kind='confirm',
         title='SLACK_USER_TOKEN is already in /keys',
         yes='Replace SLACK_USER_TOKEN for every plugin and connection that uses it',
-        no='Keep the saved token',
+        no='Cancel, keeping the saved token',
     )
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == expected
     assert (load_credentials(account='slack') is not None) is replace

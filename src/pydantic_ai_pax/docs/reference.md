@@ -683,6 +683,11 @@ queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
 `/cd DIR`, `/trust yes`, `/project approve`, `/workspace ...`,
 `/auto-compact VALUE`, and `/NAME login|logout`).
 
+`/plugins remove NAME` on a built-in, on a plugin added as a module (loaded or not), or on a loaded Git or
+project plugin also signs out of its services and forgets which `/keys` entries it uses (the keys stay). A
+drop-in file is only disabled, so it keeps them. `/plugins disable NAME` keeps both, so turning it on again
+needs no new sign-in.
+
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
 Commands, status segments, and model providers change at once. The running turn
@@ -1660,8 +1665,10 @@ connection's name (`OPENROUTER`, `OPENAI_COMPATIBLE`, `OPENAI_WORK` for
 `openai@work`), after asking before it replaces a key of that name; the connection
 keeps a reference to it. Signing out of the connection leaves that key in `/keys`,
 as other connections may use it; delete it with `/keys` when nothing needs it.
-Existing connections with inline credentials and browser logins remain unchanged. To switch an existing connection to a
-reference, reconfigure it through `/model add` and select a saved key. Changes do not
+If a key of that name exists and you would rather not replace it, cancel and pick
+or add a different key in `/keys` first. Existing connections with inline
+credentials and browser logins remain unchanged. To switch an existing connection
+to a reference, reconfigure it through `/model add` and select a saved key. Changes do not
 alter an already running request or revoke credentials at the provider.
 
 ### Usage and cost
@@ -3744,6 +3751,14 @@ history after successful, failed, and cancelled turns. `/compact` commits its
 replacement immediately, even if you exit before another prompt. `/new` switches
 to a fresh session ID; it does not delete the previous session.
 
+Once a tool call's arguments or a reply pass 1,048,576 characters, each long string in
+them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
+joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
+each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
+server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
+rejects any longer string, so one left in the history would fail every later turn of the
+session.
+
 ```bash
 pax --resume                 # browse saved sessions
 pax --resume SESSION-ID      # restore one session
@@ -4857,7 +4872,7 @@ budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and show
 budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
 memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
 `month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
-task is not charged to the budget of the prompt that started it; see
+task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
 `web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model

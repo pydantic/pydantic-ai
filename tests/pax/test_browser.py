@@ -249,12 +249,12 @@ def test_other_browsers_open_through_webbrowser() -> None:
     assert urls == [URL]
 
 
-def test_a_browser_that_raises_reports_not_opened() -> None:
-    """Not a VCR test: no HTTP request runs; the claim is local browser-error handling."""
+def test_a_browser_that_fails_to_open_reports_not_opened() -> None:
+    """Not a VCR test: opening a browser makes no model request."""
 
-    class Broken(webbrowser.BaseBrowser):
-        def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
-            raise webbrowser.Error('could not locate runnable browser')
+    class Failing(webbrowser.BaseBrowser):
+        def open(self, url: str, new: int = 0, autoraise: bool = True) -> NoReturn:
+            raise webbrowser.Error('could not run')
 
-    webbrowser.register('broken', None, Broken(), preferred=True)
+    webbrowser.register('failing', None, Failing(), preferred=True)
     assert open_browser(URL) is False

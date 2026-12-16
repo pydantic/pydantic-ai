@@ -68,6 +68,9 @@ class ClaudeProjectFile(BaseModel):
 
 _MCP_SOURCES = (PAX_MCP_FILES, (CLAUDE_MCP_FILE,))
 
+LOG_LIMIT = 1_000_000
+"""Bytes a server's log may reach before its next start moves it to `NAME.log.1`."""
+
 
 class MCPStore:
     """Read and write the user file; find and gate the project file."""
@@ -88,10 +91,21 @@ class MCPStore:
         """Where the server's stderr and lifecycle lines go."""
         return self.logs / f'{name}.log'
 
-    def forget_log(self, name: str) -> None:
-        """Remove the server's log; one a running process still holds open on Windows stays."""
+    def rotate_log(self, name: str) -> None:
+        """Move a log over `LOG_LIMIT` bytes to `NAME.log.1`, replacing the previous one; call before the server starts.
+
+        One another process still holds open on Windows stays.
+        """
+        path = self.log_path(name)
         with suppress(OSError):
-            self.log_path(name).unlink(missing_ok=True)
+            if path.stat().st_size > LOG_LIMIT:
+                path.replace(_previous(path))
+
+    def forget_log(self, name: str) -> None:
+        """Remove the server's logs; one a running process still holds open on Windows stays."""
+        for path in (self.log_path(name), _previous(self.log_path(name))):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
 
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
@@ -248,6 +262,10 @@ def _servers(path: Path, content: bytes) -> Servers:
         else server
         for name, server in servers.items()
     }
+
+
+def _previous(log: Path) -> Path:
+    return log.with_name(f'{log.name}.1')
 
 
 def _key(path: Path) -> str:

@@ -1193,6 +1193,24 @@ Changing the app, or asking for scopes the sign-in did not grant, means signing 
 again. Services with Dynamic Client Registration need none of this: add them as
 `/mcp` servers with OAuth.
 
+### Forget them on removal: `Plugin.credentials`
+
+List the `KeySlot`s and `SignInMethod`s your plugin keeps in its `credentials` class
+attribute. `/plugins remove` clears each slot and signs out of each sign-in, unless
+another enabled or loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
+plugin on again needs no new sign-in. Pax reads the list from the loaded plugin, or
+from the class a module declaration names (a built-in, or one added with
+`/plugins add NAME module`), importing it if needed. A drop-in file, a Git checkout
+or a project's declaration that is not loaded is never imported, so removing it
+forgets nothing and, while it is enabled, it keeps nothing; run `/NAME logout`
+first. Removing a drop-in file only disables it, so it keeps them. Removing a
+built-in resets it, so it stays, and forgets them all the same.
+
+```python
+class ExamplePlugin(Plugin):
+    credentials = (KEY_SLOT, sign_in)
+```
+
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,

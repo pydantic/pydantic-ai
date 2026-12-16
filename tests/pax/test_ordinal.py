@@ -440,7 +440,7 @@ async def test_the_key_action_asks_before_replacing_and_backing_out_changes_noth
     assert asked[1].secret
     assert (asked[2].yes, asked[2].no) == (
         f'Replace {KEY_NAME} for every plugin and connection that uses it',
-        'Keep the saved token',
+        'Cancel, keeping the saved token',
     )
     assert await act(menu, 'key', [Back()]) == ([], [asked[0]])
     assert load_keys()[KEY_NAME].get_secret_value() == 'kept'

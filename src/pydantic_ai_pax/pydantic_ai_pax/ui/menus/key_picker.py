@@ -103,7 +103,7 @@ async def _replace(name: str, dialogs: Dialogs) -> bool:
     return await dialogs.confirm(
         title=f'{name} is already in /keys',
         yes=f'Replace {name} for every plugin and connection that uses it',
-        no='Keep the saved token',
+        no='Cancel, keeping the saved token',
     )
 
 

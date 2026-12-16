@@ -93,7 +93,7 @@ async def test_replacing_a_shared_key_asks_first(confirm: Answer, kept: str) -> 
         kind='confirm',
         title='DEMO_TOKEN is already in /keys',
         yes='Replace DEMO_TOKEN for every plugin and connection that uses it',
-        no='Keep the saved token',
+        no='Cancel, keeping the saved token',
     )
     assert api_keys.load_keys()['DEMO_TOKEN'].get_secret_value() == kept
 
@@ -175,7 +175,7 @@ async def test_the_terminal_shows_the_key_list_the_masked_input_and_the_replace_
     )
     assert replace._title == 'DEMO_TOKEN is already in /keys'  # pyright: ignore[reportPrivateUsage]
     assert [item.label for item in replace._items] == [  # pyright: ignore[reportPrivateUsage]
-        'Keep the saved token',
+        'Cancel, keeping the saved token',
         'Replace DEMO_TOKEN for every plugin and connection that uses it',
     ]
 
