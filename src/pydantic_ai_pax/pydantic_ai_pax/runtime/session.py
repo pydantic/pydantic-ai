@@ -165,7 +165,7 @@ class _RunFolder:
 
 
 _FOLDER_AUTHORITY: ContextVar[_RunFolder | None] = ContextVar('pax_folder_authority', default=None)
-"""The running session's folder and its trust, for `folder_authority`, `scope_authority` and the paths it lowers."""
+"""The running session's folder and its trust, for `workspace_authority`, `scope_authority` and the paths it lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
@@ -186,14 +186,6 @@ def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
         _SUPPRESSED_FALLBACK.reset(token)
 
 
-async def folder_authority(directory: str | Path) -> Authority:
-    """The `authority` the running session gives the files in `directory`, when `directory` is the session's folder.
-
-    `'operator'` for any other directory, a subfolder included, and outside a session's run.
-    """
-    return await _run_folder_authority(directory, elsewhere='operator')
-
-
 async def workspace_authority(directory: str | Path) -> Authority:
     """The `authority` the running session gives the files in its folder, `directory`.
 
@@ -201,20 +193,16 @@ async def workspace_authority(directory: str | Path) -> Authority:
     during the session: its files are no longer the ones the session's trust was decided for. `'operator'` outside a
     session's run.
     """
-    return await _run_folder_authority(directory, elsewhere='none')
-
-
-async def _run_folder_authority(directory: str | Path, *, elsewhere: Authority) -> Authority:
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
     resolved = await to_thread.run_sync(Path(directory).resolve)
-    return folder.authority if str(resolved) == folder.folder else elsewhere
+    return folder.authority if str(resolved) == folder.folder else 'none'
 
 
 async def scope_authority(directory: Path) -> Authority:
     """The most `authority` folder trust gives the files in `directory` during the running session's run.
 
-    In the session's trust scope, `'operator'`: the session's own decision is what `folder_authority` gives. In
+    In the session's trust scope, `'operator'`: the session's own decision is what `workspace_authority` gives. In
     another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
     and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
     """
@@ -2521,7 +2509,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def _folder_authority(self) -> Generator[None]:
-        """Keep the folder and level that `_add_local_workspace` sets for `folder_authority` to one run."""
+        """Keep the folder and level that `_add_local_workspace` sets for `run_folder_authority` to one run."""
         token = _FOLDER_AUTHORITY.set(_FOLDER_AUTHORITY.get())
         try:
             yield
@@ -2557,7 +2545,7 @@ class Session(Generic[DepsT, OutputT]):
 
         The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
         `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
-        authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.
+        authority goes to the run's `run_folder_authority`, the agent's own workspace and Pax's.
         """
         configured = self.configured_capabilities
         authority = self._authority()
