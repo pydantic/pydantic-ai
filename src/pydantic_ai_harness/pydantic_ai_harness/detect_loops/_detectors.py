@@ -10,9 +10,8 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import register_tag, second_model_prompt, wrap
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._usage import reserved_usage_limits

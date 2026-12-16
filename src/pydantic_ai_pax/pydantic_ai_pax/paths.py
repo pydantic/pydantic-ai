@@ -16,14 +16,19 @@ LEGACY_DIRECTORY_NAME = 'pydantic-clai2'
 
 
 def config_dir() -> Path:
-    """The user's Pax folder, honouring `XDG_CONFIG_HOME`."""
-    return pax_dir(Path(os.getenv('XDG_CONFIG_HOME', str(Path.home() / '.config'))))
+    """The user's Pax folder, honouring an absolute `XDG_CONFIG_HOME`."""
+    return pax_dir(_xdg_home('XDG_CONFIG_HOME', '.config'))
 
 
 def state_dir() -> Path:
     """Where Pax keeps state that is not a preference, honouring an absolute `XDG_STATE_HOME`."""
-    root = os.environ.get('XDG_STATE_HOME', '')
-    return pax_dir(Path(root) if os.path.isabs(root) else Path.home() / '.local' / 'state')
+    return pax_dir(_xdg_home('XDG_STATE_HOME', '.local/state'))
+
+
+def _xdg_home(variable: str, default: str) -> Path:
+    """`variable` if it is absolute, else `default` under the home folder, as the XDG Base Directory spec says."""
+    root = os.environ.get(variable, '')
+    return Path(root) if os.path.isabs(root) else Path.home() / default
 
 
 @cache

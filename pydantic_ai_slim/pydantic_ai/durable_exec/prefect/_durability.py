@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, cast
@@ -13,10 +12,7 @@ from prefect.utilities.hashing import hash_objects
 
 from pydantic_ai._utils import now_utc
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities.abstract import (
-    WrapRunHandler,
-    _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.capabilities.abstract import _RunIdInputsFactory  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability, conversation_id_from_run_id
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import (
@@ -27,10 +23,8 @@ from pydantic_ai.durable_exec._operation import (
 )
 from pydantic_ai.durable_exec._operation_backend import DurableOperationBackend
 from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model
-from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import ToolsetTool
 
@@ -194,10 +188,9 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
             key, sequence
         )
 
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Wait for external events in the flow, durably, instead of refusing them."""
-        with external_event_scope(PrefectExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext():
-            return await super().wrap_run(ctx, handler=handler)
+    def external_event_waiter(self) -> PrefectExternalEventWaiter:
+        """Wait for external events durably, with a flow run input the flow polls for."""
+        return PrefectExternalEventWaiter(self.name)
 
     async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
         # Only a `DurableWorkspace` asks, and it exists only inside a flow.

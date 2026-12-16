@@ -81,6 +81,7 @@ _KW_ONLY_ALLOWLIST: frozenset[str] = frozenset(
         'pydantic_ai.models.fallback.FallbackModel',
         # The capability counterpart, variadic for the same reason: `ModelFallback(m1, m2)`.
         'pydantic_ai.capabilities.model_fallback.ModelFallback',
+        'pydantic_ai.capabilities.model_from_credentials.ModelFromCredentials',
         'pydantic_ai.models.function.DeltaToolCall',
         'pydantic_ai.models.instrumented.InstrumentedModel',
         'pydantic_ai.output.OutputContext',

@@ -713,7 +713,7 @@ def test_refuseless_quota_handover_does_not_warn(
 def test_default_chain_without_a_refuseless_key_runs_go_alone(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, refuseless_key: str | None
 ) -> None:
-    """A caller that passes no Refuseless key, as gh-aw threat detection does, starts on Go."""
+    """A caller that passes no Refuseless key starts on Go."""
     if refuseless_key is None:
         monkeypatch.delenv('REFUSELESS_API_KEY')
     else:
@@ -995,6 +995,64 @@ def test_a_retired_model_after_a_step_ends_the_chain(review_env: Path, monkeypat
     ]
     with pytest.raises(subprocess.CalledProcessError):
         review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
+REFUSELESS_THEN_GO = json.dumps(
+    [
+        {'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'},
+        {'model': GO_DEEPSEEK.model, 'secret': 'OPENCODE_API_KEY'},
+    ]
+)
+
+
+@pytest.mark.parametrize('status', [400, 404])
+@pytest.mark.parametrize('before_step', [True, False], ids=['before-a-step', 'after-a-step'])
+def test_refuseless_refusal_hands_the_run_on(
+    review_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before_step: bool,
+    status: int,
+) -> None:
+    """Refuseless answering 400, or 404 for a model it no longer serves, restarts the run on the next link."""
+    bad_request = {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': status}}
+    failed = [REFUSED[0], bad_request] if before_step else [*FINISHED, bad_request]
+    invoked = fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    # `turn` picks the first link of a run, so pin it to Refuseless.
+    monkeypatch.setenv('GITHUB_RUN_NUMBER', '0')
+    assert review_on(review_env, REFUSELESS_THEN_GO) == GO_DEEPSEEK
+    assert_runs_on(invoked[0], REFUSELESS)
+    assert_runs_on(invoked[1], GO_DEEPSEEK)
+    go = f'{GO_DEEPSEEK.model} on {GO_DEEPSEEK.plan}'
+    assert capsys.readouterr().out == (
+        f'{REFUSELESS_LOG} failed with error type provider.invalid-request, status {status}.\n'
+        f'{REFUSELESS.model} refused the run with a {status}; restarting the run on {go}.\n'
+        f'OpenCode run served by {go}.\n'
+    )
+
+
+def test_a_go_400_ends_the_chain(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only Refuseless's 400 reads as a refusal the next link may serve."""
+    bad_request = [*FINISHED, {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': 400}}]
+    invoked = fake_opencode(monkeypatch, (bad_request, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [
+        {'model': GO_DEEPSEEK.model, 'secret': 'OPENCODE_API_KEY'},
+        {'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'},
+    ]
+    monkeypatch.setenv('GITHUB_RUN_NUMBER', '0')
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
+def test_a_refuseless_400_of_another_type_ends_the_chain(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a 400 that OpenCode types `provider.invalid-request` restarts a Refuseless run."""
+    other = [*FINISHED, {'type': 'error', 'error': {'type': 'unknown', 'status': 400}}]
+    invoked = fake_opencode(monkeypatch, (other, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    monkeypatch.setenv('GITHUB_RUN_NUMBER', '0')
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, REFUSELESS_THEN_GO)
     assert len(invoked) == 1
 
 

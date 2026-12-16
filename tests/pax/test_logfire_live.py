@@ -15,7 +15,7 @@ from pydantic_ai_pax.builtin_plugins import logfire as logfire_plugin
 from pydantic_ai_pax.builtin_plugins.logfire import NOT_SENDING
 from pydantic_ai_pax.builtin_plugins.logfire_live import live_view_url, project_url
 from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup
-from pydantic_ai_pax.plugins import LoadedPlugin, PanelView, PluginHost, SessionStart
+from pydantic_ai_pax.plugins import ConversationChanged, LoadedPlugin, PanelView, PluginHost, SessionStart, TurnEnd
 from tests.pax.test_logfire import Recorder, close, load_logfire, operation, recorder as recorder
 
 US_TOKEN = 'pylf_v1_us_' + 'a' * 40
@@ -109,6 +109,13 @@ async def test_the_live_view_follows_the_conversation(
         await agent.run('fresh', capabilities=plugin.capabilities, conversation_id='session-2')
         fresh = focus((await view(plugin)).url)
         assert fresh['q'] != [query] and fresh['traceId'] != [trace]
+        # Resuming the left conversation continues its trace, opened at its latest run.
+        await plugin.dispatch(ConversationChanged(conversation_id='session-2', title=None))
+        conversation[0] = 'session-1'
+        await plugin.dispatch(ConversationChanged(conversation_id='session-1', title=None))
+        await plugin.dispatch(TurnEnd(text='resumed', outcome='completed'))
+        resumed = focus((await view(plugin)).url)
+        assert (resumed['traceId'], resumed['spanId']) == ([trace], [runs[-1]])
     finally:
         await close(plugin)
     spans = {

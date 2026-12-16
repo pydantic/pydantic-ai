@@ -221,7 +221,9 @@ Gotchas:
 - The default `id` is `'step_persistence'`, and store writes are durable operations, so it works
   alongside a durability capability. Pass `id=` only for a second instance.
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
-  ..., 'max_snapshots_per_run': ...}}`. Any other `backend` raises `ValueError`. Mongo is Python-only.
+  ..., 'max_snapshots_per_run': ...}}`, plus the capability's own fields (`agent_name`, `run_id`,
+  `capture_frontier`, `defer_loading`, ...). Any other `backend`, or a `directory`/`database` the backend
+  doesn't use, raises `ValueError`. Mongo is Python-only.
 
 ## Conversation stores
 
@@ -472,6 +474,9 @@ Gotchas:
   `DynamicToolset`, are not checkpointed and re-run.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
+- A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet
+  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result. Only the
+  arguments as sent are compared, so adding an optional parameter doesn't fail in-flight tasks.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
 
 ## PGTaskDurability
@@ -510,6 +515,9 @@ Gotchas:
   `id`. Both are part of every step name, so renaming either makes in-flight tasks re-run those steps.
 - Tool results are stored as JSON, `ModelRetry` and `ToolFailed` included; `DynamicToolset` calls are checkpointed too.
   A checkpoint that no longer decodes raises `CheckpointDecodeError` instead of re-running the tool.
+- A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet
+  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result. Only the
+  arguments as sent are compared, so adding an optional parameter doesn't fail in-flight tasks.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
@@ -680,7 +688,7 @@ Python-only. Pass those instances with the
 `capabilities=` keyword of `Agent.from_spec`/`Agent.from_file`, which adds them to the spec's list.
 Keep secrets out of spec files and let capabilities read their env vars.
 
-`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string and `tools` is
+`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string (or, for `ApprovalReviewer`, omitted) and `tools` is
 `'all'`, a name list, or a metadata match. A live model, predicate selector, and the `on_verdict` or
 `on_review` callback are code-only.
 
@@ -689,8 +697,9 @@ agent is built. In tests, pass `defer_model_check=True` and run under `agent.ove
 
 ## ACP server (experimental)
 
-Serves any `Agent` over the Agent Client Protocol on stdio, so Zed and other ACP clients can drive it
-with streamed text, diffs, tool approval, and sessions. It lives under
+Serves any `Agent` over the Agent Client Protocol on stdio with dual-stack ACP v1/v2 negotiation
+(`ACPRouter` via `create_acp_router`), so Zed and other ACP clients can drive it with
+streamed text, diffs, live terminal streaming (on v2), tool approval, and sessions. It lives under
 `pydantic_ai_harness.experimental` and may change or be removed in any release, without deprecation.
 Importing it emits `HarnessExperimentalWarning`.
 
@@ -731,19 +740,32 @@ if __name__ == '__main__':
 `ACPSessionConfig` requires only `deps` (`None` for no deps); `capabilities`, `toolsets`, and
 `workspace` default to `None`, so an agent without file or shell tools needs no workspace.
 
-Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Tools marked
-`requires_approval=True` become client approval prompts. `acp_filesystem(session)` and
-`acp_terminal(session)` return editor-backed tools, or `None` when the client does not offer them, so use
-`acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
+Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Pass
+`v2_session_config` alongside `session_config` when you want the native `ACPv2Session` and
+`ACPv2Client` on ACP v2 connections (or build `PydanticAIACPv2Agent` directly for a v2-only server);
+otherwise `session_config` is bridged across v2 with `client_capabilities=None` and a stub
+`session.client` that raises `RuntimeError` on v1 client RPC calls; a bridged v2 session that calls
+`acp_filesystem` or `acp_terminal` is refused. Embedders that depend on v1 client
+RPCs (`fs/*`, `terminal/*`, or direct `session.client` calls) can keep v1-only behavior by passing
+`PydanticAIACPAgent(...)` directly to `acp.run_agent(...)` instead of `run_acp_stdio`. Tools marked
+`requires_approval=True` become client approval prompts.
+`acp_filesystem(session)` and `acp_terminal(session)` return editor-backed tools on ACP v1, or `None`
+when unsupported (including on a native `ACPv2Session`, since ACP v2 removed client-side `fs/*` and
+`terminal/*` RPCs), so
+use `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
 `session_config` to connect them, the session is rejected. Prompt content is text-only unless you pass
-`prompt_capabilities`. `models=[...]` exposes a model picker. Use async `run_acp_stdio` inside a running
+`prompt_capabilities`. `models=[...]` exposes a model picker. `session_store` enables `session/load`
+on v1 and durable `session/resume` replay across restarts on v2 (persisted sessions with committed
+turns stay bound to their protocol version so cross-protocol reopen fails with `invalid_params`;
+without a store, v2 `session/resume` still reattaches and replays resident sessions on the same
+connection). Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax through
-this adapter with each session rooted at the folder the client opens. User plugins load by default
-(`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells go to the
-client for approval, while other plugin tools run without a prompt.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax over
+dual-stack ACP v1/v2 with each session rooted at the folder the client opens. User plugins load by
+default (`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells
+go to the client for approval, while other plugin tools run without a prompt.
 
 ## GitHub Agentic Workflows
 

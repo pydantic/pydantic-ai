@@ -8,9 +8,10 @@ or why it can't run offline (`Unbuildable`). The suites that run over every capa
 here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`, and their Harness twins. A case
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
-`tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal),
-which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
-or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
+`tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal) and
+`tests/harness/test_durable_prefect.py` (Prefect), which check the units its calls record against its
+`durable_steps`. A case whose capability contributes a toolset or a tool hook declares `calls`, or an exemption from
+`DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
 whose calls need a stand-in from the tests defines its calls here.
@@ -22,17 +23,23 @@ lane that doesn't install it, and the core suites import this module on every la
 
 from __future__ import annotations
 
+import copy
 import importlib
 import pkgutil
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import ModuleType
-from typing import Any, Literal, TypeGuard, get_args
+from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
 
+import httpx2
+
+from pydantic_ai import CapabilityEvent, RunContext
+from pydantic_ai._ssrf import ResolvedUrl, extract_host_and_port
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -46,6 +53,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -70,10 +78,22 @@ from pydantic_ai.capabilities import (
     conformance,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.capabilities.conformance import CALLS
+from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
 from pydantic_ai.durable_exec.conformance import Recovery, Support
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import Model, ModelSelectionContext
+from pydantic_ai.messages import (
+    BinaryContent,
+    FileUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UploadedFile,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestContext, ModelSelectionContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
@@ -186,10 +206,10 @@ class Unbuildable:
 class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
-    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
-    `DURABLE_TEMPORAL` fail when a case records anything else. The run's own model requests are left out, as
-    every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
-    whose tools do no I/O through a durable unit records nothing, which is checked too.
+    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
+    `DURABLE_TEMPORAL` and `DURABLE_PREFECT` fail when a case records anything else. The run's own model requests are
+    left out, as every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A
+    case whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -199,6 +219,11 @@ class DurableSteps:
     """Temporal activity names, without the `agent__<agent name>__` prefix: `toolset__<toolset id>__call_tool` for a
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
+    prefect: tuple[str, ...] = ()
+    """Prefect task names, without the `<agent name>__` prefix of a task named after the agent (such as a workspace's
+    `workspace_create_token`): `Call Tool: <tool name>` for a function tool, `Capability: <id>.<operation>` for a
+    `durable_operation`, and `Get MCP Tools: <toolset id>`, `Get MCP Instructions: <toolset id>` and
+    `Call MCP Tool: <tool name>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -206,6 +231,18 @@ class DurableSteps:
     requests: tuple[str, ...] = ()
     """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
     a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+
+    def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect']) -> tuple[str, ...]:
+        """The units the calls record under `engine`."""
+        match engine:
+            case 'dbos':
+                return self.dbos
+            case 'temporal':
+                return self.temporal
+            case 'prefect':
+                return self.prefect
+            case _:
+                assert_never(engine)
 
 
 @dataclass(frozen=True)
@@ -363,9 +400,9 @@ def _no_op_tool() -> str:
     return 'ok'  # pragma: no cover
 
 
-ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
-"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only Temporal's activity
-for it."""
+ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',), prefect=('Call Tool: echo',))
+"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
+and the task Prefect run it in."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -661,6 +698,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
+            prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
@@ -691,10 +729,21 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('receives the lower-precedence model; chaining is designed'),
         build=lambda _: SelectModel(_keep_model),
     ),
+    'ModelFromCredentials': CapabilityCase(
+        Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
+        # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
+        build=lambda _: ModelFromCredentials(TestModel()),
+    ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
-        # The step's model answers, so the fallback model is never sent anything.
+        # Built alone, the step's model answers, so this fallback model is never sent anything. Its `calls` make
+        # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
+        calls=CALLS['ModelFallback'],
+        # Prefect names a model request's task after its model, so the fallback model's request is a unit of its own.
+        durable_steps=DurableSteps(
+            temporal=ECHO_STEPS.temporal, prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect)
+        ),
     ),
     'RetryOnModelErrors': CapabilityCase(
         Anonymous(
@@ -996,15 +1045,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = (
-    'prefect',
-    'aws_lambda',
-    'absurd',
-    'pgtask',
-    'azure_durable_task',
-    'render',
-    'hatchet',
-)
+PENDING_ENGINES: tuple[Engine, ...] = ('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1022,8 +1063,9 @@ Scenario = Literal[
     'RunContext.emit_in_unit',
     'RunContext.enqueue_in_unit',
     'RunContext.emit_enqueue_from_hook',
+    'FunctionToolset.returns_file_shaped_data',
 ]
-"""A scenario a capability, or `RunContext`, must handle under every engine, named `<owner>.<scenario>`.
+"""A scenario a capability, `RunContext` or a function tool must handle under every engine, named `<owner>.<scenario>`.
 
 A case is D1's bar on a capability's `calls`, run one per response; a scenario is a run of its own, such as a
 background call kept running across a mid-run approval, which its capability's tests script. An engine's support
@@ -1038,9 +1080,152 @@ table has a cell for each that it doesn't support. What each scenario checks:
   `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
   messages, must be the same after recovery or replay, each once. The public `SCENARIO_RUNS`
   (`pydantic_ai.capabilities.conformance`) scripts them, and every `DurableEngineSuite` subclass runs them.
+- `FunctionToolset.returns_file_shaped_data`: a function tool returns plain dicts shaped like serialized file parts
+  (`FILE_SHAPED_DATA`). The result comes back from the engine's durable unit as the same data it is in process: the
+  request after the call holds it unchanged, with no file part anywhere in it, and no file is downloaded.
+  `TEST_SCENARIO_RUNS` scripts it for the built-in engines' suites, and `tests/harness/test_durable_file_shaped_data.py`
+  runs it under the engines still pending.
 """
 
 SCENARIOS: tuple[Scenario, ...] = get_args(Scenario)
+
+
+FILE_SHAPED_DATA: list[dict[str, Any]] = [
+    {'kind': 'image-url', 'url': 'https://files.example.test/chart.png', 'media_type': 'image/png'},
+    {
+        'kind': 'document-url',
+        'url': 'https://files.example.test/report.pdf',
+        'media_type': 'application/pdf',
+        'identifier': 'report',
+    },
+    {'kind': 'uploaded-file', 'file_id': 'file-report', 'provider_name': 'openai', 'media_type': 'application/pdf'},
+    {'rows': [{'kind': 'image-url', 'url': 'https://files.example.test/nested.png', 'media_type': 'image/png'}]},
+]
+"""What the `FunctionToolset.returns_file_shaped_data` tool returns: plain data shaped like serialized `ImageUrl`,
+`DocumentUrl` and `UploadedFile` parts, one of them nested. Its URLs are on a reserved test domain."""
+
+FILE_SHAPED_DATA_KEPT = 'file-shaped data came back as data'
+"""What `file_shaped_data_verdict` says when the tool's data came back unchanged."""
+
+
+def file_shaped_data_tool() -> FunctionToolset[None]:
+    """A toolset with one `work` tool, which returns `FILE_SHAPED_DATA`."""
+    toolset = FunctionToolset[None](id='scenario')
+
+    @toolset.tool_plain
+    def work() -> list[dict[str, Any]]:
+        return copy.deepcopy(FILE_SHAPED_DATA)
+
+    return toolset
+
+
+def _file_parts(value: object) -> Iterator[object]:
+    """The file parts anywhere in `value`, a message part's content."""
+    if isinstance(value, FileUrl | BinaryContent | UploadedFile):
+        yield value
+    elif isinstance(value, dict):
+        for item in cast(dict[str, object], value).values():
+            yield from _file_parts(item)
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            yield from _file_parts(item)
+
+
+def file_shaped_data_verdict(messages: Sequence[ModelMessage]) -> str:
+    """`FILE_SHAPED_DATA_KEPT` when the request `messages` hold what `work` returned unchanged and no file part.
+
+    Otherwise what they hold instead, which a scenario's check shows as the difference.
+    """
+    contents = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart | ToolReturnPart)
+    ]
+    returned = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'work'
+    ]
+    files = [part for content in contents for part in _file_parts(content)]
+    if returned == [FILE_SHAPED_DATA] and not files:
+        return FILE_SHAPED_DATA_KEPT
+    return f'`work` returned {returned!r}, and the request holds the file parts {files!r}'
+
+
+def file_shaped_data_model() -> FunctionModel:
+    """A model that calls `work`, then answers with `file_shaped_data_verdict` of the request it is sent after it.
+
+    For an engine without the suite, whose harness reports the run's output.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='work-call')])
+        return ModelResponse(parts=[TextPart(file_shaped_data_verdict(messages))])
+
+    return FunctionModel(respond)
+
+
+@dataclass(kw_only=True)
+class _FileShapedDataNote(CapabilityEvent, namespace='file_shaped_data'):
+    """What `_ReportsToolData` emits: `file_shaped_data_verdict` of the request after `work`."""
+
+    text: str
+
+
+@dataclass
+class _ReportsToolData(AbstractCapability[None]):
+    """Emits `file_shaped_data_verdict` of the request after `work`, from a hook, in workflow code."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        last = ctx.messages[-1] if ctx.messages else None
+        if isinstance(last, ModelRequest) and any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'work' for part in last.parts
+        ):
+            await ctx.emit(_FileShapedDataNote(text=file_shaped_data_verdict(request_context.messages)))
+        return request_context
+
+
+@contextmanager
+def refusing_file_downloads() -> Generator[list[str]]:
+    """Route every file download to a transport that refuses it, and yield the URLs one was attempted for.
+
+    Host names resolve to themselves, so a download of a URL on a reserved test domain reaches the transport.
+    """
+    attempted: list[str] = []
+
+    def refuse(request: httpx2.Request) -> httpx2.Response:
+        attempted.append(str(request.url))
+        raise AssertionError(f'no file may be downloaded, but {request.url} was')
+
+    def create_http_client(*, timeout: float | httpx2.Timeout) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(refuse))
+
+    async def resolve(url: str, allow_local: bool) -> ResolvedUrl:
+        hostname, path, port, is_https = extract_host_and_port(url)
+        return ResolvedUrl(resolved_ip=hostname, hostname=hostname, port=port, is_https=is_https, path=path)
+
+    with (
+        patch('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client),
+        patch('pydantic_ai._ssrf.validate_and_resolve_url', resolve),
+    ):
+        yield attempted
+
+
+TEST_SCENARIO_RUNS: Mapping[Scenario, ScenarioRun] = {
+    'FunctionToolset.returns_file_shaped_data': ScenarioRun(
+        Calls((('work', {}),), build=lambda _: [file_shaped_data_tool(), _ReportsToolData()]),
+        observed=(f'event:{FILE_SHAPED_DATA_KEPT}',),
+    ),
+}
+"""The scenarios the built-in engines' suites run besides the public `SCENARIO_RUNS`: they check this repository's
+own tool-result handling, so a third-party engine's suite doesn't run them."""
 
 
 @dataclass(frozen=True)
@@ -1114,6 +1299,18 @@ Temporal runs a function tool in an activity named after its toolset's `id`, whi
 replays is the workflow code around it: hooks, instructions and workflow-side tools.
 """
 
+DURABLE_PREFECT = Contract(
+    'durable_prefect', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('prefect')
+)
+"""D1: in a Prefect flow, a case's calls run the tasks its `durable_steps.prefect` lists, and retrying the flow run
+returns their recorded results, without a request. `TestPrefect` (`tests/harness/test_durable_prefect.py`) checks it.
+Its exemptions are the cases Prefect's support table marks `refused` or `broken`.
+
+Prefect runs a function tool in a task named after the tool (`Call Tool: <tool name>`), and only for a toolset with an
+`id`, which is what makes its tools durable. What a retry runs again is the flow code around the tasks: hooks,
+instructions and flow-side tools.
+"""
+
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
 policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
@@ -1134,6 +1331,7 @@ CONTRACTS = (
     SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
+    DURABLE_PREFECT,
     DEFAULT_ID_MATCHES_COMBINE,
 )
 """Every contract, so a meta-test can check each one's exemptions."""
