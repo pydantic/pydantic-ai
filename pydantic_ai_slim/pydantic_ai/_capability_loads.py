@@ -235,7 +235,7 @@ def keep_loaded_state(
 
 
 def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
-    """The latest part per key of each capability part kind with `keep_latest_by`, in the order they were found.
+    """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
     The latest is the one created last: by `timestamp`, then by `record_id`, a UUIDv7 that orders the parts a process

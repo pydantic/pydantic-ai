@@ -3680,17 +3680,6 @@ class _NotePart(DataCapabilityPart[str], namespace='test_capability_compaction',
 
 
 @dataclass(kw_only=True)
-class _UnkeyedSurvivalPart(
-    DataCapabilityPart[str],
-    namespace='test_capability_compaction',
-    name='unkeyed',
-    tag='unkeyed',
-    compaction_survival=CompactionSurvival(),
-):
-    pass
-
-
-@dataclass(kw_only=True)
 class _SingletonPart(
     DataCapabilityPart[str],
     namespace='test_capability_compaction',
@@ -3754,13 +3743,13 @@ async def test_the_latest_part_per_key_survives_a_compaction():
     assert (record.messages_before, record.messages_after, record.kept_from) == (5, 4, 2)
 
 
-async def test_only_a_kind_with_keep_latest_by_survives_a_compaction():
-    """`CompactionSurvival()` keeps nothing; `keep_latest_by=()` keeps the latest part of the kind."""
+async def test_only_a_kind_with_compaction_survival_survives_a_compaction():
+    """A kind without `compaction_survival` is compacted away; `keep_latest_by=()` keeps the latest part of its kind."""
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 UserPromptPart('one'),
-                _UnkeyedSurvivalPart(content='unkeyed', source=OperatorSource()),
+                _NotePart(content='a note', source=OperatorSource()),
                 _SingletonPart(content='singleton v1', source=OperatorSource()),
                 _SingletonPart(content='singleton v2', source=OperatorSource()),
             ]

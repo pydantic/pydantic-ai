@@ -887,6 +887,11 @@ def test_keep_latest_by_round_trips_with_the_part_whether_or_not_its_kind_is_imp
     assert ModelMessagesTypeAdapter.dump_python(loaded, mode='json') == dumped
 
 
+def test_compaction_survival_requires_keep_latest_by() -> None:
+    with pytest.raises(TypeError, match=r"missing 1 required keyword-only argument: 'keep_latest_by'"):
+        CompactionSurvival()  # pyright: ignore[reportCallIssue]
+
+
 def test_keep_latest_by_must_name_declared_fields() -> None:
     with pytest.raises(UserError, match=r"keeps its latest part per 'content', but declares no such field"):
 

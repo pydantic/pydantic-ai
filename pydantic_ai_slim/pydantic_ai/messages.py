@@ -5688,8 +5688,8 @@ class CompactionSurvival:
     stored without a policy, such as before its kind declared one, is loaded without one.
     """
 
-    keep_latest_by: tuple[str, ...] | None = None
-    """The names of the part's typed fields that key its latest part, or `None` for no such policy.
+    keep_latest_by: tuple[str, ...]
+    """The names of the part's typed fields that key its latest part.
 
     After any compaction, Pydantic AI adds the latest part of the kind for each combination of these fields' values
     again if the compaction dropped it, where it records the capability loads it dropped. An empty tuple keeps the
@@ -5844,19 +5844,19 @@ class CapabilityPart:
 
     def _check_compaction_survival(self, owner: str) -> None:
         """Raise unless the part can be kept across compaction as its `compaction_survival` says."""
-        if self.compaction_survival is None or (keep_latest_by := self.compaction_survival.keep_latest_by) is None:
+        if self.compaction_survival is None:
             return
         if self.scope == 'request':
             raise UserError(f"{owner} keeps its latest part across compaction, so it can't have `scope='request'`.")
-        for name in keep_latest_by:
+        for name in self.compaction_survival.keep_latest_by:
             if not _is_key_value(self._attribute_value(name)):
                 raise UserError(f'{owner} keeps its latest part per `{name}`, so it must be a string or an integer.')
 
     def _compaction_survival_key(self) -> tuple[str, tuple[object, ...]] | None:
-        """The kind and the values of the `keep_latest_by` fields that key this part, or `None` without them."""
-        if self.compaction_survival is None or (keep_latest_by := self.compaction_survival.keep_latest_by) is None:
+        """The kind and the values of the `keep_latest_by` fields that key this part, or `None` without a policy."""
+        if self.compaction_survival is None:
             return None
-        return self.kind, tuple(self._attribute_value(name) for name in keep_latest_by)
+        return self.kind, tuple(self._attribute_value(name) for name in self.compaction_survival.keep_latest_by)
 
     def _check_voice(self, owner: str) -> None:
         """Raise unless the content and scope fit the part's voice, and lower an instruction's source to its text's.
@@ -6100,8 +6100,7 @@ def _class_compaction_survival(
             f'Capability part {cls.__qualname__} takes `compaction_survival` as a `CompactionSurvival`, such as '
             "`compaction_survival=CompactionSurvival(keep_latest_by=('field',))`."
         )
-    if (keep_latest_by := compaction_survival.keep_latest_by) is None:
-        return compaction_survival
+    keep_latest_by = compaction_survival.keep_latest_by
     if isinstance(keep_latest_by, str):
         raise UserError(
             f'Capability part {cls.__qualname__} takes `keep_latest_by` as a sequence of field names, not a string: '
@@ -6232,8 +6231,8 @@ class InstructionCapabilityPart(CapabilityPart, _register=False):
     ```
 
     It takes no class arguments besides `namespace`, `name` and `compaction_survival`, as described on
-    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]. A kind whose `compaction_survival` sets `keep_latest_by`
-    can't have `'request'`-scoped parts.
+    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]. A kind that declares `compaction_survival` can't have
+    `'request'`-scoped parts.
     """
 
     if TYPE_CHECKING:
