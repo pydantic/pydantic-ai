@@ -89,6 +89,7 @@ class LivePrompt:
         interrupts: Interrupts,
         toolbar: Callable[[], list[tuple[str, str]]],
         steer: Callable[[str], bool] | None = None,
+        steering_status: Callable[[], str] = lambda: '',
         run_now: Callable[[str], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
@@ -127,6 +128,7 @@ class LivePrompt:
         self.interrupts = interrupts
         self.toolbar = toolbar
         self.steer = steer
+        self.steering_status = steering_status
         self.run_now = run_now
         self.clock = clock
         self.selected = selected
@@ -166,7 +168,7 @@ class LivePrompt:
         )
         self.delivery = PromptDeliveryChoice(
             busy_delivery=lambda: self.busy_delivery(),
-            steer=self._steered,
+            steer=self._checkpoint_steer,
             finish_steering=self.finish_steering,
             keep_position=lambda: self.accept(follow_up=True, keep_position=True),
             paste=self.paste,
@@ -946,26 +948,35 @@ class LivePrompt:
             self.output.view.follow()
         return steered
 
+    def _checkpoint_steer(self, text: str) -> bool:
+        if not text.strip() or not can_steer(expand_bare_command(text)):
+            self.notice = 'Commands, shell or blank: not sent.'
+        elif not self.interrupts.active:
+            self.notice = 'No active turn; nothing was sent.'
+        elif self.steer is None:
+            self.notice = 'No steering handler; nothing was sent.'
+        elif self._steered(text):
+            return True
+        else:
+            self.notice = 'Run not accepting; nothing was sent.'
+        return False
+
     def steer_draft(self) -> None:
         """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
         text = self.buffer.text.strip()
-        if not self._steered(text):
-            if (
-                self.busy_delivery() == 'next-checkpoint'
-                and self.interrupts.active
-                and can_steer(expand_bare_command(text))
-            ):
+        if self.busy_delivery() == 'next-checkpoint' and can_steer(expand_bare_command(text)):
+            if not self._checkpoint_steer(text):
                 self.delivery.choose()
-                self.notice = 'Cannot steer; nothing was sent.'
-            else:
-                self.accept()
+                return
+        elif not self._steered(text):
+            self.accept()
             return
         self.finish_steering(text)
 
     def finish_steering(self, text: str) -> None:
         """Consume a draft only after native steering accepted it, restoring any earlier composer."""
         if self.busy_delivery() == 'next-checkpoint':
-            self.notice = f'Next checkpoint (sent to active run): {" ".join(terminal_text(text).split())}'
+            self.notice = f'Checkpoint accepted: {" ".join(terminal_text(text).split())}'
         self.delivery.close()
         # The steered text may be an edit of a queued prompt, which then no longer waits for its own turn.
         edited = self._editing is not None
@@ -1297,6 +1308,7 @@ class LivePrompt:
         if self.buffer.search is not None:
             return f'reverse-i-search: {self.buffer.search}'
         notice = self.notice or self.images.notice or self._completion_error
+        status = self.steering_status()
         queued = ''
         # The count is of what can run, so a prompt being edited is not in it.
         if (runnable := self.runnable_prompts()) and (
@@ -1308,6 +1320,8 @@ class LivePrompt:
             if notice
             else ''.join((theme.sgr(style) if style else muted) + _toolbar_text(text) for style, text in self.toolbar())
         )
+        if status:
+            footer = f'{status} | {footer}'
         # Cut the notice or toolbar, not the queue count after it.
         footer = truncate(footer, max(0, width - visible_length(queued)))
         # A cut can drop a link's end, which would link the rest of the row.

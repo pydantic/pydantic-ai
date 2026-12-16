@@ -1868,8 +1868,11 @@ the prompt to the active run through native steering, without cancelling current
 work. It waits for current tool work, including parallel tools and explicit
 approval questions, then reaches the next feasible model request. If a response
 would end the run, native enqueue requests another response. It cannot change a
-request already sent. Accepted prompts show a **Next checkpoint (sent to active
-run)** preview and join the transcript; they are no longer editable queue entries.
+request already sent. **Checkpoint accepted** means Pax took the draft, not that
+the model has seen it. **Checkpoint queued** counts prompts still waiting for
+inclusion. **Delivered to history** means they joined the run history, not that
+the provider acknowledged them. If the run stops first, **Not delivered** tells
+you to recall and retry. A refused draft stays editable with the reason shown.
 This never answers a question or approves a tool.
 
 With older queued entries or a saved edit, **next-checkpoint** mode asks before

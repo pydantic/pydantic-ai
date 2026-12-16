@@ -179,6 +179,7 @@ class Terminal(Generic[DepsT, OutputT]):
             interrupts=self._shown().interrupts,
             toolbar=lambda: self._shown().status.toolbar(width=self.console.width),
             steer=lambda text: self._shown().steer(text),
+            steering_status=lambda: self._shown().session.steering_status(),
             run_now=lambda text: self._shown().run_now(text),
             selected=lambda spans: self._shown().select(spans),
             transcript=self.transcript,

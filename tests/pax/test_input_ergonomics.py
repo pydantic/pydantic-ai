@@ -18,9 +18,10 @@ from rich.console import RenderableType
 from rich.text import Text
 from termflow.ansi.utils import visible_length
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.messages import (
     BinaryContent,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ToolReturnPart,
@@ -957,8 +958,15 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
         other_completed.set()
         return 'other tool completed'
 
-    session = Session(agent, deps=None)
+    delivered: list[str] = []
+
+    async def observe(event: AgentStreamEvent) -> None:
+        if isinstance(event, EnqueuedMessagesEvent):
+            delivered.append(event.enqueue_id)
+
+    session = Session(agent, deps=None, on_stream_event=observe)
     async with editor() as (live, _, _):
+        live.steering_status = session.steering_status
         live.busy_delivery = lambda: mode
         live.steer = session.steer
 
@@ -983,7 +991,10 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
                     assert 's Steer/promote: next checkpoint' in '\n'.join(live.frame())
                     await anyio.lowlevel.checkpoint()
                     live.feed('s')
-                assert 'Next checkpoint (sent to active run): new direction' in live.notice
+                assert 'Checkpoint accepted: new direction' in live.notice
+                live.feed('x')  # A new draft clears the transient acceptance notice.
+                assert 'Checkpoint queued: 1' in '\n'.join(live.frame())
+                assert delivered == [] and len(seen) == 1
             release.set()
             await completed.wait()
             await anyio.wait_all_tasks_blocked()
@@ -998,7 +1009,10 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
             for part in message.parts
             if isinstance(part, UserPromptPart)
         ]
-        assert ('new direction' in prompts) is (mode == 'next-checkpoint')
+        expected = int(mode == 'next-checkpoint')
+        assert prompts.count('new direction') == len(delivered) == expected
+        if expected:
+            assert 'Delivered to history: 1' in '\n'.join(live.frame())
         assert 'older' not in prompts
         assert any(
             isinstance(part, ToolReturnPart) and part.content == 'tool completed'
@@ -1088,7 +1102,7 @@ async def test_unavailable_checkpoint_requires_explicit_queue_choice(submit: str
             assert live.queued_messages == () and live.buffer.text == 'during teardown'
             live.console.size = (40, 12)
             assert 'Delivery: next checkpoint requested' in '\n'.join(live.frame())
-            assert 'Cannot steer; nothing was sent.' in '\n'.join(live.frame())
+            assert 'Run not accepting; nothing was sent.' in '\n'.join(live.frame())
             await anyio.lowlevel.checkpoint()
             live.feed('s')
             assert live.queued_messages == () and live.buffer.text == 'during teardown'
@@ -1248,7 +1262,7 @@ async def test_held_edit_delivery_choice_survives_finish_and_restores_reserved_i
                 assert 'q Keep queue position: separate turn' in '\n'.join(live.frame())
                 live.feed('s')  # No active run: must not silently enqueue or lose the edit.
                 assert received == [] and live.buffer.text == 'edited'
-                assert 'Cannot steer; nothing was sent.' in '\n'.join(live.frame())
+                assert 'No active turn; nothing was sent.' in '\n'.join(live.frame())
                 live.feed('q')
                 assert live.queued_prompts()[0].id == held.id
                 assert live.buffer is earlier and live.buffer.text == 'earlier draft'

@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
     Authority,
     BinaryContent,
     CompactionReason,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1522,6 +1523,8 @@ class Session(Generic[DepsT, OutputT]):
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self._steering_ids: set[str] = set()
+        self._delivered_steering = 0
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
@@ -2428,6 +2431,16 @@ class Session(Generic[DepsT, OutputT]):
         with move_on_after(5, shield=True):
             await self._close_retired_models(all_of_them=True)
 
+    def steering_status(self) -> str:
+        """Core delivery means inclusion in history, not an acknowledgement from the provider."""
+        if count := len(self._pending_steering) + len(self._steering_ids):
+            return f'Checkpoint queued: {count}'
+        if self.unread_steering and not self.running:
+            return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
+        if self._delivered_steering:
+            return f'Delivered to history: {self._delivered_steering}'
+        return ''
+
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
         if not self._accepting_steering:
@@ -2437,8 +2450,10 @@ class Session(Generic[DepsT, OutputT]):
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
         if self._run_context is None:
             self._pending_steering.append(request)
+        elif enqueue_id := self._run_context.enqueue(request, priority='asap'):
+            self._steering_ids.add(enqueue_id)
         else:
-            self._run_context.enqueue(request, priority='asap')
+            return False
         return True
 
     async def run_in_monty(self, code: str) -> MontyCell:
@@ -2738,6 +2753,7 @@ class Session(Generic[DepsT, OutputT]):
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
+            self._delivered_steering = 0
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
@@ -2759,6 +2775,7 @@ class Session(Generic[DepsT, OutputT]):
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
+            self._steering_ids.clear()
             self._running = False
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
@@ -2965,7 +2982,8 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = True
         self._run_context = self._last_context = ctx
         for request in self._pending_steering:
-            ctx.enqueue(request, priority='asap')
+            if enqueue_id := ctx.enqueue(request, priority='asap'):
+                self._steering_ids.add(enqueue_id)
         self._pending_steering.clear()
         try:
             await self._stream_events(ctx, events)
@@ -2998,6 +3016,9 @@ class Session(Generic[DepsT, OutputT]):
         """
         reported: ModelResponse | None = None
         async for event in events:
+            if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_ids:
+                self._steering_ids.remove(event.enqueue_id)
+                self._delivered_steering += 1
             reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)

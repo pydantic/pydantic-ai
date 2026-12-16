@@ -188,7 +188,6 @@ class PromptDeliveryChoice:
             self.finish_steering(draft.text.strip())
         else:
             self.choose()
-            self.set_notice('Cannot steer; nothing was sent.')
         return True
 
     def feed(self, key: str, data: str, *, draft: PromptBuffer) -> bool:
@@ -212,8 +211,7 @@ class PromptDeliveryChoice:
             if self.steer(text):
                 self.active = False
                 self.finish_steering(text)
-            else:
-                self.set_notice('Cannot steer; nothing was sent.')
+
         return True
 
     def frame(
@@ -225,16 +223,16 @@ class PromptDeliveryChoice:
         timing = 'after turn' if active_turn else 'separate turn'
         steer = (
             's Steer/promote: next checkpoint'
-            if can_steer(expand_bare_command(draft.text))
+            if draft.text.strip() and can_steer(expand_bare_command(draft.text))
             else 'Steer unavailable: commands/shell/blank'
         )
         notice_rows = (truncate(' '.join(terminal_text(notice).split()), width),) if notice else ()
         return (
             truncate('Delivery: next checkpoint requested', width),
-            truncate(steer, width),
+            truncate(steer if active_turn else 's Retry when a turn is active', width),
             truncate(f'q Keep queue position: {timing}', width),
             truncate('Esc cancel: keep draft/edit', width),
             *notice_rows,
-            truncate('Earlier queued entries stay after turn', width),
+            truncate('s goes ahead of any queued entries', width),
             *draft.rows(width=width, limit=max(1, height - 8 - len(notice_rows))),
         )[: max(1, height - 2)]

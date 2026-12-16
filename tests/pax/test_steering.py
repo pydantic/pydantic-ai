@@ -48,6 +48,46 @@ def _headless_shell(
     )
 
 
+async def test_checkpoint_refusal_survives_teardown_until_explicit_retry() -> None:
+    started, release = anyio.Event(), anyio.Event()
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    async def work() -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    session = Session(agent, deps=None)
+    async with editor() as (live, _, _):
+        live.busy_delivery = lambda: 'next-checkpoint'
+        live.steer = session.steer
+        async with running(live):
+            # The editor can still be busy after the session stops accepting.
+            live.buffer.replace('correction')
+            live.feed('enter')
+            assert 'Run not accepting' in live.notice
+            await anyio.lowlevel.checkpoint()
+            live.feed('escape')
+            assert live.buffer.text == 'correction' and not live.queued_messages
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.interrupts.cancel()
+        live.feed('s')
+        assert 'No active turn' in live.notice
+        assert live.buffer.text == 'correction' and not live.queued_messages
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(session.prompt, 'next')
+            await started.wait()
+            async with running(live):
+                live.feed('s')
+                assert live.buffer.text == '' and not live.queued_messages
+                assert session.steering_status() == 'Checkpoint queued: 1'
+                release.set()
+                live.feed('escape')
+        assert session.steering_status() == 'Delivered to history: 1'
+
+
 @pytest.mark.parametrize('supplied_handler', [False, True])
 async def test_enter_during_run_teardown_queues_follow_up(supplied_handler: bool) -> None:
     finishing, release = anyio.Event(), anyio.Event()
@@ -351,13 +391,17 @@ async def test_steering_before_model_resolution_and_cancellation(cancel: bool) -
         await started.wait()
         assert session.steer('early direction')
         assert session.steer('early image', images=[BinaryContent(data=b'image', media_type='image/png')])
+        assert session.steering_status() == 'Checkpoint queued: 2'
         if cancel:
             tasks.cancel_scope.cancel()
         else:
             release.set()
     assert not session.steer('finished')
+    if cancel:
+        assert 'Not delivered: 2' in session.steering_status()
     session.model = None
     await session.prompt('next turn')
+    assert session.steering_status() == ''
     prompts = [
         part.content
         for message in session.messages
