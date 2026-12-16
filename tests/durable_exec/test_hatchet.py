@@ -1786,6 +1786,39 @@ async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerpri
     assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
 
 
+async def test_capability_operation_task_input_from_2_82_decodes_without_the_history_processed_flag(app: App):
+    """A task input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context."""
+    from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[Any]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    durability = HatchetDurability[Any](app.hatchet)
+    agent = Agent(TestModel(), name='history_processed_inputs', capabilities=[BeforeModelRequest(), durability])
+    bound = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
+    declaration = bound._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = HatchetParameterTransports(bound).capability_operation(declaration)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    task_input = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+    assert isinstance(task_input.params, dict)
+    serialized_run_context = cast(dict[str, Any], task_input.params['serialized_run_context'])
+    assert '_history_processed' not in serialized_run_context
+    serialized_run_context['_history_processed'] = True
+
+    params = transport.load(task_input, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed
+
+
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
     """The task has no message history, and `tool_input` still holds the model's arguments, not the hook's."""
     assert await _run(app, 'mcp_app') == {'output': "{'city': 'a'}"}

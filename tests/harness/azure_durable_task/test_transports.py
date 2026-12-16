@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Self, cast
 from uuid import UUID
 
 import pytest
@@ -845,3 +845,40 @@ async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_finge
         assert isinstance(dynamic_input, dict) and isinstance(dynamic_input['parameters'], dict)
         del dynamic_input['parameters']['discovered_fingerprint']
         assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
+
+
+async def test_capability_operation_activity_input_from_2_82_decodes_without_the_history_processed_flag() -> None:
+    """An activity input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context."""
+    from pydantic_ai.durable_exec import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[object]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        name='history-processed-transport',
+        capabilities=[BeforeModelRequest(), AzureDurableTaskDurability()],
+    )
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    declaration = capability._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = capability.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        activity_input = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+        context = cast(dict[str, Any], activity_input)['parameters']['context']['context']
+        assert '_history_processed' not in context
+        context['_history_processed'] = True
+
+        params = transport.load(activity_input, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed

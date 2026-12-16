@@ -16,7 +16,11 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, with_config
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
-from pydantic_ai.durable_exec._capability_operation import CapabilityMethodDeclaration, CapabilityOperationParams
+from pydantic_ai.durable_exec._capability_operation import (
+    CapabilityMethodDeclaration,
+    CapabilityOperationParams,
+    without_history_processed,
+)
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
     EventStreamHandlerParams,
@@ -467,7 +471,7 @@ class _CapabilityOperationTransport(_JSONTransport[CapabilityOperationParams, _C
         )
 
     def from_wire(self, wire: _CapabilityOperationWire, ctx_deps: Any) -> CapabilityOperationParams:
-        ctx = self._deserialize(wire.serialized_run_context, ctx_deps)
+        ctx = self._deserialize(without_history_processed(wire.serialized_run_context), ctx_deps)
         return CapabilityOperationParams(ctx, arguments=wire.arguments, model_id=wire.model_id)
 
 

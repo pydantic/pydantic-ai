@@ -2879,11 +2879,14 @@ async def test_durable_before_model_request_under_a_history_processing_container
 
 
 @requires_temporal
-async def test_temporal_container_before_model_request_activity_does_not_process_history() -> None:
+@pytest.mark.parametrize('dispatch', ['current', 'deprecated_flag', 'from_2_82'])
+async def test_temporal_container_before_model_request_activity_does_not_process_history(dispatch: str) -> None:
     """The activity of a container's durable `before_model_request` doesn't run the nested processor.
 
     `before_model_request` never processes the history, so the activity sends back the messages it was given, rather
-    than processing them in a unit that can't write to the run's history.
+    than processing them in a unit that can't write to the run's history. The deprecated `history_processed` has no
+    effect, and the `_history_processed` key a 2.82.0 workflow carried in the serialized run context never reaches the
+    run context.
     """
     model = TestModel()
     agent = Agent(
@@ -2903,7 +2906,18 @@ async def test_temporal_container_before_model_request_activity_does_not_process
         model_id=None,
         streaming=False,
     )
-    wire, deps = transport.dump(CapabilityOperationParams(ctx, arguments={'request_context': projection}))
+    if dispatch == 'deprecated_flag':
+        with pytest.warns(
+            PydanticAIDeprecationWarning, match='`CapabilityOperationParams.history_processed` is deprecated'
+        ):
+            params = CapabilityOperationParams(ctx, arguments={'request_context': projection}, history_processed=True)
+    else:
+        params = CapabilityOperationParams(ctx, arguments={'request_context': projection})
+    wire, deps = transport.dump(params)
+    assert '_history_processed' not in wire.serialized_run_context
+    if dispatch == 'from_2_82':
+        wire = replace(wire, serialized_run_context={**wire.serialized_run_context, '_history_processed': True})
+        assert not hasattr(transport.load((wire, deps), runtime=durability).run_context, '_history_processed')
     registration = next(
         activity
         for activity in durability.temporal_activities

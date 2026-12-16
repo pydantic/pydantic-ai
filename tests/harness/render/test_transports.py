@@ -962,3 +962,42 @@ async def test_only_dynamic_tool_call_payloads_carry_the_discovered_fingerprint(
 
     del dynamic_payload['discovered_fingerprint']
     assert dynamic_transport.load(dynamic_payload, runtime=None).discovered_fingerprint is None
+
+
+async def test_capability_operation_payload_from_2_82_decodes_without_the_history_processed_flag() -> None:
+    """A 2.82.0 payload carries a `_history_processed` flag beside the run context codec's keys, which it ignores."""
+    from pydantic_ai.capabilities import durable_operation
+    from pydantic_ai.durable_exec import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[None]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        name='history-processed-transport',
+        deps_type=type(None),
+        capabilities=[BeforeModelRequest(), RenderWorkflows[None](Workflows())],
+    )
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    declaration = runtime._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = runtime.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    payload = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+    run_context = payload['run_context']
+    assert isinstance(run_context, dict)
+    assert '_history_processed' not in run_context
+    run_context['_history_processed'] = True
+
+    params = transport.load(payload, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed
