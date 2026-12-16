@@ -318,8 +318,7 @@ class XaiImageGenerationModel(ImageGenerationModel):
 def _decode_data_url(value: str) -> BinaryImage:
     """Decode a base64 image data URL into a `BinaryImage`.
 
-    Stricter than `BinaryContent.from_data_uri`, which decodes without `validate=True`: a malformed
-    payload must raise here rather than silently decode to truncated image bytes.
+    A malformed payload must raise rather than silently decode to truncated image bytes.
 
     The header's media type is the provider's own claim and is trusted, as Google's `mime_type` is.
     Only the OpenAI adapter overrides a provider's claim by sniffing the bytes, because gpt-image

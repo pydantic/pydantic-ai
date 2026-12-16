@@ -669,6 +669,11 @@ def test_from_data_uri_base64():
     assert bc.media_type == 'image/png'
 
 
+def test_from_data_uri_rejects_invalid_base64():
+    with pytest.raises(ValueError, match='base64'):
+        BinaryContent.from_data_uri('data:text/plain;base64,SGVsbG8$=')
+
+
 def test_from_data_uri_parameterized_media_type_round_trip():
     bc = BinaryContent.from_data_uri('data:application/json;charset=utf-8;base64,eyJhIjogMX0=')
     # The media type is stored verbatim, parameters included.
