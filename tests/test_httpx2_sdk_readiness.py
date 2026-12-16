@@ -244,8 +244,14 @@ import httpx2
 
 httpx2.alias_httpx()
 
-from pydantic_ai._http import warn_if_legacy_httpx_client
+import httpx
+import pydantic_ai
+from pydantic_ai._http import legacy_httpx, warn_if_legacy_httpx_client
 from pydantic_ai.models import safe_download
+
+assert httpx is httpx2
+assert legacy_httpx is None
+assert pydantic_ai.models.safe_download is safe_download
 
 
 async def main():
@@ -256,7 +262,14 @@ async def main():
 asyncio.run(main())
 """
     env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
-    subprocess.run([sys.executable, '-W', 'error', '-c', script], env=env, check=True)
+    result = subprocess.run(
+        [sys.executable, '-W', 'error', '-c', script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == '', result.stderr
 
 
 @pytest.fixture(scope='module')
