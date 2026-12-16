@@ -390,8 +390,8 @@ class TestCommandValidation:
             persist_cwd=False,
             allow_interactive=False,
         )
-        with pytest.raises(PermissionError, match='could not be parsed'):
-            ts._check_command("ls #'")  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(ModelRetry, match='could not be parsed'):
+            await ts.run_command(_ctx(shell_dir), "ls #'")
 
     async def test_unparsable_command_passes_without_a_command_filter(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -403,7 +403,9 @@ class TestCommandValidation:
             persist_cwd=False,
             allow_interactive=False,
         )
-        ts._check_command("echo 'unterminated")  # pyright: ignore[reportPrivateUsage]
+        result = await ts.run_command(_ctx(shell_dir), "echo 'unterminated")
+
+        assert 'could not be parsed' not in result
 
     async def test_empty_tokens(self, shell_dir: Path) -> None:
         ts = ShellToolset(
