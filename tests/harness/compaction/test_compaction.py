@@ -6997,3 +6997,101 @@ async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Lite
     assert re.findall(r'"name":"item3","qty":(\d+),', text)[-1] == '77'
     latest = StatePart.current(result.all_messages(), 'cart')
     assert latest is not None and latest.change is None and latest.content == StatePart.current(history, 'cart').content  # pyright: ignore[reportOptionalMemberAccess]
+
+
+@dataclass
+class _RedactDocument(AbstractCapability[None]):
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        messages = list(request_context.messages)
+        for index, message in enumerate(messages):
+            if not isinstance(message, ModelRequest):
+                continue
+            parts: list[ModelRequestPart] = []
+            for part in message.parts:
+                if isinstance(part, StatePart) and part.key == 'doc' and part.text == 'synthetic-secret':
+                    part = dataclasses.replace(part, content='[redacted]', change=None, base_hash=None)
+                parts.append(part)
+            messages[index] = dataclasses.replace(message, parts=parts)
+        edited = ModelMessagesTypeAdapter.dump_json(messages)
+        assert b'Middle-marker' in edited
+        assert b'[redacted]' in edited and b'synthetic-secret' not in edited
+        assert b'synthetic-secret' in ModelMessagesTypeAdapter.dump_json(ctx.messages)
+        return dataclasses.replace(request_context, messages=messages)
+
+
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_request(
+    strategy: Literal['sliding_window', 'summarizing'],
+):
+    sent: list[bytes] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(ModelMessagesTypeAdapter.dump_json(messages))
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    value = 'public'
+    state = ContextState(key='doc', value=lambda ctx: value, authority='user')
+    model = FunctionModel(respond)
+    seed = Agent(model, capabilities=[state])
+    first = await seed.run('First turn')
+    value = 'synthetic-secret'
+    second = await seed.run('Middle-marker ' + 'padding ' * 256, message_history=first.all_messages())
+    assert b'synthetic-secret' in sent[-1]
+
+    compactor = (
+        SlidingWindowCompaction(max_messages=4, keep_messages=2)
+        if strategy == 'sliding_window'
+        else SummarizingCompaction(
+            model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='Summary.')])),
+            max_messages=4,
+            keep_messages=2,
+        )
+    )
+    agent = Agent(model, capabilities=[state, _RedactDocument(), compactor])
+    await agent.run('Final-marker', message_history=second.all_messages())
+
+    assert len(sent) == 3
+    assert b'Final-marker' in sent[-1]
+    assert b'Middle-marker' not in sent[-1]
+    assert b'synthetic-secret' not in sent[-1]
+
+
+@pytest.mark.parametrize('redact', [False, True], ids=['unredacted-control', 'request-only-redaction'])
+async def test_summarizer_input_respects_request_only_state_redaction(redact: bool):
+    summary_inputs: list[bytes] = []
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summary_inputs.append(ModelMessagesTypeAdapter.dump_json(messages))
+        return ModelResponse(parts=[TextPart(content='Summary.')])
+
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='ok')]))
+    value = 'public'
+    state = ContextState(key='doc', value=lambda ctx: value, authority='user')
+    seed = Agent(model, capabilities=[state])
+    first = await seed.run('First turn')
+    value = 'synthetic-secret'
+    second = await seed.run('Middle-marker ' + 'padding ' * 256, message_history=first.all_messages())
+    history = second.all_messages()
+    latest = StatePart.current(history, 'doc')
+    assert latest is not None and latest.text == 'synthetic-secret'
+
+    compactor = SummarizingCompaction(
+        model=FunctionModel(summarize),
+        max_messages=4,
+        keep_messages=2,
+    )
+    capabilities: list[AbstractCapability[None]] = [state]
+    if redact:
+        capabilities.append(_RedactDocument())
+    capabilities.append(compactor)
+    agent = Agent(model, capabilities=capabilities)
+    await agent.run('Final-marker', message_history=history)
+
+    assert summary_inputs, 'The summarizer was not called'
+    assert any(b'Middle-marker' in request for request in summary_inputs)
+    if redact:
+        assert all(b'synthetic-secret' not in request for request in summary_inputs)
+    else:
+        assert any(b'synthetic-secret' in request for request in summary_inputs)

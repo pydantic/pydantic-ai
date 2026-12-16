@@ -414,23 +414,26 @@ def record_enqueued_state(
         target.parts = [*target.parts, *changes]
 
 
-def state_hooks_dropped(
-    shown: Sequence[ModelMessage], history: Sequence[ModelMessage], processed: Sequence[ModelMessage]
-) -> dict[StateKey, StatePart]:
-    """The latest statement in `history` of each key the `before_model_request` hooks dropped with its whole request.
+class RequestState:
+    """Track which outgoing statements may be repeated if a later hook trims their request."""
 
-    `shown` is the request the hooks were given, `history` the persisted history before them and `processed` the
-    request they left. A key is listed when its latest statement isn't in `processed` because the hooks dropped the
-    request holding it, as a sliding window or a summary does, and they changed none of the key's statements they kept:
-    none was replaced, as a redaction does, or taken out of a request they kept. A hook that redacts or removes a
-    statement keeps the last word on what the model is sent.
-    """
-    latest = StateFold.of(history, window=False).parts
-    if not latest:
-        return {}
-    kept = _statements_by_record(processed)
-    edited = _keys_hooks_edited(shown, processed)
-    return {key: part for key, part in latest.items() if key not in edited and part.record_id not in kept}
+    def __init__(self, shown: Sequence[ModelMessage]):
+        self.latest = StateFold.of(shown, window=False).parts
+        self.shown = (
+            [replace(m, parts=list(m.parts)) for m in shown if isinstance(m, ModelRequest)] if self.latest else []
+        )
+
+    def observe(self, messages: Sequence[ModelMessage]) -> None:
+        # Remember edits while they are still visible. After a trim, a redacted request and an
+        # untouched one are indistinguishable. Never recover a missing value from run history.
+        if self.latest:
+            for key in _keys_hooks_edited(self.shown, messages):
+                self.latest.pop(key, None)
+
+    def dropped(self, messages: Sequence[ModelMessage]) -> dict[StateKey, StatePart]:
+        self.observe(messages)
+        kept = _statements_by_record(messages)
+        return {key: part for key, part in self.latest.items() if part.record_id not in kept}
 
 
 def _statements_by_record(messages: Sequence[ModelMessage]) -> dict[str, StatePart]:
@@ -479,7 +482,7 @@ def restate_state_hooks_dropped(
 ) -> None:
     """State again, in full, each key in `dropped` whose latest statement the request the hooks left doesn't end with.
 
-    `dropped` comes from `state_hooks_dropped`. Like a compaction, a hook that drops old requests would otherwise leave
+    `dropped` comes from `RequestState.dropped`. Like a compaction, a hook that drops old requests would otherwise leave
     the model an earlier value, or one withdrawn since, as current. The statement is recorded on `targets`, so history
     holds what the request sends and the next request finds it in the window.
     """

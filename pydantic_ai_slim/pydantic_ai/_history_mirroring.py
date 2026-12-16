@@ -11,6 +11,7 @@ from .messages import ModelMessage
 
 if TYPE_CHECKING:
     from ._appended_messages import AppendedMessages
+    from ._state_parts import RequestState
     from .models import ModelRequestContext
 
 _WARNING = (
@@ -23,7 +24,8 @@ _WARNING = (
 class MirroredHistory:
     """The history that every mirroring list in one before-chain adds to, until the chain finishes."""
 
-    def __init__(self, messages: list[ModelMessage], appended: AppendedMessages):
+    def __init__(self, messages: list[ModelMessage], appended: AppendedMessages, state: RequestState):
+        self.state = state
         self.messages: list[ModelMessage] | None = messages
         self.appended = appended
         """The run's record of the messages it appends, which messages added to history here join."""
@@ -69,7 +71,8 @@ class HistoryMirroringMessages(list[ModelMessage]):
 
 def keep_mirroring(previous: list[ModelMessage], request_context: ModelRequestContext) -> None:
     """After a hook replaces the mirroring list, wrap the new one so later hooks' appends still reach history."""
-    if isinstance(previous, HistoryMirroringMessages) and not isinstance(
-        request_context.messages, HistoryMirroringMessages
-    ):
-        request_context.messages = HistoryMirroringMessages(request_context.messages, previous._history)  # pyright: ignore[reportPrivateUsage]
+    if isinstance(previous, HistoryMirroringMessages):
+        history = previous._history  # pyright: ignore[reportPrivateUsage]
+        history.state.observe(request_context.messages)
+        if not isinstance(request_context.messages, HistoryMirroringMessages):
+            request_context.messages = HistoryMirroringMessages(request_context.messages, history)

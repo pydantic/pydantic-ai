@@ -73,6 +73,7 @@ from pydantic_ai_harness.compaction._receipts import (
 from pydantic_ai_harness.compaction._shared import (
     compact_if_smaller,
     compact_with_span,
+    compaction_input,
     context_for_request,
     estimate_text_tokens,
     estimate_token_count,
@@ -1085,7 +1086,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         """Summarize older messages when the threshold is exceeded."""
-        messages: list[ModelMessage] = list(ctx.messages)
+        messages = compaction_input(ctx, request_context)
         request_ctx = context_for_request(ctx, request_context)
         token_trigger = resolve_token_trigger(
             self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window

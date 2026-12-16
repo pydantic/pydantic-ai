@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -578,6 +579,32 @@ def validate_token_trigger(
         raise ValueError('fallback_context_window must be positive.')
     if context_window is not None and context_window < 1:
         raise ValueError('context_window must be positive.')
+
+
+def compaction_input(ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> list[ModelMessage]:
+    """Use only outgoing state, without committing unrelated request-only injections to history."""
+    outgoing = {
+        part.record_id: part
+        for message in request_context.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    }
+    return [_with_outgoing_state(message, outgoing) for message in ctx.messages]
+
+
+def _with_outgoing_state(message: ModelMessage, outgoing: dict[str, StatePart]) -> ModelMessage:
+    if not isinstance(message, ModelRequest):
+        return message
+    if not any(isinstance(p, StatePart) and outgoing.get(p.record_id) is not p for p in message.parts):
+        return message
+    parts: list[ModelRequestPart] = []
+    for part in message.parts:
+        if not isinstance(part, StatePart):
+            parts.append(part)
+        elif part.record_id in outgoing:
+            parts.append(outgoing[part.record_id])
+    return replace(message, parts=parts)
 
 
 def context_for_request(
