@@ -1811,9 +1811,11 @@ class BedrockConverseModel(Model[BaseClient]):
             retry_params = _with_drop_block(params) if _is_stale_thinking_block_error(self.profile, e) else None
             if retry_params is None:
                 raise
+        retried = await self._send_converse(client, retry_params, stream, settings)
+        # Only a retry that went through recovered the run; a failed one must not claim it continued.
         _warn_stale_thinking_block_recovery(self.model_name)
         add_input_transformations_event('bedrock', [_THINKING_DROPPED])
-        return await self._send_converse(client, retry_params, stream, settings), True
+        return retried, True
 
     def _with_remembered_drop(
         self, params: ConverseRequestTypeDef, messages: list[ModelMessage]

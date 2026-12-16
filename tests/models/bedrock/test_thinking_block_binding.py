@@ -239,6 +239,22 @@ async def test_bedrock_streamed_retry_with_drop_block_records_the_drop(
     assert final.metadata == {'__pydantic_ai__': {'bedrock_dropped_stale_thinking_blocks': True}}
 
 
+def _reject_every_request(model: BedrockConverseModel) -> list[dict[str, Any]]:
+    """Answer every request with the stale-binding 400 at `before-send`, returning the bodies sent."""
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        assert isinstance(request.body, bytes)
+        sent.append(json.loads(request.body))
+        body = json.dumps({'message': _STALE_THINKING_BLOCK_ERROR}).encode()
+        headers = HTTPHeaders()
+        headers['x-amzn-errortype'] = 'ValidationException'
+        return AWSResponse(request.url, 400, headers, HTTPResponse(body=io.BytesIO(body), preload_content=False))
+
+    model.client.meta.events.register_last('before-send.bedrock-runtime', respond)  # pyright: ignore[reportArgumentType]
+    return sent
+
+
 @pytest.mark.parametrize(
     'transformations',
     [
@@ -262,18 +278,7 @@ async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
         aws_secret_access_key='6666666666666666666666666666666666666666',
     )
     model = BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=provider)
-    sent: list[dict[str, Any]] = []
-
-    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
-        # The rejection is what a stale-binding retry would answer to, so it shows whether the request asked to drop.
-        assert isinstance(request.body, bytes)
-        sent.append(json.loads(request.body))
-        body = json.dumps({'message': _STALE_THINKING_BLOCK_ERROR}).encode()
-        headers = HTTPHeaders()
-        headers['x-amzn-errortype'] = 'ValidationException'
-        return AWSResponse(request.url, 400, headers, HTTPResponse(body=io.BytesIO(body), preload_content=False))
-
-    model.client.meta.events.register_last('before-send.bedrock-runtime', respond)  # pyright: ignore[reportArgumentType]
+    sent = _reject_every_request(model)
     history: list[ModelMessage] = [
         ModelRequest.user_text_prompt('First turn'),
         ModelResponse(
@@ -288,7 +293,8 @@ async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
     assert isinstance(sanitized_response, ModelResponse)
     assert sanitized_response.metadata == {'client_key': 'kept'}
 
-    with pytest.raises(ModelHTTPError), pytest.warns(AnthropicStaleThinkingBlockWarning):
+    # `filterwarnings = error` makes the failed retry raise if it warns that the run continued.
+    with pytest.raises(ModelHTTPError):
         await model.request([*sanitized, ModelRequest.user_text_prompt('Second turn')], None, ModelRequestParameters())
 
     # The first request carried no drop; only the one retry after Bedrock's rejection did.
@@ -343,3 +349,42 @@ async def test_bedrock_does_not_retry_other_rejections(
     with pytest.raises(ModelHTTPError):
         await model.request([ModelRequest.user_text_prompt('Hello')], settings, ModelRequestParameters())
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    'fields',
+    [
+        pytest.param(
+            {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'error'}}},
+            id='block-binding',
+        ),
+        pytest.param({'thinking': {'type': 'between_tools'}}, id='non-adaptive-thinking'),
+    ],
+)
+async def test_bedrock_remembered_drop_yields_to_the_callers_opt_out(
+    allow_model_requests: None, fields: dict[str, Any]
+):
+    """A recovered conversation asks for the drop up front, unless the request sets its own `block_binding` or thinking type.
+
+    Not a VCR test: the 400 is injected at `before-send`, as in the other tests that need every attempt rejected.
+    """
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    model = BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=provider)
+    sent = _reject_every_request(model)
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('First turn'),
+        ModelResponse(
+            parts=[TextPart(content='3')],
+            metadata={'__pydantic_ai__': {'bedrock_dropped_stale_thinking_blocks': True}},
+        ),
+        ModelRequest.user_text_prompt('Second turn'),
+    ]
+    settings = BedrockModelSettings(bedrock_additional_model_requests_fields=fields)
+    with pytest.raises(ModelHTTPError):
+        await model.request(history, settings, ModelRequestParameters())
+
+    assert [request['additionalModelRequestFields'] for request in sent] == [fields]
