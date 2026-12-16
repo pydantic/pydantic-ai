@@ -1,4 +1,9 @@
-"""`ToolDefinition.description_authority`: who wrote a definition's text, how it travels through toolsets, and the gate."""
+"""`ToolDefinition.description_authority`: who wrote a definition's text, how it travels through toolsets, and the gate.
+
+These run against toolsets and `FunctionModel` rather than a recorded provider: each pins which definitions a wrapper
+or toolset hands on, the tool definitions the model was offered (`info.function_tools`), or the authority a catalog is
+stated at in history, none of which a cassette's request matcher checks, since it doesn't inspect tool definitions.
+"""
 
 from __future__ import annotations
 
