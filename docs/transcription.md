@@ -46,10 +46,9 @@ _(This example is complete, it can be run "as is" — you'll need to add `asynci
 
 ## Audio Input
 
-The audio can be an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a [`VideoUrl`][pydantic_ai.messages.VideoUrl],
+The audio can be an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a [`VideoUrl`][pydantic_ai.messages.VideoUrl], or
 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio])
-holding audio bytes, or an [`UploadedFile`][pydantic_ai.messages.UploadedFile] referencing a file already stored with
-the provider (accepted by custom [`TranscriptionModel`][pydantic_ai.transcription.TranscriptionModel] subclasses whose profile enables `supports_uploaded_files`; no built-in provider accepts `UploadedFile` yet). The media type tells the provider how
+holding audio bytes. The media type tells the provider how
 the audio is encoded, so `BinaryContent` must carry an audio type, or a video type for containers like MP4 and WebM
 whose audio track is transcribed.
 
@@ -83,13 +82,13 @@ A `'provider:model-name'` string configures the provider from its usual environm
 [`KnownTranscriptionModelName`][pydantic_ai.transcription.KnownTranscriptionModelName] carries the names Pydantic AI
 recognizes for autocompletion; any other name is passed through unchanged.
 
-| Provider | Prefix | Install Extra | Env Var | URL Passthrough | `UploadedFile` | Diarization | Timestamps | Keyterms | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [OpenAI](#openai) | `openai:`, `azure:`, `gateway/openai:` | `openai` | `OPENAI_API_KEY` | No | No | No | `whisper-1` (`word`, `segment`) | No | `gpt-transcribe` supports multi-language hints |
-| [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | No | `word`, `segment` | No | `whisper-large-v3-turbo` and `whisper-large-v3` |
-| [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | No | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
-| [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | No | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
-| [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
+| Provider | Prefix | Install Extra | Env Var | URL Passthrough | Diarization | Timestamps | Keyterms | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [OpenAI](#openai) | `openai:`, `azure:`, `gateway/openai:` | `openai` | `OPENAI_API_KEY` | No | No | `whisper-1` (`word`, `segment`) | No | `gpt-transcribe` supports multi-language hints |
+| [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | `word`, `segment` | No | `whisper-large-v3-turbo` and `whisper-large-v3` |
+| [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
+| [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
+| [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
 
 ### OpenAI
 
@@ -239,9 +238,8 @@ async def transcribe_english(audio: BinaryContent) -> str:
 ### Model Profiles
 
 Each adapter declares a [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile] describing what
-the model supports (`supports_multiple_languages`, `supports_diarization`, `supports_timestamps`,
-`supported_timestamp_granularities`, `supports_keyterms`, `supports_url_passthrough`,
-`supports_uploaded_files`). When a shared setting is unsupported by the active profile, Pydantic AI
+the model supports (`supports_multiple_languages`, `supports_diarization`,
+`supported_timestamp_granularities`, `supports_keyterms`, `supports_url_passthrough`). When a shared setting is unsupported by the active profile, Pydantic AI
 emits [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning].
 
 You can override a model's profile — for example, when an Azure OpenAI deployment uses a custom name that serves a

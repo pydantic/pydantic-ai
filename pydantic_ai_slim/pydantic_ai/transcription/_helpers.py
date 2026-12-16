@@ -18,7 +18,6 @@ from pydantic_ai.messages import (
     BinaryContent,
     SpeechTimestamp,
     SpeechTimestampGranularity,
-    UploadedFile,
     VideoUrl,
 )
 from pydantic_ai.models import _download_item  # pyright: ignore[reportPrivateUsage]
@@ -119,10 +118,8 @@ def normalize_media_type(media_type: str) -> str:
     return normalized
 
 
-async def download_audio_bytes(audio: AudioUrl | VideoUrl | BinaryContent | UploadedFile) -> tuple[bytes, str]:
+async def download_audio_bytes(audio: AudioUrl | VideoUrl | BinaryContent) -> tuple[bytes, str]:
     """Resolve an `AudioUrl`, `VideoUrl`, or `BinaryContent` into `(bytes, raw_media_type)`."""
-    if isinstance(audio, UploadedFile):
-        raise UserError('This transcription model does not support `UploadedFile` inputs')
     if isinstance(audio, (AudioUrl, VideoUrl)):
         downloaded = await _download_item(audio, data_format='bytes')
         return downloaded['data'], downloaded['data_type']
@@ -163,12 +160,11 @@ def warn_unsupported_common_settings(
         warn_unsupported_setting(model_name, 'diarize', stacklevel=stacklevel + 1)
     if settings.get('keyterms') and not profile.get('supports_keyterms'):
         warn_unsupported_setting(model_name, 'keyterms', stacklevel=stacklevel + 1)
+    granularities = profile.get('supported_timestamp_granularities', frozenset())
     timestamps = settings.get('timestamps')
-    if timestamps and not profile.get('supports_timestamps'):
+    if timestamps and not granularities:
         warn_unsupported_setting(model_name, 'timestamps', stacklevel=stacklevel + 1)
-    elif isinstance(timestamps, str) and timestamps not in profile.get(
-        'supported_timestamp_granularities', frozenset()
-    ):
+    elif isinstance(timestamps, str) and timestamps not in granularities:
         warn_unsupported_setting(model_name, f'timestamps={timestamps!r}', stacklevel=stacklevel + 1)
 
 

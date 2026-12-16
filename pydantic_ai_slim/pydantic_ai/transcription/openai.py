@@ -176,7 +176,6 @@ class OpenAITranscriptionModel(TranscriptionModel):
         is_whisper = 'whisper' in self._model_name.lower()
         return {
             'supports_multiple_languages': self._model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES),
-            'supports_timestamps': is_whisper,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}) if is_whisper else frozenset(),
         }
 
@@ -346,8 +345,9 @@ def _resolve_format_and_granularities(
     """Resolve `response_format` and `timestamp_granularities` from explicit OpenAI and shared `timestamps` settings."""
     explicit_format = settings.get('openai_response_format')
     timestamps = settings.get('timestamps')
+    supports_timestamps = bool(profile.get('supported_timestamp_granularities'))
     if explicit_format is not None:
-        if explicit_format == 'json' and timestamps and profile.get('supports_timestamps'):
+        if explicit_format == 'json' and timestamps and supports_timestamps:
             warnings.warn(
                 f"Model {model_name!r}: `timestamps` is ignored when `openai_response_format='json'`.",
                 UnsupportedSettingWarning,
@@ -357,7 +357,7 @@ def _resolve_format_and_granularities(
             [timestamps] if explicit_format == 'verbose_json' and isinstance(timestamps, str) else OMIT
         )
         return explicit_format, granularities
-    if timestamps and profile.get('supports_timestamps'):
+    if timestamps and supports_timestamps:
         return 'verbose_json', [timestamps] if isinstance(timestamps, str) else OMIT
     return 'json', OMIT
 

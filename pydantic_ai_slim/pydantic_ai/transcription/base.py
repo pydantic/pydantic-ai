@@ -5,7 +5,7 @@ from typing import Any
 from typing_extensions import TypeAliasType
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent, UploadedFile, VideoUrl
+from pydantic_ai.messages import AudioUrl, BinaryContent, VideoUrl
 from pydantic_ai.models import _within_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from .profiles import (
@@ -17,11 +17,10 @@ from .profiles import (
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings, merge_transcription_settings
 
-TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | VideoUrl | BinaryContent | UploadedFile)
+TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | VideoUrl | BinaryContent)
 """The audio to transcribe: an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a
-[`VideoUrl`][pydantic_ai.messages.VideoUrl], [`BinaryContent`][pydantic_ai.messages.BinaryContent]
-(including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) holding the audio bytes, or an
-[`UploadedFile`][pydantic_ai.messages.UploadedFile] reference on providers that support file IDs/URIs.
+[`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`BinaryContent`][pydantic_ai.messages.BinaryContent]
+(including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) holding the audio bytes.
 
 Video containers like MP4 and WebM are accepted too, as long as the provider supports them, since their
 audio track is what gets transcribed. Providers whose profile sets `supports_url_passthrough=True` pass
@@ -132,16 +131,11 @@ class TranscriptionModel(ABC):
             The merged settings.
 
         Raises:
-            UserError: If `audio` isn't an `AudioUrl`, `VideoUrl`, `BinaryContent` with an audio or video
-                media type, or `UploadedFile`, or if `UploadedFile` is passed to a model whose profile
-                has `supports_uploaded_files=False`.
+            UserError: If `audio` isn't an `AudioUrl`, `VideoUrl`, or `BinaryContent` with an audio or video
+                media type.
         """
-        if not isinstance(audio, (AudioUrl, VideoUrl, BinaryContent, UploadedFile)):
-            raise UserError(
-                'Transcription input must be an `AudioUrl`, `VideoUrl`, `BinaryContent`, or `UploadedFile` instance'
-            )
-        if isinstance(audio, UploadedFile) and not self.profile.get('supports_uploaded_files'):
-            raise UserError(f'Provider {self.system!r} does not support `UploadedFile` inputs')
+        if not isinstance(audio, (AudioUrl, VideoUrl, BinaryContent)):
+            raise UserError('Transcription input must be an `AudioUrl`, `VideoUrl`, or `BinaryContent` instance')
         if isinstance(audio, BinaryContent) and not (audio.is_audio or audio.is_video):
             raise UserError(f'Transcription input must have an audio or video media type, got {audio.media_type!r}')
 

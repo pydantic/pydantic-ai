@@ -133,15 +133,13 @@ class CohereTranscriptionModel(TranscriptionModel):
     def _default_profile(self) -> TranscriptionModelProfile:
         # `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano` support `verbose_json` word
         # timestamps, whereas `cohere-transcribe-03-2026` returns text only; neither supports multi-language
-        # hints, URL passthrough, uploaded files, diarization, or keyterms:
+        # hints, URL passthrough, diarization, or keyterms:
         # https://docs.cohere.com/reference/create-transcription
         supports_timestamps = self._model_name != 'cohere-transcribe-03-2026'
         return {
             'supports_multiple_languages': False,
             'supports_url_passthrough': False,
-            'supports_uploaded_files': False,
             'supports_diarization': False,
-            'supports_timestamps': supports_timestamps,
             'supported_timestamp_granularities': frozenset({'word'}) if supports_timestamps else frozenset(),
             'supports_keyterms': False,
         }
@@ -288,13 +286,14 @@ def _append_fields(
         forbidden_error='Cannot override `file` via `extra_body`; pass audio via the `audio` argument.',
     )
 
-    if profile.get('supports_timestamps') and (not extra_dict or 'response_format' not in extra_dict):
+    supports_timestamps = bool(profile.get('supported_timestamp_granularities'))
+    if supports_timestamps and (not extra_dict or 'response_format' not in extra_dict):
         multipart.append(('response_format', (None, 'verbose_json')))
     if (temperature := settings.get('cohere_temperature')) is not None:
         multipart.append(('temperature', (None, str(temperature))))
     if (mode := settings.get('cohere_transcript_mode')) is not None:
         multipart.append(('transcript_mode', (None, mode)))
-    if settings.get('timestamps') in (True, 'word') and profile.get('supports_timestamps'):
+    if settings.get('timestamps') in (True, 'word') and supports_timestamps:
         multipart.append(('timestamp_granularities[]', (None, 'word')))
 
     if extra_dict:

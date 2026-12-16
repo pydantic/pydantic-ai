@@ -268,10 +268,9 @@ class Transcriber:
 
         Args:
             audio: The audio to transcribe, as an [`AudioUrl`][pydantic_ai.messages.AudioUrl],
-                [`VideoUrl`][pydantic_ai.messages.VideoUrl],
+                [`VideoUrl`][pydantic_ai.messages.VideoUrl], or
                 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (including
-                [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) with an audio or video media type,
-                or an [`UploadedFile`][pydantic_ai.messages.UploadedFile].
+                [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) with an audio or video media type.
             settings: Optional settings to override the transcriber's default settings for this call.
 
         Returns:

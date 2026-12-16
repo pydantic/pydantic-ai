@@ -174,9 +174,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         return {
             'supports_multiple_languages': is_v3,
             'supports_url_passthrough': is_hosted_endpoint(self.base_url, _ELEVENLABS_CLOUD_HOSTS),
-            'supports_uploaded_files': False,
             'supports_diarization': True,
-            'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word'}),
             'supports_keyterms': is_v2_plus,
         }

@@ -133,16 +133,14 @@ class GroqTranscriptionModel(TranscriptionModel):
     def _default_profile(self) -> TranscriptionModelProfile:
         # Verified against `groq.types.audio.transcription_create_params.TranscriptionCreateParams`
         # (single `language` str, `url` field for remote audio, `word` and `segment`
-        # `timestamp_granularities` with `verbose_json`, no diarization/uploaded files/keyterms)
+        # `timestamp_granularities` with `verbose_json`, no diarization or keyterms)
         # and https://console.groq.com/docs/speech-to-text.
         # Default URL passthrough only on Groq's canonical HTTPS host so custom/self-hosted
         # endpoints use local SSRF-checked downloads unless opted in via `profile={'supports_url_passthrough': True}`.
         return {
             'supports_multiple_languages': False,
             'supports_url_passthrough': is_hosted_endpoint(self.base_url, _GROQ_CLOUD_HOSTS),
-            'supports_uploaded_files': False,
             'supports_diarization': False,
-            'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': False,
         }

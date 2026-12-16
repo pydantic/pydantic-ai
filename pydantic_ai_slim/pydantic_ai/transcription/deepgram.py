@@ -202,11 +202,9 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         return {
             'supports_multiple_languages': is_nova3,
             'supports_url_passthrough': is_cloud,
-            'supports_uploaded_files': False,
             # `/v1/listen` provides `diarize=true`, default word timestamps, and `utterances=true`
             # segment timestamps (https://developers.deepgram.com/docs/pre-recorded-audio).
             'supports_diarization': True,
-            'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': is_nova3,
         }

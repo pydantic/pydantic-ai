@@ -158,13 +158,20 @@ async def test_rejects_binary_content_without_audio_media_type():
         await TestTranscriptionModel().transcribe(BinaryImage(data=b'fake png', media_type='image/png'))
 
 
-async def test_rejects_input_that_is_not_audio_content():
+@pytest.mark.parametrize(
+    'bad_input',
+    [
+        b'raw bytes',
+        UploadedFile(file_id='file-123', provider_name='openai'),
+    ],
+)
+async def test_rejects_input_that_is_not_audio_content(bad_input: Any):
     """Not a VCR test: pre-request input type check raises `UserError` locally before any HTTP request is sent."""
     with pytest.raises(
         UserError,
-        match='Transcription input must be an `AudioUrl`, `VideoUrl`, `BinaryContent`, or `UploadedFile` instance',
+        match='Transcription input must be an `AudioUrl`, `VideoUrl`, or `BinaryContent` instance',
     ):
-        await TestTranscriptionModel().transcribe(cast(TranscriptionInput, b'raw bytes'))
+        await TestTranscriptionModel().transcribe(cast(TranscriptionInput, bad_input))
 
 
 def test_transcription_model_profile_defaults_and_overrides():
@@ -182,17 +189,6 @@ def test_transcription_model_profile_defaults_and_overrides():
 
     assert merge_transcription_profile(None, {'supports_keyterms': True}) == {'supports_keyterms': True}
     assert merge_transcription_profile({'supports_keyterms': True}, None) == {'supports_keyterms': True}
-
-
-async def test_supports_uploaded_files_profile_gate():
-    """Not a VCR test: verifies base `prepare_transcribe()` enforces `profile['supports_uploaded_files']` without HTTP I/O."""
-    uploaded = UploadedFile(file_id='file-123', provider_name='openai')
-    with pytest.raises(UserError, match="Provider 'test' does not support `UploadedFile` inputs"):
-        await TestTranscriptionModel().transcribe(uploaded)
-
-    allowed = TestTranscriptionModel(profile={'supports_uploaded_files': True})
-    await allowed.transcribe(uploaded)
-    assert allowed.last_audio is uploaded
 
 
 def test_transcription_result_cost_rejects_unmeasured_usage():
@@ -859,16 +855,14 @@ def test_openai_profile_defaults():
     provider = OpenAIProvider(api_key='test-key')
     gpt_transcribe = OpenAITranscriptionModel('gpt-transcribe', provider=provider)
     assert gpt_transcribe.profile.get('supports_multiple_languages') is True
-    assert gpt_transcribe.profile.get('supports_timestamps') is False
     assert gpt_transcribe.profile.get('supported_timestamp_granularities') == frozenset()
 
     gpt_4o = OpenAITranscriptionModel('gpt-4o-transcribe', provider=provider)
     assert gpt_4o.profile.get('supports_multiple_languages') is False
-    assert gpt_4o.profile.get('supports_timestamps') is False
+    assert gpt_4o.profile.get('supported_timestamp_granularities') == frozenset()
 
     whisper = OpenAITranscriptionModel('whisper-1', provider=provider)
     assert whisper.profile.get('supports_multiple_languages') is False
-    assert whisper.profile.get('supports_timestamps') is True
     assert whisper.profile.get('supported_timestamp_granularities') == frozenset({'word', 'segment'})
 
 
@@ -1128,28 +1122,6 @@ async def test_openai_downloads_media_urls(
 
     download_item.assert_awaited_once_with(url, data_format='bytes')
     assert _form(requests[0])['file'] == expected_file
-
-
-@requires_openai
-async def test_openai_rejects_uploaded_file():
-    """Not a VCR test: pre-request validation guard raises `UserError` before any HTTP request is sent."""
-    model = _openai_model('gpt-transcribe', _json_response({'text': 'unreachable'}), [])
-    with pytest.raises(UserError, match="Provider 'openai' does not support `UploadedFile` inputs"):
-        await model.transcribe(UploadedFile(file_id='file-123', provider_name='openai'))
-    # Overriding `supports_uploaded_files=True` passes the base check and still hits the shared binary-download guard.
-    forced = OpenAITranscriptionModel(
-        'gpt-transcribe',
-        provider=OpenAIProvider(
-            openai_client=AsyncOpenAI(
-                api_key='test-api-key',
-                max_retries=0,
-                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(lambda req: httpx2.Response(200))),
-            )
-        ),
-        profile={'supports_uploaded_files': True},
-    )
-    with pytest.raises(UserError, match='This transcription model does not support `UploadedFile` inputs'):
-        await forced.transcribe(UploadedFile(file_id='file-123', provider_name='openai'))
 
 
 @requires_openai

@@ -15,7 +15,7 @@ import httpx
 import httpx2
 import pytest
 
-from pydantic_ai import AudioUrl, BinaryContent, SpeechTimestamp, Transcriber, UploadedFile
+from pydantic_ai import AudioUrl, BinaryContent, SpeechTimestamp, Transcriber
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -278,7 +278,7 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
     )
     assert (await zero_model.transcribe(AUDIO)).usage == RequestUsage()
 
-    # 6. Validation errors: malformed extras, UploadedFile, unsupported MIME
+    # 6. Validation errors: malformed extras, unsupported MIME
     bad_extras_model = _groq_model(
         'whisper-large-v3-turbo',
         lambda req: httpx.Response(200, json={'text': 'bad', 'words': [{'word': 'missing_times'}]}),
@@ -286,8 +286,6 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
     )
     with pytest.raises(UnexpectedModelBehavior, match='Invalid response'):
         await bad_extras_model.transcribe(AUDIO)
-    with pytest.raises(UserError, match='UploadedFile'):
-        await json_model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
     with pytest.raises(UserError, match='Groq transcription supports'):
         await json_model.transcribe(BinaryContent(data=b'aac', media_type='audio/aac'))
 
@@ -510,8 +508,6 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
     # 5. Errors & validation
     with pytest.raises(UserError, match='ElevenLabsProvider'):
         ElevenLabsTranscriptionModel('scribe_v2', provider=DeepgramProvider(api_key='k'))
-    with pytest.raises(UserError, match='UploadedFile'):
-        await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
     for reserved_key in ('model_id', 'file', 'cloud_storage_url'):
         with pytest.raises(UserError, match=reserved_key):
             await model.transcribe(AUDIO, settings={'extra_body': {reserved_key: 'hijacked'}})
@@ -863,8 +859,6 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     # 5. Errors & validation
     with pytest.raises(UserError, match='DeepgramProvider'):
         DeepgramTranscriptionModel('nova-3', provider=ElevenLabsProvider(api_key='k'))
-    with pytest.raises(UserError, match='UploadedFile'):
-        await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
 
     dg_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
         (lambda req: httpx2.Response(401, json={'err_msg': 'bad key'}), ModelAuthenticationError),
@@ -939,7 +933,6 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     )
     assert model.base_url == 'https://api.cohere.com'
     assert model.system == 'cohere'
-    assert model.profile.get('supports_timestamps') is True
     assert model.profile.get('supported_timestamp_granularities') == frozenset({'word'})
     assert model.profile.get('supports_multiple_languages') is False
 
@@ -1010,7 +1003,6 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     v1_model = _cohere_model(
         'cohere-transcribe-03-2026', lambda req: httpx.Response(200, json={'text': 'Bonjour.'}), v1_requests
     )
-    assert v1_model.profile.get('supports_timestamps') is False
     assert v1_model.profile.get('supported_timestamp_granularities') == frozenset()
     with pytest.raises(UserError, match='requires `languages`'):
         await v1_model.transcribe(AUDIO)
@@ -1023,8 +1015,6 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     # 4. Validation & HTTP/JSON/transport errors
     with pytest.raises(UserError, match='CohereProvider'):
         CohereTranscriptionModel('cohere-transcribe-2.0', provider=DeepgramProvider(api_key='k'))
-    with pytest.raises(UserError, match='UploadedFile'):
-        await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
     with pytest.raises(UserError, match='Cohere transcription supports'):
         await model.transcribe(BinaryContent(data=b'aac', media_type='audio/aac'))
     with pytest.raises(UserError, match='Cannot override `file`'):

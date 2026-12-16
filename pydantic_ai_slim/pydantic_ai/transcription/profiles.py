@@ -35,17 +35,11 @@ class TranscriptionModelProfile(TypedDict, total=False):
     When `False`, adapters always download URL inputs locally within Pydantic AI's download budget.
     """
 
-    supports_uploaded_files: bool
-    """Whether the model accepts [`UploadedFile`][pydantic_ai.messages.UploadedFile] references. Default: `False`."""
-
     supports_diarization: bool
     """Whether the model supports speaker diarization via [`TranscriptionSettings.diarize`][pydantic_ai.transcription.TranscriptionSettings.diarize]. Default: `False`."""
 
-    supports_timestamps: bool
-    """Whether the model can return timed [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries. Default: `False`."""
-
     supported_timestamp_granularities: frozenset[SpeechTimestampGranularity]
-    """The timestamp granularities (`'word'`, `'segment'`) this model supports. Default: empty `frozenset`."""
+    """The timestamp granularities (`'word'`, `'segment'`) this model supports. An empty `frozenset` means timestamps are unsupported. Default: empty `frozenset`."""
 
     supports_keyterms: bool
     """Whether the model supports structured vocabulary biasing via [`TranscriptionSettings.keyterms`][pydantic_ai.transcription.TranscriptionSettings.keyterms]. Default: `False`."""
@@ -54,9 +48,7 @@ class TranscriptionModelProfile(TypedDict, total=False):
 DEFAULT_TRANSCRIPTION_PROFILE: TranscriptionModelProfile = {
     'supports_multiple_languages': False,
     'supports_url_passthrough': False,
-    'supports_uploaded_files': False,
     'supports_diarization': False,
-    'supports_timestamps': False,
     'supported_timestamp_granularities': frozenset(),
     'supports_keyterms': False,
 }
