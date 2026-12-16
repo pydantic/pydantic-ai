@@ -53,7 +53,7 @@ the provider (accepted by custom [`TranscriptionModel`][pydantic_ai.transcriptio
 the audio is encoded, so `BinaryContent` must carry an audio type, or a video type for containers like MP4 and WebM
 whose audio track is transcribed.
 
-Providers that fetch remote URLs directly (Groq, ElevenLabs, and hosted Deepgram endpoints) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set.
+Providers on their canonical hosted cloud endpoints (Groq, ElevenLabs, and Deepgram) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set (custom/self-hosted `base_url`s default to local download unless overridden with `profile={'supports_url_passthrough': True}`).
 OpenAI and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
 file).
 

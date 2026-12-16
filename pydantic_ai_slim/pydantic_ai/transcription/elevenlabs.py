@@ -16,6 +16,7 @@ from pydantic_ai.usage import RequestUsage
 from ._helpers import (
     build_timestamp,
     download_audio_bytes,
+    is_hosted_endpoint,
     merge_extra_query,
     merge_headers,
     normalize_media_type,
@@ -40,6 +41,15 @@ LatestElevenLabsTranscriptionModelNames = Literal[
 
 ElevenLabsTranscriptionModelName = str | LatestElevenLabsTranscriptionModelNames
 """Possible ElevenLabs transcription model names."""
+
+_ELEVENLABS_CLOUD_HOSTS = frozenset(
+    {
+        'api.elevenlabs.io',
+        'api.eu.residency.elevenlabs.io',
+        'api.in.residency.elevenlabs.io',
+        'api.sg.residency.elevenlabs.io',
+    }
+)
 
 
 @with_config(ConfigDict(extra='allow'))
@@ -156,10 +166,14 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         # batch `/v1/speech-to-text` supports `cloud_storage_url`, `diarize`, and
         # `timestamps_granularity` (`none`, `word`, `character` — no `segment`):
         # https://elevenlabs.io/docs/api-reference/speech-to-text/convert
+        # Default URL passthrough only on ElevenLabs' canonical HTTPS cloud hosts
+        # (including https://elevenlabs.io/docs/product-guides/administration/data-residency)
+        # so custom proxy `base_url`s use local SSRF-checked downloads unless opted in via
+        # `profile={'supports_url_passthrough': True}`.
         is_v2_plus = not self._model_name.startswith('scribe_v1')
         return {
             'supports_multiple_languages': is_v3,
-            'supports_url_passthrough': True,
+            'supports_url_passthrough': is_hosted_endpoint(self.base_url, _ELEVENLABS_CLOUD_HOSTS),
             'supports_uploaded_files': False,
             'supports_diarization': True,
             'supports_timestamps': True,

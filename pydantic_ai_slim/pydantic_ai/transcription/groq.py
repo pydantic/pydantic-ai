@@ -17,6 +17,7 @@ from ._helpers import (
     AUDIO_FILE_EXTENSIONS,
     TimedTextItem,
     download_audio_bytes,
+    is_hosted_endpoint,
     map_verbose_timestamps,
     resolve_audio_extension,
     resolve_single_language,
@@ -43,6 +44,8 @@ LatestGroqTranscriptionModelNames = Literal[
     'whisper-large-v3',
 ]
 """Latest Groq batch transcription models."""
+
+_GROQ_CLOUD_HOSTS = frozenset({'api.groq.com'})
 
 GroqTranscriptionModelName = str | LatestGroqTranscriptionModelNames
 """Possible Groq transcription model names."""
@@ -132,9 +135,11 @@ class GroqTranscriptionModel(TranscriptionModel):
         # (single `language` str, `url` field for remote audio, `word` and `segment`
         # `timestamp_granularities` with `verbose_json`, no diarization/uploaded files/keyterms)
         # and https://console.groq.com/docs/speech-to-text.
+        # Default URL passthrough only on Groq's canonical HTTPS host so custom/self-hosted
+        # endpoints use local SSRF-checked downloads unless opted in via `profile={'supports_url_passthrough': True}`.
         return {
             'supports_multiple_languages': False,
-            'supports_url_passthrough': True,
+            'supports_url_passthrough': is_hosted_endpoint(self.base_url, _GROQ_CLOUD_HOSTS),
             'supports_uploaded_files': False,
             'supports_diarization': False,
             'supports_timestamps': True,

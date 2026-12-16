@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Required, cast
 
-import httpx2
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
@@ -17,6 +16,7 @@ from pydantic_ai.usage import RequestUsage
 from ._helpers import (
     build_timestamp,
     download_audio_bytes,
+    is_hosted_endpoint,
     merge_extra_query,
     merge_headers,
     normalize_media_type,
@@ -49,6 +49,7 @@ DeepgramTranscriptionModelName = str | LatestDeepgramTranscriptionModelNames
 
 _NUMBER_ONLY_REDACT_VALUES = frozenset({'numbers', 'aggressive_numbers'})
 _RESERVED_EXTRA_QUERY_KEYS = frozenset({'callback', 'callback_method'})
+_DEEPGRAM_CLOUD_HOSTS = frozenset({'api.deepgram.com', 'api.eu.deepgram.com'})
 
 
 class _DeepgramWord(TypedDict, total=False):
@@ -197,7 +198,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         # (https://developers.deepgram.com/docs/pre-recorded-audio). Default URL passthrough only on
         # Deepgram's cloud hosts so self-hosted internal endpoints still use local SSRF-checked
         # downloads unless opted in via `profile={'supports_url_passthrough': True}`.
-        is_cloud = httpx2.URL(self.base_url).host in {'api.deepgram.com', 'api.eu.deepgram.com'}
+        is_cloud = is_hosted_endpoint(self.base_url, _DEEPGRAM_CLOUD_HOSTS)
         return {
             'supports_multiple_languages': is_nova3,
             'supports_url_passthrough': is_cloud,

@@ -207,6 +207,36 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
     assert b'downloaded-groq-audio' in groq_no_pt_reqs[0].content
     assert b'name="url"' not in groq_no_pt_reqs[0].content
 
+    # Custom/self-hosted Groq base_url defaults `supports_url_passthrough=False` and uses local SSRF-checked download unless opted in
+    groq_custom_reqs: list[httpx.Request] = []
+    groq_custom_client = AsyncGroq(
+        api_key='test-key',
+        base_url='http://groq.internal:8080/openai/v1',
+        max_retries=0,
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: (groq_custom_reqs.append(req), httpx.Response(200, json={'text': 'ok', 'duration': 1.0}))[1]
+            )
+        ),
+    )
+    groq_custom = GroqTranscriptionModel(
+        'whisper-large-v3-turbo', provider=GroqProvider(groq_client=groq_custom_client)
+    )
+    assert groq_custom.profile.get('supports_url_passthrough') is False
+    with monkeypatch.context() as mp:
+        dl = AsyncMock(return_value=(b'custom-groq-audio', 'audio/ogg'))
+        mp.setattr('pydantic_ai.transcription.groq.download_audio_bytes', dl)
+        await groq_custom.transcribe(AudioUrl('https://example.com/long.mp3'))
+    assert dl.await_count == 1
+    assert b'name="url"' not in groq_custom_reqs[0].content
+    groq_custom_opt_in = GroqTranscriptionModel(
+        'whisper-large-v3-turbo',
+        provider=GroqProvider(groq_client=groq_custom_client),
+        profile={'supports_url_passthrough': True},
+    )
+    await groq_custom_opt_in.transcribe(AudioUrl('https://example.com/long.mp3'))
+    assert b'https://example.com/long.mp3' in groq_custom_reqs[1].content
+
     # 4. Explicit `groq_response_format='json'` + single language + omitted duration -> unmeasured_requests=1
     json_model = _groq_model('whisper-large-v3-turbo', lambda req: httpx.Response(200, json={'text': 'Hi.'}), [])
     json_res = await json_model.transcribe(
@@ -371,6 +401,29 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
     for req in requests[-2:]:
         assert 'name="cloud_storage_url"' not in req.content.decode('latin-1')
         assert b'downloaded-el-audio' in req.content
+
+    # 1c. Canonical residency hosts enable passthrough; custom proxy base_url defaults `supports_url_passthrough=False` unless opted in
+    eu_el = ElevenLabsProvider(api_key='xi-test', base_url='https://api.eu.residency.elevenlabs.io')
+    assert ElevenLabsTranscriptionModel('scribe_v3', provider=eu_el).profile.get('supports_url_passthrough') is True
+    el_proxy_reqs: list[httpx2.Request] = []
+    el_proxy = ElevenLabsProvider(
+        api_key='xi-test',
+        base_url='https://proxy.internal:8443',
+        http_client=_httpx2_client(lambda req: httpx2.Response(200, json={'text': 'ok'}), el_proxy_reqs),
+    )
+    el_custom = ElevenLabsTranscriptionModel('scribe_v3', provider=el_proxy)
+    assert el_custom.profile.get('supports_url_passthrough') is False
+    with monkeypatch.context() as mp:
+        dl = AsyncMock(return_value=(b'custom-el-audio', 'audio/ogg'))
+        mp.setattr('pydantic_ai.transcription.elevenlabs.download_audio_bytes', dl)
+        await el_custom.transcribe(AudioUrl('https://example.com/call.mp3'))
+    assert dl.await_count == 1
+    assert 'name="cloud_storage_url"' not in el_proxy_reqs[0].content.decode('latin-1')
+    el_custom_opt_in = ElevenLabsTranscriptionModel(
+        'scribe_v3', provider=el_proxy, profile={'supports_url_passthrough': True}
+    )
+    await el_custom_opt_in.transcribe(AudioUrl('https://example.com/call.mp3'))
+    assert 'name="cloud_storage_url"' in el_proxy_reqs[1].content.decode('latin-1')
 
     # 2. Binary upload + scribe_v2 multi-language warning + timestamps=False + explicit granularity + string entity_detection
     v2 = ElevenLabsTranscriptionModel('scribe_v2', provider=provider)

@@ -203,6 +203,12 @@ def merge_extra_query(
     return merged
 
 
+def is_hosted_endpoint(base_url: str, hosts: Collection[str]) -> bool:
+    """Return `True` only for HTTPS URLs targeting one of the provider's canonical cloud `hosts`."""
+    parsed = httpx2.URL(base_url)
+    return parsed.scheme == 'https' and parsed.host in hosts
+
+
 def resolve_audio_extension(
     media_type: str,
     extensions: Mapping[str, str],
