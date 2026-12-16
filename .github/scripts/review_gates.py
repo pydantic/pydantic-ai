@@ -1148,13 +1148,15 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
 
 
 def _live_review_verdicts(
-    queued: ReviewGitHub, pull: ReviewPullRequest, number: int, files: list[ChangedFile]
-) -> tuple[Verdict, Verdict, Verdict, bool, ReviewPullRequest]:
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
+) -> tuple[Verdict, Verdict, Verdict, bool, ReviewPullRequest, list[ChangedFile]]:
     """The `douwebot`, `dispositions` and cooldown verdicts for a queued pull request, from one consistent read of its reviews.
 
-    Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    Also returns the pull request and changed files they were judged on, so the `.github/` verdict can use the same
+    snapshot: a retarget during the reads changes both.
     """
     for _ in range(3):
+        files = queued.changed_files()
         reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
         approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
         dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
@@ -1168,7 +1170,7 @@ def _live_review_verdicts(
             and queued.review_comments() == comments
             and queued.resolved_comment_ids() == resolved
         ):
-            return approval, dispositioned, cooldown, lookup_failed or cooldown_failed, pull
+            return approval, dispositioned, cooldown, lookup_failed or cooldown_failed, pull, files
         pull = latest
     raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
 
@@ -1212,9 +1214,8 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
-                files = queued.changed_files()
-                approval, dispositioned, cooldown_result, lookup_failed, pull = _live_review_verdicts(
-                    queued, pull, number, files
+                approval, dispositioned, cooldown_result, lookup_failed, pull, files = _live_review_verdicts(
+                    queued, pull, number
                 )
                 failed = failed or lookup_failed
                 for gate_verdict, result in (

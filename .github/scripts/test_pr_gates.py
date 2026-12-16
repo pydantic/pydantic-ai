@@ -3661,3 +3661,21 @@ def test_the_cooldown_gate_reads_each_file_at_each_commit_once() -> None:
     github.file_text = lambda path, ref: (reads.append((path, ref)), original(path, ref))[1]
     verdicts(github)
     assert len(reads) == len(set(reads))
+
+
+def test_a_retarget_while_the_merge_group_reads_a_pull_request_rereads_its_changed_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cooldown verdict must see the files of the base it is judged against, not those of the base before."""
+    carried = queued_pull(author=(WRITER.login, 'User'), current_reviews=[])
+    carried.writers = {MAINTAINER.login, WRITER.login}
+    carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): WIDENED}
+    original = carried.pull_request()
+    pulls = iter([original])
+    retargeted = original.model_copy(update={'base': original.base.model_copy(update={'sha': BRANCHED})})
+    files = iter([[ChangedFile(filename=SCRIPT)], [ChangedFile(filename=PYPROJECT)]])
+    monkeypatch.setattr(carried, 'pull_request', lambda: next(pulls, retargeted))
+    monkeypatch.setattr(carried, 'changed_files', lambda: next(files, [ChangedFile(filename=PYPROJECT)]))
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'failure'
