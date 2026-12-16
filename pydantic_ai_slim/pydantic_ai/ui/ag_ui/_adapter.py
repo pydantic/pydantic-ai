@@ -297,7 +297,7 @@ def _binary_input_to_user_content(
         try:
             data = b64decode(part.data)
         except ValueError as e:
-            raise client_file_error(f'BinaryInputContent data must be base64-encoded: {e}', part.data) from e
+            raise client_file_error(f'`BinaryInputContent` data must be base64-encoded: {e}', part.data) from e
         return BinaryContent.narrow_type(BinaryContent(data=data, media_type=part.mime_type))
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
@@ -1189,7 +1189,7 @@ def _load_file_activity(activity_msg: ActivityMessage, builder: MessagesBuilder)
     url = activity_content.get('url', '')
     if not url:
         raise client_file_error(
-            f'ActivityMessage with activity_type={FILE_ACTIVITY_TYPE!r} must have a non-empty url.', url
+            f'`ActivityMessage` with activity_type={FILE_ACTIVITY_TYPE!r} must have a non-empty url.', url
         )
     try:
         binary_content = BinaryContent.from_data_uri(url)
