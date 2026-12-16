@@ -553,6 +553,8 @@ Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromp
 
 Some state lives outside the agent and changes during a conversation: the state of the UI the user is looking at, a document your application has open, a tool's structured result. Re-sending it in full every turn costs its whole size each time, replacing it rewrites earlier history and busts the prompt cache, and writing it into the [instructions](#providing-instructions) from `deps` gives client-supplied data the application's voice.
 
+The state described here is generated, model-visible state: Pydantic AI computes it from the run context when each model request is made, by calling a function that looks something up, reads a cache or reads `deps`, and shows the model what it returns. It isn't where a capability keeps its own state: a capability's own run state, the working state it keeps for itself while a run lasts, is never sent to the model. A state function can read that state and return the part the model should see.
+
 Values go in state, not in instructions. A value your code reads at run time rather than writes itself, such as the user's name, a UI's state or a document's contents, belongs in state, even when it doesn't change. Instructions say how the agent should behave, and stay the same while what they're about changes; state, which Pydantic AI records, compares and renders for you, says what things currently are. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state], next to your [`@agent.instructions`][pydantic_ai.agent.Agent.instructions]:
 
 ```python {title="agent_state.py"}
@@ -576,13 +578,12 @@ print(result.output)
 
 _(This example is complete, it can be run "as is")_
 
-`@agent.state` builds a [`ContextState`][pydantic_ai.capabilities.ContextState] capability, which you can also pass in `capabilities=` yourself, and [`@capability.state`][pydantic_ai.capabilities.Capability.state] registers one on a [`Capability`][pydantic_ai.capabilities.Capability]. A capability class states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request. Here's `ContextState` stating a cart from `deps` over a conversation:
+[`@capability.state`][pydantic_ai.capabilities.Capability.state] registers a state function on a [`Capability`][pydantic_ai.capabilities.Capability] instead, so the state comes and goes with it, such as with an `id` or when it [defers loading](on-demand.md). Both decorators also take `render=`, a function from the value to a [`StructuredContent`][pydantic_ai.messages.StructuredContent] to render it as text other than compact JSON, and `on_change=` (see the notes below). A capability class states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request. Here's `@agent.state` stating a cart from `deps` over a conversation:
 
-```python {title="context_state.py"}
+```python {title="agent_state_cart.py"}
 from dataclasses import dataclass, field
 
-from pydantic_ai import Agent, StatePart
-from pydantic_ai.capabilities import ContextState
+from pydantic_ai import Agent, RunContext, StatePart
 
 
 @dataclass
@@ -590,13 +591,13 @@ class Deps:
     cart: dict[str, int] = field(default_factory=dict[str, int])
 
 
-agent = Agent(
-    'test',
-    deps_type=Deps,
-    capabilities=[
-        ContextState(key='cart', value=lambda ctx: ctx.deps.cart, authority='user')
-    ],  # (1)!
-)
+agent = Agent('test', deps_type=Deps)
+
+
+@agent.state(authority='user')  # (1)!
+def cart(ctx: RunContext[Deps]) -> dict[str, int]:
+    return ctx.deps.cart
+
 
 deps = Deps(cart={'milk': 1})
 first = agent.run_sync('What is in my cart?', deps=deps)
@@ -613,7 +614,7 @@ print(current.text)
 #> {"milk":1,"eggs":12}
 ```
 
-1. A cart the user fills belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` has no default authority: `'operator'` sends the value in the application's voice with system authority, so keep that for state your own code decides.
+1. A cart the user fills belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `@agent.state` has no default authority: `'operator'` sends the value in the application's voice with system authority, so keep that for state your own code decides.
 2. Nothing changed, so nothing is added to the history.
 3. Every statement stores the full value, so reading it back is looking up the last one.
 
@@ -627,7 +628,7 @@ Each key is its own stream in the history, recorded as a [`StatePart`][pydantic_
 - **Leaving a key out withdraws it.** A key a capability stated before and doesn't state now, or states as `None`, is withdrawn: the model is told that its earlier values no longer apply. Only `None` withdraws: an empty string, mapping or list, such as an empty cart, is a value and is stated as one. So is a key stated or enqueued by a capability the agent no longer has, such as when a later run continues the history with an agent without it, so it isn't stated again after a compaction. A capability without an `id` is known by its class, so the keys of one stay live while the agent has another of its class, and what one enqueued stays live too, as its part names a key that only lasts for the run.
 - **Hooks have the last word.** A statement is recorded on the request before the [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request] hooks and [history processors](../message-history.md#processing-message-history) run, as content enqueued for it is, so they see every statement and can redact or remove one. Redact one with `dataclasses.replace(part, content='[redacted]', change=None, base_hash=None)`, as its stored change carries the earlier and later text, or leave the part out. Pydantic AI doesn't state again what a hook redacted or removed. When a hook leaves out the latest statement of an `on_change='rewrite'` key, as one that keeps only the first and latest requests can, the key's earlier statements are left off the request too, so the model isn't sent a value that was replaced or withdrawn since; the history keeps them. A hook that drops whole requests, as a sliding window, a summary or one that keeps only the first and latest requests does, can take a key's latest statement with the request holding it: unless the hooks redacted or removed one of the key's statements in a request they kept, the key is stated again in full after them, on the request being sent and in the history, as after a compaction, so the model reads the current value and [`StatePart.current`][pydantic_ai.messages.StatePart.current] returns it. That statement is the history's latest as it was before the hooks, and it's made after them, so a value that must never reach the model is best left out where it's stated, in `get_state()` or the `@agent.state` function. A redaction a history processor keeps in the history is what the history last states, so the unchanged value is stated again on the next request, for the processor to redact again.
 
-A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's in the application's voice, sent the way a [changed instruction](../agent.md#appending-instruction-changes) is: a system message mid-conversation where the model supports one, and a `<system>` block in the user turn, which the model is told has system authority, where it doesn't. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. So state built from values a user or a tool controls belongs at `'user'` or `'none'`, whichever way it reaches the model: `get_state()`, `ContextState`, `@agent.state` or `ctx.enqueue(StatePart(...))`. Either way, a statement is its own part, after the user's text in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
+A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's in the application's voice, sent the way a [changed instruction](../agent.md#appending-instruction-changes) is: a system message mid-conversation where the model supports one, and a `<system>` block in the user turn, which the model is told has system authority, where it doesn't. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. So state built from values a user or a tool controls belongs at `'user'` or `'none'`, whichever way it reaches the model: `get_state()`, `@agent.state`, `@capability.state` or `ctx.enqueue(StatePart(...))`. Either way, a statement is its own part, after the user's text in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
 
 To state state from your own capability, return a mapping from `get_state()`. Values are text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or anything Pydantic can serialize to JSON:
 
@@ -719,11 +720,11 @@ A few things to keep in mind:
 
 - What `get_state()` or an `@agent.state` function returns is sent to the model and recorded in the history in full, so it must leave out values the model or the history shouldn't hold, such as secrets and credentials.
 - State is text: a value holding a [`BinaryContent`][pydantic_ai.messages.BinaryContent] raises `UserError`, as it would reach the model as base64 text. Send a file as user content, and state its name or URL.
-- State is never in the instructions, so a change to it never moves the cached prefix. To leave earlier statements off the request instead, for a value where the history itself would mislead the model or leak something, set [`on_change='rewrite'`][pydantic_ai.messages.StatePart.on_change]: the model is sent only the latest statement of the key, where it was recorded, which moves the cache from the first statement it leaves off. A conversation the provider stores, like OpenAI's [`openai_conversation_id`](../models/openai.md#using-durable-conversations), already holds the earlier statements and still shows them to the model, so use the default `on_change='append'` there.
+- State is never in the instructions, so a change to it never moves the cached prefix. To leave earlier statements off the request instead, for a value where the history itself would mislead the model or leak something, set [`on_change='rewrite'`][pydantic_ai.messages.StatePart.on_change] (on the part, or on `@agent.state` or `@capability.state`): the model is sent only the latest statement of the key, where it was recorded, which moves the cache from the first statement it leaves off. A conversation the provider stores, like OpenAI's [`openai_conversation_id`](../models/openai.md#using-durable-conversations), already holds the earlier statements and still shows them to the model, so use the default `on_change='append'` there.
 - A UI that sends the whole history back with each request gets the full value each time, because [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops capability parts a client sends back. Changes need history kept on the server, for example with [conversation storage](../persistence.md).
 - A capability that [defers loading](on-demand.md) states its state once it's loaded, and the keys of one that the agent has but isn't loaded stay live until it states or withdraws them. A realtime session is sent each statement in full.
 - A key is shown to the model as an attribute of the frame: letters, digits and `_.:-`, by convention namespaced by its producer, such as `ui_state` or `mcp.server.tool`. When two capabilities state the same key, the later one's value is recorded.
-- Under [durable execution](../durable_execution/overview.md), `get_state()`, a `ContextState`'s `value` and an `@agent.state` or `@capability.state` function run in workflow code, and again on every replay, so they must be deterministic: a value that differs on replay records different statements, which diverges the workflow history or forks the engine's cache keys. Read values from `deps`, or fetch them through a [durable operation](#durable-capability-operations), and don't read a clock, use randomness or do I/O directly.
+- Under [durable execution](../durable_execution/overview.md), `get_state()` and an `@agent.state` or `@capability.state` function run in workflow code, and again on every replay, so they must be deterministic: a value that differs on replay records different statements, which diverges the workflow history or forks the engine's cache keys. Read values from `deps`, or fetch them through a [durable operation](#durable-capability-operations), and don't read a clock, use randomness or do I/O directly.
 
 ## Framing data in prompt text
 

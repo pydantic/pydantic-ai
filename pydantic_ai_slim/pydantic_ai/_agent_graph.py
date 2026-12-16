@@ -2547,7 +2547,7 @@ async def _get_state(
             source.state,
             authority=source.authority,
             capability_id=capability_id,
-            on_change=capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
+            on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
         ):
             statements[statement.state_key] = statement
     return list(statements.values()), producers

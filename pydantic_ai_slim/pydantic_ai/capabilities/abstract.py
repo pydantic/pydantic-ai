@@ -307,6 +307,9 @@ class _StateSource(Generic[AgentDepsT]):
     capability: AbstractCapability[AgentDepsT]
     state: Mapping[str, Any]
     authority: Authority
+    on_change: Literal['append', 'rewrite'] | None = None
+    """How the history keeps a changed value, when it isn't the capability's own `_state_on_change`, as for a
+    `@capability.state` function's."""
 
 
 def _state_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> RunContext[AgentDepsT]:
@@ -967,7 +970,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return None
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
-        """Return the current value of each piece of state the model should see, by key, or None.
+        """Generate the current value of each piece of state the model should see, by key, or None.
+
+        This state is generated: computed from the run context when each model request is made, such as by looking
+        something up, reading a cache or reading `deps`. It's what the model is shown, not the capability's own stored
+        state: a capability's own run state, the working state it keeps for itself while a run lasts, is never sent to
+        the model. `get_state()` can read such state and return the part the model should see.
 
         Called before each model request, like the instructions are resolved, with the keys this capability states and
         their values: text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or any value Pydantic can
@@ -984,8 +992,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         one, and a `<system>` block in the user turn where it doesn't), and below it as framed data on the user
         channel, with a note saying where it came from. Anything the user wrote or controls, such as their name or a UI's state, belongs in a capability at
         `'user'`; state a tool or server reports in one at `'none'`. Use [`@agent.state`][pydantic_ai.agent.Agent.state] or
-        [`ContextState`][pydantic_ai.capabilities.ContextState] to state state from a function of the run context without
-        writing a capability.
+        [`@capability.state`][pydantic_ai.capabilities.Capability.state] to state state from a function of the run
+        context without writing a capability class.
 
         Keep it quick and free of side effects: it runs on the agent's event loop before every request. Under
         [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so it
@@ -1001,7 +1009,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """The state each capability in this tree states, with the authority it states it at, in composition order.
 
         A capability that defers loading isn't asked until it's loaded: its `get_state` may need what loading sets up.
-        Async so that a `ContextState`'s `value` may be an async function.
+        Async so that an `@agent.state` or `@capability.state` function may be async.
         """
         if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []

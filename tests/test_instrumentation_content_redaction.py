@@ -70,7 +70,6 @@ from pydantic_ai.capabilities import (
     Capability,
     CompactionRequest,
     CompactionResult,
-    ContextState,
     Hooks,
     LocalWorkspace,
 )
@@ -1232,8 +1231,9 @@ async def test_no_content_reaches_telemetry_from_state(include_content: bool) ->
 
     agent = Agent(
         FunctionModel(respond),
-        capabilities=[ContextState(key='ui', value=ui_state, authority='user'), Instrumentation(settings=settings)],
+        capabilities=[Instrumentation(settings=settings)],
     )
+    agent.state(authority='user', key='ui')(ui_state)
 
     @agent.tool
     def learn(ctx: RunContext[object]) -> str:

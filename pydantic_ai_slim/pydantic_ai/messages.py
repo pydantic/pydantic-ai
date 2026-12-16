@@ -6209,8 +6209,9 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     [`withdrawn`][pydantic_ai.messages.StatePart.withdrawn] set withdraws the key. Every statement stores the full value, so [`StatePart.current`][pydantic_ai.messages.StatePart.current]
     reads it back without applying anything, and a history processor that drops statements can't corrupt it.
 
-    A capability states its state with its [state hook](../capabilities/custom.md#state) (or
-    [`ContextState`][pydantic_ai.capabilities.ContextState]), and the framework records these parts: it leaves out a
+    The value is generated: a capability computes it from the run context before each model request with its
+    [state hook](../capabilities/custom.md#state) (or an `@agent.state` or `@capability.state` function does), rather
+    than keeping it as its own stored state, and the framework records these parts: it leaves out a
     statement when nothing changed, sends a change as a JSON Patch or a diff when that's shorter than the full value,
     restates the full value now and then, and again after a compaction. Code that learns a value mid-step can enqueue one
     with [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue], and the same recording applies.

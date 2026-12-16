@@ -14,8 +14,7 @@ from .abstract import AbstractCapability, _state_context, _StateSource  # pyrigh
 
 StateFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Any] | Callable[[], Any]
 """A function `@agent.state` registers: it may or may not take [`RunContext`][pydantic_ai.tools.RunContext], may or may
-not be async, and returns the current value, as [`ContextState.value`][pydantic_ai.capabilities.ContextState.value]
-does."""
+not be async, and returns the current value of the state, computed from the run context."""
 
 StateFuncT = TypeVar('StateFuncT', bound=StateFunc[Any])
 
@@ -36,40 +35,11 @@ class StateDecorator(Protocol[_StateDepsT]):
 
 
 @dataclass
-class ContextState(AbstractCapability[AgentDepsT]):
-    """State the model sees, computed from the run context, such as the state of the UI the user is looking at.
+class _ContextState(AbstractCapability[AgentDepsT]):
+    """The state one function registered with `@agent.state` or `@capability.state` generates from the run context.
 
-    The simplest way to state state, for code that isn't a capability: `value` is called before each model request with
-    the [`RunContext`][pydantic_ai.tools.RunContext], and the framework records what changed under `key` as
-    [`StatePart`][pydantic_ai.messages.StatePart]s, as [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state]
-    describes: a value that didn't change adds nothing to the history, a change to a JSON value goes out as a JSON Patch,
-    and a `value` that returns `None` withdraws the key.
-
-    ```python
-    from dataclasses import dataclass, field
-
-    from pydantic_ai import Agent
-    from pydantic_ai.capabilities import ContextState
-
-
-    @dataclass
-    class Deps:
-        cart: dict[str, int] = field(default_factory=dict[str, int])
-
-
-    agent = Agent(
-        'test',
-        deps_type=Deps,
-        capabilities=[ContextState(key='cart', value=lambda ctx: ctx.deps.cart, authority='user')],
-    )
-    result = agent.run_sync('What is in my cart?', deps=Deps(cart={'apple': 2}))
-    print(result.output)
-    #> success (no tool calls)
-    ```
-
-    One instance states one key: add one per key. Two with the same key state the same stream, and the later one wins.
-    The [`@agent.state`][pydantic_ai.agent.Agent.state] decorator builds one from a function, with the function's name
-    as the key.
+    `value` is called before each model request with the `RunContext`, and the framework records what changed under
+    `key` as `StatePart`s, as `AbstractCapability.get_state()` describes. One instance states one key.
     """
 
     key: str
@@ -117,7 +87,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
         if inspect.iscoroutine(value):
             value.close()
             raise UserError(
-                f'The `ContextState` {self.key!r} has an async `value`, which only a run can await: '
+                f'The state function for the key {self.key!r} is async, which only a run can await: '
                 '`get_state()` can only call a sync one.'
             )
         return self._stated(value)
@@ -148,9 +118,15 @@ class ContextState(AbstractCapability[AgentDepsT]):
 
 
 def add_state_function(
-    states: dict[str, ContextState[AgentDepsT]], func: StateFunc[AgentDepsT], *, key: str | None, authority: Authority
+    states: dict[str, _ContextState[AgentDepsT]],
+    func: StateFunc[AgentDepsT],
+    *,
+    key: str | None,
+    authority: Authority,
+    render: Callable[[Any], StructuredContent] | None,
+    on_change: Literal['append', 'rewrite'],
 ) -> None:
-    """Add the `ContextState` that `@agent.state` or `@capability.state` builds from `func` to `states`.
+    """Add the state capability that `@agent.state` or `@capability.state` builds from `func` to `states`.
 
     It's added under `key`, or the function's name, and a `UserError` is raised if a function already states that key.
     """
@@ -171,4 +147,4 @@ def add_state_function(
             return without_ctx()
 
         value = call_without_ctx
-    states[key] = ContextState(key, value=value, authority=authority)
+    states[key] = _ContextState(key, value=value, authority=authority, render=render, on_change=on_change)

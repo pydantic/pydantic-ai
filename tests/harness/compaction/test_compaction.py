@@ -10,7 +10,7 @@ import json
 import re
 import time
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,12 +33,12 @@ from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
     CombinedCapability,
     CompactionModelRequest,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
-    ContextState,
     FileUnderstanding,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -7599,6 +7599,13 @@ class _Cart(TypedDict):
     items: list[_CartItem]
 
 
+def _stated(key: str, value: Callable[[], Any]) -> Capability[Any]:
+    """A `Capability` stating what `value` returns under `key` at `'user'` authority, with `@capability.state`."""
+    capability = Capability[Any]()
+    capability.state(authority='user', key=key)(value)
+    return capability
+
+
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
 async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Literal['sliding_window', 'summarizing']):
@@ -7625,7 +7632,7 @@ async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Lite
     agent = Agent(
         FunctionModel(respond),
         capabilities=[
-            ContextState(key='cart', value=lambda ctx: state['cart'], authority='user'),
+            _stated('cart', lambda: state['cart']),
             CompactPastMessages(7),
             compactor,
         ],
@@ -7707,7 +7714,7 @@ async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_reque
         return ModelResponse(parts=[TextPart(content='ok')])
 
     value = 'public'
-    state = ContextState(key='doc', value=lambda ctx: value, authority='user')
+    state = _stated('doc', lambda: value)
     model = FunctionModel(respond)
     seed = Agent(model, capabilities=[state])
     first = await seed.run('First turn')
@@ -7751,7 +7758,7 @@ async def test_main_model_request_never_gets_a_redacted_state_value_back(
         return ModelResponse(parts=[TextPart(content='ok')])
 
     value = 'public'
-    state = ContextState(key='doc', value=lambda ctx: value, authority='user')
+    state = _stated('doc', lambda: value)
     model = FunctionModel(respond)
     seed = Agent(model, capabilities=[state])
     first = await seed.run('First turn')
@@ -7789,7 +7796,7 @@ async def test_summarizer_input_respects_request_only_state_redaction(edit: Lite
 
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='ok')]))
     value = 'public'
-    state = ContextState(key='doc', value=lambda ctx: value, authority='user')
+    state = _stated('doc', lambda: value)
     seed = Agent(model, capabilities=[state])
     first = await seed.run('First turn')
     value = 'synthetic-secret'

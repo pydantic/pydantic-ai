@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, overload
+from typing import Any, Literal, overload
 
 from pydantic.json_schema import GenerateJsonSchema
 
@@ -21,13 +21,19 @@ from pydantic_ai.capabilities.abstract import (
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.capabilities.context_state import ContextState, StateDecorator, StateFuncT, add_state_function
+from pydantic_ai.capabilities.context_state import (
+    StateDecorator,
+    StateFuncT,
+    _ContextState,  # pyright: ignore[reportPrivateUsage]
+    add_state_function,
+)
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
     InstructionChangePolicy,
     InstructionId,
     InstructionPart,
+    StructuredContent,
     ToolKind,
     ToolKindLike,
     ToolPartKind,
@@ -89,7 +95,7 @@ class Capability(AbstractCapability[AgentDepsT]):
     _function_toolset: FunctionToolset[AgentDepsT] = field(init=False, repr=False)
     _instructions: list[SourcedInstruction[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: [])
     _description: CapabilityDescription[AgentDepsT] | None = field(init=False, repr=False, default=None)
-    _state: dict[str, ContextState[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: {})
+    _state: dict[str, _ContextState[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: {})
 
     def __init__(
         self,
@@ -527,11 +533,20 @@ class Capability(AbstractCapability[AgentDepsT]):
 
         return decorator if func is None else decorator(func)
 
-    def state(self, *, authority: Authority, key: str | None = None) -> StateDecorator[AgentDepsT]:
-        """Decorator to register a function that returns the current value of a piece of state the model sees.
+    def state(
+        self,
+        *,
+        authority: Authority,
+        key: str | None = None,
+        render: Callable[[Any], StructuredContent] | None = None,
+        on_change: Literal['append', 'rewrite'] = 'append',
+    ) -> StateDecorator[AgentDepsT]:
+        """Decorator to register a function that generates the current value of a piece of state the model sees.
 
-        Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: a value your code reads at run time rather than writes
-        itself belongs in state, not in instructions, even when it doesn't change. The function may take
+        Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: the state is generated from the run context when each
+        model request is made, such as by looking something up, reading a cache or reading `deps`, and isn't where this
+        capability keeps its own run state, which is never sent to the model. A value your code reads at run time rather
+        than writes itself belongs in state, not in instructions, even when it doesn't change. The function may take
         [`RunContext`][pydantic_ai.tools.RunContext] (or no arguments) and may be sync or async, and the key defaults to
         its name. The state is stated as this capability's, at no more than its
         [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], once it's loaded if it
@@ -556,16 +571,21 @@ class Capability(AbstractCapability[AgentDepsT]):
         Args:
             authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
                 anything the user wrote or controls, `'none'` for what a server or tool reported, `'operator'` only for
-                state your own code decides. Required, as on
-                [`ContextState`][pydantic_ai.capabilities.ContextState.authority].
+                state your own code decides. Required: who the state comes from is the one thing the framework can't
+                tell.
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
+            render: How to render the value as text, in place of compact JSON: a function from the value to a
+                [`StructuredContent`][pydantic_ai.messages.StructuredContent]. A change to a value rendered this way is
+                sent as a unified diff of its text rather than as a JSON Patch.
+            on_change: How the history keeps a changed value: see
+                [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
 
         Raises:
             UserError: If a state function for the same key is already registered on this capability.
         """
 
         def decorator(func: StateFuncT) -> StateFuncT:
-            add_state_function(self._state, func, key=key, authority=authority)
+            add_state_function(self._state, func, key=key, authority=authority, render=render, on_change=on_change)
             return func
 
         return decorator
@@ -582,6 +602,7 @@ class Capability(AbstractCapability[AgentDepsT]):
                     self,
                     await state._resolve(attributed) or {},  # pyright: ignore[reportPrivateUsage]
                     _lower_authority(state.authority, self._effective_authority),
+                    on_change=state.on_change,
                 )
             )
         return sources
