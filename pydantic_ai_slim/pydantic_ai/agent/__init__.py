@@ -170,7 +170,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
-from ..toolsets._definition_gate import DefinitionGate
+from ..toolsets._definition_gate import DefinitionGate, gate_catalogs
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -4979,6 +4979,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 default_max_retries=max_tool_retries,
                 _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
+            await _reject_realtime_gated_tools(tool_manager.toolset, run_context)
             tool_defs = tool_manager.tool_defs
 
             # Resolve authored instructions, then fold in toolset-contributed
@@ -6065,6 +6066,27 @@ def _reject_realtime_withheld_tools(
         raise exceptions.UserError(
             f'The {model.model_name!r} realtime model keeps the tools a session opened with, so tools with '
             f'`defer_loading=True` are not supported; remove it from: {formatted_names}.'
+        )
+
+
+async def _reject_realtime_gated_tools(
+    toolset: AbstractToolset[AgentDepsT], run_context: RunContext[AgentDepsT]
+) -> None:
+    """Raise for tools whose definitions were written below `'operator'`, which a session can't offer.
+
+    A standard run offers them through a gate tool and states their catalog as framed data in history. A session has
+    no channel for that data, and the catalog must never reach it as instructions, so the gate tool would go out
+    without the catalog that says which tools it calls. Rejected up front rather than advertising a tool the model
+    can't use.
+    """
+    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
+    if catalogs := await gate_catalogs(toolset, run_context):
+        namespaces = ', '.join(repr(group.namespace) for group, _, _ in catalogs)
+        raise exceptions.UserError(
+            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
+            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
+            'has no channel for yet. Use an agent without them for realtime sessions. '
+            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
         )
 
 
