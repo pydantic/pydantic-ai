@@ -9858,6 +9858,53 @@ async def test_dispatch_request_returns_422_for_malformed_uploaded_file(field: s
     assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
+def _file_activity(url: str) -> Message:
+    return ActivityMessage(id='activity_1', activity_type='pydantic_ai_file', content={'url': url})
+
+
+@pytest.mark.parametrize(
+    'file_message',
+    [
+        pytest.param(lambda: _file_activity(''), id='activity-empty-url'),
+        pytest.param(lambda: _file_activity('data:image/png,abc'), id='activity-data-uri-not-base64'),
+        pytest.param(lambda: _file_activity('data:image/png;base64,abc'), id='activity-bad-base64'),
+        pytest.param(
+            lambda: UserMessage(
+                id='msg_0',
+                content=[
+                    ImageInputContent(source=InputContentDataSource(type='data', value='abc', mime_type='image/png'))
+                ],
+            ),
+            id='typed-input-bad-base64',
+            marks=requires_ag_ui('0.1.15'),
+        ),
+        pytest.param(
+            lambda: UserMessage(id='msg_0', content=[legacy_binary(mime_type='image/png', data='abc')]),
+            id='binary-input-bad-base64',
+            marks=skip_if_ag_ui_1_0,
+        ),
+    ],
+)
+async def test_dispatch_request_returns_422_for_undecodable_client_file(file_message: Callable[[], Message]) -> None:
+    """A client file that fails to decode when its messages load is answered with 422, not a 500 (#15939)."""
+    agent = Agent(model=TestModel())
+    body = create_input(file_message(), UserMessage(id='msg_1', content='hi')).model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert {error['type'] for error in json.loads(bytes(response.body))} == {'invalid_client_file'}
+
+
 async def test_dispatch_request_returns_422_for_non_utf8_body() -> None:
     """A body that isn't decodable at all is answered with 422, not an unhandled error.
 

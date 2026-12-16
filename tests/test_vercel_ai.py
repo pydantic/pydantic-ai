@@ -5685,6 +5685,34 @@ async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(
     assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
+@pytest.mark.parametrize('url', ['data:image/png;base64,abc', 'data:image/png,abc', 'https://example.com/a.png'])
+async def test_adapter_dispatch_request_returns_422_for_undecodable_assistant_file(url: str):
+    """An assistant file part whose URL isn't a decodable base64 data URI is answered with 422, not a 500 (#15939)."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar', role='assistant', parts=[FileUIPart(media_type='image/png', url=url), TextUIPart(text='hi')]
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert {error['type'] for error in json.loads(bytes(response.body))} == {'invalid_client_file'}
+
+
 async def test_adapter_dispatch_request_cancellation_token():
     token = CancellationToken()
     token.cancel()

@@ -96,6 +96,7 @@ from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     MCP_APPS_UI_TYPE,
     client_error_text,
+    client_file_error,
     client_view,
     get_ui_message_id,
     load_provider_details,
@@ -293,7 +294,11 @@ def _binary_input_to_user_content(
             constructor = media_type_constructors.get(part.mime_type.split('/', 1)[0], DocumentUrl)
             return constructor(url=part.url, media_type=part.mime_type)
     if part.data:
-        return BinaryContent.narrow_type(BinaryContent(data=b64decode(part.data), media_type=part.mime_type))
+        try:
+            data = b64decode(part.data)
+        except ValueError as e:
+            raise client_file_error(f'BinaryInputContent data must be base64-encoded: {e}', part.data) from e
+        return BinaryContent.narrow_type(BinaryContent(data=data, media_type=part.mime_type))
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
 
@@ -1183,8 +1188,13 @@ def _load_file_activity(activity_msg: ActivityMessage, builder: MessagesBuilder)
     activity_content = activity_msg.content
     url = activity_content.get('url', '')
     if not url:
-        raise ValueError(f'ActivityMessage with activity_type={FILE_ACTIVITY_TYPE!r} must have a non-empty url.')
-    binary_content = BinaryContent.from_data_uri(url)
+        raise client_file_error(
+            f'ActivityMessage with activity_type={FILE_ACTIVITY_TYPE!r} must have a non-empty url.', url
+        )
+    try:
+        binary_content = BinaryContent.from_data_uri(url)
+    except ValueError as e:
+        raise client_file_error(str(e), url) from e
     vendor_metadata = activity_content.get('vendor_metadata')
     # `vendor_metadata` is client-supplied and typed `Any`; assignment on the
     # (non-`validate_assignment`) `BinaryContent` dataclass bypasses validation,

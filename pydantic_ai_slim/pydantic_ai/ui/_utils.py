@@ -7,6 +7,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Final, TypeVar, assert_never, overload
 
+from pydantic import ValidationError
+from pydantic_core import PydanticCustomError
+
 from pydantic_ai import messages as _messages
 from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
 from pydantic_ai._utils import is_str_dict
@@ -52,6 +55,18 @@ def load_provider_details(value: object) -> dict[str, Any] | None:
     Models read `provider_details` as a dict, so anything else would fail the run.
     """
     return value if is_str_dict(value) else None
+
+
+def client_file_error(message: str, value: object) -> ValidationError:
+    """The `ValidationError` for a client file that can't be decoded.
+
+    [`dispatch_request`][pydantic_ai.ui.UIAdapter.dispatch_request] answers a `ValidationError` from loading
+    client-held history with a 422, where a bare `ValueError` would be a 500.
+    """
+    return ValidationError.from_exception_data(
+        'ClientFile',
+        [{'type': PydanticCustomError('invalid_client_file', '{message}', {'message': message}), 'input': value}],
+    )
 
 
 def set_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
