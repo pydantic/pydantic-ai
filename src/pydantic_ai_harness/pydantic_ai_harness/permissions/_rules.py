@@ -387,13 +387,51 @@ def _unsplittable_rule(
     """Match a command too complex to split word by word, quotes removed; no rule allows it.
 
     When the shell `expands` part of it, a rule's words could be hidden, so an ask or deny rule makes it ask.
-    Without `posix`, a backslash separates folders, as in PowerShell, rather than escaping.
+    Without `posix`, the command, and the rules too, are also read with a backslash separating folders, as in
+    PowerShell, rather than escaping: every reading is matched, so none can drop a match.
     """
     if not _restricts(rules):
         return None
-    if not posix:
-        command = command.replace('\\', '/')
-    restrictive = [(rule, _loose(_words(rule.command or ''))) for rule in rules if rule.verdict != 'allow']
+    restrictive = [rule for rule in rules if rule.verdict != 'allow']
+    # Whether the rules' backslashes, and the command's, separate folders.
+    spellings = [(False, False)] if posix else [(False, False), (False, True), (True, False), (True, True)]
+    found = _strictest(
+        rule
+        for rules_slashed, command_slashed in spellings
+        if (
+            rule := _loose_rule(
+                restrictive,
+                command,
+                rules_slashed=rules_slashed,
+                command_slashed=command_slashed,
+                assigned=assigned,
+                strict=strict,
+            )
+        )
+        is not None
+    )
+    return found or (_UNSPLITTABLE_RULE if expands else None)
+
+
+def _slashed(text: str, slashed: bool) -> str:
+    return text.replace('\\', '/') if slashed else text
+
+
+def _loose_rule(
+    rules: Sequence[PermissionRule[Any]],
+    command: str,
+    *,
+    rules_slashed: bool,
+    command_slashed: bool,
+    assigned: bool,
+    strict: bool,
+) -> PermissionRule[Any] | None:
+    """The strictest of `rules` found in `command`'s loosely split words, quotes removed.
+
+    `rules_slashed` and `command_slashed` read a backslash in the rules or the command as `/`.
+    """
+    restrictive = [(rule, _loose(_words(_slashed(rule.command or '', rules_slashed)))) for rule in rules]
+    command = _slashed(command, command_slashed)
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
         words = _loose([_REDIRECTION.sub(' ', text)])
@@ -403,8 +441,7 @@ def _unsplittable_rule(
         )
 
     everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)), strict=strict)
-    found = _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
-    return found or (_UNSPLITTABLE_RULE if expands else None)
+    return _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
 
 
 def _hides(command: str, *, posix: bool) -> bool:
@@ -460,8 +497,9 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     """Whether a string argument matches `glob` as given and as a normalized path: both for `'allow'`, else either.
 
     For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one, and case is
-    ignored, as macOS and Windows file systems do by default. On Windows paths and globs are compared
-    case-insensitively for every verdict, with `/` for separators.
+    ignored, as macOS and Windows file systems do by default: both are compared as written and folded, so folding
+    can't drop a match, as `[!A]*` matches `api` but `[!a]*` doesn't. On Windows `'allow'` globs are compared
+    case-insensitively too, and every verdict uses `/` for separators.
     """
     if not isinstance(value, str):
         return False
@@ -471,12 +509,12 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     if not posix:
         forms = [form.replace('\\', '/') for form in (value, ntpath.normpath(value))]
         glob = glob.replace('\\', '/')
-    if not posix or rule.verdict != 'allow':
-        forms = [form.lower() for form in forms]
-        glob = glob.lower()
     if rule.verdict == 'allow':
+        if not posix:
+            forms, glob = [form.lower() for form in forms], glob.lower()
         return all(fnmatchcase(form, glob) for form in forms)
-    return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)
+    pairs = [*((form, glob) for form in forms), *((form.lower(), glob.lower()) for form in forms)]
+    return any(fnmatchcase(form, pattern) or fnmatchcase(form, f'*/{pattern}') for form, pattern in pairs)
 
 
 def decide(

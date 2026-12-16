@@ -291,7 +291,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """Regular expressions for the commands and IPython cells `'auto'` asks about, searched for anywhere in the command
     or in the cell's whole code, Python included, so a name such as `dd` matches too.
 
-    Case is ignored as macOS and Windows find programs by default, so `GIT push` asks like `git push`.
+    Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
+    asks like `git push`.
     """
 
     protected_paths: Sequence[str] = ()
@@ -333,7 +334,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
         warn_deferred_control('Permissions', self.defer_loading)
         try:
-            self._patterns = tuple(re.compile(pattern, re.IGNORECASE) for pattern in self.ask_commands)
+            # Both, since ignoring case can drop a match: `(?!cat PUBLIC)` excludes `cat public` only then.
+            self._patterns = tuple(
+                re.compile(pattern, flags) for pattern in self.ask_commands for flags in (0, re.IGNORECASE)
+            )
         except re.error as error:
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
