@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import httpx2
 import pytest
 from httpx import AsyncClient
@@ -157,6 +158,7 @@ from dbos._error import (
     DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,
     DBOSUnexpectedStepError,
+    DBOSWorkflowCancelledError,
 )
 
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -4401,15 +4403,15 @@ def _wait_for_external_cancel_model_fn(messages: list[ModelMessage], info: Agent
 
 async def test_dbos_durability_workflow_cancellation_carries_run_state(dbos: DBOS) -> None:
     """Cancelling a DBOS workflow aborts the run with a DBOS `BaseException` rather than a `CancelledError`
-    (`DBOSWorkflowCancelledError`, or `DBOSWorkflowConflictIDError` on dbos 3.2+). The run still
+    (`DBOSWorkflowCancelledError`). The run still
     attaches its state to it, so `RunCancelled.from_cancellation()` recovers the history inside the workflow."""
-    in_tool = asyncio.Event()
-    cancelled_externally = asyncio.Event()
+    in_tool = anyio.Event()
+    cancelled_externally = anyio.Event()
 
     async def wait_for_external_cancel() -> str:
         in_tool.set()
         await cancelled_externally.wait()
-        return 'workflow cancelled'  # pragma: lax no cover
+        return 'workflow cancelled'
 
     agent = Agent(
         FunctionModel(_wait_for_external_cancel_model_fn),
@@ -4418,23 +4420,28 @@ async def test_dbos_durability_workflow_cancellation_carries_run_state(dbos: DBO
         capabilities=[DBOSDurability()],
     )
     recovered: list[RunCancelled | None] = []
+    caught: list[BaseException] = []
 
     @DBOS.workflow()
     async def run_durable_agent() -> None:
         try:
             await agent.run('Hello')
         except BaseException as exc:
+            caught.append(exc)
             recovered.append(RunCancelled.from_cancellation(exc))
             raise
 
     handle = await DBOS.start_workflow_async(run_durable_agent)
-    await in_tool.wait()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await in_tool.wait()
     # Newer `dbos` (3.8.0) refuses a workflow cancelling itself, so cancel it from outside, while its tool is running.
     await DBOS.cancel_workflow_async(handle.workflow_id)
     cancelled_externally.set()
     with pytest.raises(DBOSAwaitedWorkflowCancelledError):
         await handle.get_result()
 
+    [exc] = caught
+    assert isinstance(exc, DBOSWorkflowCancelledError)
     [cancelled] = recovered
     assert cancelled is not None
     tool_parts = [
