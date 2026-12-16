@@ -1332,6 +1332,28 @@ async def test_unread_steering_is_reported_before_the_next_turn_replaces_it(tmp_
     assert 'unread (steering)' not in transcript.getvalue()
 
 
+async def test_a_long_unread_steering_report_names_the_first_ones_and_counts_the_rest(tmp_path: Path) -> None:
+    """The turn-end report lists at most `_DROPPED_SHOWN` messages, so it stays one readable line."""
+    reached = anyio.Event()
+
+    async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
+        reached.set()
+        await anyio.sleep_forever()
+        return messages  # pragma: no cover
+
+    transcript = StringIO()
+    shell = _headless_shell(Agent(TestModel(), capabilities=[ProcessHistory(hold)]), tmp_path, transcript, width=2000)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        for number in range(22):
+            assert shell.steer(f'note {number}')
+        tasks.cancel_scope.cancel()
+    await shell.close('exit')
+    assert 'note 19 (+2 more)' in transcript.getvalue()
+    assert 'note 20,' not in transcript.getvalue()
+
+
 @pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])
 async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path, switch: str) -> None:
     transcript = StringIO()
@@ -1418,7 +1440,7 @@ async def test_a_checkpoint_draft_after_the_run_ended_runs_next(
         await finish(renderer)
 
     monkeypatch.setattr(StreamRenderer, 'finish', paused_finish)
-    agent = Agent(TestModel(custom_output_text='answer'), capabilities=[PauseAfterRun()])
+    agent = Agent(TestModel(custom_output_text='answer'), deps_type=type(None), capabilities=[PauseAfterRun()])
     shell = _headless_shell(agent, tmp_path, StringIO())
 
     async def turn(text: str) -> None:
@@ -1490,7 +1512,7 @@ async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(wh
             steer_once('after_model_request')
             return response
 
-    agent = Agent(RecordingModel(call_tools=[]), capabilities=[SteerAfterResponse()])
+    agent = Agent(RecordingModel(call_tools=[]), deps_type=type(None), capabilities=[SteerAfterResponse()])
 
     @agent.output_validator
     def validate(output: str) -> str:

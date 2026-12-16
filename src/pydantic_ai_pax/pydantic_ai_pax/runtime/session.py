@@ -3004,8 +3004,9 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = True
         self._run_context = self._last_context = ctx
         for request in self._pending_steering:
-            if enqueue_id := ctx.enqueue(request, priority='asap'):
-                self._steering_ids.add(enqueue_id)
+            enqueue_id = ctx.enqueue(request, priority='asap')
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
         self._pending_steering.clear()
         try:
             await self._stream_events(ctx, events)
