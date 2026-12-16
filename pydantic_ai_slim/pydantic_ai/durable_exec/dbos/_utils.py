@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 
 import anyio
@@ -19,6 +19,28 @@ class StepConfig(TypedDict, total=False):
     max_attempts: int
     backoff_rate: float
 
+    should_retry: Callable[[BaseException], bool | Awaitable[bool]]
+    """Called with the exception a step raised to decide whether DBOS should retry it.
+
+    If it returns `False` (or an awaitable resolving to `False`), DBOS re-raises the exception immediately without
+    further retries. Only consulted when `retries_allowed` is set. Under `DBOSDurability`, an error a retry can't fix
+    ([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]) is still never retried, whatever this
+    returns, and a model error's `retry_after` is only waited out when this allows a retry.
+
+    It may be called more than once for the same error, so make it a pure function of the error.
+    """
+
+    preemptible: bool
+    """If `True`, DBOS cancels the step if its workflow is cancelled, instead of letting it run to completion."""
+
+    timeout_seconds: float
+    """If set, DBOS cancels the step and raises `DBOSStepTimeoutError` if it runs for longer than this many seconds.
+
+    With `retries_allowed`, the `DBOSStepTimeoutError` is retried like any other error, and each retry attempt gets a
+    fresh timeout. On a model step, the timeout covers the whole response, including the event stream handler that
+    consumes it. The timeout has no effect outside a workflow, where the step runs as a normal function call.
+    """
+
 
 @with_config(ConfigDict(extra='forbid'))
 class ChildWorkflowConfig(TypedDict, total=False):
@@ -32,10 +54,11 @@ class ChildWorkflowConfig(TypedDict, total=False):
 
 
 def guard_enqueue_in_workflow(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """Make `ctx.enqueue()` raise inside a workflow's step-wrapped tool call.
+    """Guard `ctx.enqueue()` inside a workflow's step-wrapped tool call.
 
-    Recovery replays a step's recorded output without re-executing the tool, so in-step
-    enqueued messages would be silently dropped. Outside a workflow, steps degrade to
+    Recovery replays a step's recorded output without re-executing the tool, so the guard records an
+    in-step enqueued message in a step result that carries it, and raises in any other step, where it
+    would be silently dropped. Outside a workflow, steps degrade to
     plain calls and enqueueing keeps working, so the original context is returned.
     """
     if DBOS.workflow_id is None:
@@ -48,7 +71,7 @@ def in_workflow_code() -> bool:
     return DBOS.workflow_id is not None and DBOS.step_id is None
 
 
-async def _durable_sleep(seconds: float) -> None:
+async def sleep_in_workflow(seconds: float) -> None:
     # DBOS rejects its durable sleep inside a step, which a nested run can reach through the
     # inherited `ContextVar`, so only workflow code sleeps durably.
     if in_workflow_code():
@@ -67,5 +90,5 @@ def using_durable_sleep() -> Generator[None]:
     if not in_workflow_code():
         yield
         return
-    with set_agent_graph_sleep(_durable_sleep):
+    with set_agent_graph_sleep(sleep_in_workflow):
         yield

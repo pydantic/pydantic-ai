@@ -12,7 +12,7 @@ Start from how a run begins and who is waiting for it:
 
 - **A person is waiting in your web app.** Run the agent inside a route of your application, [stream it to the frontend](#frontend) with a UI adapter, and store each run's [`Conversation`][pydantic_ai.conversation.Conversation] [in your database](#state); the [chat app example](examples/chat-app.md) keeps a chat's messages in SQLite. Install `pydantic-ai`; there is nothing else to run.
 - **Nobody is waiting.** A queue, an event or a schedule starts the run, as a job in your task queue or a step in your pipeline, and it usually returns [structured output](output.md) for your code to store. See [how to deploy it](#deploy).
-- **A person is waiting in a terminal.** The run lives as long as the session, so there is nothing to host. Start from [Pax](harness/pax.md), which runs any agent with `pax --agent mymodule:agent` and has a headless mode (`pax -p "..."`), or from [`Agent.to_cli()`][pydantic_ai.agent.AbstractAgent.to_cli] (see the [legacy CLI](cli.md)) to open a chat from inside your own code, or from [`Coder`](harness/coder.md) (Harness) if you are building a coding agent rather than using one; to keep a conversation after the session ends, run your own loop around [`agent.run()`][pydantic_ai.agent.AbstractAgent.run] and store its [`Conversation`][pydantic_ai.conversation.Conversation] (see [conversation state](#state)).
+- **A person is waiting in a terminal.** The run lives as long as the session, so there is nothing to host. Start from [Pax](harness/pax.md), which runs any agent with `pax --agent mymodule:agent` and has a headless mode (`pax -p "..."`), or from [`Agent.to_cli()`][pydantic_ai.agent.AbstractAgent.to_cli] (see [custom agents](cli.md#custom-agents)) to open a chat from inside your own code, or from [`Coder`](harness/coder.md) (Harness) if you are building a coding agent rather than using one; to keep a conversation after the session ends, run your own loop around [`agent.run()`][pydantic_ai.agent.AbstractAgent.run] and store its [`Conversation`][pydantic_ai.conversation.Conversation] (see [conversation state](#state)).
 
 Then decide what a crash costs. A run in flight [dies with the process](#crash), and for most agents starting it again is fine. When starting a run over would repeat a lot of paid-for work and side effects, or the run is a workflow that itself waits days for an [approval](#approval), put it on a [durable execution](durable_execution/overview.md) engine, as the [end-to-end service](#end-to-end) below does with DBOS (`pydantic-ai[dbos]`). [`StepPersistence`](#checkpointer) (Harness) sits between the two: it lets you continue from the last tool-call snapshot without running an engine.
 
@@ -34,6 +34,27 @@ The rest of the page answers the questions teams ask before shipping an agent, e
 
 For systems already running Pydantic AI in production, with their code or case studies, see [Built with Pydantic AI](built-with.md).
 
+## What it looks like deployed {#architecture}
+
+Where each piece of a production deployment runs, and **who operates it**.
+
+**There is no single shape**: the pieces below combine differently for an agent inside a web request, a worker pulling a queue, an internal agent service that your other services call, or an agent with a sandboxed computer of its own. What holds across all of them is the boundaries: which process the agent loop runs in, which state is yours to keep, and which services you depend on.
+
+Your own Python process holds the agent loop and its capabilities, so it scales and fails the way that process does. The state around it is yours to keep, and only the state you choose to keep: [a conversation you pick up later](#state), [run snapshots or a durable engine's journal if a crash must not lose work](#crash), and nothing at all for an agent that answers in one shot and is done. Outside the process, **a model provider is not optional**: what you choose is which one and how you reach it, directly, through the [Gateway](gateway.md), or by [hosting a model yourself](models/ollama.md), which moves it into your own infrastructure. Tracing is optional, and without it a failed run leaves no record of the model requests and tool calls it made. File and shell access is not there at all until you add a workspace, and [`LocalWorkspace`](workspace.md#your-machine-or-a-sandbox) runs the model's commands on your machine, as you, isolating nothing, which suits your own trusted work; [code you don't trust belongs in a sandbox](#safety).
+
+| Piece | Where it runs | Provided by, and who runs it | Answered in |
+|---|---|---|---|
+| The agent loop, tools, output validation | Your process | Built in | [tools](tools.md) and [structured output](output.md) |
+| File and shell access | Your machine, or a sandbox you point it at | [`LocalWorkspace`](workspace.md#supported-workspaces) is built in; the sandboxes, from Docker and a micro-VM to Modal and E2B, are in the Harness behind their own extras, and the container or account each one talks to is **yours** to run or pay for | [limiting what the agent can touch](#safety) |
+| The model | The provider, the [Gateway](gateway.md), or your own infrastructure if you [host it yourself](models/ollama.md) | The provider's, or **yours** when you host it; the keys are **yours** either way, one per provider or one Gateway key | [where API keys go](#keys) |
+| Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
+| Cost and loop bounds | Your process | [`UsageLimits`][pydantic_ai.usage.UsageLimits] is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
+| A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
+| Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
+| Evals | Your test runs, and your process for [online evaluation](evals/online-evaluation.md) | Built in (`pydantic-evals`, included in `pydantic-ai`); the datasets and evaluators are **yours** | [testing and evaluating](#quality) |
+| Streaming to a frontend | Your ASGI app | The adapters are built in; the frontend is **yours** | [serving a frontend](#frontend) |
+| Where the process itself lives | Your infrastructure | **Yours** | [deploying it](#deploy) |
+
 ## An end-to-end service {#end-to-end}
 
 One file with the pieces most production agents need: an HTTP API, a tool that waits for a person to approve it, durable execution on [DBOS](durable_execution/dbos.md), and OpenTelemetry traces. It needs a model provider's API key and nothing else: DBOS keeps its state in a SQLite file here (use Postgres in production), and traces go to [Logfire](logfire.md) when a Logfire token is available, from `LOGFIRE_TOKEN` or the credentials the Logfire CLI saved locally, or to any OTel collector named by `OTEL_EXPORTER_OTLP_ENDPOINT`. To stay short, it leaves out what you add before exposing it: authentication and checks that the caller owns the run, deduplication of repeated requests, and [usage limits](#cost).
@@ -42,7 +63,7 @@ One file with the pieces most production agents need: an HTTP API, a tool that w
 pip/uv-add "pydantic-ai[dbos]" fastapi uvicorn
 ```
 
-```python {title="production_service.py" test="skip"}
+```python {title="production_service.py" test="skip - constructs DBOS, whose process-wide instance would outlive the example"}
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -133,7 +154,7 @@ Without [durable execution](durable_execution/overview.md), a run in flight dies
 
 A step that was in flight when the process died runs again from its start, so make a tool with side effects safe to repeat, for example by passing an idempotency key to the API it calls. Model requests, tool calls and output validation each [retry on their own layer](retries.md) before a run fails with an exception such as [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior]; see [Model errors](agent.md#model-errors).
 
-The [service above](#end-to-end) uses DBOS because it runs in your process against Postgres or SQLite, with no server to operate; [Temporal](durable_execution/temporal.md) and [Restate](durable_execution/restate.md) run a server that your workers connect to, [Prefect](durable_execution/prefect.md) and [Airflow](durable_execution/airflow.md) fit when you already orchestrate with them, and [Absurd](harness/absurd.md) and [pgtask](harness/pgtask.md) (Harness) run on Postgres alone. [Durable Execution](durable_execution/overview.md) lists every engine and what each one wraps for you; an agent takes one engine at a time.
+The [service above](#end-to-end) uses DBOS because it runs in your process against Postgres or SQLite, with no server to operate; [Temporal](durable_execution/temporal.md), [Restate](durable_execution/restate.md) and [Hatchet](durable_execution/hatchet.md) run a server that your workers connect to, [Prefect](durable_execution/prefect.md) and [Airflow](durable_execution/airflow.md) fit when you already orchestrate with them, and [Absurd](harness/absurd.md) and [pgtask](harness/pgtask.md) (Harness) run on Postgres alone. [Durable Execution](durable_execution/overview.md) lists every engine and what each one wraps for you; an agent takes one engine at a time.
 
 ### What you get compared to a checkpointer {#checkpointer}
 
@@ -196,7 +217,7 @@ A conversation ID is a key, not a credential: check that the caller may access t
 
 ## How do I bound cost and runaway loops? {#cost}
 
-[`UsageLimits`][pydantic_ai.usage.UsageLimits] caps one run's agent-loop requests, successful tool calls, tokens and cost in USD, and raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] once a limit is hit. `request_limit` counts turns of the agent loop, not every attempt sent to a provider, and tokens and cost are checked after a response arrives, so the request that crosses a limit has already been paid for:
+[`UsageLimits`][pydantic_ai.usage.UsageLimits] caps a run's agent-loop requests, successful tool calls, tokens and cost in USD, and raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] once a limit is hit. A run given `conversation=` counts on from the conversation's usage, so its limits cover the whole conversation; to cap each turn instead, see [Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation). `request_limit` counts turns of the agent loop, not every attempt sent to a provider, and tokens and cost are checked after a response arrives, so the request that crosses a limit has already been paid for:
 
 ```python {title="production_limits.py"}
 from decimal import Decimal
@@ -303,21 +324,38 @@ def test_support_agent():
 A [UI adapter](ui/overview.md) turns a request from your frontend into an agent run and streams its text, thinking and tool calls back over the [AG-UI](ui/ag-ui.md) or [Vercel AI](ui/vercel-ai.md) protocol, from FastAPI or any Starlette app:
 
 ```python {title="production_frontend.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 agent = Agent('{{ anthropic:medium }}')
 app = FastAPI()
+store = InMemoryConversationStore()  # use a database-backed store in production
+
+
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
 
 
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    return await VercelAIAdapter.dispatch_request(request, agent=agent)
+    user_id = authenticated_user_id(request)  # the signed-in user, never an ID the client sends
+    return await VercelAIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,  # (1)!
+        conversation_scope=user_id,
+    )
 ```
+
+1. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](ui/overview.md#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+
+The `conversation_store` keeps the history on the server, which we recommend: the client then only supplies its new turn, instead of a whole history it could have edited.
 
 Approvals for [deferred tools](#approval) travel over the same stream. The adapter endpoint is not an authentication boundary: run it inside your own authenticated route, as the [trust model for client-submitted messages](ui/overview.md#trust-model-for-client-submitted-messages) explains. For a durable run or a background job, the endpoint starts the run elsewhere and [streams its events back](ui/overview.md#running-the-agent-elsewhere). [Interfaces](interfaces.md) lists every other way to serve an agent; the built-in [web chat UI](web.md) is for local development, not production.
 

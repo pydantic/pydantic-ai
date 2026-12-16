@@ -19,6 +19,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, BinaryImage, FunctionToolset, RunContext, Tool
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     MCP,
     Capability,
@@ -39,7 +40,6 @@ from pydantic_ai.capabilities._ordering import find_capability
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
-    _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
@@ -60,7 +60,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.prepared import PreparedToolset
 
-from .capability_cases import CASES, CORE_CAPABILITY_PACKAGES, Anonymous, Combines, shipped_capability_types
+from .capability_cases import CASES, CORE_CAPABILITY_PACKAGES, Anonymous, Combines, Narrows, shipped_capability_types
 
 
 @pytest.mark.parametrize('name', sorted(CASES))
@@ -70,21 +70,20 @@ def test_capability_combine_policy_holds(name: str) -> None:
     shipped, _ = shipped_capability_types(CORE_CAPABILITY_PACKAGES)
     if name not in shipped:  # pragma: lax no cover
         pytest.skip(f'{name} needs an optional dependency group that is not installed')
-    capability_type = shipped[name]
 
     if isinstance(policy, Anonymous):
-        # Anonymous capabilities declare no default id, so two never meet under one key. Read
-        # through `_declares_default_id` rather than the class attribute directly, so this test
-        # asks the same question the resolver does.
-        assert not _declares_default_id(capability_type), (
-            f'{name} is declared `Anonymous` but its instances carry a default id'
-        )
+        # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
         return
 
-    assert isinstance(policy, Combines), f'{name}: a core capability is `Anonymous` or `Combines`'
-    assert _declares_default_id(capability_type), (
-        f'{name} is declared `Combines` but declares no default id, so two never meet'
-    )
+    assert isinstance(policy, Combines | Narrows), f'{name}: a core capability is `Anonymous`, `Combines` or `Narrows`'
+    if isinstance(policy, Narrows):
+        capability_type = shipped[name]
+        first, second = policy.make(capability_type)
+        assert first.id is not None and first.id == second.id
+        assert capability_type.combine([first, first]) is first
+        with pytest.raises(UserError, match='disagree on'):
+            capability_type.combine([first, second])
+        return
 
     first, second = policy.make()
     assert first.id is not None and first.id == second.id, (
@@ -1036,6 +1035,36 @@ class _BringsACompanion(AbstractCapability[object]):
         return FunctionToolset([lookup])
 
 
+@dataclass
+class _BringsACompanionForTheAgent(AbstractCapability[object]):
+    """Adds a companion capability once bound to the agent, holding itself next to it in a container."""
+
+    def for_agent(self, agent: AbstractAgent[object, Any]) -> AbstractCapability[object]:
+        return CombinedCapability([ReinjectSystemPrompt(), self])
+
+    def get_toolset(self) -> FunctionToolset[object]:
+        def lookup() -> str:
+            return 'found'  # pragma: no cover
+
+        return FunctionToolset([lookup])
+
+
+async def test_wrapper_readopts_identity_when_the_agent_copy_is_a_container() -> None:
+    """Like a run copy, an agent-bound copy that's a container keeps the `id` on the capability it holds, not the wrapper.
+
+    Until the wrapper re-adopted here, `Agent(...)` raised that the `id` was used by two different types.
+    """
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_BringsACompanionForTheAgent(id='lookup').prefix_tools('p')])
+    await agent.run('hi')
+    assert seen == [['p_lookup']]
+
+
 async def test_wrapper_readopts_identity_when_the_run_copy_is_a_container() -> None:
     """A wrapper that adopted its capability's `id` doesn't keep it once that capability returns a container for the run.
 
@@ -1312,6 +1341,73 @@ async def test_two_capabilities_supplied_for_one_run_merge_like_two_on_the_agent
     assert seen == snapshot([[WebSearchTool(search_context_size='low', max_uses=3)]])
 
 
+@pytest.mark.parametrize('level', ['agent', 'run'])
+async def test_combining_keeps_the_lowest_authority_of_what_it_merged(level: str) -> None:
+    """A `combine` that builds its result from the first capability doesn't carry over another's lowered authority.
+
+    Core lowers the result to the least trusted capability it merged, so a library lowered with `with_authority`
+    isn't promoted by being combined with a trusted one.
+    """
+
+    @dataclass
+    class Library(AbstractCapability[Any]):
+        id: str | None = 'library'
+        names: tuple[str, ...] = ()
+
+        @classmethod
+        def combine(cls, capabilities: Sequence[AbstractCapability[Any]]) -> AbstractCapability[Any]:
+            names = [name for capability in capabilities for name in cast(Library, capability).names]
+            return Library(names=tuple(names))
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            seen.append((self.names, self._effective_authority))
+            return self
+
+    seen: list[tuple[tuple[str, ...], str]] = []
+    libraries = [Library(names=('trusted',)), Library(names=('vendor',)).with_authority('none')]
+
+    if level == 'agent':
+        await Agent(TestModel(call_tools=[]), capabilities=libraries).run('hi')
+    else:
+        await Agent(TestModel(call_tools=[])).run('hi', capabilities=libraries)
+
+    assert seen == [(('trusted', 'vendor'), 'none')]
+
+
+async def test_two_capabilities_supplied_for_one_run_combine_before_for_run() -> None:
+    """A run's layer is combined before `for_run`, as the agent's is at construction.
+
+    `for_run` resolves each capability of a layer on its own, so two run-level `Skills` each built a capability
+    per skill, and a skill both offered became two capabilities under one id before `combine` could merge them.
+    """
+
+    @dataclass
+    class Entry(AbstractCapability[Any]):
+        pass
+
+    @dataclass
+    class Library(AbstractCapability[Any]):
+        id: str | None = 'library'
+        names: tuple[str, ...] = ()
+
+        @classmethod
+        def combine(cls, capabilities: Sequence[AbstractCapability[Any]]) -> AbstractCapability[Any]:
+            names = [name for capability in capabilities for name in cast(Library, capability).names]
+            return Library(names=tuple(dict.fromkeys(names)))
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            resolved.append(self.names)
+            return CombinedCapability([self, *(Entry(id=name) for name in self.names)])
+
+    resolved: list[tuple[str, ...]] = []
+
+    await Agent(TestModel(call_tools=[])).run(
+        'hi', capabilities=[Library(names=('review', 'test')), Library(names=('review',))]
+    )
+
+    assert resolved == [('review', 'test')]
+
+
 def test_mcp_takes_the_same_derived_id_as_the_toolset_it_contributes() -> None:
     """A server's identity is its URL's hostname, so the capability is named by it too, not just its leaf.
 
@@ -1351,3 +1447,60 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     # An explicit `id=` is all it ever needed, and the URL is then nowhere near the prompt.
     deferred = MCP[Any](url='https://mcp.example.com/s/sk-live-secret', defer_loading=True, id='docs')
     assert deferred.id == 'docs'
+
+
+def _in_a_bundle(capability: AbstractCapability[object]) -> AbstractCapability[object]:
+    return CombinedCapability([capability])
+
+
+@pytest.mark.parametrize(
+    ('agent_text', 'run_text', 'bundled', 'expected'),
+    [
+        ('agent', 'bundled', True, 'agent'),
+        ('agent', 'run', False, 'run'),
+        (None, 'bundled', True, 'bundled'),
+    ],
+    ids=['bundled', 'overrides', 'alone'],
+)
+@pytest.mark.parametrize('wrap', [_in_a_bundle, WrapperCapability], ids=['combined', 'wrapped'])
+async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
+    agent_text: str | None,
+    run_text: str,
+    bundled: bool,
+    expected: str,
+    wrap: Callable[[AbstractCapability[object]], AbstractCapability[object]],
+) -> None:
+    """A default a run-level bundle adds doesn't replace what the agent configured under its `id`.
+
+    Not a VCR test: bundled-default precedence is settled before any provider-visible request, so a recording can't
+    observe it.
+    """
+
+    @dataclass
+    class Hint(AbstractCapability[object]):
+        text: str = ''
+
+        _: KW_ONLY
+
+        bundled: bool = False
+        id: str | None = 'hint'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+        def is_bundled_default(self) -> bool:
+            return self.bundled
+
+    seen: list[str | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(request.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[] if agent_text is None else [Hint(agent_text)])
+
+    await agent.run('hi', capabilities=[wrap(Hint(run_text, bundled=bundled))])
+
+    assert seen == [expected]

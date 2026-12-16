@@ -13,13 +13,13 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from pydantic_ai import FunctionToolset, Tool, ToolKind
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ToolCallPart,
@@ -33,9 +33,12 @@ from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
+from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
+from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
@@ -78,19 +81,19 @@ _EXEMPT_KINDS = frozenset(
     {
         READ_TOOL_RESULT_KIND.id,
         GREP_TOOL_RESULT_KIND.id,
+        WORK_LOG_READ_KIND.id,
+        WORK_LOG_SEARCH_KIND.id,
         LoadCapabilityReturnPart.tool_kind,
         ToolSearchReturnPart.tool_kind,
     }
 )
-"""Kinds whose returns are never reduced, whatever `tool_filter` says.
+"""Kinds whose returns are never reduced, whatever `tools` says.
 
-Besides the spill query tools, these are core's `load_capability` and `search_tools`: core re-reads their
-structured content from history to decide which capabilities are loaded and which tools are revealed,
-so a reduced return would leave those locked.
+The spill query tools and `WorkLog`'s `search_work_log` and `read_work_log` return a bounded page of a
+stored result, so reducing one would store the page a second time. The others are core's `load_capability` and
+`search_tools`: core re-reads their structured content from history to decide which capabilities are
+loaded and which tools are revealed, so a reduced return would leave those locked.
 """
-
-_ReadUnit = Literal['lines', 'bytes']
-"""What `read_tool_result`'s `offset` and `limit` count."""
 
 _DEFAULT_THRESHOLD = 10_000
 """Default band threshold (characters) -- below this, returns pass through untouched."""
@@ -134,6 +137,17 @@ class _Unit:
     suffix: str
 
 
+@positional_args_deprecated(
+    'bands',
+    'per_tool',
+    'tool_filter',
+    'over_tokens',
+    'tokenizer',
+    'store',
+    'strip_ansi',
+    'summary_prompt',
+    'serializer',
+)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -152,7 +166,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     - `Summarize`: size-gated LLM summary. Inherits the run's model by default.
 
     The first band whose `over` threshold the measured size meets wins; smaller returns pass
-    through. `per_tool` replaces the band list for named tools; `tool_filter` scopes which
+    through. `per_tool` replaces the band list for named tools; `tools` scopes which
     tools are touched at all. The default is `Spill(then=Truncate())`: lossless when a store
     accepts the write, a bounded truncation otherwise.
 
@@ -187,14 +201,18 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     bands: Sequence[Band] = field(default_factory=_default_bands)
     """Ordered size bands. The first band whose `over` threshold is met wins."""
 
     per_tool: Mapping[str, Sequence[Band]] = field(default_factory=dict[str, Sequence[Band]])
     """Per-tool band lists that replace `bands` for the named tools."""
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
+
+    tool_filter: ToolSelector[AgentDepsT] | None = None
+    """Deprecated: renamed to `tools`."""
 
     over_tokens: bool = False
     """Measure band thresholds in estimated tokens instead of characters."""
@@ -225,7 +243,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     serialized text is only model-visible once a band triggers."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'tool_output_limits'
 
     _store: OverflowStore | WorkspaceOverflowStore = field(init=False, repr=False)
@@ -243,6 +260,10 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """
 
     def __post_init__(self) -> None:
+        self.tools, self.tool_filter = (
+            renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
+            None,
+        )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)
         self._per_tool = {name: self._prepare_bands(bands) for name, bands in self.per_tool.items()}
@@ -333,7 +354,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             limit: int = 200,
             from_end: bool = False,
             pattern: str | None = None,
-            unit: _ReadUnit = 'lines',
+            unit: ReadUnit = 'lines',
         ) -> str:
             """Read a slice of a spilled tool result.
 
@@ -395,19 +416,22 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         original: object = result
         if tool_def.tool_kind in _EXEMPT_KINDS or await _reads_a_spill(ctx, tool_def, args):
             return original
-        if not await matches_tool_selector(self.tool_filter, ctx, tool_def):
+        if not await matches_tool_selector(self.tools, ctx, tool_def):
             return original
 
         metadata: object
+        tools: list[str] | None
         if isinstance(result, ToolReturn):
             return_value: ToolReturnContent = result.return_value
             content = result.content
             metadata = result.metadata
+            tools = result.tools
             wrapped = True
         else:
             return_value = result
             content = None
             metadata = None
+            tools = None
             wrapped = False
 
         if isinstance(return_value, BaseException):
@@ -431,6 +455,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return_value=return_value,
             content=content,
             metadata=metadata,
+            tools=tools,
             new_value=new_value,
             value_handle=value_handle,
             value_bytes=value_bytes,
@@ -470,6 +495,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return_value: ToolReturnContent,
         content: str | Sequence[UserContent] | None,
         metadata: object,
+        tools: list[str] | None,
         new_value: object | None,
         value_handle: str | None,
         value_bytes: int,
@@ -485,6 +511,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value if new_value is not None else return_value,
                 content=content_text if content_text is not None else content,
                 metadata=new_metadata,
+                # The deferred tools this call revealed: dropping them would hide those tools from the model.
+                tools=tools,
             )
             return wrapped_out
 
@@ -852,11 +880,11 @@ def _with_handles(
 
 def _is_ui_event(value: object) -> bool:
     """Whether `value` is a single AG-UI event or Vercel AI data chunk the UI adapters pass through."""
-    try:
+    # No value is an AG-UI event before something imports `ag_ui`. Importing it here would be a late
+    # import inside a Temporal workflow, which its sandbox warns about.
+    if 'ag_ui.core' in sys.modules:
         from ag_ui.core import BaseEvent
-    except ImportError:
-        pass
-    else:
+
         if isinstance(value, BaseEvent):
             return True
     try:
@@ -897,12 +925,6 @@ def _head_tail_preview(text: str, preview_chars: int) -> str:
     omitted = len(text) - head_chars - tail_chars
     return f'{text[:head_chars]}\n...[{omitted:,} chars omitted]...\n{text[-tail_chars:]}'
 
-
-_MAX_READ_LINES = 1_000
-"""Hard cap on lines returned by one `read_tool_result` call."""
-
-_MAX_READ_CHARS = 50_000
-"""Hard cap on characters (or bytes, with `unit='bytes'`) returned by one spill query."""
 
 _MAX_GREP_MATCHES = 200
 """Hard cap on matches returned by one `grep_tool_result` call."""
@@ -1014,7 +1036,7 @@ def _place(page: _Page, entry: _Entry, separate: bool) -> _Stop | None:
     if page.first is None:
         page.first = page.kept = entry.index
     text = ('--\n' if separate else '') + entry.prefix + _display(entry.text)
-    if page.size + len(text) <= _MAX_READ_CHARS:
+    if page.size + len(text) <= MAX_READ_CHARS:
         page.add(text, entry.match)
         return None
     if page.shown:
@@ -1025,10 +1047,10 @@ def _place(page: _Page, entry: _Entry, separate: bool) -> _Stop | None:
     page.kept = entry.index if entry.match else entry.index + 1
     if not entry.match:
         return None
-    if len(text) <= _MAX_READ_CHARS:
+    if len(text) <= MAX_READ_CHARS:
         page.add(text, entry.match)
         return None
-    kept = entry.text[: _MAX_READ_CHARS - len(entry.prefix)]
+    kept = entry.text[: MAX_READ_CHARS - len(entry.prefix)]
     page.add(entry.prefix + _display(kept), entry.match)
     page.cut = (entry.index, _byte_len(kept))
     return _Stop(omit=True)
@@ -1060,8 +1082,20 @@ class _Reader:
         return f'context lines {start + 1}-{end + 1} omitted ({self.call(f"offset={start}, limit={end - start + 1}")})'
 
     def cut(self, offset: int) -> str:
-        args = f"unit='bytes', offset={offset}, limit={_MAX_READ_CHARS}"
+        args = f"unit='bytes', offset={offset}, limit={MAX_READ_CHARS}"
         return f'the cut line continues at {self.call(args)}'
+
+    def past_end(
+        self, offset: int, total: int, limit: int, unit: ReadUnit, from_end: bool, pattern: str | None = None
+    ) -> str:
+        """The header note for a non-empty read whose `offset` selects nothing, naming the nearest read."""
+        if not total or offset < total:
+            return ''
+        args = ["unit='bytes'"] if unit == 'bytes' else []
+        args += [f'offset={max(0, total - limit)}', f'limit={limit}']
+        args += ['from_end=True'] if from_end else []
+        args += [] if pattern is None else [f'pattern={pattern!r}']
+        return f'; offset={offset} is past the end; the nearest {unit} are at {self.call(", ".join(args))}'
 
 
 def _reader_name(ctx: RunContext[Any]) -> str:
@@ -1077,7 +1111,7 @@ async def _capped(store: OverflowStore, page: _Page, more: str, reader: _Reader)
         notes.append(reader.cut(await _line_start(store, reader.handle, index) + shown_bytes))
     if more:
         notes.append(more)
-    return f', output capped at {_MAX_READ_CHARS:,} chars; {"; ".join(notes)}' if notes else ''
+    return f', output capped at {MAX_READ_CHARS:,} chars; {"; ".join(notes)}' if notes else ''
 
 
 async def _read_slice(
@@ -1087,7 +1121,7 @@ async def _read_slice(
     limit: int,
     from_end: bool,
     pattern: str | None,
-    unit: _ReadUnit,
+    unit: ReadUnit,
     reader_name: str,
 ) -> str:
     """Filter and slice a spilled payload for `read_tool_result`, bounded in both axes.
@@ -1103,10 +1137,10 @@ async def _read_slice(
         raise ModelRetry('`limit` must be >= 1.')
     if unit == 'bytes' and pattern is not None:
         raise ModelRetry("`pattern` filters lines, so it cannot be combined with `unit='bytes'`.")
-    if unit == 'bytes':
-        return await _guarded(handle, _byte_slice(store, handle, offset, min(limit, _MAX_READ_CHARS), from_end))
-    limit = min(limit, _MAX_READ_LINES)
     reader = _Reader(handle, reader_name)
+    if unit == 'bytes':
+        return await _guarded(handle, _byte_slice(store, offset, min(limit, MAX_READ_CHARS), from_end, reader))
+    limit = min(limit, MAX_READ_LINES)
     return await _guarded(handle, _line_slice(store, handle, offset, limit, from_end, pattern, reader))
 
 
@@ -1120,7 +1154,9 @@ async def _line_slice(
     next_lines = reader.call(f'offset={first + page.shown}{filtered}')
     more = f'the next lines are at {next_lines}' if page.shown < len(window) else ''
     capped = await _capped(store, page, more, reader)
-    return '\n'.join([f'[handle {handle!r}: {total:,} matching line(s); showing {page.shown}{capped}]', *page.lines])
+    past = reader.past_end(offset, total, limit, 'lines', from_end, pattern)
+    header = f'[handle {handle!r}: {total:,} matching line(s); showing {page.shown}{capped}{past}]'
+    return '\n'.join([header, *page.lines])
 
 
 async def _aiter(entries: Iterable[_Entry]) -> AsyncIterator[_GroupedEntry]:
@@ -1128,13 +1164,14 @@ async def _aiter(entries: Iterable[_Entry]) -> AsyncIterator[_GroupedEntry]:
         yield entry
 
 
-async def _byte_slice(store: OverflowStore, handle: str, offset: int, limit: int, from_end: bool) -> str:
+async def _byte_slice(store: OverflowStore, offset: int, limit: int, from_end: bool, reader: _Reader) -> str:
     """Slice raw stored bytes, decoding a multi-byte UTF-8 sequence cut at either edge as U+FFFD.
 
     A forward read keeps only the slice; a read from the end keeps the last `offset + limit` bytes.
     """
     total = 0
     kept = bytearray()
+    handle = reader.handle
     async with aclosing(iter_payload(store, handle)) as chunks:
         async for chunk in chunks:
             if from_end:
@@ -1150,7 +1187,8 @@ async def _byte_slice(store: OverflowStore, handle: str, offset: int, limit: int
     else:
         start = min(offset, total)
         end = start + len(kept)
-    header = f'[handle {handle!r}: bytes {start}-{end} of {total} (end exclusive)]'
+    past = reader.past_end(offset, total, limit, 'bytes', from_end)
+    header = f'[handle {handle!r}: bytes {start}-{end} of {total} (end exclusive){past}]'
     return '\n'.join([header, kept.decode('utf-8', errors='replace')]) if kept else header
 
 

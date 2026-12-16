@@ -16,15 +16,19 @@ from rich.style import Style
 from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
-collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
+collect_ignore: list[str] = ['browser'] if os.environ.get('PAX_BROWSER_TESTS') != '1' else []
 
 
-@pytest.fixture
+@pytest.fixture(scope='session')
 def anyio_backend() -> str:
-    """Pax's terminal and cancellation primitives require asyncio."""
+    """Pax's terminal and cancellation primitives require asyncio.
+
+    Session-scoped like the root override so module-scoped async fixtures can depend on it.
+    """
     return 'asyncio'
 
 
@@ -39,7 +43,7 @@ class FakeGh:
         (self.state / host).write_text(token)
 
     def next_login(self, mode: str) -> None:
-        """`ok`, `fail`, `hang` (after the code), `silent` (before it), `early`, `no-token`, or `stall-token` (then `auth token` hangs)."""
+        """`ok`, `fail`, `hang` (after the code), `stubborn` (`hang`, ignoring SIGTERM), `silent` (before it), `early`, `no-token`, `stall-token` (then `auth token` hangs), or `daemon` (`ok`, leaving a child holding the output open; its PID is in `daemon`)."""
         (self.state / 'login').write_text(mode)
 
     def hang_on_token(self) -> None:
@@ -70,9 +74,16 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 
 
 @pytest.fixture(autouse=True)
+def no_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the version check off: announcing it writes the developer's own cache and marks the worker as announced."""
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
+
+
+@pytest.fixture(autouse=True)
 def no_native_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy out through OSC 52 only: the local clipboard command would replace the developer's clipboard."""
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.text_clipboard.copy_command', lambda: None)
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.image_input.windows_powershell', lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +128,12 @@ def runtime_directory(runtime_root: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     return directory
 
 
+@pytest.fixture
+def store(tmp_path: Path) -> SettingsStore:
+    """A session's settings database, in this test's own folder."""
+    return SettingsStore(tmp_path / 'store.db')
+
+
 @pytest.fixture(autouse=True)
 def isolated_environment(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
@@ -128,6 +145,7 @@ def isolated_environment(
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     # Away from this repository's own files, such as the Agent Skills the `coder` plugin would load.
     monkeypatch.chdir(tmp_path_factory.mktemp('work'))
+    monkeypatch.delenv('PAX_MODEL', raising=False)
     monkeypatch.delenv('CLAI_MODEL', raising=False)
     # Claude Code and Codex sessions are read from the isolated home, never the developer's own.
     monkeypatch.delenv('CLAUDE_CONFIG_DIR', raising=False)
@@ -161,7 +179,9 @@ def isolated_environment(
     monkeypatch.setenv('PYTHON_KEYRING_BACKEND', 'keyring.backends.null.Keyring')
     # The encryption key is read once per process; each test gets a fresh keyring, so a fresh read.
     credential_store._stored_key.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    credential_store._warn_plaintext_fallback.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._PLAINTEXT_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._ENCRYPTED_SKIPPED_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._secret_service_lock = None  # pyright: ignore[reportPrivateUsage]
     credential_store._NO_OLDER_ENTRY.clear()  # pyright: ignore[reportPrivateUsage]
 
 
@@ -209,6 +229,15 @@ def vault(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
     monkeypatch.setattr(keyring, 'set_password', set_value)
     monkeypatch.setattr(keyring, 'delete_password', delete)
     return entries
+
+
+@pytest.fixture
+def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep user, system, and CI Git config out of a test's repositories."""
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
+    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
 
 
 @pytest.fixture

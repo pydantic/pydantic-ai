@@ -6,13 +6,14 @@ import warnings
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, get_args, overload
+from typing import Annotated, Any, Self, get_args, overload
 from weakref import WeakValueDictionary
 
 from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, Toolset
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -28,6 +29,7 @@ from pydantic_ai_harness._workspace import innermost_backend, require_workspace,
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
 from pydantic_ai_harness.skills._loader import (
+    DiscoveryBudget,
     DuplicateNames,
     MissingDirectories,
     SkillCatalog,
@@ -36,6 +38,7 @@ from pydantic_ai_harness.skills._loader import (
     UnknownNames,
     catalog_description,
     load_skill_libraries,
+    normalize_skill_name,
     same_skill,
     skip_duplicate_name,
 )
@@ -54,6 +57,9 @@ _UNTRUSTED_SKILLS_NOTE = (
 )
 
 
+_BUNDLED_PATCH = 'pydantic_ai_harness.coder.bundled_skills'
+
+
 @dataclass(frozen=True)
 class _SkillSource:
     """One `Skills(...)` configuration: libraries, the selection applied to them, and where they live."""
@@ -68,6 +74,8 @@ class _SkillSource:
     """The `workspace=` the libraries are read from, or `None` for the run's workspace."""
     scanner: ArtifactScanner | None
     read_files: bool
+    confine_to_working_dir: bool = False
+    budget: DiscoveryBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +135,10 @@ class Skills(AbstractCapability[AgentDepsT]):
     from `load_skill` do.
 
     Two `Skills` on one agent combine, so every library either names stays reachable.
+
+    Constructed directly, `Skills` reads every directory it names, with no confinement to the working directory
+    and no limit on how much it reads. Those limits apply only to `Coder`'s bundled default discovery, which
+    confines libraries inside the working directory and limits how many skills and bytes one load reads.
     """
 
     directories: tuple[str | Path, ...]
@@ -188,7 +200,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         *,
         include: Collection[str],
         exclude: None = None,
-        missing_directories: MissingDirectories = 'error',
+        missing_directories: MissingDirectories = 'skip',
         duplicate_names: DuplicateNames = 'error',
         unknown_names: UnknownNames = 'error',
         workspace: WorkspaceBackend | None = None,
@@ -203,7 +215,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         *,
         include: None = None,
         exclude: Collection[str] | None = None,
-        missing_directories: MissingDirectories = 'error',
+        missing_directories: MissingDirectories = 'skip',
         duplicate_names: DuplicateNames = 'error',
         unknown_names: UnknownNames = 'error',
         workspace: WorkspaceBackend | None = None,
@@ -217,7 +229,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         *,
         include: Collection[str] | None = None,
         exclude: Collection[str] | None = None,
-        missing_directories: MissingDirectories = 'error',
+        missing_directories: MissingDirectories = 'skip',
         duplicate_names: DuplicateNames = 'error',
         unknown_names: UnknownNames = 'error',
         workspace: WorkspaceBackend | None = None,
@@ -231,10 +243,11 @@ class Skills(AbstractCapability[AgentDepsT]):
                 order. `~` is not expanded: the workspace may be a sandbox with a home of its own.
             include: Exact names to expose. Omit to expose all discovered skills.
             exclude: Exact names to omit. Cannot be combined with `include`.
-            missing_directories: `'error'` (the default) fails the run when a library path does not
-                exist, is not a directory, or is itself a skill package. `'skip'` leaves such a path out,
-                for conventional locations such as `.agents/skills` that a project may not have: one
-                that does not exist quietly, any other with a warning.
+            missing_directories: `'skip'` (the default) leaves out a library path that does not exist,
+                is not a directory, is itself a skill package, or the workspace raises `PermissionError`
+                for, so conventional locations such as `.agents/skills` that a project may not have work:
+                one that does not exist quietly, any other with a warning. `'error'` fails the run
+                instead, for a host that wants a misconfigured path to stop it.
             duplicate_names: `'error'` (the default) fails the run when two different `SKILL.md` files
                 share a name. `'keep_first'` keeps the one from the earlier directory and skips the
                 other with a warning, the way coding agents layer project skills over personal ones.
@@ -293,13 +306,25 @@ class Skills(AbstractCapability[AgentDepsT]):
         self._runs = WeakValueDictionary()
 
     @classmethod
+    def _bundled(
+        cls,
+        directories: str | Path | Sequence[str | Path],
+        *,
+        budget: DiscoveryBudget | None = None,
+    ) -> Self:
+        """Build a bundled-discovery `Skills`: missing folders skipped, first duplicate kept, confined to `working_dir`."""
+        skills = cls(directories, missing_directories='skip', duplicate_names='keep_first')
+        sources = tuple(replace(source, confine_to_working_dir=True, budget=budget) for source in skills._sources)
+        return replace_no_init(skills, _sources=sources)
+
+    @classmethod
     def from_spec(
         cls,
         directories: str | Sequence[str],
         *,
         include: Sequence[str] | None = None,
         exclude: Sequence[str] | None = None,
-        missing_directories: MissingDirectories = 'error',
+        missing_directories: MissingDirectories = 'skip',
         duplicate_names: DuplicateNames = 'error',
         unknown_names: UnknownNames = 'error',
         read_files: bool = False,
@@ -355,7 +380,8 @@ class Skills(AbstractCapability[AgentDepsT]):
         for value in values:
             if not isinstance(value, str):
                 raise TypeError(f'{name} must contain only skill names as strings.')
-            normalized.add(value)
+            # As the loader matches them, so a name read again for `load_skill` is selected the same way.
+            normalized.add(normalize_skill_name(value))
         return frozenset(normalized)
 
     @classmethod
@@ -364,7 +390,8 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         The field-by-field default would keep only the last configuration's directories, dropping the
         other libraries. A skill name selected by two configurations must name the same `SKILL.md`, or
-        a byte-identical copy, unless the later configuration has `duplicate_names='keep_first'`.
+        a byte-identical copy, unless the later configuration has `duplicate_names='keep_first'`. Bundled
+        discovery, as `Coder` adds, is dropped when an explicit configuration is among them.
         """
         first = capabilities[0]
         assert isinstance(first, cls)
@@ -372,11 +399,21 @@ class Skills(AbstractCapability[AgentDepsT]):
         for capability in capabilities:
             assert isinstance(capability, cls)
             sources.extend(source for source in capability._sources if source not in sources)
+        # Automatic discovery must not bypass an explicit selection or scanner.
+        explicit = [source for source in sources if not source.confine_to_working_dir]
         merged = replace_no_init(first)
-        merged._sources = tuple(sources)
+        merged._sources = tuple(explicit or sources)
         merged._toolset = merged._build_toolset()
         merged._untrusted_toolset = None
         return merged
+
+    def durable_traits(self) -> DurableTraits:
+        """Bundled discovery's patch, so a durable run recorded before `Coder` bundled skills replays without them."""
+        return DurableTraits(replay_patches=(_BUNDLED_PATCH,)) if self.is_bundled_default() else DurableTraits()
+
+    def is_bundled_default(self) -> bool:
+        """Bundled workspace discovery, which an explicit `Skills` from an earlier layer overrides."""
+        return all(source.confine_to_working_dir for source in self._sources)
 
     def _build_toolset(self) -> FunctionToolset[AgentDepsT] | None:
         if not any(source.read_files for source in self._sources):
@@ -451,7 +488,11 @@ class Skills(AbstractCapability[AgentDepsT]):
         `SKILL.md` or library path, an overlong description, or unsupported frontmatter. Raises `UserError` when a
         configuration without `workspace=` meets a run without a workspace.
         """
+        if self.is_bundled_default() and not await replay_patched(ctx, _BUNDLED_PATCH):
+            return CombinedCapability([])  # A durable run recorded before `Coder` bundled skills replays without them.
         if any(source.workspace is None for source in self._sources):
+            if self.is_bundled_default() and not ctx.workspace.attached:
+                return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
         entries, skipped = await self._read(ctx.workspace)
         self._report_skipped(ctx, entries, skipped)
@@ -485,8 +526,8 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         For a host that offers skills to a person as well as to the model, such as a `/code-review`
         command that sends `skill.render(arguments)` as a prompt. The catalog includes skills the model
-        may not load (`model_invocable`), and its `skipped` entries say which `SKILL.md` files and
-        library paths were left out, for the host to show.
+        may not load (`model_invocable`). Its `skipped` entries say which `SKILL.md` files and library
+        paths were left out, and its `advice` holds what a run would also warn about, for the host to show.
 
         Args:
             workspace: Where libraries without their own `workspace=` live, as the run's workspace
@@ -551,7 +592,8 @@ class Skills(AbstractCapability[AgentDepsT]):
 
     async def _load(self, run_workspace: Workspace | None) -> SkillCatalog:
         entries, skipped = await self._read(run_workspace)
-        return SkillCatalog(skills=tuple(entry.skill for entry in entries.values()), skipped=skipped)
+        skills = tuple(entry.skill for entry in entries.values())
+        return SkillCatalog(skills=skills, skipped=skipped, advice=tuple(self._advice(skills)))
 
     async def _read(
         self, run_workspace: Workspace | None, *, only: frozenset[str] | None = None
@@ -573,6 +615,8 @@ class Skills(AbstractCapability[AgentDepsT]):
                 duplicate_names=source.duplicate_names,
                 # A name read again need not be in every library.
                 unknown_names=source.unknown_names if only is None else 'skip',
+                confine_to_working_dir=source.confine_to_working_dir,
+                budget=source.budget,
             )
             messages.extend(skipped)
             for skill in skills:
@@ -595,7 +639,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         return by_name, tuple(messages)
 
     @staticmethod
-    def _advice(definitions: tuple[SkillDefinition, ...]) -> list[str]:
+    def _advice(definitions: Sequence[SkillDefinition]) -> list[str]:
         advice: list[str] = []
         overlong_descriptions = [
             f'{skill.name} ({len(skill.description):,} characters)'

@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import io
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -23,7 +24,7 @@ from pydantic_ai import Agent, ModelRequestContext, RunContext, models
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat, warm_imports
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.config import PluginSettings
@@ -76,7 +77,7 @@ async def main(root: Path, mode: str) -> None:
         'class Example(Plugin):\n'
         '    async def on_session_start(self, event):\n'
         '        assert isinstance(event, SessionStart)\n'
-        '        self.host.console.print(f"plugin start {event.settings.model} {event.settings.thinking}")\n'
+        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')} {event.reason}\")\n"
         '    async def on_session_end(self, event):\n'
         '        self.host.console.print("plugin end")\n'
         '    async def on_turn_start(self, event):\n'
@@ -210,7 +211,7 @@ async def main(root: Path, mode: str) -> None:
             else DEFAULT_PLUGINS,
             project=ProjectSettings(plugins=(PluginSettings(id='unapproved', factory='unapproved', enabled=False),)),
         )
-    conversations = SqliteConversationStore(database=root / 'sessions.db')
+    conversations = SqliteSessionStore(database=root / 'sessions.db')
     summaries = await conversations.listing()
     assert len(summaries) == 1, summaries
     saved = await conversations.get(conversation_id=summaries[0].id)
@@ -227,6 +228,8 @@ async def main(root: Path, mode: str) -> None:
     assert ('Goodbye.' if mode == 'unchanged' else 'Updated goodbye.') in text, text
     assert text.count('plugin end') == 3, text
     assert text.count('plugin start test False') == 2, text
+    # Each `/reload`, failed or not, loads the plugin again in the session it ended in.
+    assert re.findall(r'plugin start \S+ \S+ (\w+)', text) == ['startup', 'reloaded', 'reloaded'], text
     assert all(f'plugin turn {prompt}' in text for prompt in ('first', 'second', 'third')), text
     assert 'plugin command' in text, text
     assert 'disabled: must_not_be_imported (disabled)' in text, text
@@ -259,16 +262,16 @@ async def main(root: Path, mode: str) -> None:
 async def transcript_reload(root: Path) -> None:
     """Reload live transcript instances, including their nested lines and Markdown streams."""
     import pydantic_ai_pax.app as app
-    from pydantic_ai_pax.runtime.reloading import reload_clai
+    from pydantic_ai_pax.runtime.reloading import reload_pax
     from pydantic_ai_pax.ui.prompt import prompt_transcript
 
-    transcript = prompt_transcript.TranscriptBuffer(max_lines=3, max_chars=100)
+    transcript = prompt_transcript.TranscriptBuffer(max_lines=6, max_chars=100)
     transcript.write('before\n')
 
     def render(*, source: str, width: int) -> str:
         return source + '\n'
 
-    block = transcript.markdown(render=render, width=80, changed=lambda: None)
+    block = transcript.markdown(render=render, width=80)
     block.extend('markdown')
     block.write('markdown\n')
     model = TestModel(call_tools=[], custom_output_text='hello')
@@ -276,7 +279,7 @@ async def transcript_reload(root: Path) -> None:
     output = io.StringIO()
     for _ in range(2):
         previous_type = type(transcript)
-        shell = reload_clai(
+        shell = reload_pax(
             lambda: app.create_shell(
                 agent,
                 deps=None,

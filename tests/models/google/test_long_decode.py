@@ -23,12 +23,10 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from importlib.metadata import version
 from typing import Literal
 
 import httpx2
 import pytest
-from packaging.version import Version
 
 from pydantic_ai import Agent, capture_run_messages
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded
@@ -227,7 +225,7 @@ _ONE_REQUEST_CASES = [
                         provider_details={'thought_signature': _b64(b'signature')},
                     )
                 ],
-                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00008')),
+                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00016')),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
                 timestamp=IsDatetime(),
@@ -255,7 +253,7 @@ _ONE_REQUEST_CASES = [
                         provider_details={'thought_signature': _b64(b'signature')},
                     )
                 ],
-                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00008')),
+                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00016')),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
                 timestamp=IsDatetime(),
@@ -396,7 +394,7 @@ async def test_continued_requests_are_one_response(stream: bool, allow_model_req
                 ),
                 TextPart(content='4\n5'),
             ],
-            usage=RequestUsage(input_tokens=26, output_tokens=8, cost=Decimal('0.000132')),
+            usage=RequestUsage(input_tokens=26, output_tokens=8, cost=Decimal('0.000264')),
             model_name='gemini-4-argon',
             model_id='google:gemini-4-argon',
             timestamp=IsDatetime(),
@@ -529,14 +527,14 @@ async def test_failed_continuation_request_raises(
     """A continuation request that fails fails the model request.
 
     That includes an `HTTPStatusError` raised by a retrying transport that gave up on the status, or by a response
-    event hook, which google-genai lets through unwrapped, from inside the stream too. Streamed, google-genai 2.31.0
-    and later first send such a request 3 more times from the same continuation token, while they raise an error
-    status they read themselves at once. Not streamed, the output of the requests before it is lost, though billed.
+    event hook, which google-genai lets through unwrapped, from inside the stream too. Streamed, google-genai first
+    sends such a request 3 more times from the same continuation token, while it raises an error status it reads
+    itself at once. Not streamed, the output of the requests before it is lost, though billed.
     Streamed, the run keeps what was streamed as an interrupted response carrying the finished requests' usage.
     """
     requests: list[dict[str, object]] = []
     error = {'error': {'code': 503, 'message': 'The model is overloaded.', 'status': 'UNAVAILABLE'}}
-    attempts = 4 if stream and failure != 'status' and Version(version('google-genai')) >= Version('2.31.0') else 1
+    attempts = 4 if stream and failure != 'status' else 1
     responses: list[httpx2.Response | httpx2.HTTPStatusError] = [*_two_requests(stream)[:1]]
     for _ in range(attempts):
         failed: httpx2.Response | httpx2.HTTPStatusError = httpx2.Response(503, json=error)
@@ -564,7 +562,7 @@ async def test_failed_continuation_request_raises(
                             provider_details={'thought_signature': _b64(b'signature')},
                         )
                     ],
-                    usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00008')),
+                    usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00016')),
                     model_name='gemini-4-argon',
                     model_id='google:gemini-4-argon',
                     timestamp=IsDatetime(),
@@ -655,7 +653,7 @@ async def test_stream_drop_that_would_repeat_output_raises(allow_model_requests:
         [
             ModelResponse(
                 parts=[TextPart(content='1\n2\n')],
-                usage=RequestUsage(input_tokens=18, output_tokens=8, cost=Decimal('0.000116')),
+                usage=RequestUsage(input_tokens=18, output_tokens=8, cost=Decimal('0.000232')),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
                 timestamp=IsDatetime(),
@@ -695,7 +693,7 @@ _RECORDED_CASES = [
                     input_text_tokens=32986,
                     output_text_tokens=36396,
                     output_tokens=36396,
-                    cost=Decimal('0.429932'),
+                    cost=Decimal('0.859864'),
                 ),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
@@ -725,7 +723,7 @@ _RECORDED_CASES = [
                     input_text_tokens=65756,
                     output_text_tokens=72897,
                     output_tokens=72897,
-                    cost=Decimal('0.860482'),
+                    cost=Decimal('1.720964'),
                 ),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
