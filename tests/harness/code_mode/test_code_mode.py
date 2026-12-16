@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
-import os
 import re
 import sys
 import threading
@@ -6394,21 +6393,25 @@ class TestCodeModeOSAccess:
         assert isinstance(wrapper, CodeModeToolset)
         ctx = await build_ctx(None, wrapper)
         tools = await wrapper.get_tools(ctx)
+        control = await wrapper.call_tool('run_code', {'code': '1 + 1'}, ctx, tools['run_code'])
+        assert control.return_value == 2
         with pytest.raises(ModelRetry) as raised:
             await wrapper.call_tool('run_code', {'code': code.format(sentinel=sentinel_file)}, ctx, tools['run_code'])
         assert 'host-file-secret-16130' not in str(raised.value)
         assert 'env-secret-16130' not in str(raised.value)
 
-    async def test_mount_dir_refuses_path_traversal_escape(self, tmp_path: Path) -> None:
-        """A mounted directory read cannot escape the mount root through `..`.
+    @pytest.mark.parametrize('escape', ['/work/../secret.txt', '/work/link.txt'], ids=['parent-traversal', 'symlink'])
+    async def test_mount_dir_refuses_escape(self, escape: str, tmp_path: Path) -> None:
+        """A mounted directory read cannot leave the mount root through `..` or a symlink pointing outside.
 
-        An in-mount read succeeds first so the denials cannot pass because the mount itself is broken.
+        An in-mount read succeeds first so the denial cannot pass because the mount itself is broken.
         """
         mount_root = tmp_path / 'mount'
         mount_root.mkdir()
         (mount_root / 'in-mount.txt').write_text('in-mount')
         secret = tmp_path / 'secret.txt'
         secret.write_text('sibling-secret-16130')
+        (mount_root / 'link.txt').symlink_to(secret)
         wrapper = CodeMode[object](mount=MountDir(virtual_path='/work', host_path=str(mount_root))).get_wrapper_toolset(
             _build_function_toolset(add)
         )
@@ -6420,31 +6423,11 @@ class TestCodeModeOSAccess:
         result = await wrapper.call_tool('run_code', {'code': control}, ctx, tools['run_code'])
         assert result.return_value == 'in-mount'
 
-        escape = "from pathlib import Path\nPath('/work/../secret.txt').read_text()"
         with pytest.raises(ModelRetry) as raised:
-            await wrapper.call_tool('run_code', {'code': escape}, ctx, tools['run_code'])
+            await wrapper.call_tool(
+                'run_code', {'code': f"from pathlib import Path\nPath('{escape}').read_text()"}, ctx, tools['run_code']
+            )
         assert 'sibling-secret-16130' not in str(raised.value)
-        assert secret.read_text() == 'sibling-secret-16130'
-
-    async def test_mount_dir_refuses_symlink_escape(self, tmp_path: Path) -> None:
-        """A mounted directory read cannot escape the mount root through a symlink pointing outside."""
-        mount_root = tmp_path / 'mount'
-        mount_root.mkdir()
-        secret = tmp_path / 'secret.txt'
-        secret.write_text('sibling-secret-16130')
-        os.symlink(secret, mount_root / 'link.txt')
-        wrapper = CodeMode[object](mount=MountDir(virtual_path='/work', host_path=str(mount_root))).get_wrapper_toolset(
-            _build_function_toolset(add)
-        )
-        assert isinstance(wrapper, CodeModeToolset)
-        ctx = await build_ctx(None, wrapper)
-        tools = await wrapper.get_tools(ctx)
-
-        code = "from pathlib import Path\nPath('/work/link.txt').read_text()"
-        with pytest.raises(ModelRetry) as raised:
-            await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
-        assert 'sibling-secret-16130' not in str(raised.value)
-        assert secret.read_text() == 'sibling-secret-16130'
 
 
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
