@@ -571,7 +571,7 @@ print(TaskBoardPart.kind)
 #> tasks.task_board
 ```
 
-After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. Pass `keep_latest=()` to keep only the single latest part of the kind.
+After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. One it keeps stays where it was, after the restored latest part, until a later compaction drops it: a compaction that keeps older messages but drops newer ones should drop the older parts of a kept key too. Pass `keep_latest=()` to keep only the single latest part of the kind.
 
 A key is never retired: once a part has had a key, the latest part with that key is added again after every later compaction. So key a kind by fields with a small, bounded set of values, such as a memory scope, and not by something that keeps growing, such as a task ID.
 
