@@ -110,8 +110,29 @@ class TestConcurrencyLimiter:
         assert limiter.waiting_count == 0
 
     @pytest.mark.parametrize('anyio_backend', ['asyncio'])
+    async def test_pending_native_cancellation_precedes_backpressure(self, anyio_backend: str):
+        """Test native asyncio cancellation at the queue limit without a provider request."""
+        assert anyio_backend == 'asyncio'
+        limiter = ConcurrencyLimiter(max_running=1, max_queued=0)
+
+        async def cancelled():
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await limiter.acquire('cancelled caller')
+
+        async with get_concurrency_context(limiter, 'holder'):
+            contender = asyncio.create_task(cancelled())
+            with pytest.raises(asyncio.CancelledError):
+                await contender
+            assert limiter.waiting_count == 0
+
+    @pytest.mark.parametrize('anyio_backend', ['asyncio'])
     async def test_cancel_after_slot_handoff(self, anyio_backend: str):
-        """Cancelling a queued task after a slot is handed to it gives the slot back."""
+        """Cancelling a queued task after a slot is handed to it gives the slot back.
+
+        This test exercises native asyncio cancellation before the waiter resumes, without a provider request.
+        """
         assert anyio_backend == 'asyncio'
         limiter = ConcurrencyLimiter(max_running=1)
         await limiter.acquire('holder')
@@ -142,36 +163,24 @@ class TestConcurrencyLimiter:
         with pytest.raises(UserError, match=f'max_running must be >= 1, got {max_running}'):
             ConcurrencyLimit(max_running=max_running)
 
-    async def test_waiting_count_tracking(self):
-        """Test that waiting_count is accurately tracked."""
+    async def test_waiting_count_and_fifo(self):
+        """Track local waiter registration and FIFO handoff without a provider request."""
         limiter = ConcurrencyLimiter(max_running=1)
-        started = anyio.Event()
-        release = anyio.Event()
+        acquired: list[int] = []
 
-        async def holder():
+        async def waiter(index: int):
             async with get_concurrency_context(limiter, 'test'):
-                started.set()
-                await release.wait()
-
-        async def waiter():
-            async with get_concurrency_context(limiter, 'test'):
-                pass
+                acquired.append(index)
 
         async with anyio.create_task_group() as tg:
-            tg.start_soon(holder)
-            await started.wait()
+            async with get_concurrency_context(limiter, 'holder'):
+                assert limiter.waiting_count == 0
+                for index in range(3):
+                    tg.start_soon(waiter, index)
+                    await anyio.wait_all_tasks_blocked()
+                    assert limiter.waiting_count == index + 1
 
-            # Now limiter is held, check waiting count as we add waiters
-            assert limiter.waiting_count == 0
-
-            for _ in range(3):
-                tg.start_soon(waiter)
-            # Each waiter registers, then parks on the limiter: once every task is blocked, all three have. (No clock, so
-            # a runner too loaded to schedule this process for a while can't time the test out.)
-            await anyio.wait_all_tasks_blocked()
-            assert limiter.waiting_count == 3
-
-            release.set()
+        assert acquired == [0, 1, 2]
         assert limiter.waiting_count == 0
 
     async def test_backpressure_raises(self):
