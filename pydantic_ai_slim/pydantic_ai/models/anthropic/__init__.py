@@ -111,6 +111,7 @@ from .. import (
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
+    _fit_tool_call_ids,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
@@ -3277,6 +3278,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
+        # `Model.prepare_messages` fits the IDs first, and this pass then changes nothing. A request it didn't
+        # prepare, like the continuation of a suspended response or a direct `Model.request`, is fitted here.
+        messages = _fit_tool_call_ids(messages, self.profile)
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(

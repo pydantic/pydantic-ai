@@ -237,9 +237,6 @@ class WrapperModel(Model):
     def _unified_effort(self, model_settings: ModelSettings | None) -> ThinkingEffort | None:
         return self.wrapped._unified_effort(model_settings)
 
-    def _restricts_tool_call_id_characters(self) -> bool:
-        return self.wrapped._restricts_tool_call_id_characters()
-
     def prepare_messages(
         self,
         messages: list[ModelMessage],

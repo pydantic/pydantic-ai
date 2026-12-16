@@ -2270,10 +2270,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return break_special_tokens(formatted)
         return formatted
 
-    def _restricts_tool_call_id_characters(self) -> bool:
-        """Whether this model's profile sets `restricts_tool_call_id_characters`."""
-        return self.profile.get('restricts_tool_call_id_characters', False)
-
     def prepare_messages(
         self,
         messages: list[ModelMessage],

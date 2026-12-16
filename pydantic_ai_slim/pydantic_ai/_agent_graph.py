@@ -5377,7 +5377,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         else:
             model_request_parameters = _with_outgoing_reveal_state(model_request_parameters, list(messages))
             request_context.model_request_parameters = model_request_parameters
-            if _continuation_needs_prepare(messages, model):
+            if _continuation_needs_prepare(messages):
                 # Projection can split a foreign native tool-search exchange into a trailing
                 # `ModelRequest` next to an existing one. Only merge: the suspended tail is the live
                 # frontier, so its tool calls must not get synthesized returns.
@@ -7376,26 +7376,13 @@ def _record_model_settings_changes(
     return wanted
 
 
-def _continuation_needs_prepare(messages: list[_messages.ModelMessage], model: models.Model) -> bool:
+def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:
     """Whether a continuation's history must go through `Model.prepare_messages` before it is sent.
 
     Instruction state needs rendering, and so do capability parts: `prepare_messages` renders them, so a
-    continuation never hands one to a model's adapter. So does a function tool call ID that `model`'s profile
-    restricts the characters of and that doesn't fit, which `prepare_messages` replaces with a hash.
+    continuation never hands one to a model's adapter.
     """
-    return (
-        _has_instruction_state(messages)
-        or has_capability_parts(messages)
-        or (
-            model._restricts_tool_call_id_characters()  # pyright: ignore[reportPrivateUsage]
-            and any(
-                isinstance(part, _messages.ToolCallPart | _messages.ToolReturnPart)
-                and not models._tool_call_id_fits(part.tool_call_id, None)  # pyright: ignore[reportPrivateUsage]
-                for message in messages
-                for part in message.parts
-            )
-        )
-    )
+    return _has_instruction_state(messages) or has_capability_parts(messages)
 
 
 def _with_outgoing_reveal_state(

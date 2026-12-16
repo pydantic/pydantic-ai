@@ -10,7 +10,9 @@ String should match pattern '^[a-zA-Z0-9_-]+$'` (https://github.com/pydantic/pyd
 from __future__ import annotations as _annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -24,6 +26,11 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentedModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 
 from ..._inline_snapshot import snapshot
@@ -57,6 +64,10 @@ with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.gateway import gateway_provider
+
+with try_import() as temporal_imports_successful:
+    from pydantic_ai.durable_exec.temporal import _model as temporal_model_module
+    from pydantic_ai.durable_exec.temporal._model import TemporalModel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
@@ -315,17 +326,36 @@ async def test_valid_tool_call_id_is_sent_unchanged(allow_model_requests: None, 
     assert sent == [ANTHROPIC_TOOL_CALL_ID, ANTHROPIC_TOOL_CALL_ID]
 
 
-async def _sent_tool_ids_continuing(profile: ModelProfile) -> list[str]:
-    history = _history(GEMINI_TOOL_CALL_ID)[:-1] + [
-        ModelResponse(parts=[TextPart(content='Checking.')], state='suspended', provider_name='anthropic')
+def _never_called(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    raise NotImplementedError  # pragma: no cover
+
+
+def _suspended_history(pinned_model_id: str | None = None, *, provider_name: str = 'anthropic') -> list[ModelMessage]:
+    """A history over a foreign ID that ends in a suspended response, as a `pause_turn` leaves it."""
+    return [
+        *_history(GEMINI_TOOL_CALL_ID)[:-1],
+        ModelResponse(
+            parts=[TextPart(content='Checking.')],
+            state='suspended',
+            provider_name=provider_name,
+            metadata={'__pydantic_ai__': {'fallback_model_id': pinned_model_id}} if pinned_model_id else None,
+        ),
     ]
+
+
+def _claude(restricts: bool = True) -> tuple[AnthropicModel, Any]:
     mock_client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text=_REPLY, type='text')], BetaUsage(input_tokens=5, output_tokens=5))
     )
     model = AnthropicModel(
-        'claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client), profile=profile
+        'claude-haiku-5-5',
+        provider=AnthropicProvider(anthropic_client=mock_client),
+        profile=ModelProfile(restricts_tool_call_id_characters=restricts),
     )
-    await Agent(model).run(None, message_history=history)
+    return model, mock_client
+
+
+def _sent_ids(mock_client: Any) -> list[str]:
     (kwargs,) = get_mock_chat_completion_kwargs(mock_client)
     return [
         block.get('id') or block['tool_use_id']
@@ -336,19 +366,93 @@ async def _sent_tool_ids_continuing(profile: ModelProfile) -> list[str]:
     ]
 
 
-async def test_foreign_tool_call_id_is_hashed_when_continuing_a_suspended_response(allow_model_requests: None) -> None:
+WRAPPERS: dict[str, Callable[[AnthropicModel], Model]] = {
+    'bare': lambda model: model,
+    'wrapper': WrapperModel,
+    'instrumented': InstrumentedModel,
+    'fallback': lambda model: FallbackModel(FunctionModel(_never_called, model_name='other'), model),
+    'wrapper_of_fallback': lambda model: WrapperModel(
+        FallbackModel(FunctionModel(_never_called, model_name='other'), model)
+    ),
+    'instrumented_of_wrapper_of_fallback': lambda model: InstrumentedModel(
+        WrapperModel(FallbackModel(FunctionModel(_never_called, model_name='other'), model))
+    ),
+}
+
+
+@pytest.mark.parametrize('wrap', WRAPPERS.values(), ids=WRAPPERS.keys())
+async def test_foreign_tool_call_id_is_hashed_when_continuing_a_suspended_response(
+    allow_model_requests: None, wrap: Callable[[AnthropicModel], Model]
+) -> None:
     """A unit test, not a VCR one: a `pause_turn` continuation over a foreign ID needs a mocked client.
 
-    Continuing a suspended response skips `prepare_messages` unless the history holds instruction state,
-    capability parts or an ID the profile restricts, so the ID fitting has to run on that path too, and send
-    the hashes the first request sent.
+    A continuation of a suspended response skips `Model.prepare_messages` unless its history holds instruction
+    state or capability parts, so `AnthropicModel` fits the IDs where it maps the history. It reads its own
+    profile there, so whatever wraps it (a wrapper, `FallbackModel`, instrumentation) is never asked, and it
+    sends the hashes the first request sent.
     """
-    first_request = await _sent_tool_ids(_history(GEMINI_TOOL_CALL_ID), stream=False)
-    assert await _sent_tool_ids_continuing({'restricts_tool_call_id_characters': True}) == first_request
+    model, mock_client = _claude()
+    await Agent(wrap(model)).run(None, message_history=_suspended_history(model.model_id))
+    assert _sent_ids(mock_client) == await _sent_tool_ids(_history(GEMINI_TOOL_CALL_ID), stream=False)
 
 
+@pytest.mark.parametrize('wrap', WRAPPERS.values(), ids=WRAPPERS.keys())
 async def test_foreign_tool_call_id_is_sent_as_stored_when_continuing_without_the_flag(
-    allow_model_requests: None,
+    allow_model_requests: None, wrap: Callable[[AnthropicModel], Model]
 ) -> None:
     """A unit test, not a VCR one: the flag-off side of the continuation, where the history isn't rewritten."""
-    assert await _sent_tool_ids_continuing({}) == [GEMINI_TOOL_CALL_ID, GEMINI_TOOL_CALL_ID]
+    model, mock_client = _claude(restricts=False)
+    await Agent(wrap(model)).run(None, message_history=_suspended_history(model.model_id))
+    assert _sent_ids(mock_client) == [GEMINI_TOOL_CALL_ID, GEMINI_TOOL_CALL_ID]
+
+
+@pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
+async def test_foreign_tool_call_id_is_hashed_when_continuing_under_temporal_using_model(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A unit test, not a VCR one: the agent's default model isn't Anthropic and `using_model()` picks the Claude one.
+
+    The activity runs inline, so the workflow-side checks see the default model and the model call sees Claude.
+    """
+    model, mock_client = _claude()
+    temporal_model = TemporalModel(
+        FunctionModel(_never_called, model_name='default'),
+        activity_name_prefix='test__foreign_ids',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+        models={'claude': model},
+    )
+
+    async def run_activity_inline(activity: Callable[..., Awaitable[ModelResponse]], args: list[Any], **_: Any):
+        return await activity(*args)
+
+    monkeypatch.setattr(temporal_model_module.workflow, 'in_workflow', lambda: True)
+    monkeypatch.setattr(temporal_model_module, 'execute_activity', run_activity_inline)
+
+    with temporal_model.using_model('claude'):
+        await Agent(temporal_model).run(None, message_history=_suspended_history())
+    assert _sent_ids(mock_client) == await _sent_tool_ids(_history(GEMINI_TOOL_CALL_ID), stream=False)
+
+
+async def test_foreign_tool_call_id_is_hashed_in_a_direct_request(allow_model_requests: None) -> None:
+    """A unit test, not a VCR one: `Model.request` is public and doesn't run `prepare_messages`."""
+    model, mock_client = _claude()
+    await model.request(_suspended_history()[:-1], None, ModelRequestParameters())
+    assert _sent_ids(mock_client) == await _sent_tool_ids(_history(GEMINI_TOOL_CALL_ID), stream=False)
+
+
+class _CountsPrepares(FunctionModel):
+    prepares = 0
+
+    def prepare_messages(
+        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None = None
+    ) -> list[ModelMessage]:
+        self.prepares += 1
+        return super().prepare_messages(messages, model_request_parameters)
+
+
+async def test_another_models_continuation_over_a_foreign_id_is_not_prepared() -> None:
+    """A model without the flag resumes a suspended response over a foreign ID as it did before: unprepared."""
+    model = _CountsPrepares(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='other')
+    await Agent(model).run(None, message_history=_suspended_history(provider_name='function'))
+    assert model.prepares == 0

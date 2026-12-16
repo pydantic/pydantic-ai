@@ -550,30 +550,6 @@ async def test_resumed_continuation_gets_a_fresh_deadline():
     assert (response.model_name, response.failed_attempts) == ('pinned', None)
 
 
-async def test_resumed_continuation_through_a_wrapper_of_a_fallback_model():
-    """A wrapper around a `FallbackModel`, which has no profile, resumes a suspended response like the bare model."""
-
-    async def answer_after_a_checkpoint(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        await anyio.lowlevel.checkpoint()
-        return ModelResponse(parts=[TextPart('answer')])
-
-    pinned = FunctionModel(answer_after_a_checkpoint, model_name='pinned')
-    suspended = ModelResponse(
-        parts=[TextPart('working')],
-        model_name='pinned',
-        provider_response_id='job',
-        state='suspended',
-        metadata={'__pydantic_ai__': {'fallback_model_id': pinned.model_id}},
-    )
-    model = WrapperModel(FallbackModel(pinned, FunctionModel(answer, model_name='fallback')))
-
-    result = await Agent(model).run(message_history=[ModelRequest.user_text_prompt('hello'), suspended])
-
-    response = result.all_messages()[-1]
-    assert isinstance(response, ModelResponse)
-    assert response.model_name == 'pinned'
-
-
 async def test_nested_fallback_gives_each_inner_model_a_deadline():
     inner = FallbackModel(
         FunctionModel(hang, model_name='inner-primary', settings={'request_timeout': SHORT_TIMEOUT}),
