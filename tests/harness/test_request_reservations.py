@@ -51,7 +51,7 @@ async def test_parallel_tool_call_judgments_count_once_in_flight() -> None:
     async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         judge_calls.append('no')
         await asyncio.sleep(0)
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'yes'})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
 
     def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:

@@ -1439,9 +1439,6 @@ class TestMCPToolsetIntegration:
 
         async def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             sampled.append('sampled')
-            if len(sampled) == asked:
-                # Nothing was refused, which is what a request limit that doesn't reserve looks like.
-                in_flight.set()
             if MCP_SDK_V2:
                 # MCP SDK v1's client runs each sampling callback inside its receive loop, so the next request
                 # isn't read until this one returns: waiting there would deadlock, and they can't overlap.
@@ -1449,10 +1446,10 @@ class TestMCPToolsetIntegration:
             return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
 
         def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            usage = RequestUsage(input_tokens=10, output_tokens=5)
-            if len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart('sample_at_once', {})], usage=usage)
-            return ModelResponse(parts=[TextPart('done')], usage=usage)
+            # Only the first request is ever sent: the follow-up is refused at the limit.
+            return ModelResponse(
+                parts=[ToolCallPart('sample_at_once', {})], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
 
         toolset = MCPToolset(make_legacy_client(server))
         toolset.set_sampling_model(FunctionModel(sample))

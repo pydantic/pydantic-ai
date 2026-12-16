@@ -1482,6 +1482,23 @@ class TestLLMReminder:
         # Skipping generation on a spent budget is documented behavior, not a failure to warn about.
         assert _reminder_records(caplog) == []
 
+    async def test_a_called_reminder_skips_generation_on_a_spent_budget(self) -> None:
+        """A wrapper that calls the built-in `__call__` gets `GoalReanchor` text when the parent's request is the last one."""
+        generated: dict[str, str] = {}
+
+        class Wrapper(LLMReminder[None]):
+            async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+                return await super().__call__(ctx)
+
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')])),
+            capabilities=[SystemReminders(dynamic_reminders=[Wrapper(interval=1, model=_capture_model(generated))])],
+        )
+        usage = RunUsage(requests=1)
+        await agent.run('ship the fix', usage=usage, usage_limits=UsageLimits(request_limit=2))
+        assert generated == {}
+        assert usage.requests == 2
+
     async def test_generation_fits_a_request_limit_of_two(self) -> None:
         """The parent's request and one generation make exactly two requests, which `request_limit=2` allows."""
         generated: dict[str, str] = {}
