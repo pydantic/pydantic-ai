@@ -411,7 +411,10 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
 
 
 async def test_a_snapshot_after_a_turn_keeps_that_turns_items(tmp_path: Path) -> None:
-    """A turn a peer message started has no prompt item: a snapshot after it ends keeps its items for `turn_items`."""
+    """A turn a peer message started has no prompt item: a snapshot after it ends keeps its items for `turn_items`.
+
+    The view's message-state handling alone, with no model or provider request, so no VCR test.
+    """
     async with serving(Agent(TestModel()), tmp_path) as served:
         snapshot = await served.client.state()
     earlier = [Item(id='u', kind='user', text='Go'), Item(id='a', kind='assistant', text='Earlier answer')]
@@ -431,7 +434,10 @@ async def test_a_snapshot_after_a_turn_keeps_that_turns_items(tmp_path: Path) ->
 
 
 async def test_messages_that_wake_a_session_count_as_its_one_turn() -> None:
-    """Two messages delivered before the turn they woke starts are read by that turn, so it alone is waited for."""
+    """Two messages delivered before the turn they woke starts are read by that turn, so it alone is waited for.
+
+    The view's message-state handling alone, with no model or provider request, so no VCR test.
+    """
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
     view.sent_message('started')
     view.sent_message('started')

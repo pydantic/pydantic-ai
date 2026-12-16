@@ -1107,7 +1107,7 @@ async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> N
 
 
 async def test_shell_lines_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
-    """A `!` or `!!` shell line would run in the workspace bypassing its permissions."""
+    """A `!` or `!!` shell line would reach the workspace session as the orchestrator's text, never run, so it is refused."""
     async with parent(tmp_path) as made:
         workspace = await created(made.tools, repository)
         refusal = 'Error: Send prompts only.'
