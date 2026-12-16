@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 
@@ -36,7 +37,7 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-async def _run_with_limit(engine: str, *, replays: bool, limits: CodeModeResourceLimits) -> None:
+async def _run_with_limit(engine: str, *, replays: bool, limits: CodeModeResourceLimits | Literal['unlimited']) -> None:
     agent = Agent[object, str](
         FunctionModel(_model),
         name='replayed_time_limit_warning',
@@ -61,10 +62,13 @@ async def test_ignored_time_limit_warns_once_per_engine() -> None:
 
 
 async def test_time_limit_that_is_kept_or_unset_does_not_warn() -> None:
-    """Nothing is ignored for an engine that keeps the limit, or when no limit was set or `None` asks for none."""
+    """Nothing is ignored for an engine that keeps the limit, or when no limit was set or `None` or `'unlimited'` asks
+    for none.
+    """
     await _run_with_limit('Prefect', replays=False, limits={'max_duration_seconds': 5})
     await _run_with_limit('DBOS', replays=True, limits={'max_memory': 64 * 1024 * 1024})
     await _run_with_limit('DBOS', replays=True, limits={'max_duration_seconds': None})  # pyright: ignore[reportArgumentType]
+    await _run_with_limit('DBOS', replays=True, limits='unlimited')
 
 
 async def test_warning_promoted_to_an_error_is_not_remembered() -> None:
