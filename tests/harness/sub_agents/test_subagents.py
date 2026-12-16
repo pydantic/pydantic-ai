@@ -1480,7 +1480,7 @@ steer: decide\
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from pydantic_ai._run_durability import RunDurability
-        from pydantic_ai.agent import _ask_replay_patches
+        from pydantic_ai.agent import _ask_replay_patches  # pyright: ignore[reportPrivateUsage]
 
         probes: list[str] = []
 
@@ -1543,7 +1543,7 @@ steer: decide\
                 # An activity retry on another worker must refuse from the very same dispatch payload.
                 for _ in range(2):
                     worker_ctx = DurableRunContext.deserialize_run_context(wire, ctx.deps)
-                    worker = roster().get_toolset()
+                    worker = toolset_of(roster())
                     assert isinstance(worker, WrapperToolset)
                     leaf = worker.wrapped
                     assert (
