@@ -70,9 +70,11 @@ async def test_reload_keeps_the_database_folder_as_typed(tmp_path: Path, monkeyp
 
     stores: list[SettingsStore | None] = []
 
-    def record(mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None) -> object:
+    def record(
+        mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None, managed: None = None
+    ) -> object:
         stores.append(store)
-        return session_permissions(mode, store=store)
+        return session_permissions(mode, store=store, managed=managed)
 
     monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', rebuild)
     monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.session_permissions', record)
