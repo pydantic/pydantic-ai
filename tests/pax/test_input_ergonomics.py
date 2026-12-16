@@ -1119,15 +1119,16 @@ async def test_unavailable_checkpoint_queues_the_draft_after_the_turn(submit: st
         assert live.queued_messages == ('older', 'during teardown') and live.buffer.text == ''
 
 
-@pytest.mark.parametrize('mode', ['next-checkpoint', 'after-turn'])
-async def test_the_steer_key_does_what_send_does_not(mode: BusyDelivery) -> None:
+@pytest.mark.parametrize(
+    ('mode', 'accepting'), [('next-checkpoint', True), ('after-turn', True), ('after-turn', False)]
+)
+async def test_the_steer_key_does_what_send_does_not(mode: BusyDelivery, accepting: bool) -> None:
     """The steer key is the explicit other timing: a follow-up after the turn where Send steers, else steering (#18334).
 
     With after-turn delivery a draft the run refuses is still queued once, saying why, rather than held.
     """
     async with editor() as (live, _, _):
         live.busy_delivery = lambda: mode
-        accepting = mode == 'next-checkpoint'
         tried: list[str] = []
 
         def steer(text: str) -> bool:
@@ -1139,14 +1140,17 @@ async def test_the_steer_key_does_what_send_does_not(mode: BusyDelivery) -> None
             live.submit('older')
             live.feed('paste', 'follow up')
             live.feed('alt-enter')
-            assert live.buffer.text == '' and live.queued_messages == ('older', 'follow up')
-            if accepting:
-                assert tried == [] and live.notice == ''
+            assert live.buffer.text == ''
+            if mode == 'next-checkpoint':
+                assert tried == [] and live.notice == '' and live.queued_messages == ('older', 'follow up')
+            elif accepting:
+                assert tried == ['follow up'] and live.notice == '' and live.queued_messages == ('older',)
             else:
-                assert tried == ['follow up']
+                assert tried == ['follow up'] and live.queued_messages == ('older', 'follow up')
                 assert live.notice == 'Run not accepting steering; queued after this turn.'
             live.feed('escape')
-        assert [await live.read(), await live.read()] == ['older', 'follow up']
+        queued = [await live.read() for _ in live.queued_messages]
+        assert queued == (['older'] if mode == 'after-turn' and accepting else ['older', 'follow up'])
 
 
 @pytest.mark.parametrize('older_entries', [False, True])
