@@ -3687,8 +3687,12 @@ def test_a_retarget_while_the_merge_group_reads_a_pull_request_rereads_its_chang
 
 def test_gh_cli_changed_between_names_renames_and_gives_up_on_a_full_page(monkeypatch: pytest.MonkeyPatch) -> None:
     pages = {
-        'few': {'files': [{'filename': 'a.toml', 'previous_filename': 'b.toml'}, {'filename': 'c.py'}]},
-        'full': {'files': [{'filename': f'f{n}.py'} for n in range(100)]},
+        'few': {
+            'status': 'ahead',
+            'files': [{'filename': 'a.toml', 'previous_filename': 'b.toml'}, {'filename': 'c.py'}],
+        },
+        'diverged': {'status': 'diverged', 'files': [{'filename': 'a.toml'}]},
+        'full': {'status': 'ahead', 'files': [{'filename': f'f{n}.py'} for n in range(100)]},
     }
     answer = ['few']
     calls: list[str] = []
@@ -3702,6 +3706,8 @@ def test_gh_cli_changed_between_names_renames_and_gives_up_on_a_full_page(monkey
     assert github.changed_between('x', 'y') == {'a.toml', 'b.toml', 'c.py'}
     assert calls == ['repos/o/r/compare/x...y?per_page=100']
     answer[0] = 'full'
+    assert github.changed_between('x', 'y') is None
+    answer[0] = 'diverged'
     assert github.changed_between('x', 'y') is None
 
 
@@ -3728,3 +3734,21 @@ def test_a_long_branch_is_walked_without_reading_the_pushes_that_leave_the_coold
 
     assert not judged(third).failures
     assert 'must not be @maintainer, @writer' in judged(MAINTAINER).failures[1]
+
+
+def test_a_push_to_a_lockfile_that_a_later_push_renamed_still_excludes_its_pusher() -> None:
+    """The earlier push touched only the lockfile's old path, which the head no longer has."""
+    widened = lockfile(packages='termflow-md = "2026-12-09T00:00:00Z"')
+    pushes = [push(BRANCHED, HEAD, WRITER), push(PUSHED, BRANCHED, MAINTAINER), push(NO_COMMIT, PUSHED, WRITER)]
+    github = cooldown_github(None, widened, path='new/uv.lock', pushes=pushes, reviews=[review(user=MAINTAINER)])
+    github.files = [ChangedFile(filename='new/uv.lock', previous_filename='old/uv.lock', status='renamed')]
+    github.texts |= {
+        ('old/uv.lock', OLD_HEAD): lockfile(),
+        ('old/uv.lock', PUSHED): lockfile(),
+        ('old/uv.lock', BRANCHED): widened,
+    }
+    github.compared = {
+        (BRANCHED, HEAD): {'old/uv.lock', 'new/uv.lock'},
+        (PUSHED, BRANCHED): {'old/uv.lock'},
+    }
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]

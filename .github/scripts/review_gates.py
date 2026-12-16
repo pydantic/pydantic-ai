@@ -750,7 +750,7 @@ def cooldown_exemption(
 ) -> Verdict:
     """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
 
-    The trigger compares, for each directory with a changed `pyproject.toml` or `uv.toml`, the cutoffs uv applies
+    The trigger compares, for each directory with a changed `pyproject.toml`, `uv.toml` or `uv.lock`, the cutoffs uv applies
     there at the merge base and at the head. The approver must hold write access on the current head and be neither the
     author nor an account that pushed a change to a widened key that the head still carries. A review's `commit_id`
     ties an approval to the head.
@@ -793,7 +793,11 @@ def cooldown_exemption(
         str(PurePosixPath(directory, name))
         for directory in {*widened, *(src for found in sources.values() for src in found)}
         for name in ('uv.toml', COOLDOWN_PROJECT)
-    } | {directory for directory in widened if PurePosixPath(directory).name == COOLDOWN_LOCK}
+    } | {
+        path
+        for path in (*widened, *(src for found in sources.values() for src in found))
+        if PurePosixPath(path).name == COOLDOWN_LOCK
+    }
 
     def unchanged(before: str, after: str) -> bool:
         """A push that touches none of the files the keys come from leaves every widened key as it was."""
@@ -1323,6 +1327,7 @@ class _ComparedFile(BaseModel):
 
 
 class _ComparedFiles(BaseModel):
+    status: str
     files: list[_ComparedFile]
 
 
@@ -1519,9 +1524,13 @@ class ReviewGhCli(GhCli):
         return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
 
     def changed_between(self, base: str, head: str) -> set[str] | None:
-        """The paths that differ between two commits, old names of renames included; `None` when the list may be partial."""
+        """The paths that differ between two commits, old names of renames included.
+
+        `None` when the list may differ from the commits' own difference: the comparison is three-dot, so it equals the
+        difference only when `base` is an ancestor of `head`, and the files come in one page.
+        """
         compared = _ComparedFiles.model_validate_json(self._api(f'{self._repo}/compare/{base}...{head}?per_page=100'))
-        if len(compared.files) >= 100:
+        if compared.status not in {'ahead', 'identical'} or len(compared.files) >= 100:
             return None
         return {path for file in compared.files for path in (file.filename, file.previous_filename) if path}
 
