@@ -111,7 +111,8 @@ def render_history_as_data(
     speak in the application's voice, and a line in it that looks like another message stays inside its element.
     A file attached to a user prompt is never sent: the description or text of it that
     [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] recorded in the history follows the prompt as an
-    element of its own, at authority `none`, and a file without one is named in the prompt's `omitted` attribute.
+    element of its own, at authority `none`, and a file without one is named in the prompt's `omitted` attribute. A
+    file a tool returned is named in its result as the model is told of it in a text-only one: `See file <identifier>.`
     Instructions, system prompts (unless `include_system`) and reasoning aren't included. Give the model that reads
     it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
 
@@ -404,12 +405,14 @@ def _describe(
                 {'authority': effective_authority(part)} if part.speaker == 'user' else plain,
             )
         case ToolReturnPart():
-            retried = part.outcome == 'retried'
+            # A file the tool returned is named as the model was told of it in a text-only result (`See file <id>.`),
+            # never sent.
+            text, _ = part.model_response_str_and_user_content(wrap_if_error=False)
             attributes = {**plain, 'tool': part.tool_name, 'call_id': part.tool_call_id}
-            if retried:
+            if part.outcome == 'retried':
                 cause = part.retry.cause if part.retry is not None else None
-                return 'retry', part.model_response_str(wrap_if_error=False), {**attributes, 'cause': cause}
-            return 'tool_return', part.model_response_str(wrap_if_error=False), {**attributes, 'outcome': part.outcome}
+                return 'retry', text, {**attributes, 'cause': cause}
+            return 'tool_return', text, {**attributes, 'outcome': part.outcome}
         case NativeToolReturnPart():
             return (
                 'tool_return',
