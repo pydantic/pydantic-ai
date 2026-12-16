@@ -843,6 +843,14 @@ async def test_a_servers_reported_name_never_reaches_the_application_voice():
     assert hostile not in str(received.messages)
 
 
+_LOWERED_PLUGIN_CATALOG_ENTRY = InstructionDeltaPart(
+    id=InstructionId(CapabilityInstructionSource(''), name='deferred_description.plugin'),
+    content='plugin: A plugin.',
+    source=CapabilitySource(capability_id=':deferred_description.plugin', authority='none'),
+)
+"""The catalog entry of the lowered deferred `plugin` capability, stated as data rather than in the catalog."""
+
+
 async def test_a_lowered_deferred_capability_states_its_instructions_as_framed_data_once_loaded():
     received = Received()
     responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'plugin'}, tool_call_id='load')])]
@@ -859,11 +867,12 @@ async def test_a_lowered_deferred_capability_states_its_instructions_as_framed_d
     result = await agent.run('Hi')
 
     assert statements(result.all_messages()) == [
+        _LOWERED_PLUGIN_CATALOG_ENTRY,
         InstructionDeltaPart(
             id=InstructionId(CapabilityInstructionSource('plugin')),
             content='Plugin note.',
             source=CapabilitySource(capability_id='plugin', authority='none'),
-        )
+        ),
     ]
     assert last_request_texts(received.messages[-1])[-1] == (
         '<capability_instructions>Plugin note.</capability_instructions>'
@@ -890,11 +899,12 @@ async def test_a_lowered_dynamic_capabilitys_deferred_child_states_its_instructi
     result = await agent.run('Hi')
 
     assert statements(result.all_messages()) == [
+        _LOWERED_PLUGIN_CATALOG_ENTRY,
         InstructionDeltaPart(
             id=InstructionId(CapabilityInstructionSource('plugin')),
             content='Plugin note.',
             source=CapabilitySource(capability_id='plugin', authority='none'),
-        )
+        ),
     ]
     assert last_request_texts(received.messages[-1])[-1] == (
         '<capability_instructions>Plugin note.</capability_instructions>'
@@ -997,9 +1007,12 @@ async def test_a_loaded_capability_whose_authority_alone_changed_is_stated_again
     first = await _loading_agent('user').run('Hi')
     second = await _loading_agent('none').run('Again', message_history=first.all_messages())
 
+    # The capability's catalog entry, stated as data at its authority, is stated again too.
     assert [(delta.content, delta.authority) for delta in statements(second.all_messages())] == [
+        ('plugin: A plugin.', 'user'),
         ('Plugin note.', 'user'),
         ('Plugin note.', 'none'),
+        ('plugin: A plugin.', 'none'),
     ]
 
 

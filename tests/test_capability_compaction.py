@@ -2273,12 +2273,14 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
     assert len(result.compactions) == 1
     # Request 2 is the compacted one.
     assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [0, 1, 1, 1]
+    # Its catalog entry is a lowered block of its own, stated once per request, and restated once too.
+    assert [user_channel_statements(messages, 'weather: Weather forecasts.') for messages in sent] == [1, 1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'Weather runbook.', 'user')]
+    ] == [(1, 'weather: Weather forecasts.', 'user'), (2, 'Weather runbook.', 'user')]
 
 
 async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
