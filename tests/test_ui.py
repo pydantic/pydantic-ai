@@ -2971,6 +2971,48 @@ async def test_server_message_history_plain_continuation_does_not_warn_for_alrea
     )
 
 
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """A server tool and a frontend tool called together: the client answers the frontend call and echoes the server's.
+
+    The stored history already answers the server call, so its echoed copy drops quietly, while the frontend
+    call, which the history still waits on, takes the client's result.
+    """
+    agent, requests = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('pick a file'),
+        ModelResponse(
+            parts=[
+                ToolCallPart('lookup', {}, tool_call_id='srv-1'),
+                ToolCallPart('pick_file', {}, tool_call_id='front-1'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'server value', tool_call_id='srv-1')]),
+    ]
+    client = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart('lookup', 'client copy', tool_call_id='srv-1'),
+                ToolReturnPart('pick_file', 'a.txt', tool_call_id='front-1'),
+            ]
+        )
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+        ]
+    )
+
+
 def test_server_message_history_cut_is_part_of_the_result():
     """The split says where a resubmission cut the stored history, for a caller that stores it, such as a store.
 
