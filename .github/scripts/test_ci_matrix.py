@@ -311,6 +311,30 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
         assert _render(cancel_in_progress, {'github': {'event_name': event_name}}) is cancels
 
 
+def test_priority_runner_applies_only_off_pull_requests_and_only_when_set():
+    """`CI_PRIORITY_RUNNER` moves non-PR runs to its pool; unset, every job keeps its `CI_LINUX_RUNNER` label or fallback."""
+    jobs = _mapping(_workflow()['jobs'])
+    checked = 0
+    for name, job in jobs.items():
+        runs_on = _mapping(job).get('runs-on')
+        if not isinstance(runs_on, str) or 'CI_LINUX_RUNNER' not in runs_on or 'matrix.' in runs_on:
+            continue
+        checked += 1
+        fallback = re.search(r"CI_LINUX_RUNNER \|\| '([^']+)'", runs_on)
+        assert fallback is not None, name
+        for event_name in ('pull_request', 'merge_group', 'push'):
+            context = {'github': {'event_name': event_name}, 'vars': {}}
+            assert _render(runs_on, context) == fallback[1], (name, event_name)
+            context['vars'] = {'CI_LINUX_RUNNER': 'linux'}
+            assert _render(runs_on, context) == 'linux', (name, event_name)
+            context['vars'] = {'CI_LINUX_RUNNER': 'linux', 'CI_PRIORITY_RUNNER': 'priority'}
+            assert _render(runs_on, context) == ('linux' if event_name == 'pull_request' else 'priority'), (
+                name,
+                event_name,
+            )
+    assert checked > 20
+
+
 def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
     """setup-uv keys the cache by the runner's OS: a restoring job on another image misses it every time.
 
