@@ -2689,11 +2689,11 @@ _PAGE_REPORTS: dict[str, tuple[str, Callable[[_FakePage], object], str]] = {
 
 _POLICIES_FOR_BROWSER_PAGES = [
     pytest.param(EgressPolicy(allowed_domains=['example.com']), id='allowlist'),
-    # The suite's resolver answers every name, so the default policy admits `chrome://version/` as host `version`.
     pytest.param(EgressPolicy(), id='default'),
     pytest.param(EgressPolicy(block_private_addresses=False), id='open'),
 ]
-"""Policies that refuse and that admit a `chrome://` page, which the default context leaves out under all of them."""
+"""Policies with different reach. Each refuses a `chrome://` navigation by its scheme, and the default context leaves
+such a page out under all of them by its own off-web rule, before any policy is asked."""
 
 
 class TestPlaywrightBrowserLifecycle:
@@ -2900,7 +2900,7 @@ class TestPlaywrightBrowserLifecycle:
         _install_fake_driver(monkeypatch, _FakePage(url='about:blank'))
         start = LoadsTheStartPage(url='', body='RECENT_HISTORY')
         _populate_default_context(monkeypatch, tabs=1, inherit=lambda context: context.opened.insert(0, start))
-        # An open policy admits `chrome://newtab/`: only the scheme rule keeps the tab out.
+        # The session's own off-web rule leaves the tab out before an open policy is asked about `chrome://newtab/`.
         session = PlaywrightBrowserSession(
             cdp_url='http://localhost:9222', cdp_context='default', policy=EgressPolicy(block_private_addresses=False)
         )
