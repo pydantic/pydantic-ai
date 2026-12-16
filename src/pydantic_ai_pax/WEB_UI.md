@@ -178,8 +178,8 @@ you give none), `/push [confirm]`, and `/pr`, which shows the drafted pull reque
 `/pr TITLE`) opens it.
 
 <!-- From #10461 -->
-**System prompt** in the Settings window (`#settings/system-prompt`, or `/system_prompt` in the
-composer) is the menu `/system_prompt` shows in the terminal: **Edit…** opens your instructions in
+**System prompt** in the Settings window (`#settings/system-prompt`, or `/system-prompt` in the
+composer) is the menu `/system-prompt` shows in the terminal: **Edit…** opens your instructions in
 a multi-line dialog (Cmd/Ctrl+Enter saves; an empty text removes them), **Reset** removes them,
 **Append…** adds a paragraph, and **View…** shows the full system prompt the model last received,
 read-only. **About** (`#settings/about`, or `/update` in the composer) shows the running Pax's
@@ -221,9 +221,9 @@ terminal.
 
 ```diff
 @@ -17,2 +17,3 @@
--token kept in `/keys`. `/google_workspace` opens its settings menu: the `/keys`
+-token kept in `/keys`. `/google-workspace` opens its settings menu: the `/keys`
 -entry to use (`GOOGLE_ACCESS_TOKEN` by default), products, and read-only tools; see
-+token kept in `/keys`. `/google_workspace` opens its settings menu (the web UI's
++token kept in `/keys`. `/google-workspace` opens its settings menu (the web UI's
 +plugins panel shows it too): the `/keys` entry to use (`GOOGLE_ACCESS_TOKEN` by
 +default), products, and read-only tools; see
 ```
@@ -338,7 +338,7 @@ sessions of their own. Turn it on with `/plugins enable worktrees`, then:
 ```
 
 `create KIND [REPO [REF]]` checks out REPO (a local path, or a URL that Pax clones once and
-fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`clai-` by default) and
+fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`pax-` by default) and
 the ID. The sidebar lists the checkout under its repository, grouped by that branch as any other
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping

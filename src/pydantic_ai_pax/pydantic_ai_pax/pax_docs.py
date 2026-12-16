@@ -82,6 +82,7 @@ _HARNESS_DOCS = (
     'planning',
     'playwright',
     'posthog',
+    'pydantic_ai_docs',
     'pylon',
     'refine_output',
     'repair_tool_arguments',

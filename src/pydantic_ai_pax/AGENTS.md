@@ -68,6 +68,9 @@ they agree in the same PR.
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  `get_workspace` does no I/O: what it needs that reads keys, files or the network
+  goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
+  before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
   `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
@@ -337,7 +340,7 @@ plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeErr
 skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
-With `native` on, `summarization` and no background compaction, `NativeFirst` (core `NativeCompaction`) leads the
+With `native` on and `summarization`, `NativeFirst` (core `NativeCompaction`) leads the
 automatic chain. `/compact` without a focus first runs it through `host.conversation.compact_history`, not
 `compact_now`, so the provider's request carries the conversation's tools and prompt cache. That agent also holds
 the automatic chain, so `_NATIVE_ONLY` makes `NativeFirst` raise `_NotNative` when it declines, fails, or saves
@@ -347,13 +350,7 @@ when harness `estimate_message_tokens` (provider-reported usage) says it shrank,
 reports the saving out of the status row's `estimate_context_tokens` figure (capped at the per-message sum), and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` select truncation after a
 summary failure; other exceptions propagate. Its `configure` is a `FieldMenu`
-over `CompactionSettings`; the loader's reload builds the new chain. Background
-compaction is harness `FallbackCompaction(background_start=...)`, not Pax code: the plugin
-only passes the setting, closes the chain in `on_session_end`, discards the summaries of
-conversations other than the shown one and its running tasks at each turn end and conversation
-change (not per task event, which would build one for every streamed event), and has `/compact` try the
-chain's `take_background_compaction` (without a focus) or `discard_background_compaction`
-(with one) before the capped chain. `threshold` and `threshold_tokens` are one **Compact at** row
+over `CompactionSettings`; the loader's reload builds the new chain. `threshold` and `threshold_tokens` are one **Compact at** row
 (`COMPACT_AT`) in `CompactionSource`, not a second picker. Bare `/auto-compact` opens that menu with
 `host.plugins.edit_settings`, and `/auto-compact VALUE` saves through `host.plugins.save_settings`; either
 reloads the plugin from its own handler, which then only formats its reply, since its instance has been
@@ -430,7 +427,7 @@ one that is not.
   `PLUGINS.md` for the repository layout, trust boundary, and checkout management.
 - Anything that is "edit named, validated fields" uses `field_menu.py`: a
   `FieldSource` supplies rows, current values, validation, apply, and reset;
-  `FieldMenu` builds the widgets; `run_flow` is the loop. For Pydantic-backed
+  `FieldMenu` builds the widgets; `run_flow_async` is the loop. For Pydantic-backed
   plugin settings, use or subclass `ModelFieldSource` in `plugins/menus.py`
   rather than writing a `FieldSource` by hand. `/set` and per-model settings
   are two sources, not two editors. Do not write a third editor.

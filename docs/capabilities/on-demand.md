@@ -81,14 +81,14 @@ Every part of a capability bundle activates together as a single unit:
 |---|---|---|
 | Instructions (static or dynamic) | Not sent | Stated in a system message after the `load_capability` tool result; included in subsequent requests |
 | Function tools | Not exposed | Exposed on the next request |
-| Toolsets, including [MCP](mcp.md) servers | Not entered or listed: nothing connects, starts or runs | [Entered once, at the load](#connecting-waits-for-the-load) |
+| Toolsets, including [MCP](mcp.md) servers | Not entered: nothing connects, starts or runs. A function toolset's tools, and their `prepare` callbacks, are still listed each step to read their tool kinds, but not offered | [Entered once, at the load](#connecting-waits-for-the-load) |
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
 | Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
 
 ### Connecting waits for the load {#connecting-waits-for-the-load}
 
-A deferred capability costs nothing until it's loaded. Its toolsets aren't entered or listed before that, so an [MCP server](mcp.md) isn't connected to, a container or browser a toolset manages isn't started, and a [dynamic toolset](../toolsets.md#dynamically-building-a-toolset)'s function doesn't run. A run that never loads the capability never touches any of it, and a server that is down can't fail that run.
+A deferred capability costs nothing until it's loaded. Its toolsets aren't entered before that, and its tools aren't offered, so an [MCP server](mcp.md) isn't connected to, a container or browser a toolset manages isn't started, and a [dynamic toolset](../toolsets.md#dynamically-building-a-toolset)'s function doesn't run. A run that never loads the capability never touches any of it, and a server that is down can't fail that run. The one exception is a toolset that lists its tools without being entered, such as a function toolset: its tools (and their `prepare` callbacks) are still listed each step to read their tool kinds, though they aren't offered until the load.
 
 The toolsets are entered once, when the capability becomes active, and exit when the run ends:
 

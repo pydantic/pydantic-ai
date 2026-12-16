@@ -514,6 +514,7 @@ def test_durability_engine_spec_declares_how_workflow_code_runs():
     """
     spec = TemporalDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
@@ -8835,7 +8836,11 @@ class DeferredBillingWorkflow:
 
 
 async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
-    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays."""
+    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays.
+
+    Not a VCR test: it pins the activity history and replay of a `FunctionModel` workflow, which a provider cassette
+    can't show.
+    """
     async with Worker(
         client,
         task_queue=TASK_QUEUE,

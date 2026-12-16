@@ -1105,6 +1105,11 @@ saved in plugin settings is protected from renames the same way:
 - `.clear()` forgets the slot reference without touching `/keys`.
 - `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
   optional `label` and `check`) and saves the picked reference.
+- `.pick_action(*, label, chosen, unchanged=(), check=...)` returns a settings menu
+  action that runs `.choose` and answers `[chosen(reference)]`, `unchanged` when the
+  user backed out, or the error when the key was rejected or deleted meanwhile.
+- `.display(*, unset, invalid=...)` returns the chosen key's name for a row, `unset`
+  when none is chosen, or `invalid` when the saved choice cannot be read.
 - `.note(unset=...)` returns a short status line for a settings menu `FieldRow`:
   `unset` (default `''`) when no key is chosen, `''` when the key is present in
   `/keys`, or a short note when the key is missing, invalid, or unreadable.
@@ -1189,6 +1194,24 @@ the credential store with the scopes the service granted, tied to the Client ID.
 Changing the app, or asking for scopes the sign-in did not grant, means signing in
 again. Services with Dynamic Client Registration need none of this: add them as
 `/mcp` servers with OAuth.
+
+### Forget them on removal: `Plugin.credentials`
+
+List the `KeySlot`s and `SignInMethod`s your plugin keeps in its `credentials` class
+attribute. `/plugins remove` clears each slot and signs out of each sign-in, unless
+another enabled or loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
+plugin on again needs no new sign-in. Pax reads the list from the loaded plugin, or
+from the class a module declaration names (a built-in, or one added with
+`/plugins add NAME module`), importing it if needed. A drop-in file, a Git checkout
+or a project's declaration that is not loaded is never imported, so removing it
+forgets nothing and, while it is enabled, it keeps nothing; run `/NAME logout`
+first. Removing a drop-in file only disables it, so it keeps them. Removing a
+built-in resets it, so it stays, and forgets them all the same.
+
+```python
+class ExamplePlugin(Plugin):
+    credentials = (KEY_SLOT, sign_in)
+```
 
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
@@ -1293,7 +1316,7 @@ The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
 a sub-agent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
 persists the locally observed live text time in `ModelResponse.metadata` under
-`clai2_last_text_at` only while `assistant_age` is enabled, without changing the
+`pax_last_text_at` only while `assistant_age` is enabled, without changing the
 response timestamp or provider payload. Disabling the field stops those writes
 without erasing existing metadata.
 Resume, rewind, and conversation switches restore it from the retained textual

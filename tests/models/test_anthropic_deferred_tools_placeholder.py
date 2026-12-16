@@ -142,9 +142,9 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
         for r in result.all_messages()
         if isinstance(r, ModelResponse)
     ]
-    # Two requests, both reading the whole prefix and writing nothing: the cache was already warm when this was
-    # recorded, so the first request read it too. The second request's `tools` extend the first's, so it hits it.
-    assert usages == snapshot([(0, 11828), (0, 11828)])
+    # The first request writes the whole prefix to a cold cache, and the second reads all of it: its `tools` extend
+    # the first's, so the loaded tool doesn't break the cached prefix.
+    assert usages == snapshot([(11828, 0), (0, 11828)])
 
 
 @pytest.mark.vcr()

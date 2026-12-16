@@ -171,7 +171,7 @@ for queue ordering, Save/requeue, and Stop editing.
 
 Type `/` to see every command, or `/help` for the full list.
 
-Pax reads `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
+Pax reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
 the folder (or a parent) has a `.env` file, Pax loads it at startup.
 
@@ -203,7 +203,7 @@ These are on from the start:
   child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [sub-agent models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sub-agent-models-and-review-directory).
 - `ask_user`: questions from the model
-- `repo_context`: reads `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` from the folder, its parents, and subfolders
+- `repo_context`: reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
 - `current_time`: tells the model today's date in your time zone
 - `label_cross_model_history`: tells the model which earlier answers another model wrote, after `/model` or an import
@@ -225,8 +225,9 @@ same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfi
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
 `browser` (a headless Chromium the model drives; it needs the `playwright` extra),
 `macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
-a run or a conversation spends, and `advisor`, which lets the model consult a second model you
-choose.
+a run or a conversation spends, `advisor`, which lets the model consult a second model you
+choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
+you work on Pydantic AI itself).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -269,6 +270,13 @@ instead, such as `● shell 4, grep 2`. That style prints no result rows. To kee
 visible above the final reply on multi-step turns, `/set display.transcript compact` folds
 thinking, intermediate text, tool calls, and file diffs into a bounded process summary that
 <kbd>Ctrl</kbd>+<kbd>O</kbd> expands in full.
+
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model so it can read the output
+through its normal tools. Switching away with `/new` and returning with `/resume` in the same
+process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
+in-memory watches, after which the model inspects surviving jobs itself.
 
 ### Questions from the model
 
@@ -342,13 +350,13 @@ press Space to step through the levels, or type it: `/auto-compact 70%` or `/aut
 
 ![/usage table, /cost line, and /compact reporting the tokens it saved](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/usage.png)
 
-### Your own instructions: `/system_prompt`
+### Your own instructions: `/system-prompt`
 
-`/system_prompt` shows what the model is told: Pax's instructions, your project's
+`/system-prompt` shows what the model is told: Pax's instructions, your project's
 `AGENTS.md`, and what your plugins add. Add instructions of your own and Pax sends them
 with every prompt, in this and later sessions.
 
-![The /system_prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
+![The /system-prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
 
 ## Sessions
 
@@ -389,7 +397,10 @@ left keeps running in the browser.
 On Unix, `pax sessions` lists live sessions across your terminal tabs and processes,
 including idle sessions and those waiting for an answer. It shows unique session-ID
 prefixes and folder names without opening a session or starting a turn.
-`pax sessions send TARGET TEXT` messages one as a peer, never as you. See
+`pax sessions send TARGET TEXT` messages one as a peer, never as you.
+`pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
+keeping every saved conversation resumable; conversation search then no longer finds messages compaction
+dropped from those runs. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`
@@ -458,7 +469,7 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 ### Find a new one: `/model add`
 
 `/model add` lists every provider, then that provider's models, with the context size and
-price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
+price of each. Press <kbd>/</kbd> to search. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)
