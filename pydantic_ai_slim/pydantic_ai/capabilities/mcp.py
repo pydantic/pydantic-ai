@@ -362,6 +362,8 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     def _gate_wording(self) -> GateWording:
         return GateWording(
             source='MCP server',
+            kind='mcp',
+            catalog_key='server',
             author='The server',
             provenance=' from the capability that connects to it',
             leave_out='leave the tool out with `allowed_tools`',

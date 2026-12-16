@@ -610,7 +610,7 @@ A tool definition's text (its description, and every description, title and exam
 
 It only goes down. Wrappers such as `prefixed()` and `filtered()` keep it, and a [`prepare`](#preparing-tool-definitions) function can lower it but not raise it: a higher value it returns is reset to the level the definition came in with.
 
-Where a toolset's definitions are below `'operator'`, Pydantic AI doesn't put them in the model's tool list. It offers that toolset's tools through one tool, `call_<namespace>_tool` (the toolset's outermost [prefix](#prefixing-tool-names), else its `id`), whose own description is the framework's, and states the tools' names, descriptions and schemas as data at their authority, in the conversation, restating it when it changes. The model calls a tool through it by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. A toolset whose definitions are all the operator's is untouched, and so are the operator's tools in a toolset that has both. A toolset with below-operator definitions needs a prefix or an `id` to name the tool.
+Where a toolset's definitions are below `'operator'`, Pydantic AI doesn't put them in the model's tool list. It offers that toolset's tools through one tool, `call_toolset_<hash>_tool` (`call_mcp_<hash>_tool` for an MCP server), named for the first 8 hex characters of the SHA-256 of its namespace (the toolset's outermost [prefix](#prefixing-tool-names), else its `id`), whose own description is the framework's, and states the tools' names, descriptions and schemas as data at their authority, in the conversation, with the tool's name and the namespace, restating it when it changes. The namespace stays out of the tool's name and description, since it can come from configuration you didn't write. The model calls a tool through it by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. A toolset whose definitions are all the operator's is untouched, and so are the operator's tools in a toolset that has both. A toolset with below-operator definitions needs a prefix or an `id` to name the tool.
 
 ### Deferred Loading
 
@@ -744,6 +744,8 @@ print(LOG)
 2. We use [`TestModel`][pydantic_ai.models.test.TestModel] here as it will automatically call each tool.
 
 _(This example is complete, it can be run "as is")_
+
+A wrapper that changes the tools it lists by overriding `get_tools()` should derive each tool from the one it was given. A custom wrapper toolset must build the definitions it returns with `dataclasses.replace`, so a definition written below `'operator'`, such as a lowered MCP server's, keeps its `description_authority` and stays behind its gate tool (see [lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server)).
 
 ## External Toolset
 

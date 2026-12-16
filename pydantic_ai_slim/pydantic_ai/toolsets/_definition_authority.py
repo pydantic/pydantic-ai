@@ -20,6 +20,12 @@ class GateWording:
     source: str = 'toolset'
     """What the toolset is called: `MCP server`."""
 
+    kind: str = 'toolset'
+    """What the gate tool's name says the toolset is, before the hash of its namespace: `mcp`."""
+
+    catalog_key: str = 'toolset'
+    """The key the catalog names the namespace under, as data: `server`."""
+
     author: str = 'Its author'
     """Who the sentence about the lack of authority is about: `The server`."""
 

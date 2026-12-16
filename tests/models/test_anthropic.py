@@ -14770,12 +14770,14 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     assert result.output == 'Done.'
     assert calls == []
     requests = get_mock_chat_completion_kwargs(mock_client)
-    for request in requests:
-        assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
-        )
-    # The gated tool is declared from the first turn with its schema withheld, so `tools` is
-    # byte-identical across the reveal and the cached prefix survives it.
+    first_request, request_after_load = requests
+    assert [tool.get('name') or tool.get('type') for tool in first_request['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools']
+    )
+    assert [tool.get('name') or tool.get('type') for tool in request_after_load['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
+    )
+    # The gated tool is declared, with its schema withheld, once its capability's toolset is entered at the load.
     assert all(
         tool.get('defer_loading') is True
         for request in requests
@@ -15389,7 +15391,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
         ]
     )
     assert request_capture.body()['system'] == snapshot(
@@ -15416,12 +15422,15 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert not any(
             tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
-    initial_tools = json_objects(request_bodies[0]['tools'])
-    [initial_lookup] = [tool for tool in initial_tools if tool.get('name') == 'lookup_refund_policy']
-    assert initial_lookup['defer_loading'] is True
-    for request_body in request_bodies[1:]:
+    # The capability's toolset waits for the load, so its tool is declared (deferred) from the request after it.
+    assert not any(tool.get('name') == 'lookup_refund_policy' for tool in json_objects(request_bodies[0]['tools']))
+    [declared] = [
+        tool for tool in json_objects(request_bodies[1]['tools']) if tool.get('name') == 'lookup_refund_policy'
+    ]
+    assert declared['defer_loading'] is True
+    for request_body in request_bodies[2:]:
         tools = json_objects(request_body['tools'])
-        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [initial_lookup]
+        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [declared]
     assert any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -15471,7 +15480,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
         ]
     )
     expected_system: list[dict[str, Any]] = [
@@ -15491,16 +15504,22 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         expected_system.insert(0, {'type': 'text', 'text': lookalike_note_announcement(system_role=False, sealed=True)})
     assert request_capture.body()['system'] == expected_system
 
-    request_bodies = [json.loads(request.body) for request in vcr.requests]
+    # Read off the wire, not `vcr.requests`: the cassette is frozen and matched without reference to the body.
+    request_bodies = request_capture.bodies()
     assert len(request_bodies) >= 2
-    for request_body in request_bodies:
+    for index, request_body in enumerate(request_bodies):
+        tools = json_objects(request_body['tools'])
         has_search_surface = any(
-            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'}
-            for tool in request_body['tools']
+            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
         assert not has_search_surface
-        [lookup_tool] = [tool for tool in request_body['tools'] if tool.get('name') == 'lookup_refund_policy']
-        assert lookup_tool['defer_loading'] is True
+        lookup_tools = [tool for tool in tools if tool.get('name') == 'lookup_refund_policy']
+        if index == 0:
+            # The capability's toolset waits for the load, so its tool isn't declared before it.
+            assert lookup_tools == []
+        else:
+            [lookup_tool] = lookup_tools
+            assert lookup_tool['defer_loading'] is True
     called_revealed_tool = any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -17114,18 +17133,32 @@ async def test_anthropic_compaction_round_trip(
     # The compaction block and the turns kept around it, as rendered onto the wire — the actual
     # subject of this test, which `result.output` alone doesn't pin.
     assert message_shape(request_capture.body()) == snapshot(
-        [('assistant', ['compaction', 'text']), ('user', ['text', 'text'])]
+        [('assistant', ['compaction', 'text']), ('user', ['text', 'text', 'text'])]
     )
     assert result.output
 
 
 @pytest.mark.parametrize(
-    ('provider_details', 'expected_encrypted_content'),
-    [({'encrypted_content': 'opaque-blob'}, 'opaque-blob'), (None, None)],
+    ('part', 'expected_encrypted_content'),
+    [
+        pytest.param(
+            CompactionPart(content='Summary.', encrypted_content='opaque-blob', provider_name='anthropic'),
+            'opaque-blob',
+            id='field',
+        ),
+        pytest.param(
+            CompactionPart(
+                content='Summary.', provider_name='anthropic', provider_details={'encrypted_content': 'legacy-blob'}
+            ),
+            'legacy-blob',
+            id='legacy-provider-details',
+        ),
+        pytest.param(CompactionPart(content='Summary.', provider_name='anthropic'), None, id='none'),
+    ],
 )
 async def test_anthropic_compaction_maps_encrypted_content(
     allow_model_requests: None,
-    provider_details: dict[str, Any] | None,
+    part: CompactionPart,
     expected_encrypted_content: str | None,
 ):
     """The API does not emit encrypted compaction content yet, so pin the rendered SDK parameter."""
@@ -17133,10 +17166,7 @@ async def test_anthropic_compaction_maps_encrypted_content(
     mock_client = MockAnthropic.create_mock(response)
     model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client))
     messages: list[ModelMessage] = [
-        ModelResponse(
-            parts=[CompactionPart(content='Summary.', provider_name='anthropic', provider_details=provider_details)],
-            provider_name='anthropic',
-        ),
+        ModelResponse(parts=[part], provider_name='anthropic'),
         ModelRequest.user_text_prompt('Continue'),
     ]
 
@@ -17374,6 +17404,9 @@ async def test_anthropic_compaction_in_response(allow_model_requests: None, encr
     assert len(compaction_parts) == 1
     assert compaction_parts[0].content == 'Summary of prior conversation.'
     assert compaction_parts[0].provider_name == 'anthropic'
+    assert compaction_parts[0].encrypted_content == encrypted_content
+    assert compaction_parts[0].kind == 'summary'
+    # The deprecated copy under the old key, for code that still reads it there.
     expected_provider_details = {'encrypted_content': encrypted_content} if encrypted_content is not None else None
     assert compaction_parts[0].provider_details == expected_provider_details
 
@@ -17452,11 +17485,13 @@ async def test_anthropic_compaction_streaming(allow_model_requests: None):
         [
             CompactionPart(
                 content='Updated summary of conversation.',
+                encrypted_content='opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'opaque-blob'},
             ),
             CompactionPart(
                 content='Second summary.',
+                encrypted_content='start-only-opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'start-only-opaque-blob'},
             ),

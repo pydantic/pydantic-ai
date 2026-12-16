@@ -1,13 +1,16 @@
-"""The `workspaces` plugin: kinds, the registry, and Git worktrees from local and cloned repositories."""
+"""The `worktrees` plugin: kinds, the registry, and Git worktrees from local and cloned repositories."""
 
 import json
 import os
+import sqlite3
 import stat
 import subprocess
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -20,19 +23,29 @@ from pydantic_ai_pax.builtin_plugins.workspaces import (
     WorkspacesPlugin,
     WorkspacesSettings,
     WorktreeKind,
+    backend,
     describe,
 )
 from pydantic_ai_pax.builtin_plugins.workspaces.backend import is_url, repo_slug
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import (
     Registry,
+    Workspace,
     check_id,
     workspaces_dir,
 )
 from pydantic_ai_pax.config import private_files
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime import worktrees
-from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
+from pydantic_ai_pax.runtime.worktrees import (
+    add_worktree,
+    clone_or_fetch,
+    commit_of,
+    holds_work,
+    remove_worktree,
+    repository_root,
+)
 from tests.pax.dialog_script import Back, Confirm, Pick, ScriptedDialogs, Type
 
 pytestmark = pytest.mark.anyio
@@ -117,7 +130,7 @@ def loaded(
         name='workspaces',
         console=Console(file=StringIO()),
         settings=(settings or WorkspacesSettings()).model_dump(mode='json'),
-        workspace=workspace,
+        directory=workspace,
     )
     plugin = load_plugin(WorkspacesPlugin, host)
     assert isinstance(plugin.plugin, WorkspacesPlugin)
@@ -125,30 +138,35 @@ def loaded(
     return plugin
 
 
+def clones(directory: Path) -> list[Path]:
+    """The clones Pax keeps, without their locks."""
+    return [path for path in (directory / 'clones').iterdir() if path.name != '.locks']
+
+
 async def run(plugin: LoadedPlugin[None], text: str) -> str:
     return await plugin.commands.execute_async(text)
 
 
 async def test_a_workspace_from_creation_to_destruction(directory: Path, repository: Path) -> None:
-    """`/workspaces` makes a worktree on its own branch, lists it, and removes it, keeping the branch."""
+    """`/worktrees` makes a worktree on its own branch, lists it, and removes it, keeping the branch."""
     plugin = loaded(directory)
-    assert plugin.summary() == '1 command'
-    assert await run(plugin, '/workspaces') == 'No workspaces. Make one with /workspaces create KIND [REPO [REF]].'
+    assert plugin_summary(plugin) == '2 commands'
+    assert await run(plugin, '/worktrees') == 'No worktrees. Make one with /worktrees create KIND [REPO [REF]].'
 
-    created = await run(plugin, f'/workspaces create local-worktree "{repository}" feature')
+    created = await run(plugin, f'/worktrees create local-worktree "{repository}" feature')
     [workspace] = await workspaces_in(directory).listing()
     assert created == (
-        f'Created workspace {workspace.id} at {workspace.path} on branch clai-{workspace.id}. '
+        f'Created worktree {workspace.id} at {workspace.path} on branch pax-{workspace.id}. '
         "Start a session there with the web UI's New session, or run Pax in it."
     )
     assert workspace.id.startswith('my-repo-') and workspace.conversation is None
     assert workspace.path == (repository / '.worktrees' / workspace.id).resolve()
-    assert git(workspace.path, 'branch', '--show-current') == f'clai-{workspace.id}'
+    assert git(workspace.path, 'branch', '--show-current') == f'pax-{workspace.id}'
     assert git(workspace.path, 'rev-parse', 'HEAD') == git(repository, 'rev-parse', 'feature')
     assert '/.worktrees/' in (repository / '.git/info/exclude').read_text()
     assert git(repository, 'status', '--porcelain') == '', 'the checkout is excluded from the repository'
-    listed = await run(plugin, '/workspaces list')
-    assert listed == describe(workspace) == f'{workspace.id}  local-worktree  clai-{workspace.id}  {workspace.path}'
+    listed = await run(plugin, '/worktrees list')
+    assert listed == describe(workspace) == f'{workspace.id}  local-worktree  pax-{workspace.id}  {workspace.path}'
     folder = directory / 'registry' / workspace.id
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     assert stat.S_IMODE((folder / 'workspace.json').stat().st_mode) == 0o600
@@ -157,10 +175,10 @@ async def test_a_workspace_from_creation_to_destruction(directory: Path, reposit
     assert attached == replace(workspace, conversation='conversation-1')
     assert await workspaces_in(directory).get(workspace.id) == attached
 
-    destroyed = await run(plugin, f'/workspaces destroy {workspace.id}')
-    assert destroyed == f'Destroyed workspace {workspace.id}; its checkout at {workspace.path} was removed.'
+    destroyed = await run(plugin, f'/worktrees destroy {workspace.id}')
+    assert destroyed == f'Destroyed worktree {workspace.id}; its checkout at {workspace.path} was removed.'
     assert not workspace.path.exists() and not folder.exists()
-    assert git(repository, 'branch', '--list', f'clai-{workspace.id}'), 'the branch is kept'
+    assert git(repository, 'branch', '--list', f'pax-{workspace.id}'), 'the branch is kept'
     assert await workspaces_in(directory).listing() == []
 
 
@@ -199,7 +217,7 @@ async def test_a_workspace_from_a_clone(directory: Path, repository: Path, tmp_p
     git(repository, 'add', '.')
     git(repository, 'commit', '-m', 'Second')
     second = await workspaces.create(kind='clones', ref='main')
-    [clone] = (directory / 'clones').iterdir()
+    [clone] = clones(directory)
     assert clone.name.startswith('my-repo-')
     assert first.repo == url and first.root == (tmp_path / 'checkouts').resolve()
     assert first.path.parent == second.path.parent == first.root
@@ -213,18 +231,18 @@ async def test_a_workspace_from_a_clone(directory: Path, repository: Path, tmp_p
 
 async def test_teardown_keep_leaves_the_checkout(directory: Path, repository: Path) -> None:
     plugin = loaded(directory, WorkspacesSettings(kinds={'kept': WorktreeKind(repo=str(repository), teardown='keep')}))
-    await run(plugin, '/workspaces create kept')
+    await run(plugin, '/worktrees create kept')
     [workspace] = await workspaces_in(directory).listing()
     assert workspace.ref == '' and git(workspace.path, 'rev-parse', 'HEAD') == git(repository, 'rev-parse', 'main')
-    destroyed = await run(plugin, f'/workspaces destroy {workspace.id}')
+    destroyed = await run(plugin, f'/worktrees destroy {workspace.id}')
     assert destroyed.endswith('was kept.')
     assert workspace.path.exists() and await workspaces_in(directory).listing() == []
 
 
 async def test_a_relative_repository_is_in_the_sessions_directory(directory: Path, repository: Path) -> None:
-    """`/workspaces create KIND REPO` reads a relative `REPO` from the session's directory, not the process's."""
+    """`/worktrees create KIND REPO` reads a relative `REPO` from the session's directory, not the process's."""
     plugin = loaded(directory, workspace=lambda: repository.parent)
-    await run(plugin, f'/workspaces create local-worktree "{repository.name}"')
+    await run(plugin, f'/worktrees create local-worktree "{repository.name}"')
     [workspace] = await workspaces_in(directory).listing()
     assert workspace.path == (repository / '.worktrees' / workspace.id).resolve()
 
@@ -233,37 +251,44 @@ async def test_a_kinds_relative_repository_is_in_the_sessions_directory(director
     """A kind's own relative `repo` is read from the session's directory too."""
     kinds = WorkspacesSettings(kinds={'here': WorktreeKind(repo=repository.name)})
     plugin = loaded(directory, kinds, workspace=lambda: repository.parent)
-    await run(plugin, '/workspaces create here')
+    await run(plugin, '/worktrees create here')
     [workspace] = await workspaces_in(directory).listing()
     assert workspace.path == (repository / '.worktrees' / workspace.id).resolve()
 
 
 async def test_usage_and_unknown_names(directory: Path, repository: Path, tmp_path: Path) -> None:
     plugin = loaded(directory)
-    for wrong in ('/workspaces open', '/workspaces create', '/workspaces create a b c d', '/workspaces nope x'):
+    for wrong in ('/worktrees open', '/worktrees create', '/worktrees create a b c d', '/worktrees nope x'):
         with pytest.raises(ValueError, match=USAGE.replace('[', r'\[').replace('|', r'\|')):
             await run(plugin, wrong)
     with pytest.raises(LookupError, match=r"No workspace kind 'docker'. Kinds: local-worktree."):
-        await run(plugin, f'/workspaces create docker {repository}')
+        await run(plugin, f'/worktrees create docker {repository}')
     with pytest.raises(LookupError, match='Kinds: none'):
         await Workspaces(kinds={}, directory=directory).create(kind='x', repo='y')
     with pytest.raises(ValueError, match="kind 'local-worktree' has none of its own"):
-        await run(plugin, '/workspaces create local-worktree')
+        await run(plugin, '/worktrees create local-worktree')
     with pytest.raises(ValueError, match='is not in a Git repository'):
-        await run(plugin, f'/workspaces create local-worktree {tmp_path}')
+        await run(plugin, f'/worktrees create local-worktree {tmp_path}')
     for workspace_id in ('nope-123', '../escape', 'UPPER'):
         with pytest.raises(LookupError, match='No workspace'):
-            await run(plugin, f'/workspaces destroy {workspace_id}')
+            await run(plugin, f'/worktrees destroy {workspace_id}')
 
 
 async def test_completion(directory: Path, repository: Path) -> None:
     plugin = loaded(directory, WorkspacesSettings(kinds={'b': WorktreeKind(), 'a': WorktreeKind()}))
     workspace = await workspaces_in(directory).create(kind='local-worktree', repo=str(repository))
-    [command] = plugin.commands
+    command, alias = plugin.commands
+    assert (command.name, alias.name, alias.description) == ('worktrees', 'workspaces', 'Deprecated: use /worktrees')
     assert list(command.complete([])) == ['list', 'create', 'destroy']
     assert list(command.complete(['create', ''])) == ['a', 'b']
     assert list(command.complete(['destroy', ''])) == [workspace.id]
     assert list(command.complete(['create', 'a', ''])) == []
+    assert (alias.handler, alias.complete, alias.during_turn_subcommands) == (
+        command.handler,
+        command.complete,
+        command.during_turn_subcommands,
+    )
+    assert await run(plugin, '/workspaces') == await run(plugin, '/worktrees')
 
 
 async def test_a_checkout_in_the_way(directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -329,7 +354,7 @@ def test_kind_settings_are_validated() -> None:
     with pytest.raises(ValueError):
         WorkspacesSettings(kinds={'Bad Name': WorktreeKind()})
     assert WorktreeKind(root='~/checkouts').root == '~/checkouts'
-    [declared] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspaces']
+    [declared] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'worktrees']
     assert (declared.factory, declared.enabled) == ('pydantic_ai_pax.builtin_plugins.workspaces', False)
 
 
@@ -354,7 +379,7 @@ async def test_the_settings_menu(directory: Path) -> None:
         False,
         'Keep the checkout',
     )
-    assert source.current(rows['local-worktree.branch_prefix']) == 'clai-'
+    assert source.current(rows['local-worktree.branch_prefix']) == 'pax-'
     assert source.current(rows['add']) == 'local-worktree'
     assert (
         source.problem(rows['local-worktree.root'], 'relative')
@@ -413,6 +438,7 @@ def test_git_helpers_report_failures(repository: Path, tmp_path: Path, monkeypat
         remove_worktree(path=repository)
     with pytest.raises(ValueError, match='Cannot fetch x: no git'):
         clone_or_fetch(url='x', path=tmp_path / 'clone')
+    assert holds_work(repository), 'a clone Git cannot read is kept'
 
 
 def test_branch_prefixes_git_refuses() -> None:
@@ -420,3 +446,138 @@ def test_branch_prefixes_git_refuses() -> None:
         with pytest.raises(ValueError, match='Git refuses branch names'):
             WorktreeKind(branch_prefix=prefix)
     assert WorktreeKind(branch_prefix='agent/').branch_prefix == 'agent/'
+
+
+async def test_a_failed_save_removes_the_new_checkout_and_branch(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+
+    def broken(workspace: Workspace) -> None:
+        raise OSError('disk full')
+
+    monkeypatch.setattr(workspaces.registry, 'save', broken)
+    with pytest.raises(OSError, match='disk full'):
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+    assert list((repository / '.worktrees').iterdir()) == []
+    assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_cancelled_save_removes_the_new_checkout_and_branch(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+    saving = anyio.Event()
+
+    async def stalled(workspace: Workspace) -> Workspace:
+        saving.set()
+        await anyio.sleep_forever()
+        return workspace  # pragma: no cover
+
+    async def create() -> None:
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+
+    monkeypatch.setattr(workspaces, '_save', stalled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(create)
+            await saving.wait()
+            scope.cancel()
+    assert scope.cancelled_caught
+    assert list((repository / '.worktrees').iterdir()) == []
+    assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_save_cancelled_mid_write_keeps_the_record_and_checkout(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+    save = workspaces.registry.save
+    saving, release = threading.Event(), threading.Event()
+
+    def stalled(workspace: Workspace) -> None:
+        saving.set()
+        release.wait()
+        save(workspace)
+
+    async def create() -> None:
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+
+    monkeypatch.setattr(workspaces.registry, 'save', stalled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(create)
+            await anyio.to_thread.run_sync(saving.wait)
+            scope.cancel()
+            release.set()
+    [workspace] = await workspaces.listing()
+    assert workspace.path.exists()
+    assert git(repository, 'branch', '--list', workspace.branch)
+
+
+async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(directory: Path, repository: Path) -> None:
+    """Not a VCR test: local Git clones and worktrees, with no model request."""
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    first = await workspaces.create(kind='clones')
+    second = await workspaces.create(kind='clones')
+    [clone] = clones(directory)
+    await workspaces.destroy(first.id)
+    assert (clone / '.git').is_dir(), 'another workspace still uses the clone'
+    identity = ('-c', 'user.name=Pax', '-c', 'user.email=pax@example.com')
+    git(second.path, *identity, 'commit', '--allow-empty', '-m', 'Unpushed')
+    await workspaces.destroy(second.id)
+    assert (clone / '.git').is_dir(), 'its kept branch has a commit no remote has'
+    git(clone, 'tag', 'kept', second.branch)
+    git(clone, 'branch', '-D', second.branch)
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (clone / '.git').is_dir(), 'a tag no remote has'
+    git(clone, 'tag', '-d', 'kept')
+    third = await workspaces.create(kind='clones')
+    (third.path / 'draft.txt').write_text('draft')
+    git(third.path, *identity, 'stash', '--include-untracked')
+    await workspaces.destroy(third.id)
+    assert (clone / '.git').is_dir(), 'a stash no remote has'
+    git(clone, 'stash', 'drop')
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert [path.name for path in (directory / 'clones').iterdir()] == ['.locks']
+
+
+async def test_a_clone_another_pax_is_using_is_kept(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: local Git clones and a file lock, with no model request."""
+
+    def busy(path: Path) -> NoReturn:
+        raise sqlite3.OperationalError('database is locked')
+
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    workspace = await workspaces.create(kind='clones')
+    monkeypatch.setattr(backend, 'file_lock', busy)
+    with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
+        await workspaces.create(kind='clones')
+    await workspaces.destroy(workspace.id)
+    assert await workspaces.listing() == [] and not workspace.path.exists()
+    assert clones(directory), 'the clone another Pax is using stays'
+
+
+async def test_a_clone_whose_deletion_fails_does_not_block_the_next_workspace(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: local Git clones and worktrees, with no model request."""
+
+    def interrupted(path: Path) -> None:
+        (path / '.git' / 'HEAD').unlink()
+        raise PermissionError('in use')
+
+    def open_on_windows(self: Path, target: Path) -> NoReturn:
+        raise PermissionError('in use')
+
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, 'rename', open_on_windows)
+        await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    [clone] = clones(directory)
+    assert (clone / '.git' / 'HEAD').exists(), 'a clone that cannot be moved aside stays whole'
+    monkeypatch.setattr(backend, 'remove_checkout', interrupted)
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (await workspaces.create(kind='clones')).path.is_dir()

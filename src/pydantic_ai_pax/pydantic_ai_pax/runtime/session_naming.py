@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
@@ -105,11 +106,12 @@ async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
         ),
     )
     # A title needs no reasoning: `thinking=False` turns it off, or to the least a model accepts, on every provider.
-    result = await agent.run(
-        prompt,
-        usage_limits=UsageLimits(request_limit=2),
-        model_settings={'max_tokens': _MAX_TOKENS, 'thinking': False},
-    )
+    with second_model_prompt():
+        result = await agent.run(
+            prompt,
+            usage_limits=UsageLimits(request_limit=2),
+            model_settings={'max_tokens': _MAX_TOKENS, 'thinking': False},
+        )
     return NamingResult(name=result.output, tokens=result.usage.total_tokens)
 
 
@@ -172,6 +174,11 @@ class SessionNamer:
         self._pending[conversation_id] = client
         self._wake.set()
         return True
+
+    def forget(self, client: NamingClient) -> None:
+        """Drop the sessions `client` queued and the worker has not reached, as when its session closes."""
+        for conversation_id in [key for key, queued in self._pending.items() if queued is client]:
+            del self._pending[conversation_id]
 
     def backfill(self, entries: list[ConversationSummary], *, client: NamingClient) -> None:
         """Queue only a bounded newest-first batch when a browser opens."""

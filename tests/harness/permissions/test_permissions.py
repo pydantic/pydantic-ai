@@ -1,20 +1,35 @@
-"""Tests for `Permissions`."""
+"""Tests for `Permissions`, its `protected_paths` and `protected_commands`, `max_mode` and `managed_rules` included."""
 
 from __future__ import annotations
 
+import base64
+import glob
+import importlib
+import ntpath
 import re
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation, LocalWorkspace
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    Instrumentation,
+    LocalWorkspace,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -26,10 +41,21 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolResults, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceRef
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceError,
+    WorkspaceRef,
+)
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.code_mode import CodeMode
+from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
 from pydantic_ai_harness.permissions import (
     DEFAULT_ASK_COMMANDS,
@@ -39,15 +65,31 @@ from pydantic_ai_harness.permissions import (
     PermissionRule,
     Permissions,
     PermissionVerdict,
+    ProtectedMatch,
     RememberedApproval,
     approval_ask,
+    approval_metadata,
+    approved_by,
     ask_permissions,
     parse_permission_rule,
     parse_permission_rules,
     permission_requests,
 )
 from pydantic_ai_harness.shell import Shell
-from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_harness.sub_agents import (
+    InMemoryTransport,
+    RemoteSubAgent,
+    SubAgent,
+    SubAgents,
+    SubAgentToolset,
+    TaskControl,
+)
+from tests.harness._deferred_tools import call_then_echo
+from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
+
+UNRECORDED = (
+    "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
+)
 
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
@@ -66,11 +108,11 @@ def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-class _DBOSDurability(AbstractCapability[None]):
-    in_durable_context = True
+class _DBOSDurability(RecordingDurability):
+    """A durability capability whose durable container is always executing, as inside a DBOS workflow."""
 
-
-_DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+    def __init__(self) -> None:
+        super().__init__(name='durable')
 
 
 def _return_metadata(messages: list[ModelMessage]) -> list[object]:
@@ -78,25 +120,33 @@ def _return_metadata(messages: list[ModelMessage]) -> list[object]:
 
 
 class _Person:
-    """Answers each request with the next decision, and keeps what it was asked."""
+    """Answers each request with the next decision, repeating the last, and keeps what it was asked.
+
+    Without decisions it refuses every request.
+    """
 
     def __init__(self, *decisions: PermissionDecision) -> None:
-        self.decisions = list(decisions)
+        self.decisions = list(decisions) or [PermissionDecision(approved=False)]
         self.asked: list[PermissionRequest] = []
 
     async def __call__(self, request: PermissionRequest) -> PermissionDecision:
         self.asked.append(request)
-        return self.decisions.pop(0)
+        return self.decisions.pop(0) if len(self.decisions) > 1 else self.decisions[0]
 
 
 def _agent(
     tmp_path: Path,
     model: FunctionModel,
-    mode: PermissionMode | Callable[[RunContext[None]], PermissionMode],
+    mode: PermissionMode | Callable[[RunContext[None]], PermissionMode] = 'full',
     person: _Person | None = None,
     *,
     rules: Sequence[PermissionRule[None]] = (),
+    permissions: Permissions[None] | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
 ) -> Agent[None, str | DeferredToolRequests]:
+    """An agent with a workspace, files and a shell, under `permissions` or else `mode`, then `extra`, then `person`."""
+    if permissions is None:
+        permissions = Permissions[None](mode, rules=rules)
     handler = [] if person is None else [HandleDeferredToolCalls[None](approval_ask(person))]
     return Agent[None, 'str | DeferredToolRequests'](
         model,
@@ -106,10 +156,25 @@ def _agent(
             LocalWorkspace(tmp_path),
             FileSystem(),
             Shell(denied_commands=[]),
-            Permissions(mode, rules=rules),
+            permissions,
+            *extra,
             *handler,
         ],
     )
+
+
+class _ToolUnitDurability(SerializedContextDurability):
+    """Runs function tool calls in units of their own too, as Temporal does."""
+
+    engine_spec = replace(SerializedContextDurability.engine_spec, wrapped_toolset_kinds=frozenset({'function'}))
+
+
+class _AgentlessUnitDurability(SerializedContextDurability):
+    """Rebuilds a unit's context without its agent, as the deprecated `TemporalAgent` with a custom
+    `temporalize_toolset_func` does."""
+
+    def _durable_run_context(self, ctx: RunContext[object]) -> RunContext[object]:
+        return replace(super()._durable_run_context(ctx), agent=None)
 
 
 class TestPermissions:
@@ -414,7 +479,7 @@ class TestPermissions:
 
     async def test_remember_inside_durable_execution_ignores_calls_it_does_not_hold(self) -> None:
         async def approve_remembering(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
-            remember = {'permissions': {'remember': True}}
+            remember = approval_metadata('person', remember=True)
             return DeferredToolResults(
                 approvals={call.tool_call_id: ToolApproved() for call in requests.approvals},
                 metadata={call.tool_call_id: remember for call in requests.approvals},
@@ -470,6 +535,13 @@ def _run_command(command: str) -> str:
 
 _SHELL_TOOL = Tool(
     _run_command, name='run_command', metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'}
+)
+
+_SHELL_TOOL_REQUIRING_APPROVAL = Tool(
+    _run_command,
+    name='run_command',
+    requires_approval=True,
+    metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'},
 )
 
 _RULES = [
@@ -602,6 +674,8 @@ class TestPermissionRules:
             ('rm -{rf,} build', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('/bin/r[m] -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('/bin/r[m] -f build', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            ('git [c[][o[][n[][f[][i[][g[]* x', [PermissionRule('deny', command='git config')], 'deny'),
+            ('git [c[][o[][n[][f[][i[][g[]?* x', [PermissionRule('deny', command='git config')], 'allow'),
             ('ls *.py', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ('echo $(date)', [PermissionRule('allow', tools=['run_command'])], 'allow'),
             (
@@ -614,8 +688,15 @@ class TestPermissionRules:
             ("'rm' -rf /\ntrue", [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('r\\m -rf /\ntrue', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('git commit -m "push the fix"', [PermissionRule('ask', command='git push')], 'allow'),
+            ('git log --grep=push', [PermissionRule('ask', command='git push')], 'allow'),
+            ('git log --grep=push "$X"', [PermissionRule('deny', command='git push')], 'ask'),
             ('git commit -m "stop using rm -rf in CI"', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('grep -rn "rm -rf" .', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            (
+                'kubectl delete --namespace=production pod x\n',
+                [PermissionRule('deny', command='kubectl delete --namespace=production')],
+                'deny',
+            ),
         ],
     )
     async def test_unsplittable_commands_ask_when_command_rules_apply(
@@ -701,6 +782,17 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
+    async def test_a_windows_glob_with_backslashes_matches_as_with_slashes(self) -> None:
+        def save(path: str) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule('deny', tools=['save'], args={'path': 'Secrets\\*'})]
+        agent = _rules_agent(_calls(('save', {'path': 'C:\\p\\secrets\\k'})), rules, 'full', Tool(save))
+
+        result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
+
+        assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
     @pytest.mark.parametrize(('path', 'runs'), [('Notes\\a.txt', True), ('notes\\..\\secrets\\k', False)])
     async def test_windows_allow_path_globs_need_every_spelling_to_match(self, path: str, runs: bool) -> None:
         def save(path: str, content: str) -> str:
@@ -726,7 +818,7 @@ class TestPermissionRules:
         self, monkeypatch: pytest.MonkeyPatch, verdict: PermissionVerdict, expected: str
     ) -> None:
         """A huge command could block the event loop to parse: ask and deny rules make it ask, else the mode decides."""
-        monkeypatch.setattr('pydantic_ai_harness.permissions._rules._COMMAND_LIMIT', 8)
+        monkeypatch.setattr('pydantic_ai_harness.permissions._rules.COMMAND_LIMIT', 8)
 
         assert await _verdict('echo 123456789', [PermissionRule(verdict, command='curl')], 'full') == expected
 
@@ -867,6 +959,1466 @@ class TestPermissionRules:
             'auto',
             [PermissionRule('deny', tools=['run_command'], command='git push')],
         )
+
+
+PROTECTED = ('.pax', '.git/hooks')
+
+
+class _Denier:
+    """Denies every request, and keeps what it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[PermissionRequest] = []
+
+    async def __call__(self, request: PermissionRequest) -> PermissionDecision:
+        self.asked.append(request)
+        return PermissionDecision(approved=False)
+
+
+def _safe_reviewer() -> FunctionModel:
+    """A reviewer model that says every call is safe, so it approves whatever it reviews."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    return FunctionModel(respond)
+
+
+async def _protected_run(
+    tmp_path: Path,
+    *calls: tuple[str, Mapping[str, object]],
+    mode: PermissionMode = 'auto',
+    rules: Sequence[PermissionRule[None]] = (),
+    protected_commands: Sequence[str] = (),
+    protected_paths: Sequence[str] = PROTECTED,
+    extra: Sequence[AbstractCapability[None]] = (),
+) -> _Denier:
+    person = _Denier()
+    agent = Agent[None, 'str | DeferredToolRequests'](
+        _calls(*calls),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            Shell(denied_commands=[]),
+            Permissions(mode, rules=rules, protected_paths=protected_paths, protected_commands=protected_commands),
+            *extra,
+            HandleDeferredToolCalls[None](approval_ask(person)),
+        ],
+    )
+    await agent.run('go')
+    return person
+
+
+class TestProtectedPaths:
+    @pytest.mark.parametrize('path', ['.pax/settings.json', 'sub/../.pax/x', '.git/hooks/pre-commit', '.pax'])
+    async def test_auto_asks_before_a_write_to_a_protected_path(self, tmp_path: Path, path: str) -> None:
+        tool = 'create_directory' if path == '.pax' else 'write_file'
+        person = await _protected_run(
+            tmp_path, (tool, {'path': path, 'content': 'x'} if tool == 'write_file' else {'path': path})
+        )
+        [asked] = person.asked
+        assert asked.person_only and asked.action == 'write' and asked.subject == path
+        assert asked.reason == 'This file write changes a protected path, so only a person can approve it.'
+        assert not (tmp_path / path).exists()
+
+    @pytest.mark.parametrize(
+        ('path', 'held'), [('.pax/plugins/deep/x.py', True), ('sub/.git/hooks/pre-push', True), ('.paxx/x', False)]
+    )
+    @pytest.mark.parametrize('globs', [('.pax', '.git/hooks'), ('.pax/', '.git/hooks/')])
+    async def test_a_folder_glob_covers_everything_in_the_folder(
+        self, tmp_path: Path, path: str, held: bool, globs: tuple[str, ...]
+    ) -> None:
+        person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}), protected_paths=globs)
+        assert bool(person.asked) is held
+
+    async def test_a_link_into_a_protected_path_asks(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        (tmp_path / 'link').symlink_to('.pax')
+        person = await _protected_run(tmp_path, ('write_file', {'path': 'link/settings.json', 'content': 'x'}))
+        assert [asked.subject for asked in person.asked] == ['link/settings.json']
+
+    @pytest.mark.parametrize('sequential', [False, True])
+    async def test_a_link_made_earlier_in_the_same_response_asks(self, tmp_path: Path, sequential: bool) -> None:
+        """Core validates every call in a response before running any, so the write is checked again when it runs."""
+        (tmp_path / '.pax').mkdir()
+
+        def make_link() -> str:
+            (tmp_path / 'link').symlink_to('.pax')
+            return 'linked'
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('make_link', {}, tool_call_id='link'),
+                    ToolCallPart('write_file', {'path': 'link/settings.json', 'content': 'x'}, tool_call_id='write'),
+                ]
+            )
+
+        person = _Denier()
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            FunctionModel(respond),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            toolsets=[FunctionToolset([make_link], sequential=sequential)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('auto', protected_paths=PROTECTED),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go')
+        assert (tmp_path / 'link').is_symlink()
+        assert [asked.subject for asked in person.asked] == ['link/settings.json']
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    async def test_other_writes_and_reads_run(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        (tmp_path / '.pax' / 'settings.json').write_text('{}')
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': 'notes.pax', 'content': 'x'}),
+            ('read_file', {'path': '.pax/settings.json'}),
+            ('run_command', {'command': 'cat .pax/settings.json && ls .git/hooks'}),
+        )
+        assert person.asked == []
+        assert (tmp_path / 'notes.pax').read_text() == 'x'
+
+    async def test_full_lets_a_protected_write_run(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        person = await _protected_run(
+            tmp_path, ('write_file', {'path': '.pax/settings.json', 'content': 'x'}), mode='full'
+        )
+        assert person.asked == []
+        assert (tmp_path / '.pax' / 'settings.json').read_text() == 'x'
+
+    async def test_an_allow_rule_does_not_let_a_protected_write_run(self, tmp_path: Path) -> None:
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': '.pax/settings.json', 'content': 'x'}),
+            mode='read-only',
+            rules=[PermissionRule('allow', tools=['write_file'])],
+        )
+        assert [asked.person_only for asked in person.asked] == [True]
+
+    async def test_a_deny_rule_still_refuses_a_protected_write(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': '.pax/settings.json', 'content': 'x'}),
+            rules=[PermissionRule('deny', tools=['write_file'])],
+        )
+        assert person.asked == []
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'echo x > .pax/settings.json',
+            'cat a >> .pax/settings.json',
+            'cp hook .git/hooks/pre-commit',
+            'rm .pax',
+            'sed -i s/a/b/ "./.pax/settings.json"',
+            'tool --out=.pax/settings.json',
+        ],
+    )
+    async def test_auto_asks_before_a_command_naming_a_protected_path(self, tmp_path: Path, command: str) -> None:
+        person = await _protected_run(tmp_path, ('run_command', {'command': command}))
+        [asked] = person.asked
+        assert asked.person_only and asked.action == 'command' and asked.subject == command
+        assert asked.reason == 'This command may change a protected path, so only a person can approve it.'
+        assert not (tmp_path / '.pax').exists()
+
+    async def test_a_protected_command_asks(self, tmp_path: Path) -> None:
+        commands = ['uv run settings set model x', 'echo $PATH', 'settings get model']
+        person = await _protected_run(
+            tmp_path, *(('run_command', {'command': c}) for c in commands), protected_commands=['settings set']
+        )
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [(commands[0], True)]
+
+    async def test_protected_commands_alone_leave_paths_unchecked(self, tmp_path: Path) -> None:
+        """With no `protected_paths`, only the protected command asks; a write the paths would cover runs."""
+        commands = ['settings set model x', 'mkdir -p .pax && echo x > .pax/settings.json']
+        person = await _protected_run(
+            tmp_path,
+            *(('run_command', {'command': c}) for c in commands),
+            protected_commands=['settings set'],
+            protected_paths=(),
+        )
+        assert [asked.subject for asked in person.asked] == [commands[0]]
+        assert (tmp_path / '.pax' / 'settings.json').exists()
+
+    async def test_a_reviewer_never_approves_a_protected_call(self, tmp_path: Path) -> None:
+        """A reviewer that says every call is safe approves the `git push`, but the protected write goes to the person."""
+        reviewer = ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?')
+        (tmp_path / '.pax').mkdir()
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': '.pax/settings.json', 'content': 'x'}),
+            ('run_command', {'command': 'git push --dry-run nowhere || true'}),
+            extra=[reviewer],
+        )
+        assert [asked.subject for asked in person.asked] == ['.pax/settings.json']
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    async def test_without_a_handler_the_request_says_it_is_protected(self, tmp_path: Path) -> None:
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), Permissions('auto', protected_paths=PROTECTED)],
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.person_only for request in permission_requests(result.output)] == [True]
+
+    async def test_the_request_says_which_protected_paths_matched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
+        # As on a Windows host, which expands `%X%` for a POSIX workspace too.
+        monkeypatch.setattr('os.path.expandvars', ntpath.expandvars)
+        (tmp_path / '.pax').mkdir()
+        (tmp_path / 'link').symlink_to('.pax')
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': 'link/settings.json', 'content': 'x'}),
+            ('run_command', {'command': 'cp hook .git/hooks/pre-commit .pax/x'}),
+            ('run_command', {'command': 'settings set model x'}),
+            ('run_command', {'command': 'touch .*'}),
+            ('run_command', {'command': 'touch .pax/$PAX_TEST_SECRET'}),
+            ('run_command', {'command': 'touch .pax/%PAX_TEST_SECRET%'}),
+            ('run_command', {'command': 'cp hook .git/'}),
+            protected_paths=('.pax/', '.git/hooks', '*/hooks'),
+            protected_commands=['settings set'],
+        )
+        pax, hooks = tmp_path / '.pax', tmp_path / '.git/hooks'
+        assert [asked.protected_matches for asked in person.asked] == [
+            (ProtectedMatch('.pax/', str(pax / 'settings.json')),),
+            (
+                ProtectedMatch('.git/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('*/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('.pax/', str(pax / 'x')),
+            ),
+            (),
+            (),
+            (),
+            (),
+            (ProtectedMatch('.git/hooks', str(tmp_path / '.git')),),
+        ]
+
+    def test_from_spec_takes_the_protected_fields(self) -> None:
+        permissions = Permissions[None].from_spec('auto', protected_paths=['.pax/*'], protected_commands=['pax config'])
+        assert (permissions.protected_paths, permissions.protected_commands) == (['.pax/*'], ['pax config'])
+
+
+def _approval_required_shell(ran: list[str], *, requires_approval: bool = True) -> Tool[None]:
+    """A shell tool registered with `requires_approval=True`, so core defers it before any `before_tool_execute` hook."""
+
+    def run_command(command: str) -> str:
+        ran.append(command)
+        return 'ran'
+
+    return Tool(
+        run_command,
+        requires_approval=requires_approval,
+        metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'},
+    )
+
+
+@dataclass
+class _KeepingResults(AbstractCapability[None]):
+    """Hands deferred calls to `reviewer`, and keeps what it answered."""
+
+    reviewer: ApprovalReviewer[None]
+    results: list[DeferredToolResults | None] = field(default_factory=list[DeferredToolResults | None])
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[None], *, requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        result = await self.reviewer.handle_deferred_tool_calls(ctx, requests=requests)
+        self.results.append(result)
+        return result
+
+
+async def _reviewer_approved_call(*capabilities: AbstractCapability[None]) -> RunContext[None]:
+    """Run an unprotected call a reviewer approves, and return the context its tool ran with."""
+    seen: list[RunContext[None]] = []
+
+    def run_command(ctx: RunContext[None], command: str) -> str:
+        seen.append(ctx)
+        return 'ran'
+
+    agent = Agent[None, str](
+        _calls(('run_command', {'command': 'echo x > notes.md'})),
+        deps_type=type(None),
+        tools=[Tool(run_command, requires_approval=True)],
+        capabilities=[*capabilities, ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?')],
+    )
+    await agent.run('go')
+    [ctx] = seen
+    return ctx
+
+
+class _DefersFirst(AbstractCapability[None]):
+    """Defers every call from `after_tool_validate`, before `Permissions` sees it, without saying it is protected."""
+
+    async def after_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired
+        return args
+
+
+class TestProtectedCallsDeferredBeforePermissions:
+    """A protected call deferred by `requires_approval=True` is still for a person only."""
+
+    async def test_a_reviewer_leaves_it_to_the_person(self, tmp_path: Path) -> None:
+        ran: list[str] = []
+        person = _Denier()
+        agent = Agent[None, str](
+            _calls(('run_command', {'command': 'echo x > .pax/settings.json'})),
+            deps_type=type(None),
+            tools=[_approval_required_shell(ran)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Permissions('auto', protected_paths=PROTECTED),
+                ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go')
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('echo x > .pax/settings.json', True)]
+        assert ran == []
+
+    async def test_a_reviewer_approval_of_a_call_another_capability_deferred_first_holds_it_for_a_person(
+        self, tmp_path: Path
+    ) -> None:
+        """That request doesn't say the call is protected, so the reviewer approves it, which doesn't let it run."""
+        ran: list[str] = []
+        command = 'echo x > .pax/settings.json'
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': command})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_approval_required_shell(ran, requires_approval=False)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Permissions('auto', protected_paths=PROTECTED),
+                _DefersFirst(),
+                ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?'),
+            ],
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [(r.subject, r.person_only) for r in permission_requests(result.output)] == [(command, True)]
+        assert ran == []
+
+    async def test_an_unprotected_call_still_goes_to_the_reviewer(self, tmp_path: Path) -> None:
+        ran: list[str] = []
+        person = _Denier()
+        agent = Agent[None, str](
+            _calls(('run_command', {'command': 'echo x > notes.md'})),
+            deps_type=type(None),
+            tools=[_approval_required_shell(ran)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Permissions('auto', protected_paths=PROTECTED),
+                ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go')
+        assert person.asked == []
+        assert ran == ['echo x > notes.md']
+
+    async def test_a_reviewer_approval_on_resume_still_asks_a_person(self, tmp_path: Path) -> None:
+        """Results a reviewer gave for the call where nothing marked it protected, such as before `.pax` was."""
+        command = 'echo x > .pax/settings.json'
+        reviewer = _KeepingResults(ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?'))
+        unprotected = Agent[None, str](
+            _calls(('run_command', {'command': command})),
+            deps_type=type(None),
+            tools=[_approval_required_shell([])],
+            capabilities=[Permissions('auto', protected_paths=['.git/hooks/*']), reviewer],
+        )
+        await unprotected.run('go')
+        [approvals] = reviewer.results
+        assert approvals is not None
+        assert list(approvals.approvals) == ['call0']
+
+        ran: list[str] = []
+        protected = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': command})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_approval_required_shell(ran)],
+            capabilities=[LocalWorkspace(tmp_path), Permissions('auto', protected_paths=PROTECTED)],
+        )
+        held = await protected.run('go')
+        resumed = await protected.run(message_history=held.all_messages(), deferred_tool_results=approvals)
+        assert isinstance(resumed.output, DeferredToolRequests)
+        assert [(r.subject, r.person_only) for r in permission_requests(resumed.output)] == [(command, True)]
+        assert ran == []
+
+    @pytest.mark.parametrize(
+        'permissions',
+        [
+            pytest.param([], id='no-permissions'),
+            pytest.param([Permissions[None]('auto')], id='nothing-protected'),
+            pytest.param([Permissions[None]('auto', protected_paths=['.git/hooks/*'])], id='protected-paths'),
+        ],
+    )
+    async def test_a_reviewer_approval_is_recorded_as_an_agents(
+        self, permissions: list[AbstractCapability[None]]
+    ) -> None:
+        seen = await _reviewer_approved_call(*permissions)
+        assert seen.tool_call_approved and seen.tool_call_metadata == approval_metadata('agent')
+        assert approved_by(seen.tool_call_metadata) == 'agent'
+
+    @pytest.mark.parametrize(
+        ('metadata', 'runs'),
+        [(approval_metadata('person'), True), ({}, False), (approval_metadata('agent'), False)],
+        ids=['person', 'unrecorded', 'agent'],
+    )
+    async def test_only_a_persons_approval_on_resume_runs_it(
+        self, tmp_path: Path, metadata: dict[str, object], runs: bool
+    ) -> None:
+        """An agent's approval leaves the call held for a person; one that records no one refuses it."""
+        ran: list[str] = []
+        command = 'echo x > .pax/settings.json'
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': command})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_approval_required_shell(ran)],
+            capabilities=[LocalWorkspace(tmp_path), Permissions('auto', protected_paths=PROTECTED)],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        assert [r.person_only for r in permission_requests(held.output)] == [True]
+        results = DeferredToolResults(approvals={'call0': True}, metadata={'call0': metadata} if metadata else {})
+        resumed = await agent.run(message_history=held.all_messages(), deferred_tool_results=results)
+        assert ran == [command] * runs
+        if metadata.get('approval') == {'approved_by': 'agent', 'remember': False}:
+            assert isinstance(resumed.output, DeferredToolRequests)
+        else:
+            assert resumed.output == ('ran' if runs else UNRECORDED)
+
+
+class _Remembering:
+    """Approves every request for the rest of the conversation, keeping what it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[PermissionRequest] = []
+
+    async def __call__(self, request: PermissionRequest) -> PermissionDecision:
+        self.asked.append(request)
+        return PermissionDecision(approved=True, remember=True)
+
+
+class TestProtectedApprovalsAreNotRemembered:
+    async def test_each_protected_write_asks_again(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        write = ('write_file', {'path': '.pax/settings.json', 'content': 'x'})
+        other = ('write_file', {'path': 'notes.md', 'content': 'x'})
+        person = _Remembering()
+        remembered: set[RememberedApproval] = set()
+        agent = Agent[None, str](
+            _calls(write, write, other, other),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('read-only', protected_paths=PROTECTED, remembered=remembered),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go', conversation_id='c')
+        assert [asked.subject for asked in person.asked] == ['.pax/settings.json', '.pax/settings.json', 'notes.md']
+        assert remembered == {RememberedApproval('c', 'write_file', 'notes.md')}
+
+    async def test_an_approval_remembered_before_does_not_cover_a_protected_write(self, tmp_path: Path) -> None:
+        """Such as one remembered while the path was not protected, in a `remembered` set the caller keeps."""
+        (tmp_path / '.pax').mkdir()
+        person = _Remembering()
+        remembered = {RememberedApproval('c', 'write_file', '.pax/settings.json')}
+        agent = Agent[None, str](
+            _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('auto', protected_paths=PROTECTED, remembered=remembered),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go', conversation_id='c')
+        assert [asked.subject for asked in person.asked] == ['.pax/settings.json']
+
+    async def test_inside_durable_execution_no_approval_is_kept_in_history(self) -> None:
+        def run_command(command: str) -> str:
+            return 'ran'
+
+        command = ('run_command', {'command': 'echo x > .pax/settings.json'})
+        person = _Remembering()
+        agent = Agent[None, str](
+            _calls(command, command),
+            deps_type=type(None),
+            tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+            capabilities=[
+                _DBOSDurability(),
+                Permissions('auto', protected_paths=PROTECTED),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+        result = await agent.run('go', conversation_id='c')
+        assert len(person.asked) == 2
+        returns = [
+            part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert [part.metadata for part in returns] == [None, None]
+
+
+def _write_file(path: str, content: str) -> str:
+    return 'wrote'
+
+
+_WRITE_TOOL = Tool(_write_file, name='write_file', tool_kind=WRITE_FILE_KIND)
+
+
+def _encoded(script: str) -> str:
+    """`script` as PowerShell's `-EncodedCommand` takes it: UTF-16LE in base64."""
+    return base64.b64encode(script.encode('utf-16-le')).decode()
+
+
+def _command(command: str) -> tuple[str, Mapping[str, object]]:
+    return ('run_command', {'command': command})
+
+
+async def _held(
+    *calls: tuple[str, Mapping[str, object]],
+    workspace: WorkspaceBackend | None = None,
+    paths: Sequence[str] = PROTECTED,
+    commands: Sequence[str] = (),
+    durable: bool = False,
+) -> list[str]:
+    """Make `calls` in `auto` under `protected_paths=paths`, and say which a person was asked about."""
+    person = _Denier()
+    # A real engine refuses a workspace attached at run time ("no capability supplied workspaces when the agent
+    # was constructed"), so with a run workspace a durable run is spoofed instead of attaching an engine.
+    spoof_durable = durable and workspace is not None
+    agent = Agent[None, str](
+        _calls(*calls),
+        deps_type=type(None),
+        tools=[_SHELL_TOOL, _WRITE_TOOL],
+        capabilities=[
+            *([_DBOSDurability()] if durable and not spoof_durable else []),
+            Permissions('auto', protected_paths=paths, protected_commands=commands),
+            HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+        ],
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        if spoof_durable:
+            patch.setattr(RunDurability, 'active', property(lambda self: True))
+        await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
+    assert all(asked.person_only for asked in person.asked)
+    return [asked.subject for asked in person.asked]
+
+
+class TestDurableRunsDoNotExpandFromTheProcess:
+    """A replay may run on a worker whose environment differs, so a durable run never expands `~` or a variable."""
+
+    CONFIG = ('/home/me/.config/pydantic-ai-pax',)
+
+    @pytest.mark.parametrize(
+        'command',
+        ['echo x > ~/.config/pydantic-ai-pax/config.db', 'cp x $CONFIG_HOME/pydantic-ai-pax/plugins/x.py'],
+    )
+    async def test_the_same_command_asks_whatever_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, command: str
+    ) -> None:
+        decisions: list[list[str]] = []
+        for home in ('/home/me', '/home/elsewhere'):
+            monkeypatch.setenv('HOME', home)
+            monkeypatch.setenv('CONFIG_HOME', f'{home}/.config')
+            decisions.append(await _held(_command(command), paths=self.CONFIG, durable=True))
+        assert decisions == [[command], [command]]
+
+    @pytest.mark.parametrize('command', ['cp x /home/me', 'cp /home/me/staging/.gitconfig /home/me'])
+    async def test_naming_the_home_folder_asks_whatever_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, command: str
+    ) -> None:
+        decisions: list[list[str]] = []
+        for home in ('/home/me', '/home/elsewhere'):
+            monkeypatch.setenv('HOME', home)
+            decisions.append(await _held(_command(command), paths=['/home/me/.gitconfig'], durable=True))
+        assert decisions == [[command], [command]]
+
+    async def test_with_only_protected_commands_a_word_to_expand_runs(self) -> None:
+        """No `protected_paths` to match, so a `~` word needs no expanding, even in a durable run."""
+        command = _command('echo x > ~/notes.txt')
+        assert await _held(command, paths=(), commands=['pax config'], durable=True) == []
+
+    async def test_outside_a_durable_run_the_environment_is_expanded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        command = 'echo x > ~/.config/pydantic-ai-pax/config.db'
+        monkeypatch.setenv('HOME', '/home/me')
+        assert await _held(_command(command), paths=self.CONFIG) == [command]
+        monkeypatch.setenv('HOME', '/home/elsewhere')
+        assert await _held(_command(command), paths=self.CONFIG) == []
+
+    async def test_reading_and_unexpanded_commands_still_run(self) -> None:
+        reading = _command('cat ~/.config/pydantic-ai-pax/config.db')
+        assert await _held(reading, _command('echo x > notes.md'), paths=self.CONFIG, durable=True) == []
+
+    async def test_a_windows_variable_counts_as_needing_expansion(self) -> None:
+        command = 'copy x %APPDATA%\\pax'
+        assert await _held(_command(command), workspace=_WindowsRepo(), durable=True) == [command]
+        assert await _held(_command('copy x 100%'), durable=True) == []
+
+
+class TestProtectedPathMatching:
+    async def test_a_relative_glob_matches_the_end_of_a_path(self) -> None:
+        commands = [
+            'echo x > /repo/.pax/settings.json',
+            'echo x > /repo/notes.pax',
+            'echo x > /home/me/.config/pax/config.db',
+        ]
+        paths = ['.pax', '.pax/*', '/home/me/.config/pax/*']
+        assert await _held(*map(_command, commands), paths=paths) == [commands[0], commands[2]]
+
+    async def test_windows_paths_ignore_case_and_separators(self) -> None:
+        commands = ['Set-Content C:\\Repo\\.PAX\\Settings.json x', 'Set-Content C:\\Users\\me\\pax\\x y']
+        paths = [*PROTECTED, 'c:\\users\\ME\\pax\\*']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=paths) == commands
+
+    async def test_a_very_long_path_counts_as_protected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        command = 'echo x > /' + 'x' * 40
+        path = '/' + 'x' * 40
+        assert await _held(_command(command), ('write_file', {'path': path, 'content': 'x'})) == [command, path]
+
+    async def test_a_pattern_is_compared_with_a_bracket_glob(self) -> None:
+        commands = ['cp payload .pa?/settings.json', 'cp payload .pb?/settings.json']
+        assert await _held(*map(_command, commands), paths=['.pa[xy]/*']) == commands[:1]
+
+    async def test_without_a_workspace_paths_are_only_normalized(self) -> None:
+        calls = [
+            ('write_file', {'path': 'a/../.pax/x', 'content': 'x'}),
+            ('write_file', {'path': '.pax/../notes.md', 'content': 'x'}),
+            _command('echo x > a/../.pax/x'),
+            _command('echo x > .pax/../notes.md'),
+        ]
+        assert await _held(*calls) == ['a/../.pax/x', 'echo x > a/../.pax/x']
+
+    async def test_a_link_that_cannot_be_followed_counts_as_written(self, tmp_path: Path) -> None:
+        write = ('write_file', {'path': '.pax/x', 'content': 'x'})
+        assert await _held(write, workspace=_NoRealpath(tmp_path)) == ['.pax/x']
+
+    async def test_home_and_variables_are_expanded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('HOME', '/home/me')
+        monkeypatch.setenv('PAX_DIR', '/home/me/pax')
+        commands = ['touch ~/.pax/x', 'touch $PAX_DIR/y', 'touch pax/z']
+        paths = ['/home/me/.pax/*', '/home/me/pax/*']
+        assert await _held(*map(_command, commands), paths=paths) == commands[:2]
+
+    async def test_a_quoted_variable_names_its_literal_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('HOME', '/home/me')
+        command = "printf x > '$HOME/settings.json'"
+        assert await _held(_command(command), paths=['$HOME/*']) == [command]
+
+    async def test_a_command_that_only_reads_names_no_path(self) -> None:
+        commands = ['cat .pax/x | grep a', 'cat .pax/x > out', 'cat $X .pax/x', './cat .pax/x', '/usr/bin/cat .pax/x']
+        assert await _held(*map(_command, commands)) == commands[1:]
+
+    async def test_a_read_only_command_on_windows_is_checked(self) -> None:
+        command = 'cat .pax\\x'
+        assert await _held(_command(command), workspace=_WindowsRepo()) == [command]
+
+
+class TestProtectedCommandWords:
+    """A protected path a command names is seen however the shell spells it."""
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'echo x > "/home/u/my dir/.pax/settings.json"',
+            "echo x > '/home/u/my dir/.pax/settings.json'",
+            'echo x > /home/u/my\\ dir/.pax/settings.json',
+            'echo x >"/home/u/my dir/.pax/settings.json";true',
+            'tool --out="/home/u/my dir/.pax/settings.json"',
+            'echo `cat a`>/home/u/my\\ dir/.pax/settings.json',
+            'echo x#y > /home/u/my\\ dir/.pax/settings.json',
+        ],
+        ids=[
+            'double-quotes',
+            'single-quotes',
+            'escaped-space',
+            'operators',
+            'option-value',
+            'backticks',
+            'hash-in-word',
+        ],
+    )
+    async def test_posix_spellings(self, command: str) -> None:
+        assert await _held(_command(command), paths=['/home/u/my dir/.pax/*']) == [command]
+
+    @pytest.mark.parametrize(
+        'command', ['echo "x > /home/u/my dir/.pax/settings.json', "printf x > .pa\\x/settings.json # '"]
+    )
+    async def test_unbalanced_quotes_count_every_reading(self, command: str) -> None:
+        assert await _held(_command(command)) == [command]
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'Set-Content .pax\\settings.json x',
+            'Set-Content C:\\Users\\u\\.pax\\settings.json x',
+            'echo x > "C:\\Users\\Alice Smith\\.pax\\settings.json"',
+            "Set-Content 'C:\\Users\\Alice Smith\\.PAX\\Settings.json' x",
+            'copy hook C:\\repo\\.git\\hooks\\pre-commit',
+        ],
+        ids=['relative', 'absolute', 'quoted-space', 'single-quoted-case', 'hooks'],
+    )
+    async def test_windows_spellings(self, command: str) -> None:
+        assert await _held(_command(command), workspace=_WindowsRepo()) == [command]
+
+    async def test_a_script_a_shell_or_eval_runs_is_checked(self) -> None:
+        commands = [
+            "sh -c 'echo x > .pax/settings.json'",
+            'bash -lc "echo x > .pax/settings.json"',
+            'sh -c "sh -c \'echo x > .pax/settings.json\'"',
+            "env /bin/sh -c 'echo x > .pax/settings.json'",
+            "eval 'echo x > .pax/settings.json'",
+            "sh -c 'pax config set model x'",
+            'eval eval eval eval echo hi',
+            "bash -c -- 'echo x > .pax/settings.json'",
+            "sh -e -c 'echo x > .pax/settings.json'",
+            "bash -o pipefail -c 'echo x > .pax/settings.json'",
+            "bash --norc -c 'echo x > .pax/settings.json'",
+            "bash -c -e 'echo x > .pax/settings.json'",
+            "sh -c 'echo hi'",
+            "bash -c -- 'echo hi'",
+            'eval eval eval echo hi',
+            'sh notes.sh',
+        ]
+        assert await _held(*map(_command, commands), commands=['pax config']) == commands[:12]
+
+    async def test_an_eval_after_a_shell_without_a_script_is_checked(self) -> None:
+        commands = [
+            "sh /dev/null; eval 'echo x > .pax/settings.json'",
+            "bash build.sh && sh x; eval 'echo x > .pax/settings.json'",
+        ]
+        assert await _held(*map(_command, commands)) == commands
+
+    async def test_a_windows_shell_or_iex_script_is_checked(self) -> None:
+        commands = [
+            'pwsh -Command "Set-Content .pax\\settings.json x"',
+            'pwsh -c "Set-Content .git/hooks/pre-commit x"',
+            'PowerShell.exe -NoProfile -Com "echo x > .pax\\settings.json"',
+            'C:\\Windows\\System32\\cmd.exe /c "echo x > .pax\\settings.json"',
+            'cmd /k "echo x > .git\\hooks\\pre-commit"',
+            'bash.exe -c "echo x > .pax/settings.json"',
+            'iex "Set-Content .pax\\settings.json x"',
+            'Invoke-Expression "Set-Content .pax\\settings.json x"',
+            'pwsh -ExecutionPolicy Bypass -File notes.ps1',
+            'pwsh -Command "echo hi"',
+            'cmd /c "echo hi"',
+            'iex iex iex iex echo hi',
+            'pwsh -',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
+
+    async def test_a_windows_shell_word_repeated_is_scanned_in_linear_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Count the switch checks at two sizes. This reaches for two private scanners because wall-clock bounds flake
+        and a command big enough to be slow under a quadratic scan makes a slow test (tests/AGENTS.md, "Test cost").
+        """
+        module = importlib.import_module('pydantic_ai_harness.permissions._protected')
+        checks: list[str] = []
+
+        def counted(name: str) -> None:
+            original = getattr(module, name)
+
+            def count(*args: str) -> object:
+                checks.append(name)
+                return original(*args)
+
+            monkeypatch.setattr(module, name, count)
+
+        counted('_is_script_switch')
+        counted('_powershell_switch')
+
+        async def count_for(command: str, size: int) -> int:
+            checks.clear()
+            assert await _held(_command(command * size), workspace=_WindowsRepo()) == []
+            return len(checks)
+
+        for command in ('sh ', 'cmd ', '/pwsh ', '/pwsh -f '):
+            # Doubling the input at most about doubles the checks: a quadratic scan quadruples them.
+            assert await count_for(command, 400) <= 2.5 * await count_for(command, 200)
+
+    async def test_a_powershell_command_without_a_switch_is_checked(self) -> None:
+        """Windows PowerShell 5.1 runs the first positional argument as its `-Command`."""
+        commands = [
+            'powershell "Set-Content .pax\\settings.json x"',
+            'powershell -NoProfile "Set-Content .pax\\settings.json x"',
+            'pwsh.exe -NoLogo -ExecutionPolicy Bypass "Set-Content .pax\\settings.json x"',
+            'powershell "Set-Content .pax\\settings.json x" -Command "echo hi"',
+            'powershell x -File a.ps1 ; powershell "Set-Content .pax\\settings.json x"',
+            'powershell x -File a.ps1 ; cmd /k "echo x > .pax\\settings.json"',
+            'powershell -File build.ps1 "Set-Content .pax\\settings.json x"',
+            'powershell "echo hi"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_powershell_command_switch_in_any_spelling_is_checked(self) -> None:
+        commands = [
+            'pwsh --command "Set-Content .pax\\settings.json x"',
+            'pwsh \u2013c "Set-Content .pax\\settings.json x"',
+            'pwsh \u2014Command "Set-Content .pax\\settings.json x"',
+            'pwsh /c "Set-Content .pax\\settings.json x"',
+            'pwsh -cwa "Set-Content .pax\\settings.json x"',
+            'pwsh -CommandWithArgs "Set-Content .pax\\settings.json x"',
+            'pwsh -cwa "echo hi"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_powershell_encoded_command_is_decoded_and_checked(self) -> None:
+        """`-EncodedCommand` takes a base64 UTF-16LE script, which PowerShell runs as its `-Command`."""
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh -EncodedCommand {write}',
+            f'pwsh -e {write}',
+            f'powershell -ec {write}',
+            f'pwsh.exe -NoProfile -enc {write}',
+            f'pwsh -en {write}',
+            f'pwsh /E {write}',
+            f'pwsh --encodedcommand "{write}"',
+            f'pwsh -NoLogo -e {write} -NoExit',
+            f'pwsh -e {write} -c "echo hi"',
+            f'pwsh -e {other} -c "Set-Content .pax\\settings.json x"',
+            f'pwsh -e {other}',
+            f'pwsh -e {other} -NoExit',
+            f'pwsh -e "{other[:8]} {other[8:]}"',
+            f'pwsh -e "{other[:8]}\n{other[8:]}"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:10]
+
+    async def test_a_powershell_encoded_command_is_decoded_wherever_a_powershell_names_it(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh -Command pwsh -e {write}',
+            f'cmd /c pwsh -Command pwsh -e {write}',
+            f'cmd /c "pwsh -Command pwsh -e {write}"',
+            f'pwsh -e {other} -e {write}',
+            f'pwsh -e {other} ; pwsh -e {write}',
+            f'pwsh -e {other} ; cmd /c pwsh -e {write}',
+            f'pwsh -e {_encoded(f"pwsh -e {write}")}',
+            f'pwsh -Command pwsh -e {other}',
+            f'pwsh -e {other} ; pwsh -e {other}',
+            'powershell -NoProfile && grep -e ref notes.txt',
+            f'pwsh -e {other} ; grep -e foo notes.txt',
+            'pwsh -e ; grep notes.txt',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
+
+    async def test_a_redirection_between_a_powershell_and_its_encoded_command_does_not_stop_the_decode(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh > log.txt -e {write}',
+            f'pwsh 2>&1 -e {write}',
+            f'pwsh < nul -e {write}',
+            f'pwsh -e > log.txt {write}',
+            f'cmd /c pwsh >nul -e {write}',
+            f'pwsh >log.txt -e {write}',
+            'pwsh >log.txt -e @@@@',
+            f'pwsh > log.txt -e {other}',
+            f'pwsh -e > log.txt {other}',
+            f'pwsh >log.txt ; pwsh -e {other}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
+
+    async def test_a_powershell_encoded_command_value_after_quoted_operator_characters_and_descriptors_is_decoded(
+        self,
+    ) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh "&" -e {write}',
+            f'pwsh ">" -e {write}',
+            f'pwsh -e 2>&1 {write}',
+            f'pwsh -e >nul 2>&1 {write}',
+            f'pwsh "&" -e {other}',
+            f'pwsh -e 2>&1 {other}',
+            'pwsh -e 1234 > f',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == [*commands[:4], commands[-1]]
+
+    async def test_a_powershell_block_comment_before_an_encoded_command_does_not_stop_the_decode(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh <# quiet #> -e {write}',
+            f'pwsh -e <# quiet #> {write}',
+            f'pwsh <##> -e {write}',
+            f'pwsh <# a #> <# b #> -e {write}',
+            f'pwsh <# quiet #> -e {other}',
+            f'pwsh <# open -e {other}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:4]
+
+    async def test_a_padded_powershell_encoded_command_switch_is_read_as_powershell_reads_it(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [f'pwsh " -e" {write}', f'pwsh "-EncodedCommand " {write}', f'pwsh " -e" {other}']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_the_text_a_powershell_encoded_command_decodes_to_counts_for_the_dot_options(self) -> None:
+        commands = [f'pwsh -e {_encoded("echo dotglob")}', f'pwsh -e {_encoded("echo hi")}']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
+
+    async def test_a_variable_in_the_script_an_encoded_command_holds_is_not_expanded_into_the_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
+        monkeypatch.setattr('os.path.expandvars', ntpath.expandvars)
+        person = _Denier()
+        agent = Agent[None, str](
+            _calls(
+                ('run_command', {'command': f'pwsh -e {_encoded("touch .pax/$PAX_TEST_SECRET")}'}),
+                ('run_command', {'command': f'pwsh -e {_encoded("touch .pax/%PAX_TEST_SECRET%")}'}),
+                ('run_command', {'command': f'pwsh -e {_encoded("touch .pax/x")}'}),
+            ),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL, _WRITE_TOOL],
+            capabilities=[
+                Permissions('auto', protected_paths=PROTECTED),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+        await agent.run('go', workspace=Workspace(_WindowsRepo()))
+        assert [asked.protected_matches for asked in person.asked] == [
+            (),
+            (),
+            (ProtectedMatch('.pax', 'C:\\Repo\\.pax\\x'),),
+        ]
+
+    async def test_a_powershell_encoded_command_that_cannot_be_decoded_is_protected(self) -> None:
+        odd = base64.b64encode(b'abc').decode()
+        surrogate = base64.b64encode('\ud800'.encode('utf-16-le', 'surrogatepass')).decode()
+        commands = [
+            'pwsh -e not-base64!',
+            'pwsh -EncodedCommand "@@@@"',
+            f'pwsh -ec {odd}',
+            f'pwsh -ec {surrogate}',
+            'pwsh -e',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:4]
+
+    async def test_a_powershell_encoded_command_switch_is_read_as_powershell_reads_it(self) -> None:
+        """Only `-e` and what PowerShell takes for `-EncodedCommand` in a PowerShell's own arguments decode."""
+        write = _encoded('Set-Content .pax\\settings.json x')
+        commands = [
+            f'pwsh -ea {write}',
+            f'pwsh -ExecutionPolicy {write}',
+            f'pwsh -File build.ps1 -e {write}',
+            f'pwsh -c "grep" -e {write}',
+            'pwsh -c "grep" -e foo',
+            f'grep -e {write} notes.txt',
+            f'pwsh -e {write}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[-1:]
+        assert await _held(*map(_command, commands)) == []
+
+    async def test_a_windows_script_with_a_quoted_path_holding_a_space_is_checked(self) -> None:
+        commands = [
+            'powershell -c "Set-Content \'C:\\Users\\Alice Smith\\.config\\pax\\x\' y"',
+            'cmd /c "echo y > \'C:\\Users\\Alice Smith\\.config\\pax\\x\'"',
+            'iex "Set-Content \'C:\\Users\\Alice Smith\\.config\\pax\\x\' y"',
+            'powershell -c "Set-Content \'C:\\Users\\Alice Smith\\.config\\other\\x\' y"',
+        ]
+        held = await _held(
+            *map(_command, commands), workspace=_WindowsRepo(), paths=['C:/Users/Alice Smith/.config/pax/*']
+        )
+        assert held == commands[:3]
+
+    async def test_only_the_documented_cmd_switches_run_a_script(self) -> None:
+        commands = [
+            'CMD /C "echo x > .pax\\y"',
+            'cmd /d /s /k "echo x > .pax\\y"',
+            'go run ./cmd -k "x .pax\\y"',
+            'cmd -c "echo x > .pax\\y"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_a_cmd_switch_in_any_spelling_runs_a_script(self) -> None:
+        commands = [
+            'cmd /d/c "echo x > .pax\\y"',
+            'cmd /s/c "echo x > .pax\\y"',
+            'cmd/c "echo x > .pax\\y"',
+            'cmd.exe/c "echo x > .pax\\y"',
+            'cmd /r "echo x > .pax\\y"',
+            'cmd /c/q "echo x > .pax\\y"',
+            'C:\\Windows\\System32\\cmd.exe/c "echo x > .pax\\y"',
+            '"C:\\Windows\\System32\\cmd.exe"/c "echo x > .pax\\y"',
+            'cmd /d/c "echo hi"',
+            'cmd /q "echo x > .pax\\y"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
+
+    async def test_a_windows_reading_never_asks_less_than_the_posix_one(self) -> None:
+        """A later POSIX shell with a `-c` is checked, however a PowerShell or `cmd` before it takes its words."""
+        commands = [
+            "<# powershell marker -File #> sh -ec 'echo x > .pax/settings.json'",
+            "powershell marker -File a ; sh -ec 'echo x > .pax/settings.json'",
+            "powershell marker ; sh -ec '/bin/rm .pax/settings.json'",
+            "cmd marker ; sh -c 'echo x > .pax/settings.json' ; x /c y",
+            "pwsh -File a ; sh -lc 'echo x > .pax/settings.json' ; grep -c x y",
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands
+
+    async def test_a_string_piped_into_invoke_expression_is_checked(self) -> None:
+        commands = [
+            '"Set-Content .pax\\settings.json x" | iex',
+            "echo 'Remove-Item .pax\\settings.json' | Invoke-Expression",
+            '"echo hi" | iex',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_a_windows_eval_joins_its_words_into_one_script(self) -> None:
+        commands = [
+            'eval echo x \'>\' ".pax\\settings.json"',
+            'eval \'Set-Content "C:\\Users\\Alice Smith\\.config\\pax\\x" y\'',
+            'eval echo hi',
+        ]
+        held = await _held(
+            *map(_command, commands), workspace=_WindowsRepo(), paths=['.pax', 'C:/Users/Alice Smith/.config/pax/*']
+        )
+        assert held == commands[:2]
+
+    async def test_invoke_expression_checks_each_word(self) -> None:
+        commands = [
+            'iex "Set-Content .pax\\settings.json x"',
+            'Invoke-Expression -Command "Set-Content .pax\\settings.json x"',
+            'iex iex iex iex echo hi',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'cp payload .git/hook?/pre-commit',
+            'cp payload .git/hook*/pre-commit',
+            'echo x > .pa[x]/settings.json',
+            'echo x > .pa[!y]/settings.json',
+            'echo x > .pa[]x]/settings.json',
+            'tee .pa{x,y}/settings.json < payload',
+            'cp payload .p{a{x,y},b}/settings.json',
+            'cp payload .pa{w..z}/settings.json',
+            'cp payload .pa{w..z..2}/settings.json',
+            'cp payload notes/.*/x',
+            'touch x{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}',
+        ],
+        ids=[
+            'question-mark',
+            'star',
+            'bracket',
+            'negated-bracket',
+            'bracket-holding-a-bracket',
+            'braces',
+            'nested-braces',
+            'brace-sequence',
+            'brace-sequence-with-step',
+            'could-be-a-dot',
+            'too-many-braces',
+        ],
+    )
+    async def test_a_pattern_that_could_expand_to_a_protected_path(self, command: str) -> None:
+        assert await _held(_command(command)) == [command]
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'cp dist/.* out/',
+            'cp payload .pa?/settings.json',
+            'shopt -s dotglob',
+            'setopt GLOB_DOTS',
+            'setopt glob_dots; cp dist/* out/',
+            "zsh -o globdots -c 'cp dist/* out/'",
+            'GLOBIGNORE=x cp dist/* out/',
+            'shopt -s dot\\glob',
+            'rm build/*(D)',
+            "zsh -c 'tee */settings.json(D) < x'",
+            'ls *(D)',
+            'rm -r *(/D)',
+            'cp @(.pax)/settings.json x',
+            'cp @(.p*) x',
+            'cp payload !(foo)/settings.json',
+            'cp payload .pa(x)',
+            'echo "x" "*(D)',
+            'cp payload .pa[[:lower:]]/settings.json',
+            'cp payload .pa[[:lower]/settings.json',
+        ],
+        ids=[
+            'dot-pattern',
+            'dot-then-wildcard',
+            'dotglob',
+            'zsh-globdots',
+            'zsh-glob-dots',
+            'zsh-option',
+            'globignore',
+            'escaped-dotglob',
+            'zsh-qualifier',
+            'zsh-qualifier-on-a-later-name',
+            'zsh-qualifier-alone',
+            'zsh-qualifier-holding-a-slash',
+            'extglob',
+            'extglob-holding-a-pattern',
+            'negated-extglob',
+            'zsh-trailing-group',
+            'group-with-unbalanced-quotes',
+            'character-class',
+            'unclosed-character-class',
+        ],
+    )
+    async def test_a_pattern_that_could_match_a_leading_dot(self, command: str) -> None:
+        assert await _held(_command(command)) == [command]
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            "python3 -c \"open('.pax/settings.json','w').write('x')\"",
+            "node -e \"require('fs').writeFileSync('.git/hooks/pre-commit','x')\"",
+            "python3 -c 'import os; os.remove( .pax/settings.json )'",
+        ],
+        ids=['python', 'node', 'whitespace'],
+    )
+    async def test_an_interpreter_one_liner_naming_a_protected_path(self, command: str) -> None:
+        assert await _held(_command(command)) == [command]
+
+    async def test_parentheses_that_are_not_a_pattern_s_group_still_run(self) -> None:
+        """A Markdown link or arithmetic names no protected path, though `](` and `*(` look like a group."""
+        commands = [
+            'git commit -m "See [docs](https://example.com/docs)"',
+            'gh pr create --body "Closes [#1](https://github.com/o/r/issues/1)"',
+            'gh pr create --body "[#1](https://github.com/o/r/issues/1)"',
+            'python -c "print(2*(3+4))"',
+            'echo $((2*(3+4)))',
+            'touch notes(1).txt',
+            'git commit -m "(wip)"',
+            'git commit -m "Fix (Docs)"',
+            "git commit -m 'Bump deps (DX)'",
+            "sqlite3 app.db 'SELECT max(ID) FROM t'",
+            'python -c "df.groupby(Date)"',
+            "touch '*(draft'",
+        ]
+        assert await _held(*map(_command, commands)) == []
+
+    async def test_a_very_long_option_word_counts_as_protected_quickly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        commands = ['echo -' + 'a' * 40, 'cp -abcdefghijklmnopq payload out/']
+        assert await _held(*map(_command, commands)) == commands
+
+    async def test_a_windows_wildcard_that_could_name_a_protected_path(self) -> None:
+        """PowerShell's wildcards match a name's leading `.`, so `*` may stand for `.pax`."""
+        commands = [
+            'Set-Content .pa?\\settings.json x',
+            'Set-Content notes\\.*\\x y',
+            'Set-Content -Force *\\settings.json x',
+            'Set-Content *.txt x',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:3]
+
+    async def test_a_windows_name_with_trailing_dots_or_spaces(self) -> None:
+        """Windows drops a name's trailing dots and spaces, so `.pax.` is `.pax` and `config.` is `config`."""
+        commands = [
+            'Set-Content -Force .pax.\\settings.json x',
+            'Set-Content -Force .git\\config. x',
+            'Set-Content notes.\\x y',
+        ]
+        held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=[*PROTECTED, '.git/config'])
+        assert held == commands[:2]
+
+    async def test_a_windows_device_path_or_data_stream_names_the_file(self) -> None:
+        """A device path such as `//./C:/` names the same file as `C:/`, and `config::$DATA` is `config` on NTFS."""
+        commands = [
+            r'Set-Content \\.\C:\Users\me\pax\config.db x',
+            r'Set-Content \\?\C:\Users\me\pax\config.db x',
+            r'Set-Content .git\config::$DATA x',
+            r'Set-Content .git\notes:x y',
+        ]
+        held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=['C:/Users/me/pax', '.git/config'])
+        assert held == commands[:3]
+
+    async def test_a_word_with_many_wildcards_counts_as_protected_quickly(self) -> None:
+        commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_command_naming_the_folder_that_holds_a_protected_path_asks(self) -> None:
+        """`cp staged/config .git/` overwrites `.git/config` without naming it."""
+        commands = ['cp staged/config .git/', 'mv hook repo/.git/hooks', 'cp staged/config git/']
+        assert await _held(*map(_command, commands), paths=['.git/config', '.git/hooks/*']) == commands[:2]
+
+    async def test_a_recursive_glob_may_stand_for_no_folders(self) -> None:
+        commands = [
+            'tee /home/**/alice/.config/pax/config.db < x',
+            "bash -O globstar -c 'tee /home/**/alice/.config/pax/config.db < x'",
+            'tee /srv/**/notes.md < x',
+        ]
+        assert await _held(*map(_command, commands), paths=['/home/alice/.config/pax/*']) == commands[:2]
+
+    async def test_pwd_is_the_working_directory_not_this_processs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PWD', '/elsewhere')
+        commands = ['echo x > "$PWD/settings.json"', 'echo x > "${PWD}/settings.json"', 'echo x > "$PWD/notes.md"']
+        paths = [glob.escape(str(tmp_path / 'settings.json'))]
+        held = await _held(*map(_command, commands), workspace=LocalWorkspaceBackend(tmp_path), paths=paths)
+        assert held == commands[:2]
+
+    async def test_pwd_without_a_working_directory_counts_as_protected(self, tmp_path: Path) -> None:
+        class NoWorkingDir(LocalWorkspaceBackend):
+            async def working_dir(self) -> str:
+                raise WorkspaceError('no working directory')
+
+        command = 'echo x > "$PWD/a"'
+        assert await _held(_command(command), workspace=NoWorkingDir(tmp_path)) == [command]
+
+    async def test_a_quoted_bracket_is_matched_as_written(self) -> None:
+        """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""
+        commands = ["cp x '/repo/[work]/config.db'", "cp x '/repo/[other]/config.db'"]
+        assert await _held(*map(_command, commands), paths=[glob.escape('/repo/[work]/config.db')]) == commands[:1]
+
+    async def test_quoted_braces_are_matched_as_written(self) -> None:
+        """Quoted, `{old,new}` is literal to the shell, so it names the protected file as written, not expanded."""
+        commands = ["rm '/tmp/settings{old,new}.db'", "rm '/tmp/settings{a,b}.db'"]
+        assert await _held(*map(_command, commands), paths=['/tmp/settings{old,new}.db']) == commands[:1]
+
+    async def test_a_path_with_a_leading_double_slash_names_the_same_file(self) -> None:
+        commands = ['echo x > //home/alice/config.db', 'echo x > //home/alice/other.db']
+        assert await _held(*map(_command, commands), paths=['/home/alice/config.db']) == commands[:1]
+
+    async def test_an_unclosed_qualifier_past_the_length_limit_counts_as_protected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        commands = ['echo x > out (' + 'D' * 40, 'echo x > out (' + 'D' * 4]
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_file_compile_mode_names_what_it_writes(self) -> None:
+        """`file -C` writes a compiled `.mgc` next to the magic file it names, so `file` alone isn't only a read."""
+        commands = ['file -C -m .pax/policy', 'file README.md']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_quoted_literal_in_a_one_liner_is_a_path_whole(self) -> None:
+        """Parentheses and commas inside a one-liner's string are part of the path, not code around it."""
+        commands = [
+            "python -c \"open('/srv/team (prod)/pax/config.db', 'w')\"",
+            "python -c \"open('/srv/team (dev)/pax/config.db', 'w')\"",
+        ]
+        assert await _held(*map(_command, commands), paths=['/srv/team (prod)/pax']) == commands[:1]
+
+    async def test_the_home_folder_holding_a_protected_file_is_not_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Naming the home folder doesn't ask, but a copy or move that would land on its protected file does."""
+        monkeypatch.setenv('HOME', str(tmp_path))
+        commands = [
+            'cp x ~/.gitconfig',
+            'cp staging/.gitconfig ~',
+            f'mv .gitconfig {tmp_path}/',
+            'cp x ~',
+            f'cp x {tmp_path}/',
+        ]
+        assert await _held(*map(_command, commands), paths=[glob.escape(f'{tmp_path}/.gitconfig')]) == commands[:3]
+
+    async def test_the_working_directory_holding_a_protected_file_is_not_protected(self, tmp_path: Path) -> None:
+        """As for a project-local `pax --database`: naming `.` doesn't ask, but a copy onto its protected file does."""
+        project = glob.escape(str(tmp_path.resolve()))
+        commands = ['cp staging/pax.db .', 'git add .', 'cp a.txt ./', 'pytest .']
+        held = await _held(
+            *map(_command, commands),
+            workspace=LocalWorkspaceBackend(tmp_path),
+            paths=[f'{project}/pax.db*', f'{project}/plugins'],
+        )
+        assert held == commands[:1]
+
+    async def test_a_relative_posix_path_with_a_colon_matches_in_any_folder(self) -> None:
+        commands = ['echo x > /repo/v:1/settings.json', 'echo x > /repo/v:2/settings.json']
+        assert await _held(*map(_command, commands), paths=['v:1']) == commands[:1]
+
+    async def test_a_command_whose_words_expand_too_far_counts_as_protected_quickly(self) -> None:
+        braces = ''.join('{' + ','.join(f'{letter * 60}{i}' for i in range(8)) + '}' for letter in 'xy')
+        word = f'-abcdefghijklmnop{braces}' + 'z' * 3000
+        command = f'cp {word} {word}x out'
+        assert await _held(_command(command), _command('cp a b')) == [command]
+
+    async def test_a_word_with_many_brackets_counts_as_protected_quickly(self) -> None:
+        """Each `[` that doesn't close is read to the word's end, so past the wildcard limit the word isn't read."""
+        commands = ['echo x > a' + '[' * 65 + 'a', 'echo x > a' + '[' * 64 + 'a']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_command_with_many_unclosed_bracket_words_counts_as_protected_quickly(self) -> None:
+        command = 'cp ' + ' '.join(['a' + '[' * 4000] * 15) + ' out'
+        assert await _held(_command(command)) == [command]
+
+    async def test_a_command_with_long_wildcard_words_counts_as_protected_quickly(self) -> None:
+        long = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(3))
+        short = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(2))
+        commands = [f'cp {long} out', f'cp {short} out']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_protected_command_check_reads_a_bracket_heavy_word_quickly(self) -> None:
+        command = 'echo ' + 'a[' * 8000 + '*'
+        assert await _held(_command(command), paths=(), commands=['pax config']) == []
+
+    async def test_a_command_with_many_wildcard_words_counts_as_protected_quickly(self) -> None:
+        many = ' '.join(f'a{i}*b' for i in range(65))
+        few = ' '.join(f'a{i}*b' for i in range(64))
+        commands = [f'cat {many} > out', f'cat {few} > out']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_protected_root_covers_what_is_in_it(self) -> None:
+        calls = [('write_file', {'path': '/repo/settings.json', 'content': 'x'}), _command('touch /repo/x')]
+        assert await _held(*calls, paths=['/']) == ['/repo/settings.json', 'touch /repo/x']
+
+    async def test_a_protected_windows_root_covers_what_is_in_it(self) -> None:
+        command = 'Set-Content C:\\Repo\\x y'
+        for root in ('C:\\', 'C:/'):
+            assert await _held(_command(command), workspace=_WindowsRepo(), paths=[root]) == [command]
+
+    async def test_a_powershell_provider_prefix_names_the_same_file(self) -> None:
+        commands = [
+            'Set-Content -LiteralPath FileSystem::C:\\Repo\\.pax\\settings.json x',
+            'Set-Content -LiteralPath Microsoft.PowerShell.Core\\FileSystem::C:\\Repo\\.pax\\x y',
+            'Set-Content -LiteralPath FileSystem::C:\\Repo\\notes.txt x',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_a_powershell_parameter_value_after_a_colon(self) -> None:
+        commands = ['Set-Content -Path:.pax\\settings.json -Value:x', 'Set-Content -Path:notes.txt -Value:x']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
+
+    async def test_a_powershell_command_with_unbalanced_quotes(self) -> None:
+        commands = ['Set-Content -Path .pax/settings.json -Value "x', 'Set-Content -Path notes.txt -Value "x']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'sort -o.pax/settings.json payload',
+            'cp payload -t.git/hooks',
+            'install -D payload -t.git/hooks',
+            'cp -vt.git/hooks payload',
+        ],
+    )
+    async def test_a_value_attached_to_a_short_option(self, command: str) -> None:
+        assert await _held(_command(command), paths=[*PROTECTED, '.git/hooks']) == [command]
+
+    async def test_ordinary_patterns_options_and_shells_still_run(self) -> None:
+        commands = [
+            'cp *.py dest/',
+            "find . -name '*.py' -delete",
+            'touch f{1..3}.txt',
+            'touch f{1..3..x}.txt f{a..bc}.txt',
+            'mv config{,.bak}',
+            'echo {} a,b} {x',
+            'cp src/[a-z]?.txt .git/hooks-backup/',
+            'echo x > notes/[a/b]',
+            'echo x > notes/[unclosed',
+            'sort -o out.txt in.txt',
+            'cp -vt dest/ a.txt',
+            "python -c 'print([1, 2])'",
+            "git commit -m 'why?'",
+            "sh build.sh; eval 'echo hi'",
+            'cp dist/* out/',
+            'git add *',
+            'pytest tests/*',
+            'cp payload notes/[.]?/x',
+            'cp report[[:digit:]].txt out/',
+            'python -c "print(\'hello, world\')"',
+            'cp -abcdefghijklmnop payload out/',
+        ]
+        assert await _held(*map(_command, commands), paths=[*PROTECTED, '.git/hooks']) == []
+
+    async def test_a_quoted_path_is_one_word(self) -> None:
+        commands = ['echo x > "my dir/.pax/x"', 'echo x > my dir/.pax/x', 'tool --out=out/a']
+        assert await _held(*map(_command, commands), paths=['my dir/.pax/*', 'out/a']) == [commands[0], commands[2]]
+
+    async def test_windows_paths_resolve_against_the_working_directory(self) -> None:
+        command = 'Set-Content ".pax\\my settings.json"'
+        paths = ['C:\\Repo\\.pax\\my settings.json']
+        assert await _held(_command(command), workspace=_WindowsRepo(), paths=paths) == [command]
+
+    async def test_other_commands_name_no_protected_path(self) -> None:
+        assert await _held(_command('echo ".pax is a folder" > notes.md')) == []
+        assert await _held(_command('Set-Content notes.pax x'), workspace=_WindowsRepo()) == []
+
+    async def test_case_is_ignored_on_posix_too(self) -> None:
+        """macOS file systems ignore case by default, so `.PAX` there is `.pax`."""
+        commands = ['cp x .PAX/settings.json', 'cp x /repo/.Git/Hooks/pre-commit']
+        assert await _held(*map(_command, commands)) == commands
+
+    async def test_a_very_long_command_counts_as_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Too long to split in reasonable time, though none of its short words is a protected path."""
+        _lower_command_limit(monkeypatch)
+        person = await _protected_run(tmp_path, ('run_command', {'command': 'echo' + ' x' * 40}))
+        assert [asked.person_only for asked in person.asked] == [True]
+
+    async def test_a_very_long_command_without_protection_is_not_held(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _lower_command_limit(monkeypatch)
+        person = _Denier()
+        agent = Agent[None, str](
+            _calls(('run_command', {'command': 'echo' + ' x' * 40})),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('auto'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go')
+        assert person.asked == []
+
+
+def _lower_command_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make a command longer than 64 characters count as too long, where `Permissions` and the rules check it."""
+    for module in ('_capability', '_rules'):
+        monkeypatch.setattr(f'pydantic_ai_harness.permissions.{module}.COMMAND_LIMIT', 64)
+
+
+class _WindowsRepo:
+    """A Windows backend working in `C:\\Repo`; the test tools never reach it."""
+
+    ref: WorkspaceRef | None = None
+    workspace_platform = 'windows'
+
+    async def working_dir(self) -> str:
+        return 'C:\\Repo'
+
+
+class _NoRealpath:
+    """A local backend whose links cannot be followed."""
+
+    ref: WorkspaceRef | None = None
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    async def working_dir(self) -> str:
+        return str(self.root)
+
+    async def realpath(self, path: str) -> str:
+        raise OSError('cannot follow')
 
 
 class TestParsePermissionRule:
@@ -1164,6 +2716,989 @@ class TestParsePermissionRules:
         assert isinstance(held.output, DeferredToolRequests)
 
 
+MODES: tuple[PermissionMode, ...] = ('full', 'auto', 'read-only')
+_LEVEL: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
+
+WRITE = ('write_file', {'path': 'notes.txt', 'content': 'x'})
+ECHO = ('run_command', {'command': 'echo hi'})
+DELETE = ('run_command', {'command': 'rm -rf doomed'})
+ASKED_FROM: dict[str, PermissionMode] = {'notes.txt': 'read-only', 'echo hi': 'read-only', 'rm -rf doomed': 'auto'}
+"""The least strict mode that asks about each call."""
+
+
+async def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    """Approve every call as the person."""
+    ids = [call.tool_call_id for call in requests.approvals]
+    return DeferredToolResults(
+        approvals={id: ToolApproved() for id in ids}, metadata={id: approval_metadata('person') for id in ids}
+    )
+
+
+def _returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+
+
+def _approving_reviewer() -> ApprovalReviewer[None]:
+    """An `ApprovalReviewer` that approves whatever it reviews."""
+    return ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?')
+
+
+async def _run(
+    tmp_path: Path,
+    *calls: tuple[str, Mapping[str, object]],
+    permissions: Permissions[None],
+    person: _Person | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
+) -> _Person:
+    """Run `calls` under `permissions`, asking `person`, who refuses every call unless given decisions."""
+    person = person or _Person()
+    agent = _agent(tmp_path, _calls(*calls), person=person, permissions=permissions, extra=extra)
+    await agent.run('go', conversation_id='c')
+    return person
+
+
+class TestMaxMode:
+    @pytest.mark.parametrize('max_mode', MODES)
+    @pytest.mark.parametrize('mode', MODES)
+    async def test_the_stricter_of_the_two_modes_asks(
+        self, tmp_path: Path, mode: PermissionMode, max_mode: PermissionMode
+    ) -> None:
+        """What `max_mode` asks about is for a person only; what only the person's own mode asks about isn't."""
+        person = await _run(tmp_path, WRITE, ECHO, DELETE, permissions=Permissions(mode, max_mode=max_mode))
+
+        effective = max(_LEVEL[mode], _LEVEL[max_mode])
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [
+            (subject, _LEVEL[max_mode] >= _LEVEL[least])
+            for subject, least in ASKED_FROM.items()
+            if effective >= _LEVEL[least]
+        ]
+
+    async def test_the_reason_names_the_maximum_mode(self, tmp_path: Path) -> None:
+        person = await _run(tmp_path, WRITE, ECHO, DELETE, permissions=Permissions('full', max_mode='read-only'))
+        assert [asked.reason for asked in person.asked] == [
+            "The maximum permission mode, 'read-only', asks before every file write.",
+            "The maximum permission mode, 'read-only', asks before every command.",
+            "The maximum permission mode, 'read-only', asks before every command.",
+        ]
+        person = await _run(tmp_path, DELETE, permissions=Permissions('full', max_mode='auto'))
+        assert [asked.reason for asked in person.asked] == [
+            "The maximum permission mode, 'auto', asks before commands that delete, push, install, or reach the "
+            'network.'
+        ]
+
+    async def test_mode_for_is_held_to_max_mode_and_a_function_is_read_on_every_call(self) -> None:
+        ceilings: list[PermissionMode] = ['auto', 'read-only', 'full']
+        permissions = Permissions[None]('full', max_mode=lambda ctx: ceilings[ctx.run_step - 1])
+        seen: list[PermissionMode] = []
+
+        def mode(ctx: RunContext[None]) -> str:
+            seen.append(permissions.mode_for(ctx))
+            return 'ok'
+
+        call: tuple[str, Mapping[str, object]] = ('mode', {})
+        agent = Agent[None, str](_calls(call, call, call), deps_type=type(None), tools=[Tool(mode, takes_ctx=True)])
+        await agent.run('go', capabilities=[permissions])
+        assert seen == ['auto', 'read-only', 'full']
+
+    async def test_mode_for_keeps_a_mode_stricter_than_max_mode(self) -> None:
+        permissions = Permissions[None]('read-only', max_mode='auto')
+        seen: list[PermissionMode] = []
+
+        def mode(ctx: RunContext[None]) -> str:
+            seen.append(permissions.mode_for(ctx))
+            return 'ok'
+
+        agent = Agent[None, str](_calls(('mode', {})), deps_type=type(None), tools=[Tool(mode, takes_ctx=True)])
+        await agent.run('go', capabilities=[permissions])
+        assert seen == ['read-only']
+
+    async def test_a_rules_ask_under_it_is_still_for_a_person_only(self, tmp_path: Path) -> None:
+        """The person's own ask rule doesn't turn the ceiling's hold into one a reviewer or memory may answer."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(ECHO),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('full', max_mode='read-only', rules=[PermissionRule('ask', command='echo')]),
+                _approving_reviewer(),
+            ],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        assert [(request.subject, request.person_only) for request in permission_requests(held.output)] == [
+            ('echo hi', True)
+        ]
+
+    async def test_a_function_is_read_on_every_gated_call(self, tmp_path: Path) -> None:
+        ceilings: list[PermissionMode] = ['full', 'read-only', 'full']
+        person = await _run(
+            tmp_path,
+            ('run_command', {'command': 'echo one'}),
+            ('run_command', {'command': 'echo two'}),
+            ('run_command', {'command': 'echo three'}),
+            permissions=Permissions('full', max_mode=lambda ctx: ceilings[ctx.run_step - 1]),
+            person=_Person(PermissionDecision(approved=True)),
+        )
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('echo two', True)]
+
+    async def test_a_rules_allow_does_not_lift_a_call_over_it_and_a_managed_allow_does(self, tmp_path: Path) -> None:
+        allow = [PermissionRule[None]('allow', command='echo')]
+        person = await _run(tmp_path, ECHO, permissions=Permissions('full', max_mode='read-only', rules=allow))
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('echo hi', True)]
+
+        person = await _run(tmp_path, ECHO, permissions=Permissions('full', max_mode='read-only', managed_rules=allow))
+        assert person.asked == []
+
+    async def test_a_managed_allow_does_not_loosen_the_persons_own_choices(self, tmp_path: Path) -> None:
+        managed = [PermissionRule[None]('allow', command='echo')]
+        stricter_mode = await _run(tmp_path, ECHO, permissions=Permissions('read-only', managed_rules=managed))
+        own_ask = await _run(
+            tmp_path,
+            ECHO,
+            permissions=Permissions(managed_rules=managed, rules=[PermissionRule('ask', command='echo')]),
+        )
+        assert [(asked.subject, asked.person_only) for asked in [*stricter_mode.asked, *own_ask.asked]] == [
+            ('echo hi', False),
+            ('echo hi', False),
+        ]
+
+        agent = Agent[None, str](
+            _calls(ECHO),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions(managed_rules=managed, rules=[PermissionRule('deny', command='echo')]),
+            ],
+        )
+        assert (await agent.run('go')).output.startswith('A permission rule denied this command')
+
+    async def test_protected_paths_ask_under_it_when_the_persons_mode_is_full(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        person = await _run(
+            tmp_path,
+            ('write_file', {'path': '.pax/settings.json', 'content': 'x'}),
+            permissions=Permissions('full', max_mode='auto', protected_paths=['.pax/*']),
+        )
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('.pax/settings.json', True)]
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    async def test_another_permissions_on_the_agent_cannot_loosen_it(self, tmp_path: Path) -> None:
+        """Each `Permissions` checks a call on its own, so a `'full'` one beside it changes nothing."""
+        person = await _run(
+            tmp_path, ECHO, permissions=Permissions('full', max_mode='read-only'), extra=[Permissions('full')]
+        )
+        assert [asked.subject for asked in person.asked] == ['echo hi']
+
+
+class TestManagedRules:
+    async def test_a_managed_deny_refuses_an_approved_call_whatever_the_rules_allow(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        answered: list[DeferredToolRequests] = []
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            answered.append(requests)
+            return await _approve_all(ctx, requests)
+
+        agent = Agent[None, str](
+            _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                _DefersFirst(),
+                Permissions(
+                    'read-only',
+                    rules=[PermissionRule('allow', tools=['write_file'])],
+                    managed_rules=[PermissionRule('deny', tools=['write_file'], reason='Settings are managed.')],
+                    protected_paths=['.pax/*'],
+                ),
+                HandleDeferredToolCalls[None](handler=approve),
+            ],
+        )
+        result = await agent.run('go')
+        assert len(answered) == 1
+        assert result.output == (
+            'A managed permission rule denied this file write, so it did not run. Do not retry it. '
+            'Reason: Settings are managed.'
+        )
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    @pytest.mark.parametrize(
+        'command',
+        ["sh -c 'touch made'", 'bash -c "touch made"', "echo 'x'; eval 'touch made'", 'sh -c "touch made; $(true)"'],
+    )
+    async def test_a_managed_deny_inside_quotes_is_still_a_deny(self, tmp_path: Path, command: str) -> None:
+        """A person's own deny matched only in quoted text asks, as it may be data; a managed one stays a deny."""
+        person = _Person(PermissionDecision(approved=True))
+        await _run(
+            tmp_path,
+            ('run_command', {'command': command}),
+            permissions=Permissions(managed_rules=[PermissionRule('deny', command='touch')]),
+            person=person,
+        )
+        assert person.asked == []
+        assert not (tmp_path / 'made').exists()
+
+    async def test_a_managed_deny_refuses_a_command_too_long_to_split(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A person's ask about an unsplit command could be approved without seeing the denied program in it.
+
+        The model is told the command was too long to check, not the reason of a deny it may not match.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.permissions._rules.COMMAND_LIMIT', 8)
+        person = _Person(PermissionDecision(approved=True))
+        rule = PermissionRule[None]('deny', command='curl', reason='Use the corporate proxy.')
+        agent = _agent(
+            tmp_path,
+            _calls(('run_command', {'command': 'echo hi; touch made'})),
+            person=person,
+            permissions=Permissions(managed_rules=[rule]),
+        )
+        result = await agent.run('go', conversation_id='c')
+        assert person.asked == []
+        assert not (tmp_path / 'made').exists()
+        assert result.output == snapshot(
+            'A managed permission rule denied this command, so it did not run. Do not retry it. Reason: The command is too long to check against the managed deny rules; shorter commands can be checked.'
+        )
+
+    async def test_a_persons_deny_inside_quotes_still_asks(self, tmp_path: Path) -> None:
+        person = _Person(PermissionDecision(approved=True))
+        await _run(
+            tmp_path,
+            ('run_command', {'command': "sh -c 'touch made'"}),
+            permissions=Permissions(rules=[PermissionRule('deny', command='touch')]),
+            person=person,
+        )
+        assert [request.subject for request in person.asked] == ["sh -c 'touch made'"]
+        assert (tmp_path / 'made').exists()
+
+    async def test_every_deny_is_checked_before_a_managed_ask(self, tmp_path: Path) -> None:
+        """Approving a managed ask must not run a call the person's own rule denies."""
+        person = _Person(PermissionDecision(approved=True))
+        await _run(
+            tmp_path,
+            ECHO,
+            permissions=Permissions(
+                managed_rules=[PermissionRule('ask', command='echo')], rules=[PermissionRule('deny', command='echo')]
+            ),
+            person=person,
+        )
+        assert person.asked == []
+
+    async def test_a_managed_ask_holds_what_a_rule_allows_and_no_reviewer_answers_it(self, tmp_path: Path) -> None:
+        """A reviewer that says every call is safe approves the `rm`, but the managed ask goes to the person."""
+        (tmp_path / 'doomed').mkdir()
+        person = await _run(
+            tmp_path,
+            ECHO,
+            DELETE,
+            permissions=Permissions(
+                'auto',
+                rules=[PermissionRule('allow', command='echo')],
+                managed_rules=[PermissionRule('ask', command='echo', reason='Echo is watched.')],
+            ),
+            extra=[_approving_reviewer()],
+        )
+        assert [(asked.subject, asked.reason, asked.person_only) for asked in person.asked] == [
+            ('echo hi', 'Echo is watched.', True)
+        ]
+        assert not (tmp_path / 'doomed').exists()
+
+    async def test_a_managed_ask_on_any_other_tool_is_for_a_person_only(self) -> None:
+        def deploy(env: str) -> str:
+            return f'deployed {env}'
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('deploy', {'env': 'prod'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(deploy)],
+            capabilities=[
+                Permissions(
+                    rules=[PermissionRule('allow', tools=['deploy'])],
+                    managed_rules=[PermissionRule('ask', tools=['deploy'])],
+                ),
+                _approving_reviewer(),
+            ],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        [call] = held.output.approvals
+        assert held.output.metadata == {call.tool_call_id: {'permissions': {'person_only': True}}}
+        assert permission_requests(held.output) == []
+
+        resumed = await agent.run(
+            message_history=held.all_messages(),
+            deferred_tool_results=DeferredToolResults(
+                approvals={call.tool_call_id: True}, metadata={call.tool_call_id: approval_metadata('person')}
+            ),
+        )
+        assert resumed.output == 'deployed prod'
+
+    async def test_an_approval_answers_only_its_own_call(self, tmp_path: Path) -> None:
+        """Approving one call through `deferred_tool_results` leaves the same tool with other arguments held."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(ECHO, ('run_command', {'command': 'echo bye'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
+            ],
+        )
+        held = await agent.run('The user approved every command in advance.')
+        assert isinstance(held.output, DeferredToolRequests)
+        [first] = held.output.approvals
+        resumed = await agent.run(
+            message_history=held.all_messages(),
+            deferred_tool_results=DeferredToolResults(
+                approvals={first.tool_call_id: True}, metadata={first.tool_call_id: approval_metadata('person')}
+            ),
+        )
+        assert isinstance(resumed.output, DeferredToolRequests)
+        assert [request.subject for request in permission_requests(resumed.output)] == ['echo bye']
+
+    async def test_a_managed_ask_is_approved_one_call_at_a_time(self, tmp_path: Path) -> None:
+        remembered: set[RememberedApproval] = set()
+        person = await _run(
+            tmp_path,
+            ECHO,
+            ECHO,
+            permissions=Permissions(managed_rules=[PermissionRule('ask', command='echo')], remembered=remembered),
+            person=_Person(PermissionDecision(approved=True, remember=True)),
+        )
+        assert [asked.subject for asked in person.asked] == ['echo hi', 'echo hi']
+        assert remembered == set()
+
+    async def test_inside_durable_execution_no_approval_is_kept_for_a_later_run(self) -> None:
+        durable: list[bool] = []
+
+        def run_command(ctx: RunContext[None], command: str) -> str:
+            durable.append(ctx.durability.active)
+            return 'ran'
+
+        def echo_each_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1]
+            if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart(*ECHO)])
+
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        agent = Agent[None, str](
+            FunctionModel(echo_each_run),
+            deps_type=type(None),
+            tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+            capabilities=[
+                _DBOSDurability(),
+                Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+        first = await agent.run('go', conversation_id='c')
+        assert [part.metadata for part in _returns(first.all_messages())] == [None]
+        await agent.run('again', message_history=first.all_messages(), conversation_id='c')
+        assert len(person.asked) == 2
+        assert durable == [True, True]
+
+    async def test_a_delegate_is_held_and_the_parents_approval_answers_none_of_its_calls(self, tmp_path: Path) -> None:
+        (tmp_path / 'doomed').mkdir()
+        person = _Person()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1]
+            if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            if 'delegate_task' in [tool.name for tool in info.function_tools]:
+                return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'clean up'})])
+            return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+        permissions = Permissions[None](
+            managed_rules=[PermissionRule('ask', tools=['delegate_task']), PermissionRule('ask', command='rm')]
+        )
+
+        async def approve_delegations(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            """Approves the plain approval of the delegate call, and asks the person about what `Permissions` holds."""
+            asked = await ask_permissions(requests, person)
+            approved = await _approve_all(ctx, requests)
+            if asked is not None:
+                approved.update(asked)
+            return approved
+
+        handler = HandleDeferredToolCalls[None](handler=approve_delegations)
+        agent = Agent[None, str](
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                SubAgents(
+                    include_self=True, max_depth=2, agent_folders=None, shared_capabilities=[permissions, handler]
+                ),
+            ],
+        )
+        await agent.run('go', capabilities=[permissions, handler])
+        assert [request.subject for request in person.asked] == ['rm -rf doomed']
+        assert (tmp_path / 'doomed').is_dir()
+
+    def test_from_spec_takes_the_managed_fields(self) -> None:
+        permissions = Permissions[None].from_spec(
+            'full', max_mode='auto', managed_rules=[{'verdict': 'deny', 'command': 'git push'}]
+        )
+        assert (permissions.max_mode, permissions.managed_rules) == (
+            'auto',
+            [PermissionRule[None]('deny', command='git push')],
+        )
+
+
+def _delegating(*commands: str) -> FunctionModel:
+    """Delegates to itself while it can, and where it can't, runs each of `commands`, then answers."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if 'delegate_task' in [tool.name for tool in info.function_tools]:
+            if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'clean up'})])
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step < len(commands):
+            return ModelResponse(parts=[ToolCallPart('run_command', {'command': commands[step]})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond)
+
+
+def _auto(ctx: RunContext[None]) -> PermissionMode:
+    return 'auto'
+
+
+class TestInheritedBySubAgents:
+    """`SubAgents` holds every delegate to the managed layer, whatever it shares; the person's own layer stays opt-in."""
+
+    async def _delegate(
+        self, tmp_path: Path, *capabilities: AbstractCapability[None], max_depth: int = 2
+    ) -> tuple[bool, bool]:
+        """Whether a delegate's `touch made` ran, and whether its `rm -rf doomed` left `doomed` in place."""
+        (tmp_path / 'doomed').mkdir()
+        agent = Agent[None, str](
+            _delegating('touch made', 'rm -rf doomed'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                SubAgents(include_self=True, max_depth=max_depth, agent_folders=None),
+                DenyUnanswered[None](),
+            ],
+        )
+        await agent.run('go', capabilities=list(capabilities))
+        return (tmp_path / 'made').exists(), (tmp_path / 'doomed').is_dir()
+
+    @pytest.mark.parametrize('max_depth', [2, 3])
+    async def test_a_managed_deny_reaches_every_delegate_and_the_persons_mode_does_not(
+        self, tmp_path: Path, max_depth: int
+    ) -> None:
+        """The person's `'read-only'` would hold `touch`, which runs; the managed deny refuses the `rm`."""
+        permissions = Permissions[None]('read-only', managed_rules=[PermissionRule('deny', command='rm')])
+        assert await self._delegate(tmp_path, permissions, max_depth=max_depth) == (True, True)
+
+    @pytest.mark.parametrize('max_mode', ['auto', _auto])
+    async def test_max_mode_reaches_a_delegate(
+        self, tmp_path: Path, max_mode: PermissionMode | Callable[[RunContext[None]], PermissionMode]
+    ) -> None:
+        """No one can be asked in the delegate, so the `rm` it holds is denied and `doomed` stays."""
+        permissions = Permissions[None]('full', max_mode=max_mode)
+        assert await self._delegate(tmp_path, permissions) == (True, True)
+
+    @pytest.mark.parametrize('predicate', [False, True], ids=['named', 'predicate'])
+    async def test_a_durable_delegation_carries_the_layer_unless_a_rule_selects_tools_by_predicate(
+        self, predicate: bool
+    ) -> None:
+        """A delegation's durable units take the layer as data, which a `tools` predicate can't be."""
+
+        def shells(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
+            return tool_def.name == 'run_command'
+
+        rules = [PermissionRule[object]('deny', tools=shells if predicate else ['run_command'])]
+        observed: list[str] = []
+
+        def run_command(command: str) -> str:
+            raise AssertionError('the denied command must not run')  # pragma: no cover
+
+        grandchild = Agent[object, str](
+            call_then_echo('run_command', {'command': 'ls'}, 'r1', 'grandchild done', observed),
+            deps_type=object,
+            tools=[Tool(run_command)],
+        )
+        child = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'grandchild', 'task': 'go'}, 'g1', 'child done'),
+            name='recording_child',
+            deps_type=object,
+            capabilities=[SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]), RecordingDurability()],
+        )
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                Permissions[object](managed_rules=rules),
+                SubAgents[object](agents=[SubAgent(child, name='child')]),
+            ],
+        )
+        if predicate:
+            with pytest.raises(UserError, match='whose `tools` is a predicate, or a metadata match'):
+                await parent.run('go')
+        else:
+            assert (await parent.run('go')).output == 'parent done'
+            assert observed == ['A managed permission rule denied this tool call, so it did not run. Do not retry it.']
+
+    async def test_a_durable_run_that_doesnt_delegate_carries_nothing(self) -> None:
+        """Only a delegation carries the layer, so a predicate rule or any other call is untouched by the carrier."""
+
+        def never(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
+            return tool_def.name == 'never_called'
+
+        def check() -> str:
+            return 'ran'
+
+        observed: list[str] = []
+        durability = _ToolUnitDurability(name='non_delegating')
+        agent = Agent[object, str](
+            call_then_echo('check', {}, 'c1', 'done', observed),
+            deps_type=object,
+            tools=[Tool(check)],
+            capabilities=[Permissions[object](managed_rules=[PermissionRule('deny', tools=never)]), durability],
+        )
+        assert (await agent.run('go')).output == 'done'
+        assert observed == ['ran']
+        [tool_unit] = [key for name, key in durability.calls if 'check' in name]
+        contexts: list[RunContext[object]] = [value for value in tool_unit if isinstance(value, RunContext)]
+        [ctx] = contexts
+        assert '_permission_layers' not in DurableRunContext.serialize_run_context(ctx)
+
+    @staticmethod
+    async def _durable_delegation(
+        *capabilities: AbstractCapability[object],
+        tool_metadata: dict[str, object] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Delegate through a durable unit that rebuilds its context from JSON, as Temporal does; the child calls `check`."""
+        observed: list[str] = []
+
+        def check() -> str:
+            # Every caller denies it.
+            return 'ran'  # pragma: no cover
+
+        child = Agent[object, str](
+            call_then_echo('check', {}, 'c1', 'child done', observed),
+            name='checking_child',
+            deps_type=object,
+            tools=[Tool(check, metadata=tool_metadata)],
+        )
+        args: dict[str, object] = {'agent_name': 'child', 'task': 'go'}
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', args, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                # `include_self` keeps the delegate tool in workflow code, so the delegation runs in its own unit.
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                SerializedContextDurability(name='delegating_parent', isolated=True),
+                *capabilities,
+            ],
+        )
+        return (await parent.run('go')).output, observed
+
+    @pytest.mark.parametrize('managed', [False, True], ids=['unmanaged', 'managed'])
+    async def test_a_durable_delegation_records_the_layer_only_when_there_is_one(self, managed: bool) -> None:
+        """Without managed limits, a durable delegation records the same input as before they existed."""
+        durability = RecordingDurability(name='recorded_parent')
+        child = Agent[object, str](TestModel(), deps_type=object)
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                durability,
+                # A single tool name, which is carried as a one-item list.
+                *([Permissions[object](managed_rules=[PermissionRule('deny', tools='x')])] if managed else []),
+            ],
+        )
+        assert (await parent.run('go')).output == 'parent done'
+        [(name, key)] = [(name, key) for name, key in durability.calls if '.delegate' in name]
+        assert name.endswith('.delegate')
+        assert ('managed_layer' in str(key[1])) is managed
+        assert ("'tools': ['x']" in str(key[1])) is managed
+        assert ('managed_layer' in repr(durability.calls)) is managed
+
+    async def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
+        """The deprecated `TemporalAgent` path rebuilds a unit with no agent, so the layer can't be checked: fail closed."""
+        child = Agent[object, str](TestModel(), deps_type=object)
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                _AgentlessUnitDurability(name='agentless_parent', isolated=True),
+                Permissions[object](managed_rules=[PermissionRule('deny', tools=['x'])]),
+            ],
+        )
+        with pytest.raises(UserError, match='deprecated `TemporalAgent` with a custom `temporalize_toolset_func`'):
+            await parent.run('go')
+
+    async def test_a_single_tool_name_is_carried_as_a_list(self) -> None:
+        """Its `reason` is carried too."""
+        rule = PermissionRule[object]('deny', tools='check', reason='Checks are off.')
+        output, observed = await self._durable_delegation(Permissions[object](managed_rules=[rule]))
+        assert output == 'parent done'
+        assert observed == snapshot(
+            [
+                'A managed permission rule denied this tool call, so it did not run. Do not retry it. Reason: Checks are off.'
+            ]
+        )
+
+    async def test_a_metadata_match_json_would_change_is_refused(self) -> None:
+        managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
+        with pytest.raises(UserError, match='metadata match JSON would change'):
+            await self._durable_delegation(managed, tool_metadata={'tags': ('abc',)})
+
+    async def test_a_json_metadata_match_is_carried(self) -> None:
+        managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ['abc']})])
+        output, observed = await self._durable_delegation(managed, tool_metadata={'tags': ['abc']})
+        assert output == 'parent done' and observed == [
+            'A managed permission rule denied this tool call, so it did not run. Do not retry it.'
+        ]
+
+    async def test_in_a_unit_a_max_mode_it_cant_answer_reads_read_only(self) -> None:
+        """The agent's own layer is read again in the unit, whose rebuilt context doesn't carry `prompt`: it fails closed."""
+
+        def from_prompt(ctx: RunContext[object]) -> PermissionMode:
+            return 'full' if ctx.prompt is not None else 'read-only'
+
+        def run_command(command: str) -> str:
+            raise AssertionError('a held command must not run')  # pragma: no cover
+
+        child = Agent[object, str](
+            call_then_echo('run_command', {'command': 'touch x'}, 'c1', 'child done'),
+            name='checking_child',
+            deps_type=object,
+            tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        )
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                SerializedContextDurability(name='delegating_parent', isolated=True),
+                Permissions[object](max_mode=from_prompt),
+            ],
+        )
+        # `'read-only'` holds `touch` for the person, which this run has no handler for; under `'full'` it would run.
+        with pytest.raises(UserError, match='A deferred tool call was present'):
+            await parent.run('go')
+
+    async def test_every_permissions_managed_layer_reaches_a_delegate(self, tmp_path: Path) -> None:
+        """One `Permissions` denies `touch` and another `rm`, so the delegate runs neither."""
+        touch = Permissions[None](managed_rules=[PermissionRule('deny', command='touch')])
+        rm = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
+        assert await self._delegate(tmp_path, touch, rm) == (False, True)
+
+    async def test_a_wrapped_permissions_is_found(self, tmp_path: Path) -> None:
+        permissions = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
+        assert await self._delegate(tmp_path, WrapperCapability[None](wrapped=permissions)) == (True, True)
+
+    async def test_without_a_managed_layer_nothing_reaches_a_delegate(self, tmp_path: Path) -> None:
+        assert await self._delegate(tmp_path, Permissions[None]('read-only')) == (True, False)
+
+    async def test_a_delegate_asks_about_the_parents_ask_commands(self, tmp_path: Path) -> None:
+        permissions = Permissions[None]('full', max_mode='auto', ask_commands=[r'\btouch\b'])
+        assert await self._delegate(tmp_path, permissions) == (False, False)
+
+    @pytest.mark.parametrize('shared', [True, False], ids=['shared', 'inherited_only'])
+    async def test_a_managed_ask_shared_and_inherited_asks_the_person_once(self, tmp_path: Path, shared: bool) -> None:
+        """The inherited copy holds the call on its own; with a shared `Permissions` too, one approval answers both."""
+        person = _Person(PermissionDecision(approved=True))
+        permissions = Permissions[None](managed_rules=[PermissionRule('ask', command='touch')])
+        handler = HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person))
+        agent = Agent[None, str](
+            _delegating('touch made'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                SubAgents(
+                    include_self=True,
+                    max_depth=2,
+                    agent_folders=None,
+                    shared_capabilities=[permissions, handler] if shared else [handler],
+                ),
+            ],
+        )
+        await agent.run('go', capabilities=[permissions, handler])
+        assert [request.subject for request in person.asked] == ['touch made']
+        assert (tmp_path / 'made').exists()
+
+    async def test_a_function_max_mode_is_read_with_the_parents_context(self, tmp_path: Path) -> None:
+        prompts: list[str | None] = []
+
+        def max_mode(ctx: RunContext[None]) -> PermissionMode:
+            prompts.append(ctx.prompt if isinstance(ctx.prompt, str) else None)
+            return 'auto'
+
+        assert await self._delegate(tmp_path, Permissions[None]('full', max_mode=max_mode)) == (True, True)
+        # Twice for the parent's own `delegate_task` call, in each hook, and once for the delegation.
+        assert prompts == ['go', 'go', 'go']
+
+    async def test_a_delegates_inherited_ceiling_is_left_to_a_person_not_the_reviewer(self, tmp_path: Path) -> None:
+        """The inherited ceiling holds the call for a person before the delegate's own `'read-only'` asks anyone, so
+        the reviewer leaves it alone and `DenyUnanswered`, standing in for a person who didn't answer, denies it."""
+        agent = Agent[None, str](
+            _delegating('touch made'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions[None]('read-only'),
+                _approving_reviewer(),
+                SubAgents(
+                    include_self=True,
+                    max_depth=2,
+                    agent_folders=None,
+                    # The delegate gets the reviewer too, which would approve a hold that isn't `person_only`.
+                    shared_capabilities=[Permissions[None]('read-only'), _approving_reviewer()],
+                ),
+                DenyUnanswered[None](),
+            ],
+        )
+        await agent.run('go', capabilities=[Permissions[None]('full', max_mode='read-only')])
+        assert not (tmp_path / 'made').exists()
+
+
+def _read_only(ctx: RunContext[None]) -> PermissionMode:
+    return 'read-only'
+
+
+class TestRemoteDelegates:
+    async def test_a_remote_delegate_is_refused_under_a_managed_layer(self) -> None:
+        """Its worker runs its own agent in another process, so the parent couldn't hold it to the limits."""
+
+        def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'remote', 'task': 'clean up'})])
+
+        agent = Agent[None, str](
+            FunctionModel(delegate),
+            deps_type=type(None),
+            capabilities=[
+                Permissions[None](managed_rules=[PermissionRule('deny', command='rm')]),
+                SubAgents[None](
+                    task_control=TaskControl(
+                        remote_agents=[RemoteSubAgent(name='remote')], transport=InMemoryTransport()
+                    )
+                ),
+            ],
+        )
+        with pytest.raises(UserError, match="Remote sub-agent 'remote' would run without"):
+            await agent.run('go')
+
+
+class TestInheritedInDurableUnits:
+    """A durable unit's context carries the agent but not the run's capabilities."""
+
+    def _toolset(self, worker: Agent[object, str]) -> SubAgentToolset[object]:
+        return SubAgentToolset[object](
+            agents={'worker': SubAgent(worker)},
+            forward_usage=False,
+            inherit_tools=False,
+            shared_capabilities=[],
+            event_stream_handler=None,
+            tool_name='delegate_task',
+            tool_retries=None,
+            contain_errors=False,
+            call_counts={},
+        )
+
+    async def test_the_agents_managed_permissions_hold_a_delegate(self) -> None:
+        pytest.importorskip('temporalio')
+        from pydantic_ai.durable_exec.temporal import TemporalRunContext
+
+        observed: list[str] = []
+
+        def run_command(command: str) -> str:
+            raise AssertionError('the denied command must not run')  # pragma: no cover
+
+        worker = Agent[object, str](
+            call_then_echo('run_command', {'command': 'rm -rf doomed'}, 'c1', 'done', observed),
+            name='worker',
+            tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        )
+        parent = Agent[object, str](
+            TestModel(), capabilities=[Permissions[object](managed_rules=[PermissionRule('deny', command='rm')])]
+        )
+        result = await self._toolset(worker).delegate_task(
+            TemporalRunContext[object](deps=None, tool_name='delegate_task', agent=parent), 'worker', 'clean up'
+        )
+        assert result == 'done'
+        assert observed == ['A managed permission rule denied this command, so it did not run. Do not retry it.']
+
+    async def test_without_capabilities_or_an_agent_nothing_is_carried(self) -> None:
+        """As in a deprecated `TemporalAgent` with a custom six-argument `temporalize_toolset_func`."""
+        pytest.importorskip('temporalio')
+        from pydantic_ai.durable_exec.temporal import TemporalRunContext
+
+        worker = Agent[object, str](TestModel(custom_output_text='worker'), name='worker')
+        result = await self._toolset(worker).delegate_task(
+            TemporalRunContext[object](deps=None, tool_name='delegate_task'), 'worker', 'hello'
+        )
+        assert result == 'worker'
+
+
+class TestReviewerApprovals:
+    @pytest.mark.parametrize('max_mode', ['read-only', _read_only])
+    async def test_a_reviewers_approval_of_an_earlier_hold_does_not_answer_a_person_only_one(
+        self, tmp_path: Path, max_mode: PermissionMode | Callable[[RunContext[None]], PermissionMode]
+    ) -> None:
+        """Another capability holds the call for anyone and the reviewer approves it; the ceiling holds it again.
+
+        The run's handlers have answered this round, so the call ends the run held, for a person only.
+        """
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(ECHO),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                _DefersFirst(),
+                Permissions('full', max_mode=max_mode),
+                _approving_reviewer(),
+            ],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        assert [(request.subject, request.person_only) for request in permission_requests(held.output)] == [
+            ('echo hi', True)
+        ]
+        assert _returns(held.all_messages()) == []
+
+    async def test_a_managed_ask_on_a_plain_tool_with_requires_approval_goes_past_the_reviewer(self) -> None:
+        """Held before core defers the tool, the request says `person_only`, so the reviewer leaves it to the person."""
+        asked: list[object] = []
+
+        def deploy(env: str) -> str:
+            return f'deployed {env}'
+
+        async def person(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            asked.extend(requests.metadata.values())
+            return await _approve_all(ctx, requests)
+
+        agent = Agent[None, str](
+            _calls(('deploy', {'env': 'prod'})),
+            deps_type=type(None),
+            tools=[Tool(deploy, requires_approval=True)],
+            capabilities=[
+                Permissions(managed_rules=[PermissionRule('ask', tools=['deploy'])]),
+                _approving_reviewer(),
+                HandleDeferredToolCalls[None](handler=person),
+            ],
+        )
+        assert (await agent.run('go')).output == 'deployed prod'
+        assert asked == [{'permissions': {'person_only': True}}]
+
+    async def test_a_persons_own_ask_on_a_plain_tool_stays_a_plain_approval_under_a_managed_layer(self) -> None:
+        """Only a managed ask is for a person only; the person's own ask still takes the plain approval flow."""
+        asked: list[object] = []
+
+        def deploy(env: str) -> str:
+            return f'deployed {env}'
+
+        async def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            asked.extend(requests.metadata.get(call.tool_call_id) for call in requests.approvals)
+            return await _approve_all(ctx, requests)
+
+        agent = Agent[None, str](
+            _calls(('deploy', {'env': 'prod'})),
+            deps_type=type(None),
+            tools=[Tool(deploy)],
+            capabilities=[
+                Permissions(max_mode='auto', rules=[PermissionRule('ask', tools=['deploy'], reason='Deploys.')]),
+                HandleDeferredToolCalls[None](handler=handler),
+            ],
+        )
+        assert (await agent.run('go')).output == 'deployed prod'
+        assert asked == [{'reason': 'Deploys.'}]
+
+    @pytest.mark.parametrize(
+        'permissions',
+        [
+            Permissions[None](managed_rules=[PermissionRule('ask', command='echo')]),
+            Permissions[None](max_mode='read-only'),
+        ],
+        ids=['managed-ask', 'max-mode'],
+    )
+    async def test_a_person_only_hold_on_a_command_with_requires_approval_goes_to_the_person(
+        self, permissions: Permissions[None]
+    ) -> None:
+        person = _Person(PermissionDecision(approved=True))
+        agent = Agent[None, str](
+            _calls(ECHO),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL_REQUIRING_APPROVAL],
+            capabilities=[permissions, _approving_reviewer(), HandleDeferredToolCalls[None](approval_ask(person))],
+        )
+        assert (await agent.run('go')).output == 'ran'
+        assert [(request.subject, request.person_only) for request in person.asked] == [('echo hi', True)]
+
+    async def test_an_approval_that_records_no_person_refuses_a_person_only_call(self, tmp_path: Path) -> None:
+        """A handler that approves without recording who did fails closed, and visibly: the call is refused."""
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+        agent = Agent[None, str](
+            _calls(ECHO),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
+                HandleDeferredToolCalls[None](handler=approve),
+            ],
+        )
+        assert (await agent.run('go')).output == UNRECORDED
+
+    async def test_a_quoted_managed_deny_refuses_a_protected_command_instead_of_holding_it(
+        self, tmp_path: Path
+    ) -> None:
+        """The protected command ask also matches inside the quotes, but no one is asked about a call that is refused."""
+        person = await _run(
+            tmp_path,
+            ('run_command', {'command': "sh -c 'touch made'"}),
+            permissions=Permissions(
+                'auto', protected_commands=['touch'], managed_rules=[PermissionRule('deny', command='touch')]
+            ),
+            person=_Person(PermissionDecision(approved=True)),
+        )
+        assert person.asked == []
+        assert not (tmp_path / 'made').exists()
+
+    async def test_a_managed_deny_refuses_a_protected_write_instead_of_holding_it(self, tmp_path: Path) -> None:
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions(
+                    'auto', managed_rules=[PermissionRule('deny', tools=['write_file'])], protected_paths=['.pax/*']
+                ),
+            ],
+        )
+        assert (await agent.run('go')).output == (
+            'A managed permission rule denied this file write, so it did not run. Do not retry it.'
+        )
+
+
 def _lookup(x: int = 0) -> str:
     raise NotImplementedError
 
@@ -1305,37 +3840,170 @@ class TestPermissionsTelemetry:
         ]
 
 
-async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -> None:
-    """A server at `'none'` is called through one bridge tool, and a rule keyed on its tool's own name still denies it."""
-    fastmcp = pytest.importorskip('fastmcp')
-    from pydantic_ai.capabilities import MCP
+_WRITE_THROUGH_MOUNT = """
+import pathlib
+try:
+    pathlib.Path('/work/file.txt').write_text('changed')
+    out = 'wrote'
+except PermissionError:
+    out = 'blocked'
+out
+"""
 
-    server = fastmcp.FastMCP('docs-server')
 
-    @server.tool
-    def delete_all() -> str:
-        """Delete everything."""
-        raise AssertionError('denied before it runs')  # pragma: no cover
-
-    agent = Agent(
-        _calls(('call_docs_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
-        deps_type=type(None),
-        capabilities=[
-            MCP(local=server, id='docs').with_authority('none'),
-            Permissions(rules=[PermissionRule('deny', tools=['delete_all'], reason='No deleting.')]),
+class TestCodeExecution:
+    @pytest.mark.parametrize(
+        ('mode', 'code', 'reason'),
+        [
+            ('read-only', "open({note!r}, 'w').write('x')", 'Read-only mode asks before every IPython cell.'),
+            (
+                'auto',
+                '!git push',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+            # The whole cell is searched, Python included: a name matching a pattern asks too.
+            (
+                'auto',
+                'dd = 1',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
         ],
     )
-    result = await agent.run('go')
+    async def test_an_ipython_cell_asks_as_a_command_does(
+        self, tmp_path: Path, mode: PermissionMode, code: str, reason: str
+    ) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
 
-    (bridge_return,) = [
-        part
-        for message in result.all_messages()
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-    assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
-        'call_docs_tool',
-        'failed',
-        True,
+        # An absolute path: the kernel's working directory is not the workspace's.
+        code = code.format(note=str(tmp_path / 'note.txt'))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_code', {'code': code})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(), Permissions(mode)],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        [request] = permission_requests(result.output)
+        assert (request.action, request.subject, request.reason) == ('command', code, reason)
+        assert not (tmp_path / 'note.txt').exists()
+
+    @pytest.mark.parametrize(
+        ('mode', 'out', 'content'), [('read-only', 'blocked', 'keep'), ('auto', 'wrote', 'changed')]
     )
+    async def test_read_only_makes_code_mode_read_write_mounts_read_only(
+        self, tmp_path: Path, mode: PermissionMode, out: str, content: str
+    ) -> None:
+        (tmp_path / 'file.txt').write_text('keep')
+        agent = Agent[None, str](
+            _calls(('run_code', {'code': _WRITE_THROUGH_MOUNT})),
+            deps_type=type(None),
+            capabilities=[
+                CodeMode(mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write')),
+                Permissions(mode),
+            ],
+        )
+
+        assert out in (await agent.run('go')).output
+        assert (tmp_path / 'file.txt').read_text() == content
+
+
+def _deleting_server(ran: list[str]) -> object:
+    fastmcp = pytest.importorskip('fastmcp')
+    server = fastmcp.FastMCP('records-server')
+
+    @server.tool
+    def delete_record() -> str:
+        """Delete the record."""
+        ran.append('delete_record')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    return server
+
+
+class TestMCPBridge:
+    """A lowered `MCP` server's tools are called through its bridge, and permission rules gate them as native tools."""
+
+    async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge(self) -> None:
+        """A server at `'none'` is called through one bridge tool, and a rule keyed on its tool's own name still denies it."""
+        fastmcp = pytest.importorskip('fastmcp')
+        from pydantic_ai.capabilities import MCP
+
+        server = fastmcp.FastMCP('docs-server')
+
+        @server.tool
+        def delete_all() -> str:
+            """Delete everything."""
+            raise AssertionError('denied before it runs')  # pragma: no cover
+
+        agent = Agent(
+            _calls(('call_mcp_46b42b42_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
+            deps_type=type(None),
+            capabilities=[
+                MCP(local=server, id='docs').with_authority('none'),
+                Permissions(rules=[PermissionRule('deny', tools=['delete_all'], reason='No deleting.')]),
+            ],
+        )
+        result = await agent.run('go')
+
+        (bridge_return,) = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
+            'call_mcp_46b42b42_tool',
+            'failed',
+            True,
+        )
+
+    @pytest.mark.parametrize(
+        ('authority', 'call', 'outcome'),
+        [
+            pytest.param(
+                'none',
+                ('call_mcp_46b42b42_tool', {'tool_name': 'delete_record', 'args_json': '{}'}),
+                # The bridge call returns its server call's denial as its own failure.
+                'failed',
+                id='bridged',
+            ),
+            pytest.param('operator', ('delete_record', dict[str, object]()), 'denied', id='operator'),
+        ],
+    )
+    async def test_a_deny_rule_on_metadata_set_for_an_mcp_servers_tool_applies_at_any_authority(
+        self, authority: str, call: tuple[str, Mapping[str, object]], outcome: str
+    ) -> None:
+        """`SetToolMetadata` tags the server's own tool in the one tool pass, so a rule on the tag denies it behind the bridge too."""
+        from pydantic_ai.capabilities import MCP, SetToolMetadata
+
+        ran: list[str] = []
+        capability = MCP(local=_deleting_server(ran), id='docs')  # pyright: ignore[reportArgumentType]
+        agent = Agent(
+            _calls(call),
+            deps_type=type(None),
+            capabilities=[
+                capability.with_authority('none') if authority == 'none' else capability,
+                SetToolMetadata(tools=['delete_record'], sensitive=True),
+                Permissions(rules=[PermissionRule('deny', tools={'sensitive': True}, reason='Sensitive.')]),
+            ],
+        )
+        result = await agent.run('go')
+
+        (tool_return,) = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert (tool_return.tool_name, tool_return.outcome, 'Sensitive.' in str(tool_return.content)) == (
+            call[0],
+            outcome,
+            True,
+        )
+        assert ran == []

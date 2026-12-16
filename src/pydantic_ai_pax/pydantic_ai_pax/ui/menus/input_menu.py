@@ -10,7 +10,15 @@ from pydantic_ai_pax.plugins.menus import CloseMenu, Dialogs, FieldRow, Option, 
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 
 INPUT_SETTINGS = ('input.keyboard_labels', 'input.questions', 'input.question_submit', 'input.busy_delivery')
-_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline')
+_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
+_ACTION_DESCRIPTIONS: dict[InputAction, str] = {
+    'send': 'Choose a decoded key; test it on this client.',
+    'steer': 'Choose a decoded key; test it on this client.',
+    'newline': 'Choose a decoded key; test it on this client.',
+    'question': 'Focus a waiting question or approval in composer mode (F2 by default; Fn+F2 on MacBooks). Test on this client.',
+    'queue': 'Open queue actions and busy delivery controls (F4 by default; Fn+F4 on MacBooks). Test on this client.',
+}
+_TEST_TAKES_NO_VALUE = 'Choose Test a key to capture one.'
 
 
 class InputSource(SettingsSource):
@@ -27,8 +35,8 @@ class InputSource(SettingsSource):
                 FieldRow(
                     key=action,
                     label=action.capitalize(),
-                    description='Choose a decoded key; test it on this client.',
-                    default='',
+                    description=_ACTION_DESCRIPTIONS[action],
+                    default=InputBindings().key(action),
                 )
                 for action in _ACTIONS
             ),
@@ -44,6 +52,26 @@ class InputSource(SettingsSource):
         if row.key in _ACTIONS:
             return self.context.settings.input_bindings.key(row.key)
         return '' if row.key == 'test' else super().current(row)
+
+    def problem(self, row: FieldRow, text: str) -> str | None:
+        if row.key == 'test':
+            return _TEST_TAKES_NO_VALUE
+        if row.key in _ACTIONS:
+            try:
+                canonical_key(text)
+            except ValueError as exc:
+                return str(exc)
+            return None
+        return super().problem(row, text)
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        if row.key == 'test':
+            return f'test: {_TEST_TAKES_NO_VALUE}'
+        if row.key not in _ACTIONS:
+            return super().apply(row, raw)
+        if problem := self.problem(row, raw):
+            return f'{row.key}: {problem}'
+        return ' '.join(_rebind(self.context, row.key, canonical_key(raw)))
 
     def reset(self, row: FieldRow) -> str:
         if row.key in _ACTIONS:
@@ -62,10 +90,7 @@ def _rebind(context: CommandContext, action: InputAction, key: str) -> tuple[str
     values[action] = key
     if holder is not None:
         values[holder] = replaced
-    try:
-        saved = context.set_setting(['input.bindings', json.dumps(values)])
-    except ValueError as exc:
-        return (str(exc),)
+    saved = context.set_setting(['input.bindings', json.dumps(values)])
     if holder is None:
         return (saved,)
     return (saved, f'{action.capitalize()} is now {key}; {holder.capitalize()} moved to {replaced}.')

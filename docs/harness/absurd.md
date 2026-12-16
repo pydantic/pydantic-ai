@@ -7,9 +7,9 @@ description: Make a Pydantic AI agent run durable on Absurd, a Postgres-based du
 
 `AbsurdDurability` makes an agent run durable on [Absurd](https://github.com/earendil-works/absurd),
 a Postgres-based durable-execution engine. Run the agent inside an Absurd task handler and every
-model request, MCP call, and function tool call is checkpointed as a step, so a worker that crashes
-mid-run resumes from the last completed step instead of re-spending tokens on finished work. Outside
-a task the capability is transparent.
+model request, MCP call, and function or dynamic toolset tool call is checkpointed as a step, so a
+worker that crashes mid-run resumes from the last completed step instead of re-spending tokens on
+finished work. Outside a task the capability is transparent.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/absurd/)
 
@@ -102,6 +102,9 @@ call. Step names are built from the agent's `name` and each toolset's `id`:
 | `{name}__capability__{capability_id}.{operation}` | an operation contributed by another capability |
 | `{name}__function_toolset__{id}.validate_args` | running a function tool's `args_validator` |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
+| `{name}__dynamic_toolset__{id}.get_tools` | resolving a `DynamicToolset`, or the tools of a `DynamicCapability` |
+| `{name}__dynamic_toolset__{id}.validate_args` | running a dynamic toolset tool's `args_validator` |
+| `{name}__dynamic_toolset__{id}.call_tool:{tool}` | a dynamic toolset tool call |
 | `{name}__mcp_server__{id}.get_tools` | listing an MCP server's tools |
 | `{name}__mcp_server__{id}.get_instructions` | an MCP server's instructions |
 | `{name}__mcp_server__{id}.call_tool` | an MCP tool call |
@@ -122,6 +125,11 @@ without running it again.
 An async function tool with [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) gets no step:
 it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
 
+A `DynamicToolset` built with `per_run_step=False` is resolved once per run and held for its steps.
+Its factory, and the `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or
+`headers` function), run in the task handler outside any step on every attempt, so keep them
+deterministic and leave their I/O to the steps.
+
 A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
 `UsageLimitExceeded` (any of [`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]), has
 that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
@@ -133,9 +141,19 @@ subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `Pydantic
 
 These are not checkpointed and run again on replay:
 
-- a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
-- a tool call whose `ToolReturn.content` holds items that aren't `UserContent`;
-- tools from a `DynamicToolset`.
+- a tool call whose `ToolReturn.content` holds items that aren't `UserContent`.
+
+Upgrading Pydantic AI Harness to a version that checkpoints the tools of a `DynamicToolset`, and of a
+`DynamicCapability`, which reaches the agent as one, adds `{name}__dynamic_toolset__{id}` steps to
+a run that uses them. Before, they ran in the task handler and ran again on every attempt. A task
+already in flight still finds its other steps by name, but has no checkpoint for a dynamic tool it
+called before the upgrade, so its next attempt calls that tool again, as the previous version did,
+and checkpoints it from then on. A dynamic tool that runs its own steps, such as a durable
+sub-agent, now runs them inside its step, so the results they saved before the upgrade aren't used.
+Let tasks in flight whose dynamic tools have side effects that
+aren't idempotent finish on the previous version before upgrading. A dynamic tool's return value
+is now stored as JSON, so it must be JSON-serializable, and a dynamic tool that sets `durable=False`
+raises a `UserError`.
 
 Upgrading Pydantic AI to a version in which stateless
 [`OpenAICompaction`](../models/openai.md#message-compaction) emits
@@ -160,6 +178,11 @@ with extra steps; let it finish on the previous version before upgrading. Withou
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
 
+With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+streamed response the handlers reject now makes another attempt instead of being accepted, which
+adds steps to the run. A task already in flight that streams with such a `ModelFallback` can
+therefore resume with extra steps; let it finish on the previous version before upgrading.
+
 Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
 requires approval or is external to a capability that resolves deferred tool calls, such as
 `HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
@@ -171,12 +194,23 @@ with a different step sequence: let them finish on the previous version before u
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or
   dynamic toolset needs a unique `id`; `Agent(...)` raises a `UserError` otherwise. Don't rename
   either once deployed: in-flight tasks re-run the steps whose names changed.
+- A tool call that a replay reaches with different arguments than the call its saved step recorded, for
+  example after a code change or when a Code Mode snippet takes another branch, fails the run with
+  `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
+  the call's arguments as the model or the snippet sent them, before defaults are filled in, so adding an optional
+  parameter or changing a default doesn't fail in-flight tasks.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.
 - Function, MCP, or dynamic toolsets passed per run with `run(toolsets=...)` inside a task raise a
   `UserError`; register them on the agent instead. `ExternalToolset` is allowed, and so is a
   `FunctionToolset` whose tools are all async and set `durable=False`.
+- Inside a task, a capability passed to `run(capabilities=[...])` or added by
+  `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - Streaming inside a task is not live: the model stream is consumed inside the step, then its
   final response is replayed to the caller, one event per part.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
@@ -192,6 +226,10 @@ with a different step sequence: let them finish on the previous version before u
   the run and Absurd's own retry applies.
   The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
   that handles every exception has to re-raise it.
+- A model request that streams again after Absurd retries the task, or after a `retry_after` wait, reports a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier run's
+  events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 
@@ -228,6 +266,13 @@ The event key is in the task's checkpoints and isn't a secret: anyone who can wr
 database can emit the event and resolve the wait without going through your approval endpoint, so
 protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
 
+No work keeps running alongside the run across a wait, as the suspension ends the run:
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a `UserError` in a task
+([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), so a wait can't be combined with
+background work, and [`BackgroundTools`](background-tools.md) runs its tools in the foreground, or
+refuses `parallel_execution_mode='parallel_ordered_events'`. See
+[Waiting inside a run](../durable_execution/overview.md#waiting-inside-a-run).
+
 The suspension leaves `agent.run` as Absurd's `SuspendTask`, as a durable sleep does; let it
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
@@ -235,9 +280,16 @@ step names, so let in-flight tasks finish on the previous version before deployi
 ## Parallel execution
 
 Tool calls run sequentially by default. Pass `parallel_execution_mode='parallel_ordered_events'` to
-run them concurrently; plain `'parallel'` is not supported. Stay sequential if a capability hook
-such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
-reorder concurrent calls of the same tool on replay.
+run them concurrently; plain `'parallel'` is not supported. Each tool call then names its steps after
+its own unit (`<step>.unit-<hash>`), so concurrent calls' steps are numbered apart and replay to their
+own checkpoints whatever order they start in. Changing which tool calls run concurrently changes their
+step names, so let in-flight tasks finish before deploying such a change. Output tools and
+`durable=False` tools aren't scoped that way, so in a task they run one at a time, as do the calls a
+tool makes itself, such as `CodeMode`'s.
+Only the steps Pydantic AI manages inside the tool call are scoped to it: a step made with the engine's
+SDK directly needs a call-specific name. Stay sequential if another capability's
+`wrap_tool_execute` awaits and records a durable step before it calls `handler`: that step is named
+as usual, so concurrent calls can reach it in a different order on replay.
 
 Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
 suspension ends the run, which would cancel background tasks and lose their results.
@@ -250,9 +302,10 @@ its own step, served from its checkpoint on replay, while the `run_code` body it
 ## Migrating from `pydantic-ai-absurd`
 
 Import `AbsurdDurability` and `AbsurdParallelExecutionMode` from `pydantic_ai_harness.absurd`
-instead of `pydantic_ai_absurd`. Step names and checkpoint payloads match
-[`pydantic-ai-absurd`](https://github.com/Kludex/pydantic-ai-absurd) 0.8, so tasks in flight during
-the switch resume without repeating work. A toolset without an `id` now needs one, and adding it
+instead of `pydantic_ai_absurd`. Tasks in flight during the switch from
+[`pydantic-ai-absurd`](https://github.com/Kludex/pydantic-ai-absurd) 0.8 resume without repeating work: step
+names match, and its checkpoints replay as they are. New tool steps also store a hash of the call's arguments, so
+downgrading while a task is in flight isn't supported. A toolset without an `id` now needs one, and adding it
 re-runs that toolset's steps in tasks in flight. `AbsurdAgent`, `AbsurdModel`,
 `AbsurdFunctionToolset`, and `AbsurdMCPToolset` are not ported; move to the capability first.
 
@@ -261,6 +314,10 @@ re-runs that toolset's steps in tasks in flight. `AbsurdAgent`, `AbsurdModel`,
 `AbsurdDurability` resumes a single run after a crash. [Step Persistence](step-persistence.md)
 records runs so they can be resumed, forked, or replayed later as separate invocations. The two
 compose.
+
+## Telemetry
+
+`AbsurdDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans cover the work, and Absurd records the durable steps it runs (see [What gets checkpointed](#what-gets-checkpointed)).
 
 ## Further reading
 

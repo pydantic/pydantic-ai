@@ -33,8 +33,8 @@ MODEL_REQUEST_LABEL = 'pydanty:model-request'
 CONSIDERED_LABEL = 'digest:considered'
 _CONSIDERED_COLOR = 'c2e0c6'
 _CONSIDERED_DESCRIPTION = 'Surfaced in a weekly feature digest; the digest will not surface it again'
-_CANDIDATE_LIMIT = 25
-_PICK_LIMIT = 5
+CANDIDATE_LIMIT = 25
+PICK_LIMIT = 5
 _TITLE_LIMIT = 120
 _EXCERPT_LIMIT = 600
 _REASON_LIMIT = 240
@@ -130,7 +130,7 @@ def _model_request_count(client: attention.GitHubClient, *, now: dt.datetime) ->
 
 def build_snapshot(client: attention.GitHubClient, *, now: dt.datetime) -> dict[str, Any]:
     """Build one immutable, demand-ranked, size-bounded candidate snapshot."""
-    result = _search(client, eligible_query(), sort='interactions', per_page=_CANDIDATE_LIMIT)
+    result = _search(client, eligible_query(), sort='interactions', per_page=CANDIDATE_LIMIT)
     items = result.get('items')
     if not isinstance(items, list):
         raise RuntimeError('GitHub returned a malformed search result')
@@ -196,7 +196,7 @@ class _Candidate(BaseModel):
 
 
 class _SnapshotFile(BaseModel):
-    candidates: list[_Candidate] = Field(max_length=_CANDIDATE_LIMIT)
+    candidates: list[_Candidate] = Field(max_length=CANDIDATE_LIMIT)
     model_requests_last_week: int = Field(ge=0, strict=True)
 
 
@@ -238,7 +238,7 @@ def apply_picks(
     a failed delivery must leave the picks in the pool, not consume them.
     """
     candidates, model_requests = _load_snapshot(snapshot_path)
-    picks = agent_items(output_path, Pick, tag='record_feature_pick', limit=_PICK_LIMIT)
+    picks = agent_items(output_path, Pick, tag='record_feature_pick', limit=PICK_LIMIT)
     unknown = {pick.item_number for pick in picks} - candidates.keys()
     if unknown:
         raise ValueError(f'Agent output contains numbers outside the snapshot: {sorted(unknown)}')
@@ -311,7 +311,7 @@ def _picked_numbers(value: str) -> list[int]:
     if not isinstance(loaded, list) or not all(type(item) is int and 0 < item for item in cast(list[object], loaded)):
         raise ValueError('DIGEST_PICKED must be a JSON list of positive issue numbers')
     numbers = cast(list[int], loaded)
-    if len(numbers) > _PICK_LIMIT or len(numbers) != len(set(numbers)):
+    if len(numbers) > PICK_LIMIT or len(numbers) != len(set(numbers)):
         raise ValueError('DIGEST_PICKED contains too many or duplicate numbers')
     return numbers
 
