@@ -5972,7 +5972,7 @@ def _capability_part_kind(cls: type[CapabilityPart], namespace: str | None, name
     if namespace is None:
         raise UserError(
             f'Capability part {cls.__qualname__} requires a namespace, e.g. '
-            f"`class {cls.__name__}(DataCapabilityPart, namespace='my_capability')`."
+            f"`class {cls.__name__}(DataCapabilityPart, namespace='my_capability', tag='my_data')`."
         )
     part_name = name or to_snake(cls.__name__.removesuffix('Part'))
     if not all(_KIND_SEGMENT.fullmatch(segment) for segment in (*namespace.split('.'), part_name)):

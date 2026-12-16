@@ -3378,7 +3378,7 @@ path, such as `my-app-3f2a9c1b0d4e5f67/main/`. `/memory` shows this project's fo
 delete the notes there, or delete the folder to forget everything; the next turn reads the change.
 It is not available on Windows yet.
 
-The notebook reaches the model as data the agent wrote in an earlier run, inside a `<memory>` block
+The notebook reaches the model as the memory snapshot, data the agent wrote in an earlier run,
 on your side of the conversation, never as instructions, so a note can't speak for you or for
 Pax. That holds in a folder you don't trust too, but a note the model saved while reading such a
 folder's files can carry their text into later sessions of the same project. The notebook is added
@@ -3757,7 +3757,7 @@ Saved conversations that are not open remain available through `/resume`.
 
 `pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
 agent. `TARGET` is an ID prefix from `pax sessions` or a conversation ID, and `-` as `TEXT`
-reads the message from stdin. The model reads it as a `<peer_message>` from the name `--as`
+reads the message from stdin. The model reads it as a peer message from the name `--as`
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 

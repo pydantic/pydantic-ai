@@ -261,7 +261,8 @@ def lowered_instruction_statement(
     `'operator'`, and `restated` says whether an earlier statement of its block is still in effect. Its text goes out
     as a capability part at that authority, rendered by `render_capability_part` like any other: framed on the user
     channel, never in the application's voice. When it replaces or withdraws an earlier statement, a note in the
-    application's voice says that one no longer applies first. The authority comes from the stored part alone.
+    application's voice comes first: it says the new block's frame replaces what the capability said earlier, or, when
+    there's no new block, that what it said earlier no longer applies. The authority comes from the stored part alone.
     """
     assert change.authority != 'operator'
     source = CapabilitySource(_statement_capability_id(change), authority=change.authority)
