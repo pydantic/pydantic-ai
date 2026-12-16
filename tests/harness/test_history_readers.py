@@ -34,6 +34,7 @@ _ROLE_LINE = re.compile(r'^\s*(user|assistant|system|human|ai)\s*:\s*$', re.IGNO
 READERS: dict[str, str] = {
     'pydantic_ai/_capability_parts.py:_authored_texts': 'finds lowered text again after rendering, not a prompt',
     'pydantic_ai/_capability_parts.py:lowered_text_in_system_voice': 'finds lowered text again after rendering, not a prompt',
+    'pydantic_ai/durable_exec/conformance.py:_prompts': 'records the prompts a conformance scenario observed, not a prompt',
     'pydantic_ai/_enqueue.py:hand_built_capability_speech': 'names what a capability built by hand, not a prompt',
     'pydantic_ai/_history_data.py:_file_elements': 'part of `render_history_as_data`',
     'pydantic_ai/_utils.py:guard_tool_call_id': 'a tool call id, no history text',
@@ -51,7 +52,6 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/compaction/_summarizing_compaction.py:_request_part_element': '#16538',
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
-    'pydantic_ai_harness/guardrails/_capability.py:_history_replacement': 'redacts one prompt in the history, not a reader of it for a model',
     'pydantic_ai_harness/planning/_capability.py:_latest_plan': "reads the agent's own plan from its tool returns",
     'pydantic_ai_harness/step_persistence/naming.py:_naming_transcript': 'renders with `render_history_as_data`',
     'pydantic_ai_pax/runtime/session_naming.py:_naming_transcript': 'renders with `render_history_as_data`',
