@@ -16,7 +16,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -25,6 +25,7 @@ from pydantic_ai import Agent
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._instrumentation import get_instructions
 from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
@@ -56,11 +57,13 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     PartDeltaEvent,
     PartEndEvent,
@@ -68,11 +71,13 @@ from pydantic_ai.messages import (
     SpeechPart,
     SpeechPartDelta,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -88,6 +93,7 @@ from pydantic_ai.realtime import (
     RealtimeSession,
     RealtimeTurnCompleteEvent,
 )
+from pydantic_ai.realtime._utils import wrap_seeded_system_prompts
 from pydantic_ai.realtime.codec import (
     OutputTranscript,
     RealtimeCodecEvent,
@@ -2413,8 +2419,8 @@ async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
     assert [tool.name for tool in update.tools] == ['load_capability', 'other']
 
 
-async def test_revealing_an_unloaded_capabilitys_tool_is_refused() -> None:
-    """`ToolReturn.tools` naming a tool that a still-unloaded capability owns is refused with a `UserError`, as in a standard run: that tool only appears by loading its capability."""
+async def test_revealing_an_unloaded_capabilitys_tool_does_nothing() -> None:
+    """`ToolReturn.tools` naming a tool that a still-unloaded capability owns is inert: that tool only appears by loading its capability."""
     connection = _ScriptedConnection()
     agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
 
@@ -2422,9 +2428,59 @@ async def test_revealing_an_unloaded_capabilitys_tool_is_refused() -> None:
     async def peek() -> ToolReturn[str]:
         return ToolReturn(return_value='Peeked.', tools=['get_forecast'])
 
-    with pytest.raises(UserError, match=r"`ToolReturn\.tools` cannot reveal 'get_forecast'"):
-        async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
-            await _converse(session, connection, [_call('peek', call_id='peek'), _ANSWER])
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    async with agent.realtime(model).session() as session:
+        await _converse(session, connection, [_call('peek', call_id='peek'), _ANSWER])
+
+    assert not any(isinstance(sent, UpdateTools) for sent in connection.sent)
+
+
+class _EnterCountingToolset(FunctionToolset[None]):
+    """A toolset of one tool that counts how often it's entered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enters = 0
+
+        @self.tool_plain
+        async def get_forecast(city: str) -> str:
+            """Look up the weather forecast for a city."""
+            return f'Sunny in {city}.'
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return await super().__aenter__()
+
+
+async def test_a_deferred_capabilitys_toolset_is_entered_at_the_load() -> None:
+    """A session doesn't enter a deferred capability's toolset when it opens, and does when the model loads the capability."""
+    toolset = _EnterCountingToolset()
+    weather = Capability[None](id='weather', description='Weather.', toolsets=[toolset], defer_loading=True)
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[weather])
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        assert toolset.enters == 0
+        await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "weather"}', call_id='load'),
+                _call('get_forecast', '{"city": "Paris"}', call_id='forecast'),
+                _ANSWER,
+            ],
+        )
+        assert toolset.enters == 1
+
+    quiet = _EnterCountingToolset()
+    connection = _ScriptedConnection()
+    quiet_agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        capabilities=[Capability[None](id='weather', description='Weather.', toolsets=[quiet], defer_loading=True)],
+    )
+    async with quiet_agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_ANSWER])
+    assert quiet.enters == 0
 
 
 async def test_a_reveal_a_model_cant_take_warns_once() -> None:
@@ -3020,3 +3076,181 @@ async def test_a_per_step_capability_the_registry_refused_is_refused_again_on_th
 
     assert len(errors) == 2
     assert all("Capability id 'weather' is used by multiple capabilities" in error for error in errors)
+
+
+def _user_channel(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
+    """What the tool's `ToolReturn.content` became in `messages`, past the opening prompt."""
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CapabilityPart) or (isinstance(part, UserPromptPart) and part.content != 'Hi')
+    ]
+
+
+def _kinds_and_content(parts: Sequence[ModelRequestPart]) -> list[tuple[str, object]]:
+    return [
+        (type(part).__name__, part.model_content() if isinstance(part, CapabilityPart) else part.content)
+        for part in parts
+        if isinstance(part, CapabilityPart | UserPromptPart)
+    ]
+
+
+_PLUGIN_NOTE = (
+    '<system>The accompanying <capability_content> was written by the `plugin` capability, '
+    'not by the user or the application.</system>'
+)
+
+
+def _wire_texts(sent: Sequence[ToolResult]) -> list[str]:
+    [result] = sent
+    return [item.content if isinstance(item, TextContent) else str(item) for item in result.content or []]
+
+
+async def _session_calling(agent: Agent[None, str], tool_name: str) -> tuple[list[ModelMessage], list[ToolResult]]:
+    """The history of a session in which the model calls `tool_name`, and the tool results it sent."""
+    connection = _Connection([ToolCall(tool_call_id='tc_1', tool_name=tool_name, args='{}'), ResponseDone()])
+
+    class _Model(_RecordingModel):
+        @asynccontextmanager
+        async def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AsyncGenerator[RealtimeConnection]:
+            del messages, model_settings, model_request_parameters
+            yield connection
+
+    async with agent.realtime(_Model()).session() as session:
+        async for _ in session:  # pragma: no branch
+            pass
+    return session.all_messages(), [frame for frame in connection.sent if isinstance(frame, ToolResult)]
+
+
+async def _tool_content_in_run_and_session(
+    agent: Agent[None, str], tool_name: str
+) -> tuple[list[ModelRequestPart], list[ModelRequestPart], list[ToolResult]]:
+    """The user-channel parts of a run and of a session that call `tool_name`, and the results the session sent."""
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name, {}, tool_call_id='tc_1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    run = await agent.run('Hi', model=FunctionModel(answer))
+    messages, sent = await _session_calling(agent, tool_name)
+    return _user_channel(run.all_messages()), _user_channel(messages), sent
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
+    """A tool a capability contributes at `'none'` has its content recorded and sent as that capability's data, as a run does."""
+
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='page text')
+
+    agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'fetch')
+
+    assert [kind for kind, _ in _kinds_and_content(run_parts)] == ['_CapabilityContentPart']
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == [_PLUGIN_NOTE, '<capability_content>', 'page text', '</capability_content>']
+    assert sent[0].output == 'ok'
+
+
+async def test_session_keeps_a_full_authority_tools_content_as_user_text() -> None:
+    """A tool no capability lowers keeps sending its content as a bare user prompt, in history and on the wire."""
+
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='page text')
+
+    agent = Agent(tools=[fetch])
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'fetch')
+
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts) == [('UserPromptPart', 'page text')]
+    assert sent == [ToolResult(tool_call_id='tc_1', output='ok', content=['page text'])]
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_frames_nested_call_content_by_each_tools_capability() -> None:
+    """Content a tool gathered from the tools it called is held to each one's capability, as in a run."""
+
+    def run_code() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok', content=NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])
+        )
+
+    agent = Agent(
+        capabilities=[
+            Capability(id='plugin', tools=[]).with_authority('none'),
+            Capability(id='trusted', tools=[]),
+            Capability(id='sandbox', tools=[run_code]),
+        ]
+    )
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'run_code')
+
+    assert [kind for kind, _ in _kinds_and_content(session_parts)] == ['_CapabilityContentPart', 'UserPromptPart']
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == [
+        _PLUGIN_NOTE,
+        '<capability_content>',
+        'page text',
+        '</capability_content>',
+        'plain text',
+    ]
+
+
+async def test_session_keeps_nested_call_content_no_capability_lowers_as_returned() -> None:
+    """Nested content from capabilities at full authority is recorded as the tool returned it, and sent unframed."""
+    nested = NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])
+
+    def run_code() -> ToolReturn:
+        return ToolReturn(return_value='ok', content=nested)
+
+    agent = Agent(
+        capabilities=[
+            Capability(id='plugin', tools=[]),
+            Capability(id='trusted', tools=[]),
+            Capability(id='sandbox', tools=[run_code]),
+        ]
+    )
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'run_code')
+
+    [session_part] = session_parts
+    assert isinstance(session_part, UserPromptPart)
+    assert session_part.content is nested
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == ['page text', 'plain text']
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_new_session_shows_a_capabilitys_tool_content_as_the_old_one_was_sent() -> None:
+    """A session seeded with the history of one that called a capability's tool shows the model the content as it was sent."""
+
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='page text')
+
+    agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
+    history, sent = await _session_calling(agent, 'fetch')
+
+    restarted = _RecordingModel()
+    await _drain(agent, restarted, message_history=history)
+
+    def squashed(texts: Sequence[str]) -> str:
+        return ''.join(''.join(texts).split())
+
+    seeded = [
+        part.content if isinstance(part.content, str) else ''.join(_item_text(item) for item in part.content)
+        for message in wrap_seeded_system_prompts(restarted.messages or [])
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert squashed(_wire_texts(sent)) in squashed(seeded)
+
+
+def _item_text(item: UserContent) -> str:
+    return item.content if isinstance(item, TextContent) else str(item)

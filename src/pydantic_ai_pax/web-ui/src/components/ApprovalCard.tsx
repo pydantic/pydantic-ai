@@ -13,7 +13,7 @@ interface Props {
 }
 
 /** A tool call the session's permission mode holds: approve it once or for the session, or deny it with a reason.
- * A change to Pax's own settings offers no approval for the session. */
+ * A change to Pax's own settings or the web orchestrator's state offers no approval for the session. */
 export function ApprovalCard({ request, approval, asker, answer, onError }: Props) {
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)

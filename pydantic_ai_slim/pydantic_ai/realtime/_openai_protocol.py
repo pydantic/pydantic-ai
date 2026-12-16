@@ -96,6 +96,7 @@ from ..models._speech import assistant_speech_text
 from ..models._tool_choice import ResolvedToolChoice
 from ..profiles import DEFAULT_THINKING_TAGS
 from ..tools import ToolDefinition
+from . import _websocket
 from ._utils import (
     read_rejected_upgrade,
     reject_forced_tool_choice,
@@ -1218,7 +1219,7 @@ async def connect_openai_protocol(
         if cm is not None:
             previous, cm = cm, None
             await previous.__aexit__(None, None, None)
-        opening = websockets.connect(dial_url(), additional_headers=await dial_headers())
+        opening = _websocket.RealtimeConnect(dial_url(), additional_headers=await dial_headers())
         ws = await opening.__aenter__()
         cm = opening
         created = await expect_event(ws, SESSION_CREATED_EVENT, timeout=handshake_timeout)
