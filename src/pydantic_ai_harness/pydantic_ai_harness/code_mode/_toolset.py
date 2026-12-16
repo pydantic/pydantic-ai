@@ -11,7 +11,7 @@ from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, TypeVar
 
 import anyio
 from pydantic import TypeAdapter
@@ -73,7 +73,6 @@ from pydantic_ai_harness._code_tools import (
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
     MontyRunState,
-    MontySandbox,
     MontyStoresNoSessions,
     MontyTurnFailed,
     MontyTurnUnavailable,
@@ -92,7 +91,15 @@ from pydantic_ai_harness._monty_exec import (
     unbounded_replay_engine,
     worker_failure,
 )
-from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
+from pydantic_ai_harness._monty_turns import (
+    MontyFailure,
+    MontyTurn,
+    TurnBackend,
+    TurnRequest,
+    is_turn_backend,
+    model_safe_result,
+    run_backend_turn,
+)
 from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -148,9 +155,12 @@ _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 _ASYNC_SEQUENTIAL_PATCH = 'pydantic_ai_harness.code_mode.async_sequential_tools'
 
 
+_SandboxT = TypeVar('_SandboxT')
+
+
 def monty_sandbox_from_url(
-    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str
-) -> MontySandbox | None:
+    monty_sandbox: _SandboxT | None, monty_sandbox_url: str | None, owner: str
+) -> _SandboxT | str | None:
     """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it."""
     if monty_sandbox_url is None:
         return monty_sandbox
@@ -158,6 +168,12 @@ def monty_sandbox_from_url(
         raise UserError('Pass `monty_sandbox` only; `monty_sandbox_url` is its deprecated form.')
     warn_argument_renamed(owner, 'monty_sandbox_url', 'monty_sandbox', stacklevel=5)
     return monty_sandbox_url
+
+
+def check_backend_repl_store(repl_store: object | None) -> None:
+    """Reject a `repl_store` beside a `TurnBackend`, which keeps the REPL state itself."""
+    if repl_store is not None:
+        raise UserError('`repl_store` cannot be used with a `TurnBackend`, which keeps the REPL state itself.')
 
 
 def _is_os_handler(os_access: CodeModeOS) -> TypeIs[AbstractOS | OsHandler]:
@@ -1171,10 +1187,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     See [`CodeMode.external_modules`][pydantic_ai_harness.CodeMode.external_modules].
     """
 
-    monty_sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None = field(
-        default=None, kw_only=True, repr=False
-    )
-    """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`."""
+    monty_sandbox: (
+        str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | TurnBackend[AgentDepsT] | None
+    ) = field(default=None, kw_only=True, repr=False)
+    """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, or a `TurnBackend` that runs each turn itself."""
 
     monty_sandbox_url: str | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: pass `monty_sandbox=url` instead."""
@@ -1253,11 +1269,18 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')
         self.monty_sandbox_url = None
+        if self._turn_backend is not None:
+            check_backend_repl_store(self.repl_store)
         self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeModeToolset')
         modules = self.external_modules or {}
         check_external_modules(modules)
         self._module_functions = module_functions(modules)
         self._host_modules_note = _host_modules_note(modules)
+
+    @property
+    def _turn_backend(self) -> TurnBackend[AgentDepsT] | None:
+        """The `monty_sandbox` when it is a `TurnBackend`, which runs every turn instead of a live session."""
+        return self.monty_sandbox if is_turn_backend(self.monty_sandbox) else None
 
     @property
     def id(self) -> str | None:
@@ -1288,10 +1311,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         _resolve_resource_limits(self.resource_limits)
         if self.max_tool_calls < 1:
             raise UserError('`max_tool_calls` must be at least 1')
-        check_monty_sandbox(self.monty_sandbox)
+        # A `TurnBackend` keeps no live session, so there is no pool to build.
+        sandbox = None if is_turn_backend(self.monty_sandbox) else self.monty_sandbox
+        check_monty_sandbox(sandbox)
         await self.wrapped.__aenter__()
         self._run_state = MontyRunState(
-            sandbox=self.monty_sandbox, os_policy=self.os_policy, external_modules=self.external_modules
+            sandbox=sandbox, os_policy=self.os_policy, external_modules=self.external_modules
         )
         self._repl = (
             None
@@ -1680,6 +1705,26 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             )
         return spec
 
+    def _backend_turn(
+        self, ctx: RunContext[AgentDepsT], backend: TurnBackend[AgentDepsT]
+    ) -> Callable[[TurnRequest], Awaitable[MontyTurn]]:
+        """The operation that runs each turn on `backend`: a durable operation under a durable engine, else a direct call.
+
+        Calling the backend in workflow code would repeat its I/O on replay, so a run that cannot make turns
+        durable operations is refused rather than run there.
+        """
+        if (run_turn := self._durable_turn(ctx)) is not None:
+            return run_turn
+        if not ctx.durability.active:
+            return partial(run_backend_turn, backend, ctx)
+        blockers = self._turn_config_blockers()
+        if self._turn_operation(ctx) is None:
+            blockers.append('give `CodeMode` an `id` and add it to the agent directly, not from a `DynamicCapability`')
+        raise UserError(
+            "`CodeMode` can't run a `TurnBackend` in workflow or orchestrator code, where its I/O would repeat on "
+            f'replay, so each turn must be a durable operation: {"; ".join(blockers)}.'
+        )
+
     async def _feed_start(
         self,
         ctx: RunContext[AgentDepsT],
@@ -1693,7 +1738,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
-        if blocks_thread_wakeups and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
+        run_turn: Callable[[TurnRequest], Awaitable[MontyTurn]] | None = None
+        if (backend := self._turn_backend) is not None:
+            run_turn = self._backend_turn(ctx, backend)
+        elif blocks_thread_wakeups and run_state.stores_sessions:
+            run_turn = self._durable_turn(ctx)
+        if run_turn is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since neither engine's timeout stops a running activity.
             feed = TurnFeed(
@@ -1886,6 +1936,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         try:
             completed = await run_feed()
         except MontyStoresNoSessions:
+            if self._turn_backend is not None:
+                raise UserError(
+                    'The `TurnBackend` returned a `no_storage` turn, which is for a Monty server that stores no '
+                    'sessions. Return the state the turn left in `MontyTurn.state` instead.'
+                ) from None
             _refuse_storeless_server(unbounded)
             # The first turn ran no code, so the snippet runs in the workflow, as before turns were activities.
             run_state.stores_sessions = False

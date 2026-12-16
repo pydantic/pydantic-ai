@@ -24,7 +24,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from types import EllipsisType, NotImplementedType
-from typing import Literal, assert_never, get_args
+from typing import TYPE_CHECKING, Literal, Protocol, assert_never, get_args, runtime_checkable
 
 from pydantic_core import PydanticSerializationError, to_json
 from pydantic_monty import (
@@ -51,8 +51,10 @@ from pydantic_monty import (
     OSPolicy,
     ResourceLimits,
 )
+from typing_extensions import TypeIs
 
 from pydantic_ai.messages import is_multi_modal_content
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._typeguards import (
     is_mapping,
     is_object_dict,
@@ -62,6 +64,9 @@ from pydantic_ai_harness._typeguards import (
     is_object_set,
     is_object_tuple,
 )
+
+if TYPE_CHECKING:
+    from pydantic_ai_harness._monty_exec import MontySandbox
 
 SettledData = ExternalReturnValue | ExternalExceptionData
 """A settled call result as plain data, which a turn in another process can resume the sandbox with."""
@@ -399,6 +404,36 @@ class MontyTurn:
     failure: MontyFailure | None = None
 
 
+@runtime_checkable
+class TurnBackend(Protocol[AgentDepsT]):
+    """Runs each `CodeMode` turn somewhere other than a Monty server, such as a sandbox you manage.
+
+    Pass one as `CodeMode(monty_sandbox=...)`. `CodeMode` then keeps no session of its own: it sends
+    every turn to `run_turn` and carries the state `run_turn` returns into the next turn, so the
+    backend decides where the interpreter runs and where its state is kept.
+
+    Under Temporal or another durable engine, `run_turn` runs as a durable operation (an activity), on
+    the worker, so it may do I/O. Elsewhere it is called in the agent's own process. Either way it
+    runs on the agent's behalf, and the agent run's `ctx` reaches it, for example to find the
+    sandbox that belongs to `ctx.deps`.
+    """
+
+    async def run_turn(self, ctx: RunContext[AgentDepsT], request: TurnRequest) -> MontyTurn:
+        """Run one turn, and return how it ended and the state to start the next turn from.
+
+        Return a `failed` turn for what the model can act on, such as a snippet's own error, and raise for
+        what it cannot, such as a sandbox that is unreachable: the durable engine retries a raised error
+        from the same `request.state`, which never changes. The returned turn is cut to fit what a turn
+        may carry (`TURN_PAYLOAD_BYTES`), so the backend need not do it.
+        """
+        ...
+
+
+def is_turn_backend(sandbox: MontySandbox | TurnBackend[AgentDepsT] | None) -> TypeIs[TurnBackend[AgentDepsT]]:
+    """Whether `sandbox` is a `TurnBackend` rather than a Monty server URL or a pool factory."""
+    return isinstance(sandbox, TurnBackend)
+
+
 @dataclass
 class _Pauses:
     """Counts the snapshots a turn pauses at: every pause, answered in the turn or not, is a suspension."""
@@ -448,7 +483,6 @@ async def run_monty_turn(
     retried by the activity's retry policy: a retry starts again from `request.state`, which never
     changes.
     """
-    capture = CollectString(max_bytes=request.print_bytes)
     async with pool.checkout(
         limits=request.limits,
         type_check=request.type_check_stubs is not None,
@@ -459,7 +493,29 @@ async def run_monty_turn(
         external_modules=external_modules,
         ephemeral=False,
     ) as session:
-        turn = await _run_turn(session, request, mount=mount, capture=capture)
+        if await session.get_session_id() is None:
+            # Before anything ran, CodeMode falls back to workflow code. Later, this checkout reached a
+            # server that cannot have the run's record, so CodeMode reports it as a dropped session.
+            if request.state is None:
+                return MontyTurn('no_storage')
+            return MontyTurn('failed', failure=MontyFailure('disconnected'))
+        return await run_monty_session_turn(session, request, mount=mount)
+
+
+async def run_monty_session_turn(
+    session: AsyncMontySession, request: TurnRequest, *, mount: MountDir | list[MountDir] | None
+) -> MontyTurn:
+    """Run one turn on `session`, which a `TurnBackend` checked out of a pool it manages.
+
+    The session is loaded from `request.state` when that is set, fed `request.code` or resumed as
+    `request.resume` says, and dumped again: `MontyTurn.state` is the base64 of what `session.dump()`
+    returned, and the next request's `state` is that string. A backend that keeps the dump elsewhere,
+    such as on disk, can put it there and return a reference to it in `state` instead. Errors in the
+    snippet come back as a `failed` turn rather than raising. The session must be one that
+    `request.limits` and `request.type_check_stubs` were checked out with.
+    """
+    capture = CollectString(max_bytes=request.print_bytes)
+    turn = await _run_turn(session, request, mount=mount, capture=capture)
     printed = capture.output
     return fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())), escaped=request.escaped)
 
@@ -471,12 +527,6 @@ async def _run_turn(
     mount: MountDir | list[MountDir] | None,
     capture: CollectString,
 ) -> MontyTurn:
-    if await session.get_session_id() is None:
-        # Before anything ran, CodeMode falls back to workflow code. Later, this checkout reached a
-        # server that cannot have the run's record, so CodeMode reports it as a dropped session.
-        if request.state is None:
-            return MontyTurn('no_storage')
-        return MontyTurn('failed', failure=MontyFailure('disconnected'))
     pauses = _Pauses()
     try:
         paused = await _load(session, request, mount=mount, capture=capture)
@@ -618,6 +668,13 @@ def fit_turn(turn: MontyTurn, *, escaped: bool) -> MontyTurn:
         else:
             turn = replace(turn, failure=replace(failure, **{name: cut}))
     return turn
+
+
+async def run_backend_turn(
+    backend: TurnBackend[AgentDepsT], ctx: RunContext[AgentDepsT], request: TurnRequest
+) -> MontyTurn:
+    """Run one turn on `backend`, cut to what a turn may carry."""
+    return fit_turn(await backend.run_turn(ctx, request), escaped=request.escaped)
 
 
 def _longest(texts: dict[str, str]) -> str:

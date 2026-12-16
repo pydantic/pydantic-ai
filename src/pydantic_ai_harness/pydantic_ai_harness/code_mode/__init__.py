@@ -1,6 +1,15 @@
 """Code mode capability: route tool calls through a sandboxed Python environment."""
 
 from pydantic_ai_harness._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
+from pydantic_ai_harness._monty_turns import (
+    MontyFailure,
+    MontyTurn,
+    TurnBackend,
+    TurnCall,
+    TurnRequest,
+    TurnResume,
+    run_monty_session_turn,
+)
 from pydantic_ai_harness.code_mode._capability import CodeMode, DiscoveryAnnouncementPart
 from pydantic_ai_harness.code_mode._events import (
     CODE_MODE_EVENTS,
@@ -38,6 +47,8 @@ __all__ = [
     'CodeModeReturnSchemaWarning',
     'CodeModeToolset',
     'DiscoveryAnnouncementPart',
+    'MontyFailure',
+    'MontyTurn',
     'RunCodeArgs',
     'RunCodeCallPart',
     'SpeculationStats',
@@ -47,4 +58,9 @@ __all__ = [
     'SpeculativeCallMissedEvent',
     'SpeculativeCallSettledEvent',
     'SpeculativeCodeUpdateEvent',
+    'TurnBackend',
+    'TurnCall',
+    'TurnRequest',
+    'TurnResume',
+    'run_monty_session_turn',
 ]
