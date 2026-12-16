@@ -142,8 +142,9 @@ def prompt_of(messages: Sequence[ModelMessage]) -> str:
                     return part.content
                 continue
             text = ''.join(item.content for item in part.content if isinstance(item, TextContent))
-            if (framed := ORCHESTRATOR_MESSAGE.search(text)) is not None:
-                return framed.group(1)
+            framed = ORCHESTRATOR_MESSAGE.search(text)
+            assert framed is not None, "the only framed prompt here is the orchestrator's message"
+            return framed.group(1)
     raise AssertionError('no prompt')  # pragma: no cover
 
 
@@ -1037,6 +1038,7 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
         client = LocalClient(service, made.sessions_in((await tools.workspaces().get(workspace)).path)[0].id)
         with pytest.raises(ValueError, match='/set opens a menu in the page'):
             await client.send('/set')
+        await client.send('/set run.code_mode false')  # With arguments, it runs as the page sends it.
 
         # Nor does a dialog reach it.
         async with client.messages() as messages:
