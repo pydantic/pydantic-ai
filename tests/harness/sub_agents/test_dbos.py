@@ -10,7 +10,7 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, SetToolMetadata
-from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallResult
+from pydantic_ai.durable_exec import WorkspaceCall, WorkspaceCallResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
