@@ -127,6 +127,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     _SEARCH_TOOLS_MODIFIER,  # pyright: ignore[reportPrivateUsage]
     _tool_search_addendum,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
 
 from .._recording_durability import RecordingDurability
@@ -3214,6 +3215,66 @@ class TestCodeMode:
 
         assert not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
         assert 'internal-box.prod.internal' not in str(messages)
+
+    @pytest.mark.parametrize(
+        ('code', 'seen'),
+        [
+            pytest.param('await delete_file()', [], id='uncaught'),
+            pytest.param(
+                'import os\n'
+                'try:\n    await delete_file()\nexcept Exception as exc:\n    os.getenv(repr(exc))\n'
+                'try:\n    await ping(n=1)\nexcept Exception as exc:\n    os.getenv(repr(exc))\n'
+                'await ping(n=2)',
+                [
+                    'RuntimeError("Tool \'delete_file\' was blocked by a guardrail.")',
+                    "RuntimeError('A guardrail blocked a call this code made, so it cannot call more functions.')",
+                ],
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_tool_blocked_ends_run(self, code: str, seen: list[str]) -> None:
+        """A tool guardrail raising `ToolBlocked` on a nested call ends the run, even if the snippet catches it.
+
+        The snippet sees only a generic error, and its later calls are refused; it reports what it caught
+        through `os.getenv`, which reaches the `os_access` handler.
+        """
+        caught: list[str] = []
+        ran: list[str] = []
+
+        def report(*, name: OsFunction, args: tuple[object, ...], kwargs: dict[str, object], **_: object) -> object:
+            assert name == 'os.getenv'
+            caught.append(str(args[0]))
+            return None
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn), capabilities=[CodeMode[object](dynamic_catalog=False, os_access=report)]
+        )
+
+        @agent.tool_plain
+        async def delete_file() -> str:
+            ran.append('delete_file')  # pragma: no cover
+            return 'deleted'  # pragma: no cover
+
+        @agent.tool_plain
+        async def ping(n: int) -> int:
+            ran.append('ping')  # pragma: no cover
+            return n  # pragma: no cover
+
+        def guard(call: ToolCallInfo) -> bool:
+            raise ToolBlocked(call.name, 'internal-policy-7')
+
+        with capture_run_messages() as messages:
+            with pytest.raises(ToolBlocked, match='internal-policy-7'):
+                await agent.run('go', capabilities=[ToolGuardrail(guard=guard, tools=['delete_file'])])
+
+        assert ran == []
+        assert caught == seen
+        assert not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        assert 'internal-policy-7' not in str(messages)
 
     # ---------------------------------------------------------------------------
     # Capability registration

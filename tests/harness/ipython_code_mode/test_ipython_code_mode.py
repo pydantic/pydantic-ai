@@ -43,6 +43,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolse
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
+from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -786,6 +787,54 @@ def book(*, trip: Trip, travellers: int) -> str:
                 await agent.run('Run the code')
 
         assert 'internal-box.prod.internal' not in str(messages)
+
+    @pytest.mark.parametrize('caught_in_cell', [pytest.param(False, id='uncaught'), pytest.param(True, id='caught')])
+    async def test_tool_blocked_ends_run(self, kernel: IPythonKernel, tmp_path: Path, caught_in_cell: bool) -> None:
+        """A tool guardrail raising `ToolBlocked` on a nested call ends the run, even if the cell catches it.
+
+        The cell sees only a generic error, and its later calls are refused; it writes what it caught to a file.
+        """
+        report = tmp_path / 'caught.txt'
+        if caught_in_cell:
+            code = (
+                f'seen = []\nreport = {str(report)!r}\n'
+                'try:\n    delete_file()\nexcept Exception as exc:\n    seen.append(str(exc))\n'
+                'try:\n    ping()\nexcept Exception as exc:\n    seen.append(str(exc))\n'
+                "open(report, 'w').write('\\n'.join(seen))\nping()"
+            )
+        else:
+            code = 'delete_file()'
+        ran: list[str] = []
+
+        def delete_file() -> str:
+            ran.append('delete_file')  # pragma: no cover
+            return 'deleted'  # pragma: no cover
+
+        def ping() -> str:
+            ran.append('ping')  # pragma: no cover
+            return 'pong'  # pragma: no cover
+
+        def guard(call: ToolCallInfo) -> bool:
+            raise ToolBlocked(call.name, 'internal-policy-7')
+
+        agent = Agent(
+            _scripted(code),
+            capabilities=[IPythonCodeMode(kernel=kernel), ToolGuardrail(guard=guard, tools=['delete_file'])],
+            tools=[Tool(delete_file), Tool(ping)],
+        )
+        with capture_run_messages() as messages:
+            with pytest.raises(ToolBlocked, match='internal-policy-7'):
+                await agent.run('Run the code')
+
+        assert ran == []
+        assert 'internal-policy-7' not in str(messages)
+        if caught_in_cell:
+            assert report.read_text().splitlines() == [
+                "RuntimeError: Tool 'delete_file' was blocked by a guardrail.",
+                'RuntimeError: A guardrail blocked a call this code made, so it cannot call more functions.',
+            ]
+        else:
+            assert not report.exists()
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:
