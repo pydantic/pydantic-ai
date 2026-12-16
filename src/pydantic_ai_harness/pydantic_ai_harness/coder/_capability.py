@@ -24,7 +24,9 @@ from pydantic_ai_harness.coder._instructions import (
     model_specific_instructions,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
-from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
+from pydantic_ai_harness.compaction._fallback_window import (
+    _FallbackWindowThreshold,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -425,7 +427,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
             # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
-            FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
+            _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',

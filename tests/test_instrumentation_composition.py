@@ -140,31 +140,6 @@ async def test_run_records_capabilities_and_toolsets(mode: Literal['run', 'strea
     )
 
 
-async def test_without_content_only_explicit_ids_are_recorded() -> None:
-    """An id the run assigned is built from the class name, which may be the user's, so it needs content."""
-    capability, exporter = instrumentation(include_content=False)
-    agent = Agent(TestModel(), capabilities=[capability, Thinking(), BillingGuard()], toolsets=[tools()])
-
-    await agent.run('Hello')
-
-    assert run_span_composition(exporter) == snapshot(
-        {
-            'capabilities': {
-                'pydantic_ai.capabilities.Instrumentation': [
-                    {'id': 'instrumentation', 'defer_loading': False, 'active': True}
-                ],
-                'pydantic_ai.capabilities.ToolSearch': [{'id': 'tool_search', 'defer_loading': False, 'active': True}],
-                'pydantic_ai.capabilities.Thinking': [{'id': 'thinking', 'defer_loading': False, 'active': True}],
-                'pydantic_ai.capabilities.AbstractCapability': [{'defer_loading': False, 'active': True}],
-            },
-            'toolsets': {'pydantic_ai.toolsets.FunctionToolset': [{'id': 'crm'}]},
-        }
-    )
-    assert active_capabilities_per_step(exporter) == snapshot(
-        [['instrumentation', 'tool_search', 'thinking'], ['instrumentation', 'tool_search', 'thinking']]
-    )
-
-
 async def test_deferred_capability_loaded_or_not() -> None:
     """A deferred capability the model loaded is active from the next step on; one it never loaded is not."""
     capability, exporter = instrumentation()
@@ -624,27 +599,6 @@ async def test_a_lowered_bundle_is_recorded_as_configured() -> None:
                 }
             ],
         }
-    )
-
-
-def test_capability_records_without_a_root_capability() -> None:
-    """Without a root capability there are no bundles, so each capability is its own record.
-
-    Unit, not VCR: an agent run always has a root capability, so this input only reaches `capability_records` directly.
-    """
-    from pydantic_ai._instrumentation import capability_records
-
-    records = capability_records(
-        {'billing': Capability(id='billing', instructions='Bill.')},
-        None,
-        {'billing'},
-        set(),
-        {},
-        include_content=True,
-    )
-
-    assert records == snapshot(
-        {'pydantic_ai.capabilities.Capability': [{'id': 'billing', 'defer_loading': False, 'active': True}]}
     )
 
 

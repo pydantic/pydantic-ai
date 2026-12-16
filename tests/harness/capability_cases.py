@@ -1077,7 +1077,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per workflow definition'),
         build=Unbuildable('Runs sub-agents a caller supplies, whose requests are their own conversations.'),
     ),
-    'FallbackWindowThreshold': CapabilityCase(
+    '_FallbackWindowThreshold': CapabilityCase(
         Anonymous(
             'Coder and Pax add one; no default `id`, so each next to a `CompactionThreshold` requests past its own '
             'threshold and core merges the requests'

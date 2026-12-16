@@ -29,6 +29,7 @@ from copy import copy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Self, cast, overload
 from uuid import uuid4
 
@@ -2587,7 +2588,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
             run_capabilities_by_id=run_capabilities_by_id,
-            capability_resolutions=capability_resolutions,
+            # A read-only view, not the dict: engines that walk a task's inputs, like Prefect, descend into dicts and
+            # dataclasses, and the configured capabilities in it never ran the hooks that set their per-run state.
+            capability_resolutions=MappingProxyType(capability_resolutions),
             native_tools=cap_native_tools,
             tool_manager=tool_manager,
             display_banner=display_banner,

@@ -754,16 +754,6 @@ def _component_record(
     return record
 
 
-def _is_framework_internal(cls: type[AbstractCapability[Any]] | type[AbstractToolset[Any]]) -> bool:
-    """Whether `cls` is Pydantic AI or Harness plumbing, like the agent's own function and output toolsets, so isn't worth recording.
-
-    Recording it under the public class it extends would put it alongside the user's own instances of that class.
-    A private class without the marker, like the one Harness `Skills` registers per skill, is recorded under the
-    public class it extends instead.
-    """
-    return cls._telemetry_internal  # pyright: ignore[reportPrivateUsage]
-
-
 def _recorded_classes(
     capabilities: Mapping[str, AbstractCapability[Any]],
 ) -> dict[str, type[AbstractCapability[Any]]]:
@@ -787,7 +777,7 @@ def _recorded_classes(
             cls: type[AbstractCapability[Any]] = type(capability.wrapped)
         else:
             cls = type(capability)
-        if not _is_framework_internal(cls) and not _is_unnamed_piece(capability, cls):
+        if not cls._telemetry_internal and not _is_unnamed_piece(capability, cls):  # pyright: ignore[reportPrivateUsage]
             classes[capability_id] = cls
     return classes
 
@@ -812,19 +802,8 @@ def recorded_capability_ids(
     return [
         capability_id
         for capability_id in _recorded_classes(capabilities)
-        if _records_id(capabilities, capability_id, url_ids, include_content=include_content)
+        if _may_record_id(capabilities[capability_id], capability_id, url_ids, include_content=include_content)
     ]
-
-
-def _records_id(
-    capabilities: Mapping[str, AbstractCapability[Any]],
-    capability_id: str,
-    url_ids: Set[str],
-    *,
-    include_content: bool,
-) -> bool:
-    """Whether a trace may record the id a capability is registered under; see `recorded_capability_ids`."""
-    return _may_record_id(capabilities[capability_id], capability_id, url_ids, include_content=include_content)
 
 
 def _may_record_id(
@@ -849,7 +828,7 @@ def _is_bundle(capability: AbstractCapability[Any]) -> bool:
     from pydantic_ai.capabilities.combined import CombinedCapability
 
     cls = type(capability)
-    if not isinstance(capability, CombinedCapability) or cls is CombinedCapability or _is_framework_internal(cls):
+    if not isinstance(capability, CombinedCapability) or cls is CombinedCapability or cls._telemetry_internal:  # pyright: ignore[reportPrivateUsage]
         return False
     return not _is_framework_private(cls)
 
@@ -943,11 +922,12 @@ class _CapabilityRecorder:
             self.stand_ins.setdefault(id(configured), capability)
 
     def leaf(self, capability_id: str, cls: type[AbstractCapability[Any]]) -> CapabilityRecord:
-        recorded = _records_id(self.capabilities, capability_id, self.url_ids, include_content=self.include_content)
+        capability = self.capabilities[capability_id]
+        recorded = _may_record_id(capability, capability_id, self.url_ids, include_content=self.include_content)
         record = _component_record(cls, capability_id if recorded else None, include_content=self.include_content)
         return {
             **record,
-            'defer_loading': self.capabilities[capability_id].defer_loading is True,
+            'defer_loading': capability.defer_loading is True,
             'active': capability_id in self.active_ids,
         }
 
@@ -1026,10 +1006,11 @@ def capability_records(
     others is recorded as the capability the user configured, with what it holds in its `members`: a bundle like
     Harness `Coder`, a deferred group, and a capability whose `for_run` replaced it with others, like Harness
     `Skills`. Each is recorded where the first capability it holds was registered, and is active when one of
-    those is. Computed from `root`'s tree as configured when the span ends, so a run pays for it only when traced.
+    those is. Built from `root`'s tree as configured when the span ends, using the resolutions every run records.
     """
     recorder = _CapabilityRecorder(capabilities, active_ids, url_ids, resolutions, include_content)
-    if root is not None:
+    # An agent run always has a root capability; `RunContext.root_capability` is typed optional for other contexts.
+    if root is not None:  # pragma: no branch
         recorder.walk(root)
     return recorder.records()
 
@@ -1049,7 +1030,7 @@ def add_toolset_records(
     """
 
     def add(leaf: AbstractToolset[Any]) -> None:
-        if _is_framework_internal(type(leaf)):
+        if leaf._telemetry_internal:  # pyright: ignore[reportPrivateUsage]
             return
         toolset_id = leaf.id
         if toolset_id in url_ids or not (include_content or leaf._explicit_id is not None):  # pyright: ignore[reportPrivateUsage]
