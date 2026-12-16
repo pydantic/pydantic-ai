@@ -432,7 +432,10 @@ Parameters: the reviewer `model` is positional; `question` is required; `tools='
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
 `timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
 person, and a model-settings request timeout bounds each request instead); `on_review` receives an
-`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+`ApprovalReview`; `past_decisions` takes the person's own `ApprovalDecision`s (or a function loading
+them) and shows the most recent `examples=5` on the same tool as examples; `shadow=True` predicts
+without approving, for measuring agreement first. These types are in
+`pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 
