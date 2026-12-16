@@ -327,8 +327,9 @@ class Settings(BaseModel):
     session_accept_messages: bool = Field(
         default=True,
         description=(
-            'User-only: let other local processes, such as `pax sessions send` or another agent, message your live '
-            "sessions. Their messages reach the model as a named peer's words, never as yours."
+            'User-only: let other local processes, such as `pax sessions send` or another agent, and the web '
+            "UI's orchestrator message your live sessions. Their messages reach the model as a named peer's words, "
+            'never as yours.'
         ),
     )
     decision_model: str | None = Field(

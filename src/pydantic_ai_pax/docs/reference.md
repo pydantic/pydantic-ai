@@ -144,7 +144,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, and the web UI's orchestrator message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -2965,7 +2965,8 @@ text and the remembered question preference never approve a tool. A custom text 
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
 session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
-a message saying only you can give them. The web UI shows the mode as a chip by the
+a message saying only you can give them. The session's model reads the orchestrator's answers to its other
+questions as the orchestrator's, never as yours. The web UI shows the mode as a chip by the
 prompt box and changes it there too. A change applies from the next tool call, also during a turn, except
 that code mode's sandbox keeps the folder as the turn mounted it until the next prompt.
 
@@ -3775,6 +3776,11 @@ takes it, and again after `/resume`.
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
+
+The web UI's orchestrator gives the sessions it runs in workspaces their prompts the same way, from
+the peer `orchestrator`: `session_start` and `session_send` start a turn or reach the running one as
+`started` and `queued` do. Its prompts don't title a session, and the session's web page doesn't
+show them yet; its terminal does.
 
 `pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
 delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings

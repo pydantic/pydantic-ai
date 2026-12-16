@@ -4,6 +4,10 @@ They work over the `worktrees` plugin's registry, whose settings are the kinds o
 make. Each workspace's session is a live session of this Pax in its checkout, followed through
 `local_client.LocalClient` as a page follows it, so the sidebar lists it under its repository like any
 other. Only the orchestrator's own agent gets these tools (`web.orchestrator`), never a session's.
+
+The orchestrator's prompts reach a session's model as messages from the peer `orchestrator`, through
+`LiveSession.send_message`, and its answers as the orchestrator's: never as the user's own words, consent,
+or approval.
 """
 
 import asyncio
@@ -42,6 +46,10 @@ SETTLE_GRACE = 0.5
 TURN_KIND = 'pax_session_turn'
 """The `ctx.in_flight` kind of a workspace session's work an orchestrator run started, settled once the session is idle."""
 APPROVAL_WAITS = 'A tool call or a plan waits for the user to approve it.'
+SENDER = 'orchestrator'
+"""The peer a session's model reads the orchestrator's prompts from."""
+ANSWERING_AGENT = 'the orchestrator'
+"""Who a session's model reads the orchestrator's answers to its questions from."""
 
 
 class SessionAnswer(BaseModel):
@@ -197,8 +205,8 @@ class WorkspaceTools:
         """Per workspace, the live session a run tracks and its work, until it settles."""
         self._reported: defaultdict[str, set[str]] = defaultdict(set[str])
         """Per workspace, the open approvals `session_wait` has reported, which it no longer returns for."""
-        self._ended: dict[str, tuple[tuple[str, str, int], TurnEnded]] = {}
-        """Per workspace no longer followed, how its last turn ended, which a snapshot leaves out, by `_place`."""
+        self._ended: dict[str, tuple[tuple[str, str, int], TurnEnded, list[Item]]] = {}
+        """Per workspace no longer followed, how its last turn ended and its items, which a snapshot leaves out, by `_place`."""
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `worktrees` plugin is configured with; `RuntimeError` while it is off."""
@@ -212,7 +220,7 @@ class WorkspaceTools:
                 return link.view
             await self.disconnect(workspace_id)
             channel = await workspace_session(self.service, workspace_id, start=start)
-            view = SessionView(LocalClient(self.service, channel.session.id))
+            view = SessionView(LocalClient(self.service, channel.session.id, answering_agent=ANSWERING_AGENT))
             task = asyncio.create_task(view.follow(), name=f'pax-orchestrator-{workspace_id}')
             self.links[workspace_id] = _Link(view=view, task=task, live_id=channel.session.id)
             with anyio.move_on_after(CONNECT_TIMEOUT):
@@ -222,7 +230,7 @@ class WorkspaceTools:
                 raise RuntimeError(f'Could not follow the session of workspace {workspace_id}.')
             ended = self._ended.pop(workspace_id, None)
             if ended is not None and view.last_turn is None and ended[0] == _place(channel.session.id, view):
-                view.last_turn = ended[1]  # Nothing ran since.
+                view.last_turn, view.ended_turn = ended[1], ended[2]  # Nothing ran since.
             return view
 
     async def _in_checkout(self, workspace_id: str, live_id: str) -> bool:
@@ -264,7 +272,7 @@ class WorkspaceTools:
         del self.links[workspace_id]
         link.task.cancel()
         if link.view.last_turn is not None:
-            self._ended[workspace_id] = (_place(link.live_id, link.view), link.view.last_turn)
+            self._ended[workspace_id] = (_place(link.live_id, link.view), link.view.last_turn, link.view.turn_items)
         return True
 
     async def disconnect(self, workspace_id: str) -> None:
@@ -281,8 +289,12 @@ class WorkspaceTools:
             work.cancel()
         self._reported.clear()
 
-    def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str) -> None:
-        """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
+    def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str, *, starting: bool) -> None:
+        """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle.
+
+        With `starting`, the session is not busy yet with the turn a message woke it for, so it settles only
+        once it has been busy since.
+        """
         registry = ctx.in_flight
         if (tracked := self._turns.get(workspace_id)) is not None:
             tracked_id, old = tracked
@@ -296,9 +308,14 @@ class WorkspaceTools:
             if (link := self.links.get(workspace_id)) is not None:
                 self._release(workspace_id, link)
 
+        busy = not starting
+
         def settle() -> None:
+            nonlocal busy
             session = live_session(self.service, live_id)
-            if session is None or not session.busy:  # A sent input counts before its turn starts.
+            if session is not None and session.busy:
+                busy = True
+            elif session is None or busy:
                 untrack()
                 registry.settle(work)
 
@@ -367,7 +384,7 @@ class WorkspaceTools:
         """Start a session in the workspace, unless it has one, and send it `prompt`; then `session_wait`."""
         _prompt_only(prompt)
         async with self._using(workspace, start=True) as view:
-            await self._send(ctx, workspace, view, prompt)
+            self._send(ctx, workspace, view, prompt)
             assert view.session is not None, 'a followed view has its snapshot'
             return (
                 f'Workspace {workspace} runs session {view.session.id}, listed in the sidebar under its repository; '
@@ -375,16 +392,21 @@ class WorkspaceTools:
             )
 
     async def session_send(self, ctx: RunContext[None], workspace: str, text: str) -> str:
-        """Send another prompt to the workspace's session; it queues behind a running turn, which it does not steer."""
+        """Send another prompt to the workspace's session; a running turn reads it before it ends.
+
+        A turn that is interrupted or fails first leaves it for the session's next turn.
+        """
         _prompt_only(text)
         async with self._using(workspace) as view:
-            await self._send(ctx, workspace, view, text)
+            self._send(ctx, workspace, view, text)
         return 'Sent. Wait with `session_wait`.'
 
-    async def _send(self, ctx: RunContext[None], workspace: str, view: SessionView, text: str) -> None:
+    def _send(self, ctx: RunContext[None], workspace: str, view: SessionView, text: str) -> None:
+        """Deliver `text` as the orchestrator's message, which the session's model never reads as its user's."""
         live_id = self.links[workspace].live_id
-        await view.send(text)
-        self._track(ctx, workspace, live_id)
+        delivered = self.service.live.get(live_id).send_message(text, sender=SENDER)
+        view.sent_message(delivered)
+        self._track(ctx, workspace, live_id, starting=delivered == 'started')
 
     async def session_read(self, workspace: str, last: int = 5) -> str:
         """The workspace's session in short: whether a turn runs, what it asks, and its `last` items."""
@@ -484,12 +506,12 @@ async def _stopped(link: _Link) -> None:
 
 
 def _prompt_only(text: str) -> None:
-    """Refuse a `/command`, which would run unconfirmed in a workspace's session, or a `!` line, terminal-only."""
+    """Refuse a `/command` or a `!` line, which reaches the session's model as text and never runs."""
     command = expand_bare_command(text.strip())
     if command.startswith('!') or is_command_input(command):
         raise ValueError(
-            'Send prompts only. A `/command`, such as `/worktrees destroy`, would run in the workspace with no one '
-            'to confirm it, and a `!` shell line runs only in the terminal; ask the user to run it themselves.'
+            'Send prompts only. A `/command`, such as `/worktrees destroy`, or a `!` shell line would reach the '
+            "session's agent as your message, not run; ask the user to run it themselves."
         )
 
 

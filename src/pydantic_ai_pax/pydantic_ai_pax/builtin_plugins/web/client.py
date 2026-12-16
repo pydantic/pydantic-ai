@@ -60,6 +60,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnStarted,
 )
 from pydantic_ai_pax.commands import expand_bare_command, is_command_input
+from pydantic_ai_pax.plugins import MessageDelivery
 
 _MESSAGE: TypeAdapter[ServerMessage] = TypeAdapter(ServerMessage)
 NOTICES = 100
@@ -215,6 +216,8 @@ class _Sent:
 
     command: bool
     """A `/command`, which ends without a turn."""
+    message: bool = False
+    """A message that started a turn on the idle session: no queue lists it."""
     listed: str | None = None
     """Its ID in the server's queue, once listed there."""
     left: bool = False
@@ -249,6 +252,11 @@ class SessionView:
         self._queued: list[_Sent] = []
         """Sent, and neither listed in `queue` nor started yet, oldest first."""
         self._turn_from: int | None = None
+        self.ended_turn: list[Item] | None = None
+        """The items of the last turn, once a snapshot of its conversation replaced the transcript after it ended.
+
+        A turn a message started has no prompt item to tell it from the turns before it in a snapshot.
+        """
         self._changed = anyio.Event()
         self._ready = anyio.Event()
 
@@ -260,6 +268,8 @@ class SessionView:
     @property
     def turn_items(self) -> list[Item]:
         """The items since the last turn this view saw start, or the whole transcript before it saw one."""
+        if self._turn_from is None and self.ended_turn is not None:
+            return list(self.ended_turn)
         return self.items[self._turn_from or 0 :]
 
     async def follow(self) -> None:
@@ -281,14 +291,7 @@ class SessionView:
         """Change the view as the page changes on `message`."""
         match message:
             case Snapshot():
-                self.session, self.running, self.queue = message.session, message.running, message.queue
-                self._queued.clear()
-                self._turn_from = None
-                self.questions = {questions.id: questions for questions in message.questions}
-                self.dialogs = {dialog.id: dialog for dialog in message.dialogs}
-                self._log.clear()
-                self._log.items.update((item.id, item) for item in message.items if isinstance(item, Item))
-                self._ready.set()
+                self._snapshot(message)
             case TurnStarted():
                 self._start(message.item)
             case TurnEnded():
@@ -321,8 +324,22 @@ class SessionView:
         self._changed.set()
         self._changed = anyio.Event()
 
+    def _snapshot(self, message: Snapshot) -> None:
+        """Take the snapshot's state, keeping the last turn's items when it is of the same conversation, after that turn."""
+        same = self.session is not None and self.session.id == message.session.id
+        known = self._turn_from is not None or self.ended_turn is not None
+        self.ended_turn = self.turn_items if same and known and not message.running else None
+        self.session, self.running, self.queue = message.session, message.running, message.queue
+        self._queued.clear()
+        self._turn_from = None
+        self.questions = {questions.id: questions for questions in message.questions}
+        self.dialogs = {dialog.id: dialog for dialog in message.dialogs}
+        self._log.clear()
+        self._log.items.update((item.id, item) for item in message.items if isinstance(item, Item))
+        self._ready.set()
+
     def _start(self, prompt: Item | None) -> None:
-        self.running, self._turn_from = True, len(self._log.items)
+        self.running, self._turn_from, self.ended_turn = True, len(self._log.items), None
         self._dequeue(command=False)
         if prompt is not None:
             self._log.items[prompt.id] = prompt
@@ -340,7 +357,14 @@ class SessionView:
         for item in queue:
             if item.id in known:
                 continue
-            sent = next((s for s in self._queued if s.listed is None and s.command is (item.kind == 'command')), None)
+            sent = next(
+                (
+                    s
+                    for s in self._queued
+                    if s.listed is None and not s.message and s.command is (item.kind == 'command')
+                ),
+                None,
+            )
             if sent is not None:
                 sent.listed = item.id
         ids = {item.id for item in queue}
@@ -362,6 +386,15 @@ class SessionView:
             if sent in self._queued:
                 self._queued.remove(sent)
             raise
+
+    def sent_message(self, delivery: MessageDelivery) -> None:
+        """Count a message just delivered to the session, as `LiveSession.send_message` reported it.
+
+        One that started a turn counts as queued until that turn starts, so `wait` right after waits for it.
+        A running turn reads the others before it ends, so `wait` already waits for them.
+        """
+        if delivery == 'started':
+            self._queued.append(_Sent(command=False, message=True))
 
     async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
         """Answer an open question request, which then counts as closed: see `WebClient.answer`."""
