@@ -125,8 +125,11 @@ async def test_work_log_runs_beside_tool_output_limits(tmp_path: Path) -> None:
         return 'x' * 1000
 
     AGENTS['work-log-spill'] = agent
+    # A spill imports `ag_ui` lazily in the workflow, which the sandbox warns about.
     runner = SandboxedWorkflowRunner(
-        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(
+            __name__, 'ag_ui', 'annotated_types', 'coverage'
+        )
     )
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
