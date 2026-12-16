@@ -346,8 +346,12 @@ async def _advance_in_turn(
     while not all(isinstance(node, End) for node in nodes):
         for index, agent_run in enumerate(runs):
             node = nodes[index]
-            if not isinstance(node, End):
-                nodes[index] = await (step(agent_run, node) if step is not None else agent_run.next(node))
+            # Runs of the same agent reach `End` together, so this is a conditional expression rather than a branch.
+            nodes[index] = (
+                node
+                if isinstance(node, End)
+                else await (step(agent_run, node) if step is not None else agent_run.next(node))
+            )
 
 
 async def test_a_single_runs_steps_see_a_context_with_the_current_run_step():
