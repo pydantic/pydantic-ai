@@ -216,6 +216,22 @@ class TestSqliteStepStoreProtocol:
         with closing(sqlite3.connect(database, check_same_thread=False)) as conn:
             store = SqliteStepStore(connection=conn)
             assert await store.get_run(run_id='r1') is None
+            agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
+
+            await agent.run('register a run')
+
+            async def stale_read(*, run_id: str) -> RunRecord | None:
+                return None
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, 'get_run', stale_read)
+                with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
+                    await agent.run('duplicate registration')
+
+            assert conn.in_transaction
+            assert await store.get_run(run_id='r1') is not None
+            conn.rollback()
+            assert await store.get_run(run_id='r1') is None
 
     async def test_concurrent_registration_preserves_winner_on_a_shared_connection(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -307,22 +323,6 @@ class TestSqliteStepStoreProtocol:
             assert conn.in_transaction
             conn.rollback()
             assert await winner_store.get_run(run_id='r1') is None
-            agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
-
-            await agent.run('register a run')
-
-            async def stale_read(*, run_id: str) -> RunRecord | None:
-                return None
-
-            with monkeypatch.context() as patch:
-                patch.setattr(store, 'get_run', stale_read)
-                with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
-                    await agent.run('duplicate registration')
-
-            assert conn.in_transaction
-            assert await store.get_run(run_id='r1') is not None
-            conn.rollback()
-            assert await store.get_run(run_id='r1') is None
 
     async def test_agent_registration_preserves_trigger_rollback_error(self, tmp_path: Path) -> None:
         database = tmp_path / 'runs.db'
