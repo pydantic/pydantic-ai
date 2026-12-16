@@ -63,6 +63,7 @@ has_mcp = find_spec('mcp') is not None
 if TYPE_CHECKING or has_mcp:  # pragma: lax no cover
     # Imported at collection, outside the event loop: first imported inside an async test, BlockBuster blocks the
     # `importlib.metadata` scans this import runs, and `importlib.metadata` caches the empty result for the process.
+    from fastmcp import FastMCP
     from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
@@ -2135,6 +2136,51 @@ async def test_renamed_toolset_name_collision():
     # A genuine swap is not a collision and must preserve both tools.
     swapped = await toolset.renamed({'b': 'a', 'a': 'b'}).get_tools(ctx)
     assert sorted(swapped.keys()) == ['a', 'b']
+
+    # The rename's target is filtered out, so `b` is listed under a name the map sends to `a`.
+    with pytest.raises(UserError, match=re.escape("Tool 'b' conflicts with the rename of 'a' to 'b'.")):
+        await toolset.filtered(lambda ctx, td: td.name != 'a').renamed({'b': 'a'}).get_tools(ctx)
+
+
+@pytest.mark.skipif(not has_mcp, reason='mcp is not installed')
+async def test_renamed_toolset_unrenamed_tool_under_mapped_name():
+    """A tool listed under its own name must not be callable when the name map sends that name to another tool.
+
+    `call_tool` maps every name through `name_map`, so listing `x_delete` unrenamed while the map sends
+    `x_delete` to the filtered-out `delete` would run `delete` when the model calls `x_delete`.
+    """
+    ran: list[str] = []
+    server = FastMCP('renamed')
+
+    @server.tool
+    def delete() -> str:
+        ran.append('delete')
+        return 'deleted'
+
+    @server.tool
+    def x_delete() -> str:  # pragma: no cover
+        ran.append('x_delete')
+        return 'deleted draft'
+
+    def call_x_delete(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart('x_delete', {}, tool_call_id='call')])
+
+    toolset = MCPToolset(FastMCPTransport(server), init_timeout=READINESS_WAIT_TIMEOUT)
+    conflicting = toolset.filtered(lambda ctx, td: td.name != 'delete').renamed({'x_delete': 'delete'})
+    with pytest.raises(
+        UserError, match=re.escape("Tool 'x_delete' conflicts with the rename of 'delete' to 'x_delete'.")
+    ):
+        await Agent(FunctionModel(call_x_delete), toolsets=[conflicting]).run('go')
+    assert ran == []
+
+    # A rename onto a free name still lists and calls the original tool.
+    renamed = toolset.renamed({'remove': 'delete'})
+    async with renamed:
+        ctx = build_run_context(None)
+        tools = await renamed.get_tools(ctx)
+        assert sorted(tools) == ['remove', 'x_delete']
+        assert await renamed.call_tool('remove', {}, ctx, tools['remove']) == 'deleted'
+    assert ran == ['delete']
 
 
 async def test_combined_toolset_instructions():

@@ -38,7 +38,19 @@ class RenamedToolset(WrapperToolset[AgentDepsT]):
                 )
             else:
                 tools[original_name] = tool
+        self._check_unrenamed_mapped_names(tools, original_tools)
         return tools
+
+    def _check_unrenamed_mapped_names(
+        self, tools: dict[str, ToolsetTool[AgentDepsT]], original_tools: dict[str, ToolsetTool[AgentDepsT]]
+    ) -> None:
+        """Raise if a tool is listed under its own name while the map renames another, unlisted, tool to that name.
+
+        `call_tool` maps every name through `name_map`, so a call to that tool would run the other one.
+        """
+        for new_name, original_name in self.name_map.items():
+            if new_name in tools and original_name not in original_tools:
+                raise UserError(f'Tool {new_name!r} conflicts with the rename of {original_name!r} to {new_name!r}.')
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
