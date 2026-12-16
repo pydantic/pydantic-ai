@@ -808,7 +808,9 @@ listed as the project plugin `project_hooks` and is off until
 the table, or to a file inside the project that a command runs, such as
 `["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
 turns it off until you enable it again (Pax checks such a file each time it
-starts the command), and removing the table stops
+starts the command; a command that sets `"pin": true` runs its program or
+script from a copy of the bytes checked, see
+[lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings)), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user

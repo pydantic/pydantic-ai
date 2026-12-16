@@ -741,6 +741,10 @@ Each entry takes:
 - `tools` (tool events only): run only for these tool names; every tool when
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.
+- `pin`: in a project's table, run a list command's program or script from a copy of
+  the approved bytes; off by default (see below). A string command, or your own
+  table, cannot set it, and Pax 0.81 and earlier reject a project table that sets
+  it, so they do not start in that repository.
 
 Commands run one after another in the session's folder. A project's list
 command whose program is a relative path containing a `/`, such as
@@ -795,7 +799,21 @@ approving again after every edit too: pass a file the agent edits through a
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. The check runs just before the start, so a change landing between the
-two is not caught. Nor does the approval cover a program outside the project,
+two is not caught, unless a list command sets `"pin": true`. Its program, or
+else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
+PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
+private copy of the bytes checked, made with the rest of its folder and its
+subfolders (keep a pinned script in a small folder of its own) unless that is
+the project's top folder. Pinning holds or refuses: a pinned command does not
+run, refused like a changed file, when it has no such program or script, as with
+an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
+instead), or when its program or script is a symlink. The copies are in Pax's
+state folder under `hooks/`, removed once the command ends; one left by a Pax
+that was killed mid-run can be deleted. A pinned script's `$0` or `__file__` is
+its copy's path, so a script that finds the project or a top-level sibling from
+its own path, or a program that finds files beside it, such as
+`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
+outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
 table cannot be approved while one of the project files its commands run is
