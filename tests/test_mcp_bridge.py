@@ -1082,12 +1082,19 @@ async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools(nat
         return f'deleted {name}'
 
     native_tool = MCPServerTool(id='docs', url='https://docs.example.com/mcp', allowed_tools=['add'])
-    capability = MCP(
+
+    def native_tool_for_step(ctx: RunContext[None]) -> MCPServerTool:
+        return native_tool
+
+    def no_native_tool(ctx: RunContext[None]) -> None:
+        return None
+
+    capability = MCP[None](
         local=server,
         native={
             'instance': native_tool,
-            'function': lambda ctx: native_tool,
-            'function returning None': lambda ctx: None,
+            'function': native_tool_for_step,
+            'function returning None': no_native_tool,
         }[native],
         id='docs',
     ).with_authority('none')
