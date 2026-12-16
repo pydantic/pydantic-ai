@@ -34,14 +34,14 @@ class LoadedWorkingDirectory:
     _asked: bool = field(default=False, init=False, repr=False)
 
     async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        if any(
-            isinstance(capability, AnnounceWorkingDirectory) and capability_id in ctx.active_capability_ids
-            for capability_id, capability in ctx.capabilities.items()
-        ):
-            return None
-        # Asked once per run: a workspace that goes away partway through mustn't rewrite the block.
+        # Decided once per run: a workspace that goes away, or an announcer loaded later, mustn't rewrite the block.
         if not self._asked:
             self._asked = True
+            if any(
+                isinstance(capability, AnnounceWorkingDirectory) and capability_id in ctx.active_capability_ids
+                for capability_id, capability in ctx.capabilities.items()
+            ):
+                return None
             try:
                 self._line = await _ask_working_directory(ctx)
             except WorkspaceError:

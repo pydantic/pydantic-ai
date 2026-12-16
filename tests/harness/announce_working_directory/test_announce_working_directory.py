@@ -168,6 +168,35 @@ class TestAnnounceWorkingDirectory:
         line = f'The working directory is `{tmp_path.resolve()}`.'
         assert stated == [[line], [line]]
 
+    async def test_an_announcer_loaded_later_leaves_the_stated_block_alone(self, tmp_path: Path) -> None:
+        """The block a deferred capability's load stated isn't withdrawn when a deferred announcer is loaded later."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            loads = sum(isinstance(message, ModelResponse) for message in messages)
+            if loads < 2:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': ('file_system', 'cwd')[loads]})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                FileSystem[None](id='file_system', defer_loading=True),
+                AnnounceWorkingDirectory[None](id='cwd', defer_loading=True),
+            ],
+        )
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+        line = f'The working directory is `{tmp_path.resolve()}`.'
+        statements = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart)
+            and part.id == InstructionId(CapabilityInstructionSource('file_system'))
+        ]
+        assert statements == [line]
+
     async def test_a_deferred_capability_whose_workspace_is_gone_leaves_the_line_out(self, tmp_path: Path) -> None:
         stated: list[list[str]] = []
         agent = Agent(
