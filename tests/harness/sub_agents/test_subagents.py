@@ -1472,6 +1472,30 @@ steer: decide\
                 await parent.run('go')
         assert set(probes) == {'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'}
         assert roster.durable_traits() == traits
+        probes.clear()
+        await parent.run('go')
+        assert probes == []
+
+    async def test_delegation_patch_filters_each_leaf_before_deduplication(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic_ai._run_durability import RunDurability
+        from pydantic_ai.agent import _ask_replay_patches
+
+        probes: list[str] = []
+
+        async def patched(self: RunDurability, patch_id: str) -> bool:
+            probes.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', patched)
+        worker = Agent[object, str](TestModel(), name='worker')
+        unlimited = SubAgents[object](agents=[SubAgent(worker)])
+        limited = SubAgents[object](agents=[SubAgent(worker, max_calls=1)])
+        ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
+        # The unlimited first leaf declares the same ID but must not mask either eligible leaf.
+        await _ask_replay_patches(ctx, [unlimited, limited.prefix_tools('team'), limited])
+        assert probes == ['pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow']
 
     @pytest.mark.parametrize('completed', [1, 2], ids=['newly-dispatched-refusal', 'recorded-refusal'])
     async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:

@@ -5,6 +5,7 @@ These tests start a local Temporal dev server via `WorkflowEnvironment.start_loc
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -734,6 +735,13 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
     assert outputs == [f'{refused} | from the worker | {exhausted} (2 tool calls)'] * 3
 
     history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()
+    markers = [
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.HasField('marker_recorded_event_attributes')
+        and event.marker_recorded_event_attributes.marker_name == 'core_patch'
+    ]
+    assert markers.count(_REFUSAL_PATCH) == 1
     replay = await Replayer(
         workflows=[MaxCallsWorkflow],
         plugins=[PydanticAIPlugin()],
