@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
 from pydantic_ai import Agent
@@ -34,7 +32,7 @@ def _before_the_refusal_patch(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     patched = AbsurdDurability._patched  # pyright: ignore[reportPrivateUsage]
 
-    async def before(self: AbsurdDurability[Any], patch_id: str) -> bool:
+    async def before(self: AbsurdDurability[object], patch_id: str) -> bool:
         return False if patch_id == _REFUSAL_PATCH else await patched(self, patch_id)
 
     monkeypatch.setattr(AbsurdDurability, '_patched', before)

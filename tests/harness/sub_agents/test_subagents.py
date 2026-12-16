@@ -1480,7 +1480,6 @@ steer: decide\
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from pydantic_ai._run_durability import RunDurability
-        from pydantic_ai.agent import _ask_replay_patches  # pyright: ignore[reportPrivateUsage]
 
         probes: list[str] = []
 
@@ -1491,11 +1490,13 @@ steer: decide\
         monkeypatch.setattr(RunDurability, '_patched', patched)
         worker = Agent[object, str](TestModel(), name='worker')
         unlimited = SubAgents[object](agents=[SubAgent(worker)])
-        limited = SubAgents[object](agents=[SubAgent(worker, max_calls=1)])
-        ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
-        # The unlimited first leaf declares the same ID but must not mask either eligible leaf.
-        await _ask_replay_patches(ctx, [unlimited, limited.prefix_tools('team'), limited])
-        assert probes == ['pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow']
+        team = SubAgents[object](agents=[SubAgent(worker, max_calls=1)], id='team')
+        crew = SubAgents[object](agents=[SubAgent(worker, max_calls=1)], id='crew')
+        parent = Agent[object, str](TestModel(call_tools=[]))
+        # The unlimited first leaf declares the same patch ID but must not mask either eligible leaf.
+        await parent.run('go', capabilities=[unlimited, team.prefix_tools('team'), crew.prefix_tools('crew')])
+        # The run asks once before `for_run`, for both eligible leaves, and each limited roster reads it in `for_run`.
+        assert probes == ['pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'] * 3
 
     @pytest.mark.parametrize('completed', [1, 2], ids=['newly-dispatched-refusal', 'recorded-refusal'])
     async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:
@@ -1534,7 +1535,7 @@ steer: decide\
         @dataclass
         class Unit(WrapperToolset[object]):
             async def call_tool(
-                self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+                self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
             ) -> object:
                 units.append(ctx.tool_call_id or '')
                 if len(units) <= completed:
