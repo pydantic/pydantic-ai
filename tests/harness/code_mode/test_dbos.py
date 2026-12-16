@@ -25,6 +25,7 @@ from typing import Any
 import anyio
 import pytest
 from pydantic import BaseModel
+from pydantic_core import to_json
 
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
@@ -35,13 +36,14 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -444,6 +446,70 @@ sequential_agent = Agent(
 @DBOS.workflow()
 def run_sequential_agent(prompt: str) -> str:
     return str(sequential_agent.run_sync(prompt).output)
+
+
+def fetch_page() -> ToolReturn:
+    """Fetch a page."""
+    return ToolReturn(return_value='ok', content='page text')
+
+
+def _framing_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    """Call `fetch_page` in a snippet, then answer with the parts the snippet's result reached the model in."""
+    last = messages[-1]
+    assert isinstance(last, ModelRequest)
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await fetch_page()'}, tool_call_id='fetch')])
+    seen = [(part.part_kind, part.content) for part in last.parts if isinstance(part, ToolReturnPart | UserPromptPart)]
+    return ModelResponse(parts=[TextPart(to_json(seen).decode())])
+
+
+def _framing_agent(*durability: DBOSDurability[object]) -> Agent[object, str]:
+    """An agent whose snippet calls a tool of a capability at `'none'`, so that tool's content is framed as data."""
+    return Agent(
+        FunctionModel(_framing_model),
+        name='code_mode_dbos_framing_agent',
+        capabilities=[
+            Capability[object](id='plugin', tools=[fetch_page]).with_authority('none'),
+            CodeMode(id='code', tools=['fetch_page']),
+            *durability,
+        ],
+    )
+
+
+framing_agent = _framing_agent(DBOSDurability())
+
+
+@DBOS.workflow()
+def run_framing_agent(prompt: str) -> str:
+    return framing_agent.run_sync(prompt).output
+
+
+def test_nested_tool_content_is_framed_as_it_is_in_process(dbos_instance: DBOS) -> None:
+    """A snippet's call to a tool of a capability at `'none'` reaches the model framed as data, as it does in-process.
+
+    `run_code` gathers the content in the workflow, so the capability it came from never goes through a step, where it
+    would be lost and the content sent in the user's voice.
+    """
+    in_process = _framing_agent().run_sync('Fetch the page')
+    with SetWorkflowID(str(uuid.uuid4())):
+        durable = run_framing_agent('Fetch the page')
+
+    assert durable == in_process.output
+    assert json.loads(durable) == [
+        ['tool-return', 'ok'],
+        [
+            'user-prompt',
+            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+        ],
+        [
+            'user-prompt',
+            [
+                {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
+                {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
+                {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+            ],
+        ],
+    ]
 
 
 @pytest.mark.parametrize('recorded_before', [False, True])

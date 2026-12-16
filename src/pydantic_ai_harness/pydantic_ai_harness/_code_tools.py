@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic_ai import ToolDefinition
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
@@ -302,10 +302,10 @@ def segment_content(content: str | Sequence[UserContent]) -> str | list[UserCont
     """
     if not isinstance(content, NestedCallContent):
         return [content] if isinstance(content, str) else list(content)
-    if not content.matches_segments():
+    if not (segments := content.segments):
         # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
         return content
-    return NestedCallContent([(capability_id, segment_content(each)) for capability_id, each in content.segments])
+    return NestedCallContent([replace(segment, content=segment_content(segment.content)) for segment in segments])
 
 
 def record_nested_call(
@@ -314,7 +314,7 @@ def record_nested_call(
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]],
+    user_content: dict[str, NestedCallSegment | None],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
@@ -346,7 +346,9 @@ def record_nested_call(
     )
     # Like core, empty content sends the model nothing.
     if outcome.user_content:
-        user_content[tool_call_id] = (outcome.capability_id, segment_content(outcome.user_content))
+        user_content[tool_call_id] = NestedCallSegment(
+            capability_id=outcome.capability_id, content=segment_content(outcome.user_content)
+        )
 
 
 def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:

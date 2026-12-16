@@ -11,11 +11,11 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
-from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart, UserContent
+from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
@@ -131,9 +131,7 @@ class _Cell:
     call_count: int = 0
     calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
-        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
-    )
+    user_content: dict[str, NestedCallSegment | None] = field(default_factory=dict[str, NestedCallSegment | None])
     run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
 
     async def call_function(self, request: str) -> str:
@@ -157,7 +155,7 @@ class _Cell:
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
         # Reserved before the call runs, so `ToolReturn.content` reaches the model in call order.
-        self.user_content[tool_call_id] = (None, [])
+        self.user_content[tool_call_id] = None
         call_part = ToolCallPart(
             tool_name=self.tool.sanitized_to_original.get(name, name),
             args=schema_arg_names(self.tool.callable_defs[name], call['args']),
@@ -187,7 +185,8 @@ class _Cell:
             return_value = {'output': output, 'result': result}
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment is not None])
+            or None,
             metadata={'code_mode': True, 'tool_calls': self.calls, 'tool_returns': self.returns},
         )
 

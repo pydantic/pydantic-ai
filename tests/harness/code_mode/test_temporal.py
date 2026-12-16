@@ -45,6 +45,7 @@ import pytest
 from anyio.from_thread import start_blocking_portal
 from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
+from pydantic_core import to_json
 from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
 
 try:
@@ -73,7 +74,7 @@ except ImportError:  # pragma: lax no cover
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
-from pydantic_ai.capabilities import DynamicCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import Capability, DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -81,6 +82,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -854,6 +856,37 @@ plan_mode_code_mode_agent = Agent(
     ],
 )
 
+
+def fetch_page() -> ToolReturn:
+    """Fetch a page."""
+    return ToolReturn(return_value='ok', content='page text')
+
+
+def _framing_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    """Call `fetch_page` in a snippet, then answer with the parts the snippet's result reached the model in."""
+    last = messages[-1]
+    assert isinstance(last, ModelRequest)
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await fetch_page()'}, tool_call_id='fetch')])
+    seen = [(part.part_kind, part.content) for part in last.parts if isinstance(part, ToolReturnPart | UserPromptPart)]
+    return ModelResponse(parts=[TextPart(to_json(seen).decode())])
+
+
+def _framing_agent(*durability: TemporalDurability) -> Agent[object, str]:
+    """An agent whose snippet calls a tool of a capability at `'none'`, so that tool's content is framed as data."""
+    return Agent(
+        FunctionModel(_framing_model),
+        name='code_mode_temporal_framing_agent',
+        capabilities=[
+            Capability[object](id='plugin', tools=[fetch_page]).with_authority('none'),
+            CodeMode(id='code', tools=['fetch_page']),
+            *durability,
+        ],
+    )
+
+
+framing_agent = _framing_agent(TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG))
+
 AGENTS = {
     agent.name: agent
     for agent in [
@@ -867,6 +900,7 @@ AGENTS = {
         *module_agents.values(),
         approval_code_mode_agent,
         plan_mode_code_mode_agent,
+        framing_agent,
     ]
 }
 """The agents `AgentWorkflow` runs, by name. Built at import, so the workflow sandbox's own import of this module
@@ -1905,3 +1939,31 @@ async def test_remote_turns_carry_values_as_a_live_session_does(
     assert output == expected
     history = await _history(client, workflow_id)
     assert 'monty_turn' in _activity_types(history)
+
+
+async def test_nested_tool_content_is_framed_as_it_is_in_process(client: Client, workflow_id: str) -> None:
+    """A snippet's call to a tool of a capability at `'none'` reaches the model framed as data, as it does in-process.
+
+    Temporal runs the tool in an activity, but `run_code` gathers its content in the workflow, so the capability it
+    came from never crosses an activity boundary, where it would be lost and the content sent in the user's voice.
+    """
+    in_process = await _framing_agent().run('Fetch the page')
+    durable = await _run(client, workflow_id, framing_agent, 'Fetch the page')
+
+    assert durable == in_process.output
+    await _history(client, workflow_id)
+    assert json.loads(durable) == [
+        ['tool-return', 'ok'],
+        [
+            'user-prompt',
+            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+        ],
+        [
+            'user-prompt',
+            [
+                {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
+                {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
+                {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+            ],
+        ],
+    ]
