@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, get_origin, get_type_hints, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    Literal,
+    Self,
+    TypeAlias,
+    TypeGuard,
+    get_origin,
+    get_type_hints,
+    overload,
+)
 
 from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
-from ._utils import own_annotations
+from ._utils import is_list, is_str_dict, own_annotations
 from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 
 if TYPE_CHECKING:
@@ -99,8 +111,9 @@ class CapabilityState(Generic[StateT]):
     [`UserError`][pydantic_ai.exceptions.UserError] when it finishes instead. Calls that only read the state, that
     change different states, or that run one after the other never conflict.
 
-    Conflicts are judged on the whole value of a state, not field by field: a change is any difference in its
-    serialized value. So parallel calls that change two different fields of one value, or append to the same list,
+    Conflicts are judged on the whole value of a state, not field by field: a change is any difference in its value,
+    compared after Pydantic serializes and loads it, so a set whose items are listed in another order is the same
+    value. So parallel calls that change two different fields of one value, or append to the same list,
     conflict too. Give values that change independently their own `CapabilityState`, or make the tool `sequential`.
     """
 
@@ -178,14 +191,25 @@ class CapabilityState(Generic[StateT]):
         return store.get(capability, self)
 
     def _dump(self, value: StateT) -> Any:
-        """`value` as JSON-compatible Python, to compare, copy and carry across a durable boundary."""
+        """`value` as JSON-compatible Python, to copy and carry across a durable boundary.
+
+        The items of each set are sorted, so the same value dumps the same in every process.
+        """
         assert self._adapter is not None, "only `tool_access='copy'` state is serialized"
-        return self._adapter.dump_python(value, mode='json')
+        return _sorted_sets(self._adapter.dump_python(value, mode='json'), self._adapter.dump_python(value))
 
     def _load(self, data: Any) -> StateT:
         """A new value from what `_dump` returned."""
         assert self._adapter is not None, "only `tool_access='copy'` state is serialized"
         return self._adapter.validate_python(data)
+
+    def _same_value(self, data: Any, other: Any) -> bool:
+        """Whether two values `_dump` returned are equal.
+
+        Compared as loaded values, not as dumps: the same value can dump differently, such as a set nested in another
+        set, whose items `_dump` can't sort, or a set recorded by a process that didn't sort them.
+        """
+        return data == other or self._load(data) == self._load(other)
 
     def __repr__(self) -> str:
         return f'CapabilityState({self._label}, scope={self.scope!r}, tool_access={self.tool_access!r})'
@@ -213,6 +237,33 @@ def _copy_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
             f"`CapabilityState(..., tool_access='copy')` needs a value Pydantic can serialize, and {value_type!r} "
             f"isn't one: {error}"
         ) from error
+
+
+def _sorted_sets(data: Any, shape: Any) -> Any:
+    """`data`, a value dumped in JSON mode, with the items of each set sorted.
+
+    Pydantic dumps a `set` or `frozenset` in iteration order, which for strings depends on `PYTHONHASHSEED`, so the same
+    value would dump differently in another process, and a Prefect cache key holding it would differ between a run and
+    its retry on another worker. `shape` is the same value dumped in Python mode, where sets stay sets, so it tells
+    which lists in `data` hold one. Both dumps list a dict's items, and a dataclass's or model's fields, in the same
+    order. The items of a set nested in another set aren't sorted: they can't be matched to their Python-mode dumps.
+    """
+    if isinstance(shape, set | frozenset) and is_list(data):
+        return sorted(data, key=partial(json.dumps, sort_keys=True))
+    # A Python-mode dict can have keys of other types, but only its values are read.
+    if is_str_dict(shape) and is_str_dict(data) and len(shape) == len(data):
+        return {
+            key: _sorted_sets(item, item_shape)
+            for (key, item), item_shape in zip(data.items(), shape.values(), strict=True)
+        }
+    if _is_list_or_tuple(shape) and is_list(data) and len(shape) == len(data):
+        return [_sorted_sets(item, item_shape) for item, item_shape in zip(data, shape, strict=True)]
+    return data
+
+
+def _is_list_or_tuple(value: Any) -> TypeGuard[list[Any] | tuple[Any, ...]]:
+    """Whether a Python-mode dump is a list or a tuple, which dump to a list in JSON mode."""
+    return isinstance(value, list | tuple)
 
 
 def state_key(capability: AbstractCapability[Any], state: CapabilityState[Any]) -> str:
@@ -255,7 +306,7 @@ class CapabilityStateWrite:
     """A change a durable unit made to `tool_access='copy'` state, carried in the unit's recorded result."""
 
     base: Any
-    """The serialized value the unit started from: the run takes the change only if its value still serializes so."""
+    """The serialized value the unit started from: the run takes the change only if its value still equals it."""
 
     value: Any
     """The serialized value the unit left."""
@@ -300,9 +351,10 @@ class StateCopies:
         return {**self._snapshot, **{key: copy.state._dump(copy.value) for key, copy in self._copies.items()}}  # pyright: ignore[reportPrivateUsage]
 
     def changes(self) -> Iterator[tuple[str, _Copy, Any]]:
-        """Each copy whose serialized value differs from the one it started from, with its key and that value."""
+        """Each copy whose value differs from the one it started from, with its key and its serialized value."""
         for key, copy in self._copies.items():
-            if (value := copy.state._dump(copy.value)) != copy.base:  # pyright: ignore[reportPrivateUsage]
+            value = copy.state._dump(copy.value)  # pyright: ignore[reportPrivateUsage]
+            if not copy.state._same_value(value, copy.base):  # pyright: ignore[reportPrivateUsage]
                 yield key, copy, value
 
     def _copy(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> _Copy:
@@ -503,7 +555,7 @@ class CapabilityStateValues:
         self, capability: AbstractCapability[Any], state: CapabilityState[StateT], base: Any, value: StateT
     ) -> None:
         replaces = (id(self._handle(capability)), id(state)) in self._last_writer_wins
-        if not replaces and state._dump(self.get(capability, state)) != base:  # pyright: ignore[reportPrivateUsage]
+        if not replaces and not state._same_value(state._dump(self.get(capability, state)), base):  # pyright: ignore[reportPrivateUsage]
             raise _conflict_error(state)
         self.set(capability, state, value)
 

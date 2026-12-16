@@ -20,7 +20,7 @@ from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWri
 from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import JSON_CODEC
-from pydantic_ai.durable_exec._toolset import CallToolResult
+from pydantic_ai.durable_exec._toolset import CallToolResult, tool_call_side_effects
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -225,6 +225,73 @@ async def test_parallel_units_changing_different_states_or_only_reading_dont_con
     assert seen == [[]]
 
     replayed = Ledger()
+    await build(replayed).run('Go')
+    assert replayed.reports == first.reports
+
+
+@dataclass
+class _Seen(AbstractCapability[None]):
+    reports: list[set[int]] = field(default_factory=list[set[int]])
+
+    @dataclass
+    class Ids:
+        ids: set[int] = field(default_factory=set[int])
+
+    seen: ClassVar[CapabilityState[Ids]] = CapabilityState(Ids, tool_access='copy')
+
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        self.reports.append(set(self.seen(ctx).ids))
+        return result
+
+
+async def test_a_set_in_copy_state_is_recorded_and_compared_regardless_of_its_order():
+    """A replay or recovery in another process neither records a different change nor sees a false conflict.
+
+    A set's iteration order depends on how it was built, and for strings on `PYTHONHASHSEED`, so it can differ in the
+    process that replays or recovers a run. The recorded change lists its items sorted, and the run compares values, not
+    dumps, so a base recorded in another order is still the value the run holds. Two ints that land in the same hash
+    slot iterate in insertion order, which shows the same thing in one process.
+    """
+    assert list({9, 1}) != list({1, 9})
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(seen: _Seen) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(_sequential_calls('add_two', 'add_five')),
+            name='seen',
+            deps_type=type(None),
+            capabilities=[seen, JournalDurability(journal)],
+        )
+
+        @agent.tool
+        def add_two(ctx: RunContext[None]) -> str:
+            seen.seen(ctx).ids.update([9, 1])
+            return 'added'
+
+        @agent.tool
+        def add_five(ctx: RunContext[None]) -> str:
+            seen.seen(ctx).ids.add(5)
+            return 'added'
+
+        return agent
+
+    first = _Seen()
+    await build(first).run('Go')
+    assert first.reports == [{1, 5, 9}]
+    keys = [key for key in journal if 'call_tool' in key[0]]
+    results = [JSON_CODEC.load(CallToolResult, journal[key]) for key in keys]
+    writes = [effects.capability_state for result in results if (effects := tool_call_side_effects(result))]
+    assert writes == snapshot(
+        [
+            {'_Seen.seen': CapabilityStateWrite(base={'ids': []}, value={'ids': [1, 9]})},
+            {'_Seen.seen': CapabilityStateWrite(base={'ids': [1, 9]}, value={'ids': [1, 5, 9]})},
+        ]
+    )
+
+    # The second call's change as a process that listed the set in another order recorded it: a replay still takes it.
+    writes[1]['_Seen.seen'].base = {'ids': [9, 1]}
+    journal[keys[1]] = JSON_CODEC.dump(CallToolResult, results[1])
+    replayed = _Seen()
     await build(replayed).run('Go')
     assert replayed.reports == first.reports
 
