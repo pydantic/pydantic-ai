@@ -2429,7 +2429,7 @@ def test_a_combined_capability_lowered_with_authority_lowers_its_children() -> N
 @pytest.mark.parametrize('site', ['before_run', 'wrap_run', 'toolset_factory', 'model_settings'])
 def test_a_wrapper_lowered_with_authority_holds_what_a_wrapped_containers_children_enqueue(site: EnqueueSite) -> None:
     """A container dispatches each of its children on its own, so lowering the wrapper lowers each child too."""
-    lowered = WrapperCapability[Any](CombinedCapability([_EnqueuesFrom(site=site, id='plugin')]), id='wrapper')
+    lowered = WrapperCapability[None](CombinedCapability([_EnqueuesFrom(site=site, id='plugin')]), id='wrapper')
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
         capabilities=[lowered.with_authority('none')],
@@ -2448,7 +2448,7 @@ def test_a_wrapper_lowered_with_authority_keeps_a_lower_child_lower() -> None:
     children = CombinedCapability(
         [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
     )
-    wrapper = WrapperCapability[Any](children, id='wrapper').with_authority('user')
+    wrapper = WrapperCapability[None](children, id='wrapper').with_authority('user')
     assert _sources_by_capability([wrapper]) == {
         'plain': CapabilitySource('plain', authority='user'),
         'low': CapabilitySource('low', authority='none'),
@@ -2459,7 +2459,7 @@ def test_an_unlowered_wrapper_leaves_a_wrapped_containers_children_at_their_own_
     children = CombinedCapability(
         [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
     )
-    assert _sources_by_capability([WrapperCapability[Any](children, id='wrapper')]) == {
+    assert _sources_by_capability([WrapperCapability[None](children, id='wrapper')]) == {
         'plain': OperatorSource(),
         'low': CapabilitySource('low', authority='none'),
     }
