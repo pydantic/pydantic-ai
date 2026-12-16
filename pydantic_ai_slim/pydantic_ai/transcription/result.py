@@ -109,12 +109,15 @@ class TranscriptionResult:
         speaker: Literal['user', 'assistant'] = 'user',
     ) -> SpeechPart:
         """Convert this transcription result into a [`SpeechPart`][pydantic_ai.messages.SpeechPart] for message history."""
+        provider_details = dict(self.provider_details) if self.provider_details is not None else None
+        if self.provider_response_id is not None:
+            provider_details = {'response_id': self.provider_response_id, **(provider_details or {})}
         return SpeechPart(
             speaker=speaker,
             transcript=self.text,
             audio=audio,
             timestamps=list(self.timestamps) or None,
-            id=self.provider_response_id,
+            # Leave id unset: provider_response_id is a request id, not a replayable conversation item id.
             provider_name=self.provider_name or None,
-            provider_details=dict(self.provider_details) if self.provider_details is not None else None,
+            provider_details=provider_details,
         )

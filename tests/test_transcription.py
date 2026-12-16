@@ -224,12 +224,38 @@ def test_transcription_result_to_speech_part():
         transcript='Hi.',
         audio=AUDIO,
         timestamps=ts,
-        id='resp_1',
+        id=None,
         provider_name='openai',
-        provider_details={'language': 'english'},
+        provider_details={'response_id': 'resp_1', 'language': 'english'},
     )
     assert user_part.timestamps is not ts
     assert user_part.provider_details is not result.provider_details
+
+    response_id_only = TranscriptionResult('Id', model_name='m', provider_name='p', provider_response_id='resp_2')
+    assert response_id_only.to_speech_part() == SpeechPart(
+        speaker='user',
+        transcript='Id',
+        timestamps=None,
+        id=None,
+        provider_name='p',
+        provider_details={'response_id': 'resp_2'},
+    )
+
+    explicit_response_id = TranscriptionResult(
+        'Explicit',
+        model_name='m',
+        provider_name='p',
+        provider_response_id='resp_fallback',
+        provider_details={'response_id': 'resp_explicit'},
+    )
+    assert explicit_response_id.to_speech_part() == SpeechPart(
+        speaker='user',
+        transcript='Explicit',
+        timestamps=None,
+        id=None,
+        provider_name='p',
+        provider_details={'response_id': 'resp_explicit'},
+    )
 
     empty_result = TranscriptionResult('Empty', model_name='m', provider_name='')
     assistant_part = empty_result.to_speech_part(speaker='assistant')
