@@ -864,11 +864,15 @@ def restated_lowered_instructions(
     Each with the text and authority the model last received in `original`, so the compacted request carries
     them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
     `restate_loaded_instructions`. Every statement comes from an instruction change, the framework's own record,
-    which `sanitize_messages` strips from a client's history. A block `compacted` states, a withdrawal included, is
-    left as the compaction left it.
+    which `sanitize_messages` strips from a client's history. A block `compacted` states is left as the compaction
+    left it, and so is one it withdraws, whatever authority the withdrawal carries.
     """
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
-    kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
+    kept = {
+        part.id
+        for _, part in loaded_window_parts(compacted)
+        if is_lowered_statement(part) or (isinstance(part, InstructionDeltaPart) and part.content is None)
+    }
     return [
         InstructionDeltaPart(
             id=instruction_id,
