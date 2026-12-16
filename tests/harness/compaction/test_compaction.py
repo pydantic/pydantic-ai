@@ -7001,6 +7001,8 @@ async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Lite
 
 @dataclass
 class _RedactDocument(AbstractCapability[None]):
+    remove: bool = False
+
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -7011,12 +7013,15 @@ class _RedactDocument(AbstractCapability[None]):
             parts: list[ModelRequestPart] = []
             for part in message.parts:
                 if isinstance(part, StatePart) and part.key == 'doc' and part.text == 'synthetic-secret':
+                    if self.remove:
+                        continue
                     part = dataclasses.replace(part, content='[redacted]', change=None, base_hash=None)
                 parts.append(part)
             messages[index] = dataclasses.replace(message, parts=parts)
         edited = ModelMessagesTypeAdapter.dump_json(messages)
         assert b'Middle-marker' in edited
-        assert b'[redacted]' in edited and b'synthetic-secret' not in edited
+        assert (b'[redacted]' in edited) == (not self.remove)
+        assert b'synthetic-secret' not in edited
         assert b'synthetic-secret' in ModelMessagesTypeAdapter.dump_json(ctx.messages)
         return dataclasses.replace(request_context, messages=messages)
 
@@ -7058,8 +7063,8 @@ async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_reque
     assert b'synthetic-secret' not in sent[-1]
 
 
-@pytest.mark.parametrize('redact', [False, True], ids=['unredacted-control', 'request-only-redaction'])
-async def test_summarizer_input_respects_request_only_state_redaction(redact: bool):
+@pytest.mark.parametrize('edit', ['control', 'redact', 'remove'])
+async def test_summarizer_input_respects_request_only_state_redaction(edit: Literal['control', 'redact', 'remove']):
     summary_inputs: list[bytes] = []
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -7083,15 +7088,16 @@ async def test_summarizer_input_respects_request_only_state_redaction(redact: bo
         keep_messages=2,
     )
     capabilities: list[AbstractCapability[None]] = [state]
-    if redact:
-        capabilities.append(_RedactDocument())
+    if edit != 'control':
+        capabilities.append(_RedactDocument(remove=edit == 'remove'))
     capabilities.append(compactor)
     agent = Agent(model, capabilities=capabilities)
     await agent.run('Final-marker', message_history=history)
 
     assert summary_inputs, 'The summarizer was not called'
     assert any(b'Middle-marker' in request for request in summary_inputs)
-    if redact:
+    if edit != 'control':
         assert all(b'synthetic-secret' not in request for request in summary_inputs)
+        assert any(b'[redacted]' in request for request in summary_inputs) == (edit == 'redact')
     else:
         assert any(b'synthetic-secret' in request for request in summary_inputs)
