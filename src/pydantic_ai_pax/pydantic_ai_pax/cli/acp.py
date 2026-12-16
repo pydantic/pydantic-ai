@@ -551,7 +551,7 @@ async def _session_config(
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
         # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
-        # For `folder_authority` and Review, as `Session` sets it in the terminal.
+        # For `workspace_authority` and Review, as `Session` sets it in the terminal.
         path_authority = await enter_run_folder(
             resolved,
             trust.authority,

@@ -427,7 +427,7 @@ one that is not.
   `PLUGINS.md` for the repository layout, trust boundary, and checkout management.
 - Anything that is "edit named, validated fields" uses `field_menu.py`: a
   `FieldSource` supplies rows, current values, validation, apply, and reset;
-  `FieldMenu` builds the widgets; `run_flow` is the loop. For Pydantic-backed
+  `FieldMenu` builds the widgets; `run_flow_async` is the loop. For Pydantic-backed
   plugin settings, use or subclass `ModelFieldSource` in `plugins/menus.py`
   rather than writing a `FieldSource` by hand. `/set` and per-model settings
   are two sources, not two editors. Do not write a third editor.
