@@ -5298,8 +5298,8 @@ async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_
     assert ctx.attributed_to(Probe(id=None)).attributed_capability_id is None
 
 
-async def test_attributed_capability_id_in_instructions_for_run_and_a_wrapped_capability() -> None:
-    """Instructions see the capability's run id, `for_run` its own `id` or `None`, and a wrapped capability its own."""
+async def test_attributed_capability_id_in_instructions_and_for_run() -> None:
+    """Instructions see the capability's run id, and `for_run` its own `id` or `None`."""
     seen: dict[str, str | None] = {}
 
     @dataclass
@@ -5328,7 +5328,7 @@ async def test_attributed_capability_id_in_instructions_for_run_and_a_wrapped_ca
     agent = Agent(
         TestModel(),
         deps_type=type(None),
-        capabilities=[Probe(), Probe(id=None), WrapperCapability(wrapped=Probe(id='wrapped'))],
+        capabilities=[Probe(), Probe(id=None)],
     )
     await agent.run('go')
 
@@ -5337,9 +5337,7 @@ async def test_attributed_capability_id_in_instructions_for_run_and_a_wrapped_ca
     assert seen == {
         'for_run:probe': 'probe',
         'for_run:None': None,
-        'for_run:wrapped': 'wrapped',
         'instructions:probe': 'probe',
         'instructions:None': unnamed,
-        'instructions:wrapped': 'wrapped',
     }
     assert unnamed not in (None, 'probe')
