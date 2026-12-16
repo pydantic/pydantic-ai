@@ -66,9 +66,6 @@ write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` 
 class RunAlreadyRegistered(ValueError):
     """A store already holds a record for this run ID."""
 
-    def __init__(self, run_id: str) -> None:
-        super().__init__(f'run_id {run_id!r} is already in the store')
-
 
 def _atomic_write_text(path: Path, text: str) -> os.stat_result:
     """Write `text` to `path` so a concurrent reader sees either the old file or the new one.
@@ -228,19 +225,22 @@ class StepStore(Protocol):
     async def list_unresolved_tool_effects(self, *, run_id: str) -> list[ToolEffectRecord]: ...  # pragma: no cover
 
 
-async def register_run(store: StepStore, record: RunRecord) -> None:
-    """Register a run and normalize SQLite run ID conflicts for StepPersistence."""
+async def register_run(store: StepStore, record: RunRecord) -> RunRecord | None:
+    """Register a new run or return the record that won an overlapping registration."""
     try:
         await store.register_run(record)
-    except sqlite3.IntegrityError as exc:
-        # A trigger can report the same SQLite error code for a different primary key.
-        if (
-            isinstance(store, SqliteStepStore)
-            and getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
-            and str(exc) == 'UNIQUE constraint failed: runs.run_id'
+    except (RunAlreadyRegistered, sqlite3.IntegrityError) as exc:
+        if isinstance(exc, sqlite3.IntegrityError) and (
+            not isinstance(store, SqliteStepStore)
+            or getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+            or str(exc) != 'UNIQUE constraint failed: runs.run_id'
         ):
-            raise RunAlreadyRegistered(record.run_id) from exc
-        raise
+            raise
+        # A trigger can report a conflict on the same column for a different run ID.
+        if (existing := await store.get_run(run_id=record.run_id)) is None:
+            raise
+        return existing
+    return None
 
 
 class InMemoryStepStore:
@@ -828,7 +828,7 @@ class FileStepStore:
             except FileNotFoundError:
                 _atomic_write_text(path, json.dumps(_run_to_dict(record)))
             else:
-                raise RunAlreadyRegistered(record.run_id)
+                raise RunAlreadyRegistered(f'run_id {record.run_id!r} is already in the store')
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)

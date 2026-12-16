@@ -109,12 +109,10 @@ class TestSqliteStepStoreProtocol:
         with pytest.raises(sqlite3.IntegrityError):
             await store.register_run(RunRecord(run_id='r1'))
 
-    async def test_register_run_preserves_other_integrity_errors(self, tmp_path: Path) -> None:
-        database = tmp_path / 'runs.db'
-        store = SqliteStepStore(database=database)
-        assert await store.list_runs() == []
-        with closing(sqlite3.connect(database)) as conn:
-            conn.executescript(
+    @pytest.mark.parametrize(
+        ('sql', 'constraint'),
+        [
+            pytest.param(
                 """
                 CREATE TABLE run_audit (audit_id TEXT PRIMARY KEY);
                 INSERT INTO run_audit VALUES ('existing');
@@ -122,12 +120,35 @@ class TestSqliteStepStoreProtocol:
                 BEGIN
                     INSERT INTO run_audit VALUES ('existing');
                 END;
+                """,
+                r'run_audit\.audit_id',
+                id='other-table',
+            ),
+            pytest.param(
                 """
-            )
+                CREATE TRIGGER rewrite_run_id AFTER INSERT ON runs
+                BEGIN
+                    UPDATE runs SET run_id = 'existing' WHERE run_id = NEW.run_id;
+                END;
+                """,
+                r'runs\.run_id',
+                id='other-value',
+            ),
+        ],
+    )
+    async def test_register_run_preserves_other_integrity_errors(
+        self, tmp_path: Path, sql: str, constraint: str
+    ) -> None:
+        database = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=database)
+        await store.register_run(RunRecord(run_id='existing'))
+        with closing(sqlite3.connect(database)) as conn:
+            conn.executescript(sql)
 
-        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
-        with pytest.raises(sqlite3.IntegrityError, match=r'run_audit\.audit_id'):
+        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='fresh')])
+        with pytest.raises(sqlite3.IntegrityError, match=constraint):
             await agent.run('register a run')
+        assert await store.get_run(run_id='fresh') is None
 
     async def test_list_runs_chronological(self, tmp_path: Path) -> None:
 

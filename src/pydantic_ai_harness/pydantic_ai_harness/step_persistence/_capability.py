@@ -36,7 +36,6 @@ from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
 from pydantic_ai_harness.step_persistence._helpers import is_provider_valid
 from pydantic_ai_harness.step_persistence._store import (
     InMemoryStepStore,
-    RunAlreadyRegistered,
     SqliteStepStore,
     StepStore,
     register_run,
@@ -384,24 +383,20 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> None:
         existing = await self.store.get_run(run_id=run_id)
         if existing is None:
-            try:
-                await register_run(
-                    self.store,
-                    RunRecord(
-                        run_id=run_id,
-                        conversation_id=conversation_id,
-                        parent_run_id=parent_run_id,
-                        agent_name=agent_name,
-                        metadata=metadata,
-                        registration_id=registration_id,
-                    ),
-                )
-            except RunAlreadyRegistered:
-                # The record was published after the initial read. A durable retry can own it.
-                existing = await self.store.get_run(run_id=run_id)
-            else:
+            existing = await register_run(
+                self.store,
+                RunRecord(
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    parent_run_id=parent_run_id,
+                    agent_name=agent_name,
+                    metadata=metadata,
+                    registration_id=registration_id,
+                ),
+            )
+            if existing is None:
                 return
-        if existing is not None and existing.registration_id == registration_id:
+        if existing.registration_id == registration_id:
             return
         raise ValueError(
             f'StepPersistence: run_id {run_id!r} is already in the store. '
