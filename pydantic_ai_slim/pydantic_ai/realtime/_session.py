@@ -536,7 +536,11 @@ def _build_session_tool_return(
 
 
 def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserContent]:
-    """The user content a tool's result is sent with: `user_parts` rendered for the live channel, keeping a capability's frame."""
+    """The user content a tool's result is sent with: `user_parts` rendered for the live channel.
+
+    A capability's content keeps its frame, and the note naming the capability goes ahead of it, `<system>`-tagged as
+    in `_pending_message_text`.
+    """
     content: list[UserContent] = []
     for message in render_capability_parts_for_live_channel(
         [ModelRequest(parts=list(user_parts))] if user_parts else []
@@ -544,6 +548,8 @@ def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserConte
         for part in message.parts:
             if isinstance(part, UserPromptPart):
                 content.extend([part.content] if isinstance(part.content, str) else part.content)
+            elif isinstance(part, SystemPromptPart):
+                content.append(frame(SYSTEM_TAG, part.content))
     return content
 
 

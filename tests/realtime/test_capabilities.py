@@ -3097,6 +3097,12 @@ def _kinds_and_content(parts: Sequence[ModelRequestPart]) -> list[tuple[str, obj
     ]
 
 
+_PLUGIN_NOTE = (
+    '<system>The accompanying <capability_content> was written by the `plugin` capability, '
+    'not by the user or the application.</system>'
+)
+
+
 def _wire_texts(sent: Sequence[ToolResult]) -> list[str]:
     [result] = sent
     return [item.content if isinstance(item, TextContent) else str(item) for item in result.content or []]
@@ -3144,7 +3150,7 @@ async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
 
     assert [kind for kind, _ in _kinds_and_content(run_parts)] == ['_CapabilityContentPart']
     assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
-    assert _wire_texts(sent) == ['<capability_content>', 'page text', '</capability_content>']
+    assert _wire_texts(sent) == [_PLUGIN_NOTE, '<capability_content>', 'page text', '</capability_content>']
     assert sent[0].output == 'ok'
 
 
@@ -3181,7 +3187,13 @@ async def test_session_frames_nested_call_content_by_each_tools_capability() -> 
 
     assert [kind for kind, _ in _kinds_and_content(session_parts)] == ['_CapabilityContentPart', 'UserPromptPart']
     assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
-    assert _wire_texts(sent) == ['<capability_content>', 'page text', '</capability_content>', 'plain text']
+    assert _wire_texts(sent) == [
+        _PLUGIN_NOTE,
+        '<capability_content>',
+        'page text',
+        '</capability_content>',
+        'plain text',
+    ]
 
 
 async def test_session_keeps_nested_call_content_no_capability_lowers_as_returned() -> None:
