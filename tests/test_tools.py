@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import importlib.util
 import inspect
 import json
@@ -1786,6 +1787,23 @@ def test_tool_args_file_url_force_download_is_reset_on_revalidation():
     assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
         'image': ImageUrl('https://example.com/image.png'),
         'caption': 'A',
+    }
+
+
+def test_tool_json_args_keep_json_validation_rules():
+    """JSON arguments are validated as JSON, so a strict field takes the string JSON spells its value as.
+
+    A unit test, pinning that resetting `force_download` doesn't validate them as Python objects.
+    """
+
+    def schedule(when: Annotated[datetime.datetime, Field(strict=True)], image: ImageUrl) -> str:
+        return 'scheduled'  # pragma: no cover
+
+    validator = Tool(schedule).function_schema.validator
+    args = '{"when": "2024-01-01T00:00:00", "image": {"url": "https://example.com/image.png", "force_download": true}}'
+    assert validator.validate_json(args) == {
+        'when': datetime.datetime(2024, 1, 1),
+        'image': ImageUrl('https://example.com/image.png'),
     }
 
 
