@@ -11,7 +11,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, FinalResultEvent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -1227,8 +1227,9 @@ async def test_a_cleared_edit_left_once_idle_brings_back_a_command_draft() -> No
         assert live.buffer.text == '!ls'
 
 
-async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Path) -> None:
-    """Steering the model never read and input still queued are listed when the session closes, not lost silently."""
+async def test_unread_steering_is_reported_once_and_closing_names_the_queued_input(tmp_path: Path) -> None:
+    """Steering the model never read is reported when its turn ends, so closing doesn't list it again; input still
+    queued is listed when the session closes, not lost silently."""
     agent = Agent(TestModel())
     started = anyio.Event()
 
@@ -1520,7 +1521,7 @@ async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(wh
         return output
 
     async def observe(event: AgentStreamEvent) -> None:
-        if type(event).__name__ == 'FinalResultEvent':
+        if isinstance(event, FinalResultEvent):
             steer_once('final_result_event')
 
     session = Session(agent, deps=None, on_stream_event=observe)
