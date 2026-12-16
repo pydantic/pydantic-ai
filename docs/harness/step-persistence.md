@@ -323,7 +323,7 @@ async def set_label(ctx: RunContext[Deps], issue: int, label: str) -> str:
 ## Backends
 
 - `InMemoryStepStore`: process-local; for tests.
-- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`. Registration raises `ValueError` if the run record already exists. When writers share the directory, its filesystem must coordinate file locks across those writers.
+- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`. Registration raises `ValueError` if the run record already exists. When writers share the directory, its filesystem must coordinate file locks across those writers. Upgrade all writers sharing the directory before relying on exclusive registration.
     - `run.json`: the `RunRecord` (lineage), published atomically on registration
     - `.register.lock`: an empty file used to serialize registration
     - `events.jsonl`: append-only `StepEvent`s

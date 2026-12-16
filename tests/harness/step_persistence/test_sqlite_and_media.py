@@ -15,10 +15,11 @@ import json
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec
 
 import anyio
 import anyio.to_thread
@@ -49,6 +50,8 @@ from pydantic_ai_harness.step_persistence import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
+
+_ExecuteParams = ParamSpec('_ExecuteParams')
 
 
 def _by_media_type(uri: str, context: MediaContext) -> str:
@@ -213,6 +216,97 @@ class TestSqliteStepStoreProtocol:
         with closing(sqlite3.connect(database, check_same_thread=False)) as conn:
             store = SqliteStepStore(connection=conn)
             assert await store.get_run(run_id='r1') is None
+
+    async def test_concurrent_registration_preserves_winner_on_a_shared_connection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        winner_releasing = threading.Event()
+        loser_contending = threading.Event()
+        winner_released = threading.Event()
+
+        def coordinate_execute(
+            execute: Callable[Concatenate[sqlite3.Connection, str, _ExecuteParams], sqlite3.Cursor],
+        ) -> Callable[Concatenate[sqlite3.Connection, str, _ExecuteParams], sqlite3.Cursor]:
+            def coordinated(
+                conn: sqlite3.Connection, sql: str, /, *args: _ExecuteParams.args, **kwargs: _ExecuteParams.kwargs
+            ) -> sqlite3.Cursor:
+                if sql == 'ROLLBACK TO step_store':  # pragma: no cover
+                    # A regression reaches rollback while the winner still owns a savepoint.
+                    loser_contending.set()
+                    assert winner_released.wait(READINESS_WAIT_TIMEOUT)
+                if sql == 'RELEASE step_store' and not winner_released.is_set():
+                    winner_releasing.set()
+                    assert loser_contending.wait(READINESS_WAIT_TIMEOUT)
+                    cursor = execute(conn, sql, *args, **kwargs)
+                    winner_released.set()
+                    return cursor
+                return execute(conn, sql, *args, **kwargs)
+
+            return coordinated
+
+        class CoordinatedConnection(sqlite3.Connection):
+            execute = coordinate_execute(sqlite3.Connection.execute)
+
+        class ObservedLock:
+            def __init__(self, lock: threading.Lock):
+                self.lock = lock
+
+            def __enter__(self) -> None:
+                if self.lock.locked():
+                    loser_contending.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc: object) -> None:
+                self.lock.release()
+
+        with closing(
+            sqlite3.connect(tmp_path / 'runs.db', check_same_thread=False, factory=CoordinatedConnection)
+        ) as conn:
+            winner_store = SqliteStepStore(connection=conn, media_store=None)
+            loser_store = SqliteStepStore(connection=conn, media_store=None)
+            for store in (winner_store, loser_store):
+                assert await store.get_run(run_id='r1') is None
+                lock = getattr(store, '_registration_lock', threading.Lock())
+                monkeypatch.setattr(store, '_registration_lock', ObservedLock(lock), raising=False)
+            conn.execute('BEGIN')
+            loser_read_empty = anyio.Event()
+            winner_register = winner_store.register_run
+            loser_register = loser_store.register_run
+
+            async def register_winner(record: RunRecord) -> None:
+                await loser_read_empty.wait()
+                await winner_register(record)
+
+            async def register_loser(record: RunRecord) -> None:
+                loser_read_empty.set()
+                assert await anyio.to_thread.run_sync(winner_releasing.wait, READINESS_WAIT_TIMEOUT)
+                await loser_register(record)
+
+            monkeypatch.setattr(winner_store, 'register_run', register_winner)
+            monkeypatch.setattr(loser_store, 'register_run', register_loser)
+
+            async def run_winner() -> None:
+                agent: Agent[None, str] = Agent(
+                    TestModel(), capabilities=[StepPersistence(store=winner_store, run_id='r1')]
+                )
+                await agent.run('register a run', conversation_id='winner')
+
+            async def run_loser() -> None:
+                agent: Agent[None, str] = Agent(
+                    TestModel(), capabilities=[StepPersistence(store=loser_store, run_id='r1')]
+                )
+                with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
+                    await agent.run('register a run', conversation_id='loser')
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_winner)
+                tg.start_soon(run_loser)
+
+            record = await winner_store.get_run(run_id='r1')
+            assert record is not None and record.conversation_id == 'winner'
+            assert conn.in_transaction
+            conn.rollback()
+            assert await winner_store.get_run(run_id='r1') is None
             agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
 
             await agent.run('register a run')

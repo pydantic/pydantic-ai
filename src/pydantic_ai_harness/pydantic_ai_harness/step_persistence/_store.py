@@ -11,13 +11,14 @@ import sys
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
@@ -62,6 +63,10 @@ _BUSY_TIMEOUT_SECONDS = 30.0
 SQLite allows one writer at a time, and on a database shared by several processes a snapshot
 write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` default.
 """
+
+# Stores sharing a caller's connection share the registration lock. The pool keeps neither alive.
+_sqlite_registration_locks: WeakValueDictionary[int, threading.Lock] = WeakValueDictionary()
+_sqlite_registration_locks_lock = threading.Lock()
 
 
 class RunAlreadyRegistered(ValueError):
@@ -464,7 +469,9 @@ def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_s
 
 
 @contextmanager
-def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BEGIN') -> Generator[None]:
+def _atomically(
+    conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BEGIN', allow_trigger_rollback: bool = False
+) -> Generator[None]:
     """Run the statements inside as one transaction, so they apply, and are read, all together.
 
     On a connection the store opened, `begin` starts the transaction, and an exception
@@ -480,8 +487,7 @@ def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BE
     try:
         yield
     except BaseException:
-        # A trigger can roll back the transaction and remove the savepoint itself.
-        if conn.in_transaction:
+        if not allow_trigger_rollback or conn.in_transaction:
             conn.execute('ROLLBACK TO step_store')
             conn.execute('RELEASE step_store')
         raise
@@ -1443,6 +1449,10 @@ class SqliteStepStore:
         self._max_snapshots_per_run = max_snapshots_per_run
         self._database = Path(database) if database is not None else None
         self._connection = connection
+        self._registration_lock: threading.Lock | None = None
+        if connection is not None:
+            with _sqlite_registration_locks_lock:
+                self._registration_lock = _sqlite_registration_locks.setdefault(id(connection), threading.Lock())
         self._schema_ready = False
         resolved: MediaStore | None
         if media_store == 'auto':
@@ -1563,9 +1573,7 @@ class SqliteStepStore:
         await anyio.to_thread.run_sync(self._sync_register_run, record)
 
     def _sync_register_run(self, record: RunRecord) -> None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._registration_lock or nullcontext(), self._connect() as conn:
             insert = (
                 'INSERT INTO runs ('
                 'run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id'
@@ -1585,6 +1593,11 @@ class SqliteStepStore:
                 conn.execute(insert, params)
                 return
 
+            # On a shared connection, a winner can already be writing events once it releases the lock.
+            # Read its record before opening a savepoint that could roll back those writes.
+            if self._connection is not None and (existing := _sqlite_run(conn, record.run_id)) is not None:
+                raise RunAlreadyRegistered(record.run_id, existing)
+
             # An INSERT would begin a legacy implicit transaction. Start it before the savepoint
             # so the caller still owns the transaction after releasing or rolling back the savepoint.
             if (
@@ -1594,13 +1607,14 @@ class SqliteStepStore:
                 and getattr(conn, 'autocommit', None) is not True
             ):
                 conn.execute(f'BEGIN {isolation_level}')
-            with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+            # A registration trigger can remove the savepoint by rolling back the transaction.
+            with _atomically(
+                conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE', allow_trigger_rollback=True
+            ):
                 cursor = conn.execute(f'{insert} ON CONFLICT(run_id) DO NOTHING', params)
                 cursor.fetchall()  # Finalize rowcount even when `PRAGMA count_changes` is on.
                 if cursor.rowcount == 0 and (existing := _sqlite_run(conn, record.run_id)) is not None:
                     raise RunAlreadyRegistered(record.run_id, existing)
-        finally:
-            self._maybe_close(conn)
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)
