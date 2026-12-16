@@ -1616,6 +1616,41 @@ async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_str
     assert output == ''
 
 
+async def test_a_streamed_call_to_a_never_loaded_capabilitys_approval_tool_is_refused_not_handed_to_the_application() -> (
+    None
+):
+    """A capability that was never loaded has no tools to defer, so its tool's call is refused as unknown, as before."""
+    toolset = FunctionToolset[object]()
+
+    # Never called: the call is refused before it could be.
+    @toolset.tool_plain(requires_approval=True)
+    def refund(order_id: str) -> str:  # pragma: no cover
+        return f'{order_id}: refunded'
+
+    refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[toolset], defer_loading=True)
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='refund', json_args='{"order_id": "A1"}', tool_call_id='refund')}
+        else:
+            yield 'done'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), capabilities=[refunds], output_type=[str, DeferredToolRequests]
+    )
+    async with agent.run_stream('Refund it.') as stream:
+        output = await stream.get_output()
+        messages = stream.all_messages()
+
+    assert output == 'done'
+    assert _tool_returns(messages) == {
+        'refund': (
+            "Unknown tool name: 'refund'. Available tools: 'load_capability'. If the tool belongs to a capability "
+            "that is not loaded yet, call `load_capability` for it first. Not loaded: 'refunds'."
+        )
+    }
+
+
 async def test_unload_from_before_run_names_only_the_tools_the_model_was_given() -> None:
     """A tool the capability's `prepare_tools` kept from the model isn't named in the removal."""
     toolset = FunctionToolset[object]()

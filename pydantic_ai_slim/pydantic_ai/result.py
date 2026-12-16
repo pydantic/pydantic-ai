@@ -1509,13 +1509,13 @@ def _get_deferred_tool_requests(
     approvals: list[_messages.ToolCallPart] = []
     calls: list[_messages.ToolCallPart] = []
     ctx = tool_manager.ctx
-    assert ctx is not None
 
     for tool_call in tool_calls:
         tool_def = tool_manager.get_tool_def(tool_call.tool_name)
         # A call to a tool the model can't call yet, or no longer, such as one of an unloaded capability, is refused
-        # when tool calls are processed, so it isn't a request for the application to carry out.
-        if tool_def is not None and ctx.is_tool_available(tool_def):
+        # when tool calls are processed, so it isn't a request for the application to carry out. Without a run
+        # context there's no availability to check, so every known tool counts.
+        if tool_def is not None and (ctx is None or ctx.is_tool_available(tool_def)):
             if tool_def.kind == 'unapproved':
                 approvals.append(tool_call)
             elif tool_def.kind == 'external':
