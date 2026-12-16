@@ -406,6 +406,7 @@ async def test_combined_toolset_enter_during_close():
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await close_started.wait()
         async with combined:
+            assert child.active_entries == 2
             finish_close.set()
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await close_finished.wait()
