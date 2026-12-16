@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NoReturn, ParamSpec, cast
+from unittest.mock import Mock
 from uuid import UUID
 
 import anyio
@@ -3040,10 +3041,7 @@ class TestAtomicFileWrites:
         snapshot = ContinuableSnapshot(run_id='r1', step_index=0, messages=[])
         await store.save_snapshot(snapshot)
 
-        def reject_link(src: object, dst: object) -> None:
-            raise OSError(errno.ENOTSUP, 'hard links unsupported')
-
-        monkeypatch.setattr('os.link', reject_link)
+        monkeypatch.setattr('os.link', Mock(side_effect=OSError(errno.ENOTSUP, 'hard links unsupported')))
         record = RunRecord(run_id='r1', conversation_id='c1')
         await store.register_run(record)
 
