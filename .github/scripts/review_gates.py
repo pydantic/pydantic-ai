@@ -578,7 +578,11 @@ def _instant(cutoff: Cutoff) -> datetime | None:
         except ValueError:
             return None
     if not isinstance(cutoff, datetime):
-        return datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=UTC) + timedelta(days=1, hours=12)
+        try:
+            return datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=UTC) + timedelta(days=1, hours=12)
+        except OverflowError:
+            # The last days of year 9999 order against nothing, so the caller treats the cutoff as later.
+            return None
     return cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=UTC)
 
 
