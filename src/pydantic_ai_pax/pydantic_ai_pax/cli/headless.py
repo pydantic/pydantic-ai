@@ -124,21 +124,16 @@ async def run_headless(
         async with shell.process, agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
-                    # Restore first, so plugins start with the conversation the user asked for.
-                    if resume is not None or session_id is not None:
-                        notice = await shell.sessions.start(
-                            resume=resume,
-                            resume_from=resume_from,
-                            session_id=session_id,
-                            fork=fork_session,
-                            defer_notify=True,
-                            unattended=True,
-                        )
+                    async with shell.sessions.launching(
+                        resume=resume,
+                        resume_from=resume_from,
+                        session_id=session_id,
+                        fork=fork_session,
+                        unattended=True,
+                    ) as notice:
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)
-                    await _load_plugins(shell.loader)
-                    # Now that observability has subscribed and plugins have loaded.
-                    await shell.sessions.finish_start()
+                        await _load_plugins(shell.loader)
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     with handling(shell.live_session):

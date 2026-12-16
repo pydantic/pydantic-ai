@@ -15,7 +15,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 import pydantic_ai_pax.builtin_plugins.browser as browser_module
@@ -564,7 +564,8 @@ def test_settings_menu_edits_every_setting() -> None:
     assert menu is not None
     source = menu.source
     rows = {row.key: row for row in source.rows()}
-    assert list(rows) == list(BrowserSettings.model_fields)
+    assert list(rows) == ['headless', 'chromium_sandbox', 'allowed_domains', 'block_private_addresses']
+    assert set(rows) == set(BrowserSettings.model_fields)
     assert source.current(rows['allowed_domains']) == rows['allowed_domains'].default
     assert source.problem(rows['headless'], 'maybe') is not None
     source.apply(rows['allowed_domains'], 'example.com, docs.python.org')
@@ -581,3 +582,16 @@ def test_settings_menu_edits_every_setting() -> None:
     for row in rows.values():
         source.reset(row)
     assert host.settings(BrowserSettings) == BrowserSettings()
+
+
+@pytest.mark.parametrize('domains', [[], [' ']])
+def test_settings_reject_blank_allowed_domains(domains: list[str]) -> None:
+    """Not a VCR test: `BrowserSettings` validation fails before any model request, so there is nothing to record."""
+    with pytest.raises(ValidationError, match='Name at least one domain'):
+        BrowserSettings.model_validate({'allowed_domains': domains})
+
+
+def test_settings_strip_allowed_domains() -> None:
+    """Not a VCR test: `BrowserSettings` validation runs before any model request, so there is nothing to record."""
+    settings = BrowserSettings.model_validate({'allowed_domains': [' example.com ', ' ']})
+    assert settings.allowed_domains == ['example.com']

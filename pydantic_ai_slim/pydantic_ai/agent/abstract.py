@@ -1368,6 +1368,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
                 if self.is_model_request_node(node):
                     async with node.stream(graph_ctx) as stream:
+                        # The result is handed out at the first attempt's final result, so no other attempt's stream
+                        # can follow a rejected response, until the result can restart on it.
+                        stream._reattempts = False  # pyright: ignore[reportPrivateUsage]
                         # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
                         # final result without hiding later events from capabilities: the rest of the stream still
                         # flows through them as it's consumed.

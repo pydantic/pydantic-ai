@@ -88,7 +88,7 @@ else:
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
-from . import _mcp, _usage_attribution, _utils, exceptions, messages, models
+from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
@@ -1466,13 +1466,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # A kept-alive stdio transport starts a connection task that outlives this run, and
         # `asyncio.create_task` snapshots the current context into it: the run's
         # `RunContext` would pin the agent, toolset and transport until the server stops,
-        # and the run's span would be credited with sampling served for later runs.
-        # Connect it without the ambient run context or usage accumulator; every other transport keeps them.
+        # the run's span would be credited with sampling served for later runs, and a run a
+        # handler starts would inherit the opening run's `user_id`.
+        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
         session_run_context = get_current_run_context() if keeps_connection else None
         with (
             set_current_run_context(None) if keeps_connection else nullcontext(),
             _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
+            _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
         ):
             await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context

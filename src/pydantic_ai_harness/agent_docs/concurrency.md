@@ -180,7 +180,8 @@ before writing cleanup.
   one, convert it.
 - Prove ownership directly. Find each task the code under test owns by its
   name, and assert it is done once its owner exits
-  (`test_discard_and_aclose_cancel_running_work`). When the owned tasks have
+  (`test_close_drains_many_children_concurrently` in
+  `tests/harness/sub_agents/test_tasks.py`). When the owned tasks have
   no name, run the code under test inside `with no_leaked_tasks():` from
   `tests/conftest.py`. Never compare `asyncio.all_tasks()` snapshots
   yourself: the cyclic GC can finalize another test's garbage mid-test, and

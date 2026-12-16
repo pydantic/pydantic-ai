@@ -2,6 +2,7 @@ import { useContext } from 'react'
 import { SessionContext } from '../api'
 import type { PermissionMode, StatusInfo } from '../protocol'
 import { ShieldIcon } from './icons'
+import { errorMessage } from '../format'
 
 const ORDER: readonly PermissionMode[] = ['full', 'auto', 'read-only']
 const MODES: Record<PermissionMode, { label: string; title: string }> = {
@@ -21,7 +22,7 @@ export function PermissionsChip({ status, onError }: { status: StatusInfo | null
   const choose = (value: string) =>
     void session
       .setField({ kind: 'commands', name: 'permissions' }, 'run.permissions', value)
-      .catch((error: unknown) => onError(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => onError(errorMessage(error)))
   return (
     <label className={`switch permissions ${mode === 'full' ? '' : 'on'}`} title={`Permissions: ${MODES[mode].title}`}>
       <ShieldIcon size={13} />

@@ -6,6 +6,7 @@ import runpy
 import subprocess
 import sys
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -142,10 +143,10 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     observed: list[tuple[str | None, ...]] = []
     real_init = SettingsStore.__init__
 
-    def observe(self: SettingsStore, path: Path | None = None) -> None:
+    def observe(self: SettingsStore, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
         names = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOMEDRIVE', 'HOMEPATH')
         observed.append((*map(os.getenv, names), str(config_dir()), str(state_dir())))
-        real_init(self, path)
+        real_init(self, path, typed_paths=typed_paths)
 
     monkeypatch.setattr(SettingsStore, '__init__', observe)
     with warnings.catch_warnings():

@@ -239,7 +239,8 @@ class SessionChannel:
             self._show(ItemAdded(item=user_item(part, id=f'steer{self._steered}', image_ids=self._image_ids)))
 
     def _show(self, message: ItemMessage) -> None:
-        self._turn.apply(message)
+        if self.running:  # Only a turn's items are kept, for a browser that connects mid-turn.
+            self._turn.apply(message)
         self.publish(message)
 
     def run_started(self, prompt: str | Sequence[UserContent] | None, *, run_id: str | None = None) -> None:

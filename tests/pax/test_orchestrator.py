@@ -65,7 +65,12 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 )
 from pydantic_ai_pax.builtin_plugins.web.service import WebService
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import SessionAnswer, WorkspaceTools, summarize
-from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts, open_workspace, required_workspaces
+from pydantic_ai_pax.builtin_plugins.web.workspaces import (
+    checkouts,
+    open_workspace,
+    required_workspaces,
+    workspace_session,
+)
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspace, Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -870,6 +875,8 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
         # A session that closes ends the following; the next use opens it again, as it was saved.
         await tools.session_start(made.ctx, workspace, 'block')
         await made.blocked.wait()
+        # Input still queued keeps the session busy after its cancelled turn ends, until it closes.
+        await tools.session_send(made.ctx, workspace, 'queued')
         entered = anyio.Event()
         wait = SessionView.wait
 
@@ -955,6 +962,14 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
             service.hub.publish(DialogClosed(id='settings'))
             service.hub.publish(SessionsChanged())
             assert isinstance(await anext(messages), SessionsChanged)
+
+
+async def test_an_unknown_workspace_keeps_no_lock(tmp_path: Path) -> None:
+    """Not a VCR test: no model runs; the plugin's own lookup refuses the workspace."""
+    async with parent(tmp_path) as made:
+        with pytest.raises(LookupError, match="No workspace 'nope'"):
+            await workspace_session(made.service, 'nope', start=False)
+        assert not made.service.workspace_locks
 
 
 async def test_without_the_workspaces_plugin(tmp_path: Path) -> None:
@@ -1141,7 +1156,7 @@ async def test_the_sidebar_and_one_session_per_workspace(tmp_path: Path, reposit
             ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[confirmed])
             assert (await tools.workspace_destroy(ctx, workspace)).startswith(f'Destroyed workspace {workspace};')
             await published(client.queue, SessionsChanged)
-        assert workspace not in service.workspace_locks
+        assert not service.workspace_locks
 
 
 async def test_destroying_a_kept_checkout_leaves_its_sessions(tmp_path: Path, repository: Path) -> None:

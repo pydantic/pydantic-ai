@@ -23,6 +23,7 @@ from pydantic_ai_pax.plugins.menus import (
     first_error as first_error,
 )
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.menus.text_editor import TextEditor, edit_text
@@ -226,7 +227,7 @@ class FieldMenu:
         """Size the sample to the panel; the typed-value and keep rows have none."""
         if not isinstance(item.value, str) or item.value in (CUSTOM, KEEP):
             return ''
-        return render(item.value, width=max(20, terminal_size()[0] - _PREVIEW_LIST_WIDTH - 4))
+        return render(item.value, width=pane_width(terminal_size()[0], _PREVIEW_LIST_WIDTH))
 
     def initial(self, row: FieldRow) -> str:
         """The text the editor starts with: the current value, so Enter keeps it.
@@ -345,34 +346,15 @@ TERMINAL = Runners()
 """The real terminal."""
 
 
-def run_flow(
-    menu: FieldMenu, runners: Runners = TERMINAL, *, submenus: dict[str, Callable[[], list[str]]] | None = None
-) -> list[str]:
-    """List, edit, back to the list, until Esc or Save & close. Returns the messages to show afterwards."""
-    messages: list[str] = []
-    cursor = 0
-    while True:
-        step = _next_step(menu, runners, cursor, messages, submenus or ())
-        if step is None:
-            return messages
-        row, cursor = step
-        if row is None:
-            continue
-        if submenus and row.key in submenus:
-            messages.extend(submenus[row.key]())
-            continue
-        message = _edit(menu, row, runners)
-        if message is not None:
-            messages.append(message)
-
-
 async def run_flow_async(
     menu: FieldMenu,
     runners: Runners = TERMINAL,
     *,
     submenus: Mapping[str, Callable[[], Awaitable[Sequence[str]]]] | None = None,
 ) -> list[str]:
-    """`run_flow` driven from the event loop, for submenus that are themselves async, such as `prompt_api_key`.
+    """List, edit, back to the list, until Esc or Save & close. Returns the messages to show afterwards.
+
+    Submenus may be async, such as `prompt_api_key`.
 
     Each widget runs in its own `run_worker`, so a submenu can open its own worker without nesting one
     terminal owner inside another. A submenu that returns `CloseMenu` closes the list too.

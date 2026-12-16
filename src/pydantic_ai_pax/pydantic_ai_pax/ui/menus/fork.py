@@ -6,12 +6,11 @@ from typing import TypeVar
 
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu
-from termflow.tui.terminal import terminal_size
 
 from pydantic_ai.messages import CompactionPart, ModelMessage
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.ui.menus.dialogs import wrap
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -75,8 +74,7 @@ def _preview(item: MenuItem, *, total_messages: int) -> str:
     if not isinstance(item.value, ForkPoint):
         return 'No turns in the retained history yet.'
     point = item.value
-    columns = max(10, terminal_size()[0] - 1)
-    width = max(20, columns - max(20, columns // 2) - 3)
+    width = max(20, preview_width())
     if item.disabled:
         lines = [f'Cannot fork here:\n{item.description}.']
     elif point.current:

@@ -115,7 +115,7 @@ A [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]'s factory is re-resolv
 
 `durable=False` on an async function tool runs it in the durable task itself instead of a child task; see [Running a tool outside the durable unit](./overview.md#running-a-tool-outside-the-durable-unit). A tool's `'hatchet'` metadata can also be `False` for the same effect.
 
-[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)): Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 
 ### Parallel Tool Calls
 
@@ -130,6 +130,10 @@ A run's `timeout=` counts from the time the durable task first started the run, 
 
     - the IDs that [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] gives the content it enqueues, which an `event_stream_handler` task gets with the [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent], and later model requests with the enqueued parts, e.g. from Pydantic AI Harness's `ReportRemainingBudget`
     - the `request_timeout` that [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] gives a retry, which is what's left of the first attempt's when a `request_timeout` is set
+
+With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
+
+A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. A durable task started before that change, whose provider URL carried user info or a query string, can fail its replay with `NonDeterminismError`, as the model request task's input now holds the redacted URL while Hatchet compares it with the raw one it recorded: let it finish on the previous version before upgrading.
 
 ### Streaming
 

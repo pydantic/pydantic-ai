@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
+    ClampOversizedParts,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -610,13 +611,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
-    def _sub_agents(self) -> bool | SubAgents[DepsT]:
+    def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
         if not settings.sub_agents:
-            return False
+            return None
         has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
-        if not has_options and self._cache_monitor is None:
-            return True
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(
@@ -655,6 +654,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
         return SubAgents[DepsT](
@@ -675,9 +675,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             unrestricted_filesystem=settings.unrestricted_filesystem,
             workspace=settings.workspace,
             repo_context=settings.repo_context,
-            sub_agents=sub_agents,
-            agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
-            task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+            # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
+            skills=False,
+            sub_agents=sub_agents or False,
             detect_loops=False,
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]

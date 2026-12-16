@@ -11,8 +11,6 @@ in after the check is not read. This follows Code Puppy's `/mcp trust`.
 """
 
 import hashlib
-import os
-import stat
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -22,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai_pax.config.credential_store import write_private
 from pydantic_ai_pax.config.hooks import command_files, project_program
+from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.config.project_settings import find_project_file
 from pydantic_ai_pax.config.settings_store import file_sha256
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
@@ -69,6 +68,9 @@ class ClaudeProjectFile(BaseModel):
 
 _MCP_SOURCES = (PAX_MCP_FILES, (CLAUDE_MCP_FILE,))
 
+LOG_LIMIT = 1_000_000
+"""Bytes a server's log may reach before its next start moves it to `NAME.log.1`."""
+
 
 class MCPStore:
     """Read and write the user file; find and gate the project file."""
@@ -89,10 +91,21 @@ class MCPStore:
         """Where the server's stderr and lifecycle lines go."""
         return self.logs / f'{name}.log'
 
-    def forget_log(self, name: str) -> None:
-        """Remove the server's log; one a running process still holds open on Windows stays."""
+    def rotate_log(self, name: str) -> None:
+        """Move a log over `LOG_LIMIT` bytes to `NAME.log.1`, replacing the previous one; call before the server starts.
+
+        One another process still holds open on Windows stays.
+        """
+        path = self.log_path(name)
         with suppress(OSError):
-            self.log_path(name).unlink(missing_ok=True)
+            if path.stat().st_size > LOG_LIMIT:
+                path.replace(_previous(path))
+
+    def forget_log(self, name: str) -> None:
+        """Remove the server's logs; one a running process still holds open on Windows stays."""
+        for path in (self.log_path(name), _previous(self.log_path(name))):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
 
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
@@ -126,14 +139,18 @@ class MCPStore:
         return [path for path in found if path is not None]
 
     def trust_state(self, path: Path) -> TrustState:
-        """Whether the file's current bytes, and the repository files its servers run, are the ones the user accepted."""
+        """Whether the file's current bytes, and the repository files its servers run, are the ones the user accepted.
+
+        A run file with no recorded digest, as for a file accepted before Pax hashed them, was never accepted.
+        """
         accepted = self.load().trusted_projects
         if _key(path) not in accepted or not _regular(path):
             return 'untrusted'
         try:
-            return 'changed' if self._read_trusted(path, accepted) is None else 'trusted'
+            result = self._read_trusted(path, accepted)
         except ValueError:  # Accepted bytes that declare no valid servers run nothing.
             return 'trusted'
+        return result if isinstance(result, str) else 'trusted'
 
     def trust(self, *paths: Path, reviewed: Mapping[Path, bytes | str] | None = None) -> None:
         """Accept the files' bytes, as `reviewed` by `read` or else as they are now: all of them, or none.
@@ -182,7 +199,7 @@ class MCPStore:
         if not _regular(path):
             return 'A symlink, which is never trusted.'
         try:
-            return _read_regular(path)
+            return read_regular_file(path, follow_symlinks=False)
         except OSError as exc:
             return f'Cannot read it: {exc}'
 
@@ -194,20 +211,21 @@ class MCPStore:
         """
         accepted = self.load().trusted_projects
         loaded = ((path, self._read_trusted(path, accepted)) for path in self.project_files())
-        return {path: servers for path, servers in loaded if servers is not None}
+        return {path: servers for path, servers in loaded if not isinstance(servers, str)}
 
-    def _read_trusted(self, path: Path, accepted: Mapping[str, str]) -> Servers | None:
-        """The file's servers when its bytes, and the repository files they run, are the accepted ones.
+    def _read_trusted(self, path: Path, accepted: Mapping[str, str]) -> Servers | Literal['changed', 'untrusted']:
+        """The file's servers when its bytes, and the repository files they run, are the accepted ones; else why not.
 
         The file's bytes are read once, so it cannot be swapped between the hash check and parsing.
         """
         content = self.read(path)
         if not isinstance(content, bytes) or accepted.get(_key(path)) != _digest(content):
-            return None
+            return 'changed'
         servers = _servers(path, content)
-        if any(accepted.get(_runs_key(path, file)) != file_sha256(file) for file in self._runs(path, servers)):
-            return None
-        return servers
+        runs = {_runs_key(path, file): file_sha256(file) for file in self._runs(path, servers)}
+        if any(accepted.get(key, digest) != digest for key, digest in runs.items()):
+            return 'changed'
+        return servers if runs.keys() <= accepted.keys() else 'untrusted'
 
     def _runs(self, path: Path, servers: Servers) -> list[Path]:
         """The repository files the stdio `servers` of the project file at `path` run, from the folder each starts in.
@@ -246,6 +264,10 @@ def _servers(path: Path, content: bytes) -> Servers:
     }
 
 
+def _previous(log: Path) -> Path:
+    return log.with_name(f'{log.name}.1')
+
+
 def _key(path: Path) -> str:
     return str(path.absolute())
 
@@ -263,18 +285,6 @@ def _without(trusted: Mapping[str, str], keys: Iterable[str]) -> dict[str, str]:
 
 def _regular(path: Path) -> bool:
     return not (path.is_symlink() or path.parent.is_symlink())
-
-
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
-
-
-def _read_regular(path: Path) -> bytes:
-    """The file's bytes; an `OSError` when it is now a symlink, or anything but a regular file."""
-    with os.fdopen(os.open(path, _OPEN_FLAGS), 'rb') as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise OSError(f'{path} is not a regular file')
-        return file.read()
 
 
 def _digest(content: bytes) -> str:

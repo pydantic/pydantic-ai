@@ -45,7 +45,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin, prepare_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd, collect, load_plugin, prepare_plugin
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -947,7 +947,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
     """Bare `/auto-compact` reloads compaction mid-turn with deferred teardown while `/auto-compact VALUE` queues."""
     working, finish, menu_saved, queued, done = (anyio.Event() for _ in range(5))
     written: list[str] = []
-    closed_chains: list[str] = []
+    ended_plugins: list[str] = []
 
     class Surface(PromptSurface):
         def write(self, text: str) -> int:
@@ -991,13 +991,13 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
         await shell.loader.load_all()
         loaded = shell.loader.entries()[0].loaded
         assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
-        original_aclose = loaded.plugin.chain.aclose
+        original_end = loaded.plugin.on_session_end
 
-        async def track_close() -> None:
-            closed_chains.append('closed')
-            await original_aclose()
+        async def track_close(event: SessionEnd) -> None:
+            ended_plugins.append('ended')
+            await original_end(event)
 
-        monkeypatch.setattr(loaded.plugin.chain, 'aclose', track_close)
+        monkeypatch.setattr(loaded.plugin, 'on_session_end', track_close)
         assert await shell.run() == 'exit'
         await shell.loader.close('exit')
         done.set()
@@ -1013,18 +1013,18 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             await working.wait()
             pipe.send_text('/auto-compact\r')
             await menu_saved.wait()
-            # Reload happened immediately, but the old chain stays alive until the running turn finishes.
+            # Reload happened immediately, but the old plugin ends only once the running turn finishes.
             assert store.plugins()[0].settings == {'threshold': 0.7}
-            assert closed_chains == []
+            assert ended_plugins == []
             # `/auto-compact VALUE` stays queued behind the running turn until it finishes.
             pipe.send_text('/auto-compact 60%\r')
             await queued.wait()
             assert store.plugins()[0].settings == {'threshold': 0.7}
-            assert closed_chains == []
+            assert ended_plugins == []
             finish.set()
             pipe.send_text('/exit\r')
             await done.wait()
-    assert closed_chains == ['closed']
+    assert ended_plugins == ['ended']
     assert store.plugins()[0].settings == {'threshold': 0.6}
 
 

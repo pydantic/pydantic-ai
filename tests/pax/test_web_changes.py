@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 import anyio
@@ -552,3 +552,48 @@ async def test_git_scopes_ignore_config_helpers_and_hooks(
     for scope in ('uncommitted', 'branch', 'session'):
         await session_changes(messages, repo, scope=scope)
         assert not marker.exists(), f'session_changes({scope!r}) ran a helper or hook: {marker.read_text()}'
+
+
+async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git.
+
+    Not a VCR test: it counts local Git calls, with no provider request.
+    """
+    asked: list[str] = []
+    git, run_git = changes_module.git, changes_module.run_git
+
+    async def spy_git(workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None) -> str:
+        asked.append(args[0])
+        return await git(workspace, *args, input=input, timeout=timeout)
+
+    async def spy_run_git(
+        workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None
+    ) -> bytes:
+        asked.append(args[0])
+        return await run_git(workspace, *args, input=input, timeout=timeout)
+
+    monkeypatch.setattr(changes_module, 'git', spy_git)
+    monkeypatch.setattr(changes_module, 'run_git', spy_run_git)
+    history = History()
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == []
+    history.turn('just talk')
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == ['ls-files', 'diff']
+    asked.clear()
+    history.turn('write', write('a.py', 'def a():\n    return 1\n'))
+    await session_changes(history.messages, repo, scope='session')
+    assert asked == ['rev-parse', 'cat-file', 'ls-files', 'diff']
+
+
+def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
+    """Not a VCR test: path handling is local, with no provider request, and a Windows workspace cannot be reached
+    through `session_changes` on a POSIX test host.
+    """
+    shown = changes_module._shown_path  # pyright: ignore[reportPrivateUsage]
+    workspace = PureWindowsPath('C:/Users/me/repo')
+    assert shown(r'src\a.py', workspace) == 'src/a.py'
+    assert shown(r'C:\Users\me\repo\src\..\b.py', workspace) == 'b.py'
+    assert shown('c:/users/ME/repo/c.py', workspace) == 'c.py'
+    assert shown(r'D:\elsewhere\d.py', workspace) == 'D:/elsewhere/d.py'
+    assert shown('src/../../out.py', PurePosixPath('/repo')) == '/out.py'

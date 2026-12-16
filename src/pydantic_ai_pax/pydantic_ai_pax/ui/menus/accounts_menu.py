@@ -37,7 +37,7 @@ from pydantic_ai_pax.models.accounts import (
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, check_name, provider_of, with_profile
 from pydantic_ai_pax.models.usage import UsageFetch
 from pydantic_ai_pax.plugins import PluginLogin
-from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Action, ActionFieldSource, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.account_usage import UsageBoard
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
@@ -48,6 +48,7 @@ from pydantic_ai_pax.ui.menus.field_menu import (
     is_save_and_close,
     save_and_close_item,
 )
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.plugin_menu import Redrawable
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -120,7 +121,7 @@ class AccountsMenu:
         elif is_save_and_close(item):
             lines = [SAVE_AND_CLOSE_DETAILS]
         if self.notice:
-            width = max(20, terminal_size()[0] - _LIST_WIDTH - 4)
+            width = pane_width(terminal_size()[0], _LIST_WIDTH)
             lines += ['', *textwrap.wrap(self.notice, width)]
         return '\n'.join(lines)
 
@@ -449,7 +450,7 @@ def _state(item: Account) -> str:
     return 'signed in' if item.signed_in else 'signed out'
 
 
-class AccountsSource:
+class AccountsSource(ActionFieldSource):
     """Every account as a row, in the order `@*` tries them, and a row that adds one."""
 
     title = 'Accounts'
@@ -485,10 +486,6 @@ class AccountsSource:
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Accounts change through their action, not typed text."""
         return 'Choose the account to change it.'
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Accounts change through their action, not typed text."""
-        raise ValueError('Choose the account to change it.')
 
     def reset(self, row: FieldRow) -> str:
         """Signing out asks first, through the account's action."""
