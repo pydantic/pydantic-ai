@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, Self, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -52,6 +52,7 @@ from pydantic_ai_harness.permissions import (
     PermissionMode,
     PermissionRequest,
     Permissions,
+    approval_metadata,
     ask_permissions,
     permission_requests,
 )
@@ -62,7 +63,9 @@ from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETT
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import handled_session
+from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -79,7 +82,7 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = "This may change Pax's own settings, which only you can approve."
+PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
 
 _PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
@@ -97,6 +100,10 @@ PROTECTED_COMMANDS = (
             'plugins enable',
             'plugins disable',
             'plugins remove',
+            # It can start a turn in another session, with that session's permissions.
+            'sessions send',
+            # It deletes saved runs' recovery checkpoints.
+            'sessions prune',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
@@ -141,21 +148,24 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
-    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
-    project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
-    Git config files, including a submodule's, each as written and resolved.
+    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, as typed and
+    resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's
+    `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings
+    database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
+    `pax sessions` finds live processes through, each as written and resolved.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
-        directories.append(store.plugins_dir)
+        directories += [store.plugins_dir, *(typed.parent / 'plugins' for typed in store.typed_paths)]
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
+    directories += discovery_directories() or ()
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
-        # The database's `-wal`, `-shm`, and `-journal` files too.
-        patterns += [f'{form}*' for form in _spellings(store.path)]
+        patterns += _store_patterns(store)
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
@@ -168,6 +178,26 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         for leaf in ('config', 'config.worktree', 'hooks')
     ]
     return tuple(dict.fromkeys(patterns))
+
+
+def _store_patterns(store: SettingsStore) -> list[str]:
+    """The `store`'s settings database and the files Pax keeps beside it, as typed and as resolved."""
+    databases = dict.fromkeys((store.path, *store.typed_paths))
+    # The database's `-wal`, `-shm`, and `-journal` files too.
+    patterns = [f'{form}*' for database in databases for form in _spellings(database)]
+    # Named one by one, since the folder `--database` names can be the project's own.
+    siblings = (
+        'sessions.db*',
+        'plan.db*',
+        'sessions.repl',
+        'work-logs',
+        'input-history',
+        'telemetry.log*',
+        'asyncio.log*',
+    )
+    for database in databases:
+        patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
+    return patterns
 
 
 def _spellings(path: Path) -> list[str]:
@@ -303,7 +333,7 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
 class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Hold a capability's tools for approval outside `full` or while planning, optionally checking availability when it loads.
 
-    A call uploading a file from outside the workspace is held in every mode.
+    A call `upload_hold` gives a reason for is held in every mode.
 
     Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
     """
@@ -314,8 +344,27 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Why a held call needs approval, shown on the approval card."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
     """Availability check run on capability load; `None` skips the check."""
-    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
-    """The files a call uploads from outside the workspace, which are held for approval in every mode."""
+    upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None
+    """Why a call's uploads are held for approval in every mode, or `None` when they aren't."""
+
+    @classmethod
+    def for_host(
+        cls,
+        host: PluginHost[AgentDepsT],
+        *,
+        capability_id: str,
+        reason: str,
+        check_available: Callable[[], Awaitable[str | None]] | None = None,
+        upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None,
+    ) -> Self:
+        """A guard reading the permission mode from `host`'s `run.permissions` setting."""
+        return cls(
+            capability_id=capability_id,
+            permission_mode=lambda: host_permission_mode(host.setting),
+            reason=reason,
+            check_available=check_available,
+            upload_hold=upload_hold,
+        )
 
     async def before_tool_execute(
         self,
@@ -329,11 +378,8 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
             if self.check_available is not None and (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
-            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
-                raise require_tool_approval(
-                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
-                    + ', '.join(outside)
-                )
+            if self.upload_hold is not None and (held := await self.upload_hold(ctx, args)) is not None:
+                raise require_tool_approval(held)
             if self._holds(ctx):
                 raise require_tool_approval(self.reason)
         return args
@@ -396,7 +442,15 @@ async def _ask_tool_calls(requests: DeferredToolRequests, approve: Approver) -> 
         approvals[request.call.tool_call_id] = (
             ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
         )
-    return DeferredToolResults(approvals=approvals)
+    return _answered(approvals)
+
+
+def _answered(approvals: dict[str, bool | DeferredToolApprovalResult]) -> DeferredToolResults:
+    """`approvals`, each one given recorded as the person's."""
+    approved = [call_id for call_id, answer in approvals.items() if isinstance(answer, ToolApproved)]
+    return DeferredToolResults(
+        approvals=approvals, metadata={call_id: approval_metadata('person') for call_id in approved}
+    )
 
 
 def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
@@ -621,7 +675,7 @@ async def ask_call_approvals(
         approvals[call.tool_call_id] = ToolDenied(
             f'{message} Their reason: {answer.reason}' if answer.reason else message
         )
-    return DeferredToolResults(approvals=approvals)
+    return _answered(approvals)
 
 
 def shown_in_full(request: PermissionRequest) -> bool:

@@ -37,6 +37,18 @@ _ProviderT = TypeVar('_ProviderT', bound='Provider[Any]')
 _HTTPClientT = TypeVar('_HTTPClientT', bound=AsyncHTTPClient)
 
 
+API_KEY_ENV_VARS = ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
+"""The environment variables `gateway_provider()` reads its API key from, in order."""
+
+
+def api_key_from_env() -> str | None:
+    """The Gateway API key in the environment, as `gateway_provider()` reads it.
+
+    The first of `API_KEY_ENV_VARS` that's set decides, even when it's empty.
+    """
+    return os.getenv(API_KEY_ENV_VARS[0], os.getenv(API_KEY_ENV_VARS[1]))
+
+
 @overload
 def gateway_provider(
     upstream_provider: Literal['openai', 'openai-chat', 'openai-responses', 'chat', 'responses', 'doubleword'],
@@ -154,7 +166,7 @@ def gateway_provider(
         http_client: The HTTP client to use for the Gateway.
     """
     api_key = secret_value(api_key)
-    api_key = api_key or os.getenv('PYDANTIC_AI_GATEWAY_API_KEY', os.getenv('PAIG_API_KEY'))
+    api_key = api_key or api_key_from_env()
     if not api_key:
         raise UserError(
             'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or pass it via `gateway_provider(..., api_key=...)`'

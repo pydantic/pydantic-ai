@@ -16,15 +16,17 @@ from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, opened_project
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT, SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace, workspace_directory
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+from pydantic_ai_pax.ui.rendering.rendering import linkify_text
 
 WEB = 'web'
 LAUNCHER_HOST = '127.0.0.1'
@@ -65,7 +67,7 @@ async def run_web(
     moves there, and `/cd DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
 
     `port` replaces the saved port for this launch. `token` replaces the token `web` makes, for a launcher
-    that keeps it, such as the `workspaces` plugin: Pax then listens on 127.0.0.1 whatever the saved
+    that keeps it, such as the `worktrees` plugin: Pax then listens on 127.0.0.1 whatever the saved
     address, prints the address without the token as `Web UI running at http://127.0.0.1:PORT/`, which
     is how a launcher that passed port 0 learns the port, and opens no browser.
 
@@ -97,19 +99,24 @@ async def run_web(
     # Sessions opened from the browser name the input they drop here, as no terminal shows them.
     shell.process.live.shown_console = console
     with open(os.devnull, 'w', encoding='utf-8') as sink:
-        # Sessions opened from the browser log nothing: their output would interleave with this one's.
-        shell.process.live.build = lambda directory: _web_session(
-            settings_for=settings_for,
-            project=with_current_approvals(launch_project, store=store)
-            if directory in (None, launched_in)
-            else load_project_settings(directory, store=store),
-            console=Console(file=sink, force_terminal=False),
-            workspace=directory or launched_in,
-            agent=agent,
-            deps=deps,
-            process=shell.process,
-            agent_folder=agent_folder,
-        )
+
+        def build(directory: Path | None) -> SessionRuntime[object, object]:
+            workspace, project = opened_project(
+                directory, launched_in=launched_in, launch_project=launch_project, store=store
+            )
+            # Sessions opened from the browser log nothing: their output would interleave with this one's.
+            return _web_session(
+                settings_for=settings_for,
+                project=project,
+                console=Console(file=sink, force_terminal=False),
+                workspace=workspace,
+                agent=agent,
+                deps=deps,
+                process=shell.process,
+                agent_folder=agent_folder,
+            )
+
+        shell.process.live.build = build
         await _serve_web(
             shell,
             console=console,
@@ -133,7 +140,7 @@ def _web_session(
     agent: AbstractAgent[object, object] | None,
     deps: object = None,
     store: SettingsStore | None = None,
-    process: ClaiProcess[object] | None = None,
+    process: PaxProcess[object] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     agent_folder: Path | None = None,
@@ -160,6 +167,8 @@ def _web_session(
         project=project,
         headless=True,
         load_plugins=load_plugins,
+        # The browser reaches the session through `web`, so it loads even where every other plugin is off.
+        kept_plugins=frozenset({WEB}),
         workspace=workspace,
         agent_folder=agent_folder,
         process=process,
@@ -169,8 +178,6 @@ def _web_session(
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
-    # The browser reaches the session through `web`, so it loads even where every other plugin is off.
-    shell.loader.kept = frozenset({WEB})
     SessionWorkspace(
         session=shell.session,
         context=shell.context,
@@ -198,50 +205,54 @@ async def _serve_web(
     """Run `shell`, the session Pax started with, serving the web UI until it ends; other live sessions end first."""
     reason: SessionEndReason = 'error'
     served: WebHandoff | None = None
-    async with shell.agent, create_task_group() as workers:
-        workers.start_soon(shell.process.namer.run)
+    async with shell.process, shell.agent:
         try:
-            notice = ''
-            if resume is not None or session_id is not None:
-                notice = await shell.sessions.start(
-                    resume=resume,
-                    resume_from=resume_from,
-                    session_id=session_id,
-                    fork=fork_session,
-                    defer_notify=True,
-                )
-            await shell.loader.load_all()
-            if _loaded_web(shell.loader) is None:
-                await shell.loader.load(WEB)
-            web = _loaded_web(shell.loader)
-            assert web is not None, 'a failed load raises'
-            # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
-            web.own_agent = own_agent
-            # Now that observability has subscribed and plugins have loaded.
-            await shell.sessions.finish_start()
-            if notice:
-                console.print(notice, markup=False)
-            # Before the page is reachable, so a browser opening a session at once finds Pax serving them.
-            async with shell.process.live.serving():
-                web.port = port
-                if restart is not None:
-                    web.port, web.token = restart.port, restart.token
-                if token is not None:
-                    # A launcher talks to it on this machine alone, whatever address the saved settings name.
-                    web.token, web.listen = token, LAUNCHER_HOST
-                if token is None and restart is None:
-                    console.print(await shell.commands.execute_async(f'/{WEB}'), markup=False)
-                else:
-                    url = await web.start()
-                    # A launcher keeps its token, so the address it reads leaves the token out.
-                    console.print(f'Web UI running at {url if token is None else url.partition("?")[0]}', markup=False)
-                console.print('Prompts entered in the browser run here. Press Ctrl+C to quit.', markup=False)
-                reason = await shell.run()
-        except get_cancelled_exc_class():
-            reason = 'exit'
-            raise
+            # Closed once naming has stopped, so naming never runs on a closing session.
+            async with create_task_group() as workers:
+                workers.start_soon(shell.process.namer.run)
+                try:
+                    async with shell.sessions.launching(
+                        resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                    ) as notice:
+                        await shell.loader.load_all()
+                        if _loaded_web(shell.loader) is None:
+                            await shell.loader.load(WEB, reason='startup')
+                        web = _loaded_web(shell.loader)
+                        assert web is not None, 'a failed load raises'
+                        # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
+                        web.own_agent = own_agent
+                    if notice:
+                        console.print(notice, markup=False)
+                    # Before the page is reachable, so a browser opening a session at once finds Pax serving them.
+                    async with shell.process.live.serving():
+                        web.port = port
+                        if restart is not None:
+                            web.port, web.token = restart.port, restart.token
+                        if token is not None:
+                            # A launcher talks to it on this machine alone, whatever address the saved settings name.
+                            web.token, web.listen = token, LAUNCHER_HOST
+                        with handling(shell.loader.live_session):
+                            if token is None and restart is None:
+                                console.print(
+                                    linkify_text(await shell.commands.execute_async(f'/{WEB}')), highlight=False
+                                )
+                            else:
+                                url = await web.start()
+                                # A launcher keeps its token, so the address it reads leaves the token out.
+                                console.print(
+                                    linkify_text(
+                                        f'Web UI running at {url if token is None else url.partition("?")[0]}'
+                                    ),
+                                    highlight=False,
+                                )
+                        console.print('Prompts entered in the browser run here. Press Ctrl+C to quit.', markup=False)
+                        reason = await shell.run()
+                except get_cancelled_exc_class():
+                    reason = 'exit'
+                    raise
+                finally:
+                    workers.cancel_scope.cancel()
         finally:
-            workers.cancel_scope.cancel()
             # Before closing the plugins stops the web UI.
             served = serving(shell.loader)
             with CancelScope(shield=True):

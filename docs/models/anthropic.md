@@ -510,7 +510,7 @@ Diagnostics are free and don't affect caching, but they're off by default: Anthr
 
 ### Deferred tools and the cache prefix {#deferred-tools-and-the-cache-prefix}
 
-Some Anthropic models (the Claude 5.5 family and Opus 4.8, for example) add a one-time deferred-tools preamble to the prompt on the request where a conversation's first deferred tool is declared. That request misses the whole cached prefix, because the preamble sits ahead of the messages. To keep a capability load or a tool added mid-run from being that request, every request of a run that has a deferred capability with tools (a toolset or an MCP server, whose tools may be added later) declares one placeholder deferred tool, `pydantic_ai_deferred_tools`, so the preamble is in the prefix from the first request and the real deferred tools that appear later are read from cache. Measured on Claude Sonnet 5.5 and Opus 4.8, a request that declares deferred tools after the placeholder reads the full prefix from cache, where without it that request misses the whole prefix.
+Some Anthropic models (the Claude 5.5 family and Opus 4.8, for example) add a one-time deferred-tools preamble to the prompt on the request where a conversation's first deferred tool is declared. That request misses the whole cached prefix, because the preamble sits ahead of the messages. To keep a capability load or a tool added mid-run from being that request, every request of a run that has a deferred capability with tools (a toolset or an MCP server, whose tools may be added later) declares one placeholder deferred tool, `pydantic_ai_deferred_tools`, so the preamble is in the prefix from the first request, and the real deferred tools, which are first declared when the capability loads, are read from cache. Measured on Claude Sonnet 5.5 and Opus 4.8, a request that declares deferred tools after the placeholder reads the full prefix from cache, where without it that request misses the whole prefix.
 
 The placeholder is sent only when the model takes standalone `defer_loading`, the run has no native tool search tool (its corpus already declares deferred tools), and the request has a tool that isn't deferred, which `load_capability` always is in these runs. It exists only on the wire: it is not in message history, the tools a run exposes or the tools other providers receive, and the model can't call it or see its name. Token counts include it. The name is reserved, like `load_capability`: a tool with that name raises a `UserError`.
 
@@ -825,6 +825,20 @@ A schema within the explicit limits can still exceed Anthropic's internal limits
 When the rejected schema is the Native Output that a bare structured `output_type` uses on a request that thinks, Pydantic AI doesn't raise the error: it sends the request again in [Tool Output](../output.md#tool-output), on the same model and within the same request step, with the output tool offered as it is for an over-limit schema above. The model never sees the rejected attempt, which the response records in its [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts], and the rest of the run uses Tool Output for that model too. With [`ModelFallback`](../capabilities/model-fallback.md), the same model is attempted in Tool Output before the next model is. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] handles the error itself instead, falling back to its next model by default and raising a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] when every model fails, so to have its models attempted in Tool Output, use `ModelFallback` or wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput]. An output mode you chose, like `NativeOutput(...)`, still raises the error, and so does the Tool Output attempt if Anthropic rejects that too, for example for its strict tools. Each run waits for the rejection once, so if you know an output type is too complex, wrap it in [`ToolOutput`][pydantic_ai.output.ToolOutput] to skip that wait.
 
 To stay within the limits, simplify the schema following [Anthropic's tips](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#tips-for-reducing-schema-complexity), such as making fields required and flattening nested models, and set `strict=True` only on the tools that need it. For a large output schema, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput] without `strict=True` or in [`PromptedOutput`][pydantic_ai.output.PromptedOutput]: neither is compiled, so the model isn't constrained to the schema, and Pydantic AI validates its output and asks it to try again when validation fails.
+
+## Constraints in strict schemas {#strict-schema-constraints}
+
+Anthropic's strict-schema transformation moves constraints such as `pattern` or `minLength` into the field's description instead of the schema. For a function or output tool with `strict=True`, Pydantic AI warns with an [`AnthropicLossyStrictSchemaWarning`][pydantic_ai.models.anthropic.AnthropicLossyStrictSchemaWarning] that names the tool and the keywords. The warning is silent for annotations such as `default` or `description`, and for a tool that goes out without `strict`, like one on a model without structured output.
+
+Function and output tools built from annotated functions or models still validate those constraints locally, and a failed validation goes back to the model as a [retry](../tools-advanced.md#tool-retries). Tools whose schema you wrote yourself (`Tool.from_schema`, `ToolDefinition`) and [external tools](../deferred-tools.md#external-tool-execution) get no such check. To drop the warning, remove the constraint or leave `strict` unset, or filter it by class:
+
+```python {title="silence_lossy_strict_schema_warning.py"}
+import warnings
+
+from pydantic_ai.models.anthropic import AnthropicLossyStrictSchemaWarning
+
+warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
+```
 
 ## Thinking block binding
 

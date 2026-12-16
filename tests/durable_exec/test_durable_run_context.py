@@ -36,7 +36,8 @@ from typing_extensions import TypedDict
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._instrumentation import record_denied_tool_call
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai._run_context import permission_layers, set_permission_layers
+from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
@@ -56,7 +57,7 @@ from pydantic_ai.durable_exec import (
 from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, CustomEvent
+from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -118,6 +119,42 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert progress.tool_name == 'capture'
 
 
+async def test_tool_call_payload_carries_the_tools_capability():
+    """A tool call's payload says which capability the tool belongs to, `None` for the application's, so `attributed_to`
+    answers inside the unit as it does in-process. A payload without a tool to name carries nothing, and fails closed.
+
+    A unit test: what it pins is the payload an engine carries, which no provider response shows.
+    """
+    payloads: dict[str, dict[str, Any]] = {}
+
+    def application(ctx: RunContext[None]) -> str:
+        payloads['application'] = _round_trip(ctx)
+        return 'ok'
+
+    def owned(ctx: RunContext[None]) -> str:
+        payloads['owned'] = _round_trip(ctx)
+        return 'ok'
+
+    owner = Capability[None](id='owner')
+    owner.tool(owned)
+    agent = Agent(TestModel(), name='example', deps_type=type(None), tools=[application], capabilities=[owner])
+    await agent.run('hello')
+    payloads['no-tool'] = _round_trip(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
+
+    assert {name: payload.get('_tool_capability_id', 'absent') for name, payload in payloads.items()} == snapshot(
+        {'application': None, 'owned': 'owner', 'no-tool': 'absent'}
+    )
+    borrowed = Capability[None](id='borrowed')
+    application_ctx = DurableRunContext.restore(payloads['application'], deps=None, agent=agent, engine_spec=SPEC)
+    assert application_ctx.attributed_to(borrowed)._own_capability() is borrowed  # pyright: ignore[reportPrivateUsage]
+    owned_ctx = DurableRunContext.restore(payloads['owned'], deps=None, agent=agent, engine_spec=SPEC)
+    with pytest.raises(UserError, match="already belongs to capability 'owner'"):
+        owned_ctx.attributed_to(borrowed)
+    no_tool_ctx = DurableRunContext.restore(payloads['no-tool'], deps=None, agent=agent, engine_spec=SPEC)
+    with pytest.raises(UserError, match="can't tell whether its tool belongs to a capability"):
+        no_tool_ctx.attributed_to(borrowed)
+
+
 async def test_restore_carries_user_id():
     payloads: list[dict[str, Any]] = []
     agent = Agent(TestModel(), name='example')
@@ -135,6 +172,44 @@ async def test_restore_carries_user_id():
 
     assert DurableRunContext.restore(with_user, deps=None, agent=agent, engine_spec=SPEC).user_id == 'u-42'
     assert DurableRunContext.restore(without_user, deps=None, agent=agent, engine_spec=SPEC).user_id is None
+
+
+async def test_restore_carries_permission_layers_only_for_the_call_that_set_them():
+    """A layer set for one call reaches that call's unit only; every other payload is unchanged.
+
+    A unit test: the serialized context never reaches a provider, so no recorded exchange shows it.
+    """
+    payloads: list[dict[str, Any]] = []
+    layer = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['rm']}]
+
+    class CarriesALayer(AbstractCapability[None]):
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'carrying':
+                set_permission_layers(ctx, layer)
+            return args
+
+    agent = Agent(TestModel(), name='example', deps_type=type(None), capabilities=[CarriesALayer()])
+
+    @agent.tool
+    def carrying(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    @agent.tool
+    def plain(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    with_layer, without_layer = sorted(payloads, key=lambda payload: payload['tool_name'])
+    assert '_permission_layers' not in without_layer
+    assert with_layer['_permission_layers'] == layer
+    restored = DurableRunContext.restore(with_layer, deps=None, agent=agent, engine_spec=SPEC)
+    assert permission_layers(restored) == layer
+    assert permission_layers(replace(restored, retry=1)) == layer
+    assert permission_layers(DurableRunContext.restore(without_layer, deps=None, agent=agent, engine_spec=SPEC)) is None
 
 
 async def test_tool_run_context_scope_provides_user_id_to_nested_runs():
@@ -647,8 +722,8 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
     value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
     keys, in a dataclass and a `TypedDict`, next to a `Json` field and a computed field, and taken by `**kwargs`.
-    Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field
-    out. Not a VCR test: no model request is involved.
+    Engines dump with `by_alias=True`, and Temporal, Render and Azure Durable Task with `round_trip=True`, which leaves
+    the computed field out. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([login])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -1014,6 +1089,86 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
         assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
 
 
+async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
+    """With `round_trip`, an argument whose parameter has computed fields is dumped without them, `**kwargs` too.
+
+    A `FileUrl`, `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set, and only
+    those: one left unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on
+    Hatchet, the arguments are returned as they are, and a `round_trip` dump outside `dump_json_function_args`, like
+    one of a message history, still leaves the file fields out. Not a VCR test: no model request is involved.
+    """
+
+    def show(
+        image: ImageUrl, inferred: ImageUrl, note: BinaryContent, upload: UploadedFile, label: str, **extra: ImageUrl
+    ) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([show])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['show']
+    validated = tool.args_validator.validate_python(
+        {
+            'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'img-1'},
+            'inferred': {'url': 'https://example.com/b.gif'},
+            'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
+            'label': 'files',
+            'logo': {'url': 'https://example.com/logo', 'media_type': 'image/png'},
+        }
+    )
+
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) is validated
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True) == snapshot(
+        {
+            'image': {
+                'url': 'https://example.com/a',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+                'identifier': 'img-1',
+            },
+            'inferred': {
+                'url': 'https://example.com/b.gif',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+            },
+            'note': {
+                'data': 'aGk=',
+                'media_type': 'text/plain',
+                'vendor_metadata': None,
+                'kind': 'binary',
+                'identifier': 'note-1',
+            },
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'vendor_metadata': None,
+                'kind': 'uploaded-file',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
+            'label': 'files',
+            'logo': {
+                'url': 'https://example.com/logo',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+            },
+        }
+    )
+    assert TypeAdapter(ImageUrl).dump_python(validated['image'], mode='json', round_trip=True) == snapshot(
+        {'url': 'https://example.com/a', 'force_download': False, 'vendor_metadata': None, 'kind': 'image-url'}
+    )
+
+
 async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_rebuildable():
     payloads: list[dict[str, Any]] = []
     agent = Agent(TestModel(), name='example', deps_type=str, validation_context=lambda ctx: {'tenant': ctx.deps})
@@ -1152,6 +1307,56 @@ async def test_json_arguments_reach_a_third_party_transport_as_json_strings() ->
     assert result.output == 'success: 3'
     assert seen == [[1, 2]]
     assert _wires(durability) == [{'nums': '[1,2]'}]
+
+
+class Line(BaseModel):
+    image: ImageUrl
+    nums: Json[list[int]]
+
+
+async def test_json_arguments_in_a_list_keep_their_computed_fields_for_a_third_party_transport() -> None:
+    """Without `round_trip`, the computed fields of each item in a list with a `Json` value are added back.
+
+    So the `ImageUrl` media type the model set reaches the engine's transport and the tool, next to the JSON string.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once(
+            'tally', {'lines': [{'image': {'url': 'https://example.com/a', 'media_type': 'image/png'}, 'nums': '[7]'}]}
+        ),
+        name='third-party-json-list',
+        capabilities=[durability],
+    )
+    seen: list[tuple[str, list[int]]] = []
+
+    @agent.tool_plain
+    def tally(lines: list[Line]) -> int:
+        seen.extend((line.image.media_type, line.nums) for line in lines)
+        return len(lines)
+
+    result = await agent.run('tally')
+
+    assert result.output == 'success: 1'
+    assert seen == [('image/png', [7])]
+    assert _wires(durability) == snapshot(
+        [
+            {
+                'lines': [
+                    {
+                        'image': {
+                            'url': 'https://example.com/a',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': 'c4ed1c',
+                        },
+                        'nums': '[7]',
+                    }
+                ]
+            }
+        ]
+    )
 
 
 @dataclass
