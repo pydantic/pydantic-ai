@@ -182,8 +182,8 @@ class WebFetchLocalTool:
 
         title = ''
 
-        # The server picks the charset, and decoding costs time proportional to the body, or
-        # worse for some codecs, so run it in a worker thread rather than on the event loop.
+        # Decoding costs time proportional to the (server-controlled) body, so run it in a worker
+        # thread rather than on the event loop.
         text = await run_in_executor(_decode_text, response)
 
         match media_type:
