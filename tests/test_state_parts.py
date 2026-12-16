@@ -485,12 +485,35 @@ async def test_a_diff_at_operator_authority_and_a_structured_value_that_is_not_p
     assert received.texts(-1)[1].startswith('<pyai:context_diff id="state:cart">\n--- before')
 
 
+@pytest.mark.parametrize(('empty', 'text'), [({}, '{}'), ([], '[]'), ('', '')])
+async def test_an_empty_value_is_stated_and_none_withdraws(empty: Any, text: str):
+    """Only `None` means there's no state: an empty cart is a cart, and the model is told it's empty."""
+    received = Received()
+    agent = state_agent(received)
+    deps = Deps(cart())
+    first = await agent.run('One', deps=deps)
+    deps.state = empty
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+    stated = records(second.all_messages())[-1]
+    assert (stated.withdrawn, stated.text) == (False, text)
+    assert StatePart.current(second.all_messages(), 'cart') is stated
+    assert received.texts(1)[-1] == f'<state key="cart">{text}</state>'
+
+    # Unchanged: nothing more. `None`: withdrawn.
+    third = await agent.run('Three', deps=deps, message_history=second.all_messages())
+    assert len(records(third.all_messages())) == 2
+    deps.state = None
+    fourth = await agent.run('Four', deps=deps, message_history=third.all_messages())
+    assert records(fourth.all_messages())[-1].withdrawn
+    assert StatePart.current(fourth.all_messages(), 'cart') is None
+
+
 async def test_withdrawal_and_an_empty_value():
     received = Received()
     agent = state_agent(received)
     deps = Deps(cart())
     first = await agent.run('One', deps=deps)
-    deps.state = {}
+    deps.state = None
     second = await agent.run('Two', deps=deps, message_history=first.all_messages())
     assert StatePart.current(second.all_messages(), 'cart') is None
     withdrawal = records(second.all_messages())[-1]
@@ -2474,7 +2497,7 @@ async def test_special_tokens_in_a_change_are_broken_on_a_route_that_may_tokeniz
     assert later is not None and received.texts(2)[-1] == f'<state key="cart" change="diff">\n{later}\n</state>'
 
 
-async def test_context_state_skips_empty_values_and_renders_with_a_custom_renderer():
+async def test_context_state_skips_none_and_renders_with_a_custom_renderer():
     received = Received()
     state = ContextState[Deps](
         key='cart',
@@ -2490,9 +2513,11 @@ async def test_context_state_skips_empty_values_and_renders_with_a_custom_render
         deps_type=Deps,
         capabilities=[state],
     )
-    for empty in (None, '', dict[str, Any](), list[Any]()):
-        result = await agent.run('Hi', deps=Deps(empty))
-        assert records(result.all_messages()) == []
+    result = await agent.run('Hi', deps=Deps(None))
+    assert records(result.all_messages()) == []
+    # An empty value is a value: it's rendered and stated like any other.
+    result = await agent.run('Hi', deps=Deps(dict[str, Any]()))
+    assert received.texts()[-1] == '<state key="cart"><cart>{}</cart></state>'
     result = await agent.run('Hi', deps=Deps({'a': 1}))
     assert received.texts()[-1] == '<state key="cart"><cart>{"a":1}</cart></state>'
     assert ContextState.get_serialization_name() is None

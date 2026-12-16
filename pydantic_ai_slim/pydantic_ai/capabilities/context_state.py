@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
@@ -43,7 +43,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
     the [`RunContext`][pydantic_ai.tools.RunContext], and the framework records what changed under `key` as
     [`StatePart`][pydantic_ai.messages.StatePart]s, as [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state]
     describes: a value that didn't change adds nothing to the history, a change to a JSON value goes out as a JSON Patch,
-    and a `value` that returns `None` or something empty withdraws the key.
+    and a `value` that returns `None` withdraws the key.
 
     ```python
     from dataclasses import dataclass, field
@@ -86,8 +86,8 @@ class ContextState(AbstractCapability[AgentDepsT]):
     [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do I/O
     directly.
 
-    `None` and an empty string, mapping or sequence mean there's no state: nothing is sent, and a key that was stated is
-    withdrawn.
+    `None` means there's no state: nothing is sent, and a key that was stated is withdrawn. An empty string, mapping or
+    sequence is a value like any other, and is stated as it is, such as an empty cart as `{}`.
     """
 
     # `field()` so it's required: the dataclass would otherwise take `AbstractCapability.authority` as its default.
@@ -133,7 +133,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
         return self._stated(await _utils.await_maybe(self.value(ctx)))
 
     def _stated(self, value: Any) -> Mapping[str, Any]:
-        if value is None or (isinstance(value, str | Mapping | Sequence) and not value):
+        if value is None:
             # Stated with no value, rather than left out, so the withdrawal follows this capability's `on_change`.
             return {self.key: None}
         return {self.key: value if self.render is None else self.render(value)}
