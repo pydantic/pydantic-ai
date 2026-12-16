@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 import signal
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
@@ -38,11 +39,13 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     TextPart,
+    Tool,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.capabilities import (
+    Capability,
     DynamicCapability,
     Instrumentation,
     LocalWorkspace,
@@ -59,6 +62,7 @@ from pydantic_ai.durable_exec._utils import (
     resolved_output_mode,
     streamed_before_failing,
 )
+from pydantic_ai.durable_exec.conformance import Support
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
@@ -86,6 +90,13 @@ from pydantic_ai.workspaces import (
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..capability_cases import (
+    FILE_SHAPED_DATA_KEPT,
+    engine_table,
+    file_shaped_data_model,
+    file_shaped_data_tool,
+    refusing_file_downloads,
+)
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
 from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
@@ -116,7 +127,12 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from pydantic_ai.durable_exec._operation import ModelCancelSuspendedResponseParams, ToolsetCallToolParams
+    from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
+    from pydantic_ai.durable_exec._operation import (
+        DynamicToolsetCallToolParams,
+        ModelCancelSuspendedResponseParams,
+        ToolsetCallToolParams,
+    )
     from pydantic_ai.durable_exec.hatchet import (
         HatchetAgentRunEvents,
         HatchetDurability,
@@ -722,6 +738,46 @@ def _build_toolsets(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+def _build_rebuilt_dynamic_tool(hatchet: Hatchet, rebuilt: str) -> Scenario:
+    """A `DynamicToolset` whose factory returns another `refund` tool for the call than it listed at discovery.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns a `refund` tool that
+    requires approval the run never asked for, or one that takes other arguments.
+    """
+    calls: list[str] = []
+
+    async def preview(amount: int) -> str:
+        calls.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        calls.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        calls.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[Any]) -> FunctionToolset[Any]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer({'refund': {'amount': 5}}),
+        name=f'rebuilt_dynamic_tool_{rebuilt}',
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_mcp_app(hatchet: Hatchet) -> Scenario:
     """An MCP Apps tool, whose `tool_input` is built in its task."""
     durability = HatchetDurability[Any](hatchet)
@@ -936,6 +992,40 @@ def _build_dynamic_retry(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+class _PerRunInstructions(AbstractCapability[Any]):
+    def get_instructions(self) -> str:
+        return 'Be brief.'
+
+
+class _PerRunOperation(AbstractCapability[Any]):
+    id = 'per_run_operation'
+
+    @durable_operation('fetch')
+    async def fetch(self, ctx: RunContext[Any]) -> str:  # pragma: no cover
+        return 'fetched'
+
+
+def _build_per_run(hatchet: Hatchet, name: str, capability: AbstractCapability[Any]) -> Scenario:
+    """A capability added for the run, inside the durable task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(custom_output_text='done'), name=name, capabilities=[durability])
+    return _scenario(hatchet, agent, durability, capabilities=[capability])
+
+
+def _build_registered_model(hatchet: Hatchet) -> Scenario:
+    """A test model registered after the agent was built, selected by key for the run."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(type(hatchet.current_context).__name__)
+        return ModelResponse(parts=[TextPart('from the registered model')])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(), name='registered_model', capabilities=[durability])
+    durability.register_model('test', FunctionModel(respond))
+    return _scenario(hatchet, agent, durability, calls, model='test')
+
+
 def _fail_once(calls: list[str], error: Exception) -> FunctionModel:
     """A model whose first request fails with `error`, and whose next one answers."""
 
@@ -1036,6 +1126,19 @@ def _build_json_argument(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+def _build_file_shaped_data(hatchet: Hatchet) -> Scenario:
+    """A tool returning plain data shaped like serialized file parts, which its task must hand back as data."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        file_shaped_data_model(),
+        name='file_shaped_data',
+        deps_type=type(None),
+        toolsets=[file_shaped_data_tool()],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability)
+
+
 def _build_unencodable_model_error(hatchet: Hatchet) -> Scenario:
     """A model error whose response body isn't UTF-8, so the model request task can't encode it."""
 
@@ -1081,6 +1184,10 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
     CONTINUATION_MODELS.append(continuation_model)
     return {
         'toolsets': _build_toolsets(hatchet),
+        **{
+            f'rebuilt_dynamic_tool_{rebuilt}': _build_rebuilt_dynamic_tool(hatchet, rebuilt)
+            for rebuilt in ('requires_approval', 'other_arguments')
+        },
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -1093,10 +1200,14 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'continuation': continuation,
         'construct_in_task': _build_construct_in_task(hatchet),
         'dynamic_retry': _build_dynamic_retry(hatchet),
+        'per_run_instructions': _build_per_run(hatchet, 'per_run_instructions', _PerRunInstructions()),
+        'per_run_operation': _build_per_run(hatchet, 'per_run_operation', _PerRunOperation()),
+        'registered_model': _build_registered_model(hatchet),
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
         'json_argument': _build_json_argument(hatchet),
+        'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
@@ -1573,6 +1684,91 @@ async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
 
 
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_refuses_dynamic_tool_rebuilt_differently_in_task(app: App, rebuilt: str, difference: str):
+    """A tool the factory rebuilds differently in the call's task is refused, not run under the dispatched definition."""
+    assert await _run(app, f'rebuilt_dynamic_tool_{rebuilt}') == {
+        'error': 'UserError',
+        'message': (
+            "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+            f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different '
+            'tool for the call than at discovery, so the call was refused rather than run under a definition it does '
+            'not match. Make the function return the same tool for a given name regardless of call-time context such '
+            'as `ctx.usage`, which differs between discovery and the call.'
+        ),
+    }
+    assert app.scenarios[f'rebuilt_dynamic_tool_{rebuilt}'].calls == []
+
+
+async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerprint(app: App):
+    """A function tool call's task input has no `discovered_fingerprint` key, so it's what it was before the key existed.
+
+    A dynamic tool call's input recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    transports = HatchetParameterTransports(_bound_durability(app, 'fingerprint_inputs'))
+    toolset = FunctionToolset[Any]([double], id='tools')
+    dynamic = DynamicToolset[Any](lambda ctx: toolset, id='dynamic')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['double']
+    function_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert isinstance(function_input.params, dict)
+    assert 'discovered_fingerprint' not in function_input.params
+
+    dynamic_transport = transports.dynamic_call(dynamic)
+    dynamic_input = dynamic_transport.dump(
+        DynamicToolsetCallToolParams(
+            'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+        )
+    )
+    assert isinstance(dynamic_input.params, dict)
+    assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint == 'fingerprint'
+
+    del dynamic_input.params['discovered_fingerprint']
+    assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
+
+
+async def test_only_capability_operation_task_inputs_after_processed_history_carry_the_flag(app: App):
+    """A capability operation's task input carries the history processed flag only when it's set.
+
+    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    """
+
+    class BeforeModelRequest(AbstractCapability[Any]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    durability = HatchetDurability[Any](app.hatchet)
+    agent = Agent(TestModel(), name='history_processed_inputs', capabilities=[BeforeModelRequest(), durability])
+    bound = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
+    declaration = bound._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = HatchetParameterTransports(bound).capability_operation(declaration)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+    assert isinstance(unset.params, dict)
+    assert '_history_processed' not in cast(dict[str, Any], unset.params['serialized_run_context'])
+    assert not transport.load(unset, runtime=None).history_processed
+
+    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+    assert isinstance(processed.params, dict)
+    assert cast(dict[str, Any], processed.params['serialized_run_context'])['_history_processed'] is True
+    assert transport.load(processed, runtime=None).history_processed
+
+
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
     """The task has no message history, and `tool_input` still holds the model's arguments, not the hook's."""
     assert await _run(app, 'mcp_app') == {'output': "{'city': 'a'}"}
@@ -1582,6 +1778,15 @@ async def test_json_tool_argument_crosses_into_its_task(app: App):
     """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
     assert await _run(app, 'json_argument') == {'output': 'total=3'}
     assert app.scenarios['json_argument'].calls == ['dict']
+
+
+async def test_file_shaped_tool_data_comes_back_as_data(app: App):
+    """`FunctionToolset.returns_file_shaped_data`: the tool's task hands its plain data back unchanged, with no file
+    part in the request after it and no file downloaded, as in process. Hatchet's support table lists the cell."""
+    with refusing_file_downloads() as attempted:
+        assert await _run(app, 'file_shaped_data') == {'output': FILE_SHAPED_DATA_KEPT}
+    assert attempted == []
+    assert engine_table('hatchet').support.get('FunctionToolset.returns_file_shaped_data') == Support('supported')
 
 
 async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -1659,6 +1864,21 @@ async def test_retry_on_model_errors_added_for_the_run_is_refused(app: App):
     output = await _run(app, 'dynamic_retry')
     assert output['error'] == 'UserError'
     assert 'must be one of the capabilities the agent is built with' in output['message']
+
+
+async def test_per_run_capability_adding_only_instructions_is_allowed(app: App):
+    assert await _run(app, 'per_run_instructions') == {'output': 'done'}
+
+
+async def test_per_run_capability_with_durable_operation_is_refused(app: App):
+    output = await _run(app, 'per_run_operation')
+    assert output['error'] == 'UserError'
+    assert 'not supported: _PerRunOperation' in output['message']
+
+
+async def test_model_registered_after_construction_runs_in_the_model_task(app: App):
+    assert await _run(app, 'registered_model') == {'output': 'from the registered model'}
+    assert app.scenarios['registered_model'].calls == ['Context']
 
 
 async def test_tool_with_false_metadata_runs_in_the_durable_task(app: App):
@@ -2003,6 +2223,26 @@ def test_context_rebuilt_in_a_task_has_no_capability_keys(app: App):
     with pytest.raises(UserError, match="is not available on 'HatchetRunContext' inside a Hatchet task"):
         rebuilt.capabilities
     assert stable_capability_ids(rebuilt) == {}
+
+
+async def test_tool_capability_without_an_id_serializes_its_stable_key():
+    """The capability a tool call's payload names gets the same stable key as the capability sets do.
+
+    A capability with no `id` is keyed with a random suffix every run, which a replayed child task's input would not
+    match. A unit test: it checks the payload, which every task run would only show by its replay passing.
+    """
+    payloads: list[dict[str, Any]] = []
+    owner = Capability[None]()
+
+    @owner.tool
+    def owned(ctx: RunContext[None]) -> str:
+        payloads.append(HatchetRunContext.serialize_run_context(ctx))
+        return 'ok'
+
+    await Agent(TestModel(), deps_type=type(None), capabilities=[owner]).run('hello')
+    [payload] = payloads
+    assert re.fullmatch(r'<[a-z0-9_]+:0>', payload['_tool_capability_id'])
+    assert payload['_tool_capability_id'] in payload['active_capability_ids']
 
 
 def _bound_durability(app: App, agent_name: str) -> HatchetDurability[Any]:

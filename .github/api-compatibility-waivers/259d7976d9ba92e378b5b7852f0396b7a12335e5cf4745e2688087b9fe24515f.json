@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "The deprecated `ExaAgent.timeout_ms` and `SubAgent.timeout_seconds` aliases are hidden from `repr`, so it shows only the real `timeout` (#12986).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16797"
+}
