@@ -26,13 +26,15 @@ async def select_workspace_outside_run(
     message_history: Sequence[_messages.ModelMessage] | None = None,
     capabilities: Sequence[AgentCapability[Any]] | None = None,
     model: models.Model | models.KnownModelName | str | None = None,
+    conversation_id: str | None = None,
 ) -> Workspace | None:
     """The workspace `agent` would run in with these arguments, chosen without a run; `None` when it has none.
 
     The run's own selection, without `for_run`, hooks or durability, raising `UserError` inside a durable
     container. It calls the agent's capability functions, as a run does. A plain `WrapperAgent` is looked through
     to the `Agent` it wraps. Any other agent, such as a durable engine's wrapper that chooses its workspace in its
-    own runs, has none to offer.
+    own runs, has none to offer. Pass the `conversation_id` the next run will get, as a run takes it over the
+    history's.
     """
     inner = agent
     while type(inner) is WrapperAgent:
@@ -40,5 +42,9 @@ async def select_workspace_outside_run(
     if not isinstance(inner, Agent):
         return None
     return await inner._select_workspace_outside_run(  # pyright: ignore[reportPrivateUsage]
-        deps=deps, message_history=message_history, capabilities=capabilities, model=model
+        deps=deps,
+        message_history=message_history,
+        capabilities=capabilities,
+        model=model,
+        conversation_id=conversation_id,
     )

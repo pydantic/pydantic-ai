@@ -91,6 +91,13 @@ async def test_a_capability_function_supplies_the_workspace_and_sees_what_a_run_
     await agent.run('again', deps='ours', message_history=history, capabilities=[supply])
     assert seen[1] == seen[0]  # What the next run's capability function sees.
 
+    # An explicit ID wins over the history's, as in a run, such as for a fork of this conversation.
+    await select_workspace_outside_run(
+        agent, deps='ours', message_history=history, capabilities=[supply], conversation_id='fork'
+    )
+    await agent.run('again', deps='ours', message_history=history, capabilities=[supply], conversation_id='fork')
+    assert seen[2:] == [('ours', 'fork'), ('ours', 'fork')]
+
 
 async def test_an_agent_without_a_workspace_has_none() -> None:
     assert await select_workspace_outside_run(Agent(TestModel()), message_history=_history(None)) is None

@@ -2420,7 +2420,13 @@ class Session(Generic[DepsT, OutputT]):
         model = (await self._session_model(models[0]) or models[0]) if models else None
         with self.shell_line_scope():
             workspace = await select_workspace_outside_run(
-                self.agent, deps=self.deps, message_history=self.messages, capabilities=run_level, model=model
+                self.agent,
+                deps=self.deps,
+                message_history=self.messages,
+                capabilities=run_level,
+                model=model,
+                # As its runs pass it, so a fork or a fresh conversation picks the workspace its next run will.
+                conversation_id=self.summary.id,
             )
         if workspace is None:
             raise UserError(

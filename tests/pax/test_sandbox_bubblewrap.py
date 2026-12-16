@@ -484,9 +484,11 @@ class Remote(AbstractCapability[None]):
     def __init__(self, *, exists: bool = True) -> None:
         self.backend = FakeWorkspace('remote', ref=WorkspaceRef(provider='remote', id='box') if exists else None)
         self.models: list[AbstractModel] = []
+        self.conversation_ids: list[str | None] = []
 
     def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         self.models.append(ctx.model)
+        self.conversation_ids.append(ctx.conversation_id)
         return self.backend
 
 
@@ -507,6 +509,8 @@ async def test_a_shell_line_runs_where_the_agents_workspace_is(
     assert 'Runs in FakeWorkspace; command and output saved for the next prompt' in output.getvalue()
     assert [part.command for part in saved_shell_outputs(shell)] == ['touch ran']
     assert not (folder / 'ran').exists()
+    # A fresh conversation's history names none, so the line gets the ID its runs are given, not a random one.
+    assert remote.conversation_ids == [shell.session.summary.id]
 
 
 async def test_a_shell_line_makes_no_environment_that_no_run_records(folder: Path, tmp_path: Path) -> None:
