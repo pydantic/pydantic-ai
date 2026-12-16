@@ -48,6 +48,8 @@ GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # uv holds every dependency to releases older than `exclude-newer`; `exclude-newer-package` sets another cutoff per
 # package, or `false` to lift it. Each lets a release that is hours old into the lock.
 # In a directory with both files, uv reads `uv.toml` and ignores `[tool.uv]` in `pyproject.toml`.
+# Names the global cutoff apart from a package; no package name holds a space.
+GLOBAL_CUTOFF = 'global exclude-newer'
 COOLDOWN_PROJECT = 'pyproject.toml'
 COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml'})
 # The branch whose merge queue the gates judge.
@@ -573,7 +575,7 @@ def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
         if package not in old.exclude_newer_package or _later(old.exclude_newer_package[package], cutoff)
     ]
     if old.exclude_newer is not None and (new.exclude_newer is None or _later(old.exclude_newer, new.exclude_newer)):
-        names.insert(0, 'exclude-newer')
+        names.insert(0, GLOBAL_CUTOFF)
     return names
 
 
@@ -694,7 +696,7 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
                 state |= {f'{directory}:{name}': f'unreadable {error.digest}' for name in names}
                 continue
             for name in names:
-                cutoff = config.exclude_newer if name == 'exclude-newer' else config.exclude_newer_package.get(name)
+                cutoff = config.exclude_newer if name == GLOBAL_CUTOFF else config.exclude_newer_package.get(name)
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
         return state
 

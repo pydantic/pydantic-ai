@@ -3307,7 +3307,7 @@ def test_moving_a_file_away_removes_the_cutoffs_of_its_old_directory() -> None:
     ]
     github.texts[('old/pyproject.toml', OLD_HEAD)] = pyproject(a=False)
     result = verdicts(github)['cooldown']
-    assert result.failures[0].startswith('Adds or widens a cooldown exemption (old/: `exclude-newer`)')
+    assert result.failures[0].startswith('Adds or widens a cooldown exemption (old/: `global exclude-newer`)')
 
 
 def test_the_cooldown_gate_passes_a_deleted_pyproject_and_fails_closed_on_a_missing_or_unreadable_head() -> None:
@@ -3564,3 +3564,11 @@ def test_a_renamed_file_carries_over_only_cutoffs_it_set() -> None:
     assert verdicts(github)['cooldown'].failures
     github.files = [ChangedFile(filename='newproj/uv.toml', previous_filename='uv.toml', status='copied')]
     assert verdicts(github)['cooldown'].failures
+
+
+def test_a_package_named_like_the_global_cutoff_is_its_own_key() -> None:
+    """The pusher who widened the package entry `exclude-newer` must not read as unchanged against the global key."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    widened = pyproject(exclude__newer=LATER)
+    github = cooldown_github(pyproject(), widened, pushes=pushes, pushed={BRANCHED: pyproject(exclude__newer=EARLIER)})
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
