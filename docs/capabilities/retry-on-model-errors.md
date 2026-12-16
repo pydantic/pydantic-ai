@@ -104,13 +104,11 @@ Whatever `retry_on` says, a request is not retried when:
 - the provider sent an `x-should-retry: false` header, as OpenAI and Anthropic do for errors that retrying won't fix (see [`provider_retry_hint`][pydantic_ai.exceptions.ModelHTTPError.provider_retry_hint]). Their SDKs heed the header too, so turning the SDK's retries off doesn't lose it. A `ModelFallback` can still move on to another model.
 - the run's [usage limits](../agent.md#usage-limits) stopped it, as another attempt wouldn't change that.
 
-Once a model has been attempted `max_attempts` times (`3` by default, the first attempt included), the last error is raised as is, or the last rejected response accepted, so that a `ModelFallback` can take over. The agent attempts a request at most 100 times across all its models, so beyond that a [`UserError`][pydantic_ai.exceptions.UserError] is raised instead. Two `RetryOnModelErrors` capabilities, say one with its own `retry_on` for rate limits, count the same attempts, each against its own `max_attempts`.
+Once a model has been attempted `max_attempts` times (`3` by default, the first attempt included), the last error is raised as is, or the last rejected response accepted, so that a `ModelFallback` can take over. If another retry would exceed the agent's limit of 100 attempts per request across all models, the agent raises a [`UserError`][pydantic_ai.exceptions.UserError] immediately. Two `RetryOnModelErrors` capabilities, say one with its own `retry_on` for rate limits, count the same attempts, each against its own `max_attempts`.
 
 ## Waiting between attempts
 
 Before each retry, the agent waits as long as the error's [`retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] says the provider asked for. Without one, it backs off exponentially: `initial_delay` seconds (`1` by default) before the first retry, doubling for each retry after it, up to `max_delay` seconds (`30` by default). A random part of up to half of each wait is taken off, so that many runs failing at the same moment don't all retry at the same moment too.
-
-If the capability tries to retry after the request step has reached the agent's attempt ceiling, the agent raises `UserError` without another wait.
 
 A request is not retried, and the error is raised at once, when the wait would be longer than `max_delay`, as a provider asking for minutes rather than seconds usually means a quota resets later, or when the wait would end after the request's or the run's [deadline](../timeouts.md#bounding-a-whole-run). Either way, a `ModelFallback` can then move on to another model while the run still has time.
 
