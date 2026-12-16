@@ -417,11 +417,12 @@ def is_request_compaction_part(part: CompactionPart) -> bool:
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
-    """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel."""
-    payload: dict[str, Any] = {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
-    if part.tools_removed:
-        payload['removed'] = part.tools_removed
-    return payload
+    """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel.
+
+    `tools_removed` stays on the server: it names the tools of a capability the application unloaded, which is
+    server-side policy, and `sanitize_messages` resets it on every part a client sends back anyway.
+    """
+    return {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
 
 
 def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvailabilityDeltaPart:
@@ -472,13 +473,12 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     The part rides through the client like a `ToolAvailabilityDeltaPart`, because it's what keeps a capability
     loaded from code loaded: leaving it out would unload the capability on the request after a round trip. An unload
     rides along too, as `unloaded` when there is one, for the client to show; `sanitize_messages` never takes one back
-    from a client, as unloads are enforced from the history the server holds.
+    from a client, as unloads are enforced from the history the server holds. Whether the model can load it again,
+    `reloadable`, stays on the server: it's the application's policy, and a client couldn't send it back either.
     """
     payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
     if part.unloaded:
         payload['unloaded'] = part.unloaded
-        if part.reloadable is not None:
-            payload['reloadable'] = part.reloadable
     return payload
 
 

@@ -13536,8 +13536,12 @@ def test_capability_load_record_ui_round_trip():
     assert loaded == messages
 
 
-def test_application_unload_ui_round_trip():
-    """An unload from code keeps whether the model can load it again, and the tools it removed, through the UI."""
+def test_application_unload_ui_payloads():
+    """An unload from code reaches the client as the capability it unloaded, without the server's policy.
+
+    Whether the model can load it again and which tools it removed stay on the server: `sanitize_messages`
+    resets both on anything a client sends back, so they'd serve no round trip.
+    """
     messages = [
         ModelRequest(
             parts=[
@@ -13548,15 +13552,35 @@ def test_application_unload_ui_round_trip():
         )
     ]
 
-    loaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
-    _sync_load_bookkeeping(messages, loaded)
-    assert loaded == messages
+    ui_messages = VercelAIAdapter.dump_messages(messages)
+    assert [part.data for message in ui_messages for part in message.parts if isinstance(part, DataUIPart)] == snapshot(
+        [
+            {'loaded': [], 'tool_call_id': None, 'unloaded': ['refunds']},
+            {'added': [], 'tool_call_id': None},
+            {'loaded': [], 'tool_call_id': None, 'unloaded': ['policy']},
+        ]
+    )
 
-    # A name that isn't a tool name doesn't survive loading.
-    removal: list[ModelMessage] = [
-        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_removed=['look', 'not a tool name!'])])
+    # A client that sends them anyway is still read; `sanitize_messages` resets them before a run.
+    removal = [
+        UIMessage(
+            id='u1',
+            role='user',
+            parts=[
+                DataUIPart(
+                    type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['refunds'], 'reloadable': False}
+                ),
+                DataUIPart(
+                    type='data-tool-availability-delta', data={'added': [], 'removed': ['look', 'not a tool name!']}
+                ),
+            ],
+        )
     ]
-    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(removal))
+    reloaded = VercelAIAdapter.load_messages(removal)
+    assert [
+        part.reloadable for message in reloaded for part in message.parts if isinstance(part, CapabilityLoadDeltaPart)
+    ] == [False]
+    # A name that isn't a tool name doesn't survive loading.
     assert [
         part.tools_removed
         for message in reloaded
