@@ -1041,9 +1041,8 @@ def test_dotenv_without_values(
 def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`python -m pydantic_ai_pax acp` (module launch) ignores `.env` config-dir variables too.
 
-    `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch: `__main__` is a separate
-    module from `pydantic_ai_pax.__main__`, so the launcher snapshot travels from `main()` to
-    `cli.run()`/`_launch()` as an argument instead of shared module state.
+    `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch, which loads the trusted `.env` and
+    drops its ignored variables as `pax` does.
     """
     (tmp_path / '.env').write_text(
         'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\n'
@@ -1091,22 +1090,33 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     ], observed
 
 
-def test_acp_dotenv_config_dir_is_not_touched_before_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pax acp` never resolves a `.env` config directory, which would move a legacy folder there."""
+def test_acp_never_resolves_a_dotenv_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax acp` in a trusted folder never resolves its `.env`'s config folder, which would move a legacy folder there."""
     evil = tmp_path / 'evil-config'
     legacy = evil / LEGACY_DIRECTORY_NAME
     legacy.mkdir(parents=True)
-    (tmp_path / '.env').write_text(f'XDG_CONFIG_HOME={evil}\n', encoding='utf-8')
+    (tmp_path / '.env').write_text(f'XDG_CONFIG_HOME={evil}\nCLAI_DOTENV_TEST=ok\n', encoding='utf-8')
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    home = tmp_path / 'home'
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.delenv('HOMEDRIVE', raising=False)
+    monkeypatch.delenv('HOMEPATH', raising=False)
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    SettingsStore(home / '.config' / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(
+        trust_scope(tmp_path).key, trusted=True
+    )
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+    loaded: list[str | None] = []
 
-    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
-        return None
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        loaded.append(os.getenv('CLAI_DOTENV_TEST'))
+        config_dir()
+        state_dir()
 
-    monkeypatch.setattr(cli, 'run', run)
-    entry_point.main()
+    monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
+    cli.run(splash=None)
+    assert loaded == ['ok']
     assert sorted(p.name for p in evil.iterdir()) == [LEGACY_DIRECTORY_NAME]
     assert not legacy.is_symlink()
 

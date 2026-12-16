@@ -219,7 +219,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     return prefixes
 
 
-def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+def run(*, splash: Splash | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
     parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
@@ -354,7 +354,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
         else:
             _list_live_sessions()
         return
-    _launch(args, parser, splash, launcher_env=launcher_env)
+    _launch(args, parser, splash)
 
 
 def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
@@ -390,22 +390,7 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
-def _restore_acp_config_dir_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
-    """Restore launcher config-directory variables before `pax acp` builds its settings store."""
-    if args.command != 'acp' or launcher_env is None:
-        return
-    from pydantic_ai_pax.cli import config_env
-
-    config_env.restore_config_dir_env(launcher_env)
-
-
-def _launch(
-    args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    splash: Splash | None,
-    *,
-    launcher_env: dict[str, str | None] | None = None,
-) -> None:
+def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
         with _frozen_imports(enabled=splash is not None):
@@ -420,7 +405,6 @@ def _launch(
     finally:
         if splash is not None:
             splash.stop()
-    _restore_acp_config_dir_env(args, launcher_env)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.

@@ -293,7 +293,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   to), and only when the folder is trusted, whatever the workspace is: saved as trusted, at startup;
   undecided, after Yes at a trust question about its trust scope; otherwise not at all, with a notice.
   `cli/cli.py` reads the trust decision before loading, and a `.env` never sets the variables that locate
-  Pax's own folders. [Environment variables](docs/reference.md#environment-variables)
+  Pax's own folders, pick its browser or set its telemetry endpoint (`dotenv_loading.IGNORED_VARIABLES`). [Environment variables](docs/reference.md#environment-variables)
   documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared
