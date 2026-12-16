@@ -5568,7 +5568,6 @@ async def test_run_stream_native_infers_agent_name_from_caller():
     assert served.name == 'served'
 
 
-@pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_dispatch_request_infers_agent_name_from_caller():
     """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter."""
     served = Agent(model=TestModel())
