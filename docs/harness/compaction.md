@@ -814,7 +814,7 @@ The span name is always `compact_messages`, with the strategy as an attribute, t
 |---|---|---|
 | `gen_ai.conversation.compacted` | bool | `true` when the history was compacted, absent on a skipped attempt |
 | `pydantic_ai.compaction.strategy` | str | Stable identifier of the strategy whose span it is, such as `summarizing`, `tiered` or `fallback` (see [events](#events)) |
-| `pydantic_ai.compaction.handler` | str | The [handler](../capabilities/pydantic_ai.compaction.md#compaction-events) id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset`, `tiered` or `in_context`. On `FallbackCompaction`'s span, whose `pydantic_ai.compaction.strategy` is `fallback`, it's the id of the strategy whose result it kept, as on its record. Absent on a skipped attempt |
+| `pydantic_ai.compaction.handler` | str | The [handler](../capabilities/compaction.md#compaction-events) id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset`, `tiered` or `in_context`. On `FallbackCompaction`'s span, whose `pydantic_ai.compaction.strategy` is `fallback`, it's the id of the strategy whose result it kept, as on its record. Absent on a skipped attempt |
 | `pydantic_ai.compaction.reason` | str | Why compaction was requested: `threshold`, `manual`, `model_requested`, `context_overflow`, or another reason core or a capability gave. Absent on a skipped attempt |
 | `pydantic_ai.compaction.messages_before` | int | Message count before compaction |
 | `pydantic_ai.compaction.messages_after` | int | Message count after compaction |
