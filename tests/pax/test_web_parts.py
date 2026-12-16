@@ -226,6 +226,24 @@ def test_tool_calls_results_shell_output_and_diffs() -> None:
     assert translate(edit_request) == []
 
 
+def test_a_write_diff_follows_its_root_dir() -> None:
+    """One call writing the same relative path under two roots shows each root's diff.
+
+    Not a VCR test: event translation is in-process with no model request.
+    """
+    translate = EventTranslator().translate
+    for root in ('/a', '/b'):
+        request = FileChangeRequestedEvent(
+            tool_call_id='w', path='n.py', root_dir=root, operation='write', diff=f'+{root}', truncated=False
+        )
+        assert translate(request) == []
+    for root in ('/a', '/b'):
+        assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir=root, content_hash='h')) == [
+            DiffAdded(id='w', diff=Diff(path='n.py', diff=f'+{root}'))
+        ]
+    assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir='/c', content_hash='h')) == []
+
+
 def test_a_run_code_cell_streams_with_its_sandbox_calls() -> None:
     """Code mode runs a cell's calls while the model still writes it, so the cell shows from its first token."""
     translate = EventTranslator().translate
@@ -1147,7 +1165,7 @@ def test_web_flag_reads_a_private_token_file(
 
     def enter_worktree(*, name: str, headless: bool, store: object) -> Worktree:
         os.chdir(elsewhere)
-        return Worktree(path=elsewhere, branch='clai-x', head='0', created=False)
+        return Worktree(path=elsewhere, branch='pax-x', head='0', created=False)
 
     monkeypatch.setattr(cli, '_enter_worktree', enter_worktree)
     argv = ['pax', '--web', '--database', 'c.db', '--port', '4567', '--token-file', 'token', '--worktree', 'x']
@@ -1328,7 +1346,7 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                 assert (await snapshot()).status.model == 'test'
             # A session opened from the browser is built by `live.build`, here driven in-process.
             [main] = shells
-            opened_session = await main.process.live.new(workspace=tmp_path)
+            opened_session = await main.process.live.new(directory=tmp_path)
             assert len(shells) == 2 and shells[1].agent is agent
             opened_session.send_input('Shout hello')
             await answered.wait()

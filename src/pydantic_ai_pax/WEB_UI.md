@@ -178,8 +178,8 @@ you give none), `/push [confirm]`, and `/pr`, which shows the drafted pull reque
 `/pr TITLE`) opens it.
 
 <!-- From #10461 -->
-**System prompt** in the Settings window (`#settings/system-prompt`, or `/system_prompt` in the
-composer) is the menu `/system_prompt` shows in the terminal: **Edit…** opens your instructions in
+**System prompt** in the Settings window (`#settings/system-prompt`, or `/system-prompt` in the
+composer) is the menu `/system-prompt` shows in the terminal: **Edit…** opens your instructions in
 a multi-line dialog (Cmd/Ctrl+Enter saves; an empty text removes them), **Reset** removes them,
 **Append…** adds a paragraph, and **View…** shows the full system prompt the model last received,
 read-only. **About** (`#settings/about`, or `/update` in the composer) shows the running Pax's
@@ -221,9 +221,9 @@ terminal.
 
 ```diff
 @@ -17,2 +17,3 @@
--token kept in `/keys`. `/google_workspace` opens its settings menu: the `/keys`
+-token kept in `/keys`. `/google-workspace` opens its settings menu: the `/keys`
 -entry to use (`GOOGLE_ACCESS_TOKEN` by default), products, and read-only tools; see
-+token kept in `/keys`. `/google_workspace` opens its settings menu (the web UI's
++token kept in `/keys`. `/google-workspace` opens its settings menu (the web UI's
 +plugins panel shows it too): the `/keys` entry to use (`GOOGLE_ACCESS_TOKEN` by
 +default), products, and read-only tools; see
 ```
@@ -330,22 +330,22 @@ with `/web` running comes back with it running.
 
 ## Workspaces
 
-The `workspaces` plugin makes workspaces: a checkout of a repository on its own branch, for
-sessions of their own. Turn it on with `/plugins enable workspaces`, then:
+The `worktrees` plugin makes worktrees: a checkout of a repository on its own branch, for
+sessions of their own. Turn it on with `/plugins enable worktrees`, then:
 
 ```text
-/workspaces create local-worktree ~/code/pydantic-ai main
+/worktrees create local-worktree ~/code/pydantic-ai main
 ```
 
 `create KIND [REPO [REF]]` checks out REPO (a local path, or a URL that Pax clones once and
-fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`clai-` by default) and
+fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`pax-` by default) and
 the ID. The sidebar lists the checkout under its repository, grouped by that branch as any other
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping
-the branch either way. `/workspaces` lists them all, from any Pax: they are kept in Pax's state
-directory. The kinds of workspace are the plugin's settings (`/plugins configure workspaces`, or
+the branch either way. `/worktrees` lists them all, from any Pax: they are kept in Pax's state
+directory. The kinds of worktree are the plugin's settings (`/plugins configure worktrees`, or
 the web UI's plugins panel); `local-worktree`, a Git worktree on this machine, is the one backend so
-far. See [the plugin guide](PLUGINS.md#workspaces-checkouts-for-sessions-of-their-own).
+far. See [the plugin guide](PLUGINS.md#worktrees-checkouts-for-sessions-of-their-own).
 
 ## Orchestrator
 
@@ -359,7 +359,7 @@ in the sidebar under their repository; a tool card's **Open** shows one in the m
 can follow it or type too. It destroys a workspace only after you picked **Destroy ID** when it
 asked, in its chat. It also finds the saved sessions of every project and cleans them up by
 archiving them ("archive every session older than 3 days"), which you can undo. No tool deletes a
-session, and archiving removes no folder or worktree. It needs `workspaces` on, which the chat
+session, and archiving removes no folder or worktree. It needs `worktrees` on, which the chat
 offers to do in one click, and uses the saved default model, the one a new session starts with
 (`/set model NAME` changes it). Its conversation is kept across reloads and restarts. The session's
 own agent gets none of this. See [the plugin guide](PLUGINS.md#orchestrator-an-agent-that-runs-workspaces).

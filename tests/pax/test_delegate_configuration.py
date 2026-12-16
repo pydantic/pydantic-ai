@@ -27,7 +27,8 @@ from pydantic_ai.workspaces import (
     Workspace,
 )
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
-from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest, SubAgents
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
 from pydantic_ai_pax.config import Settings
@@ -35,6 +36,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
+from pydantic_ai_pax.runtime.session import ClampOversizedParts
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from tests.pax.pretend_windows import pretend_windows
 
@@ -138,7 +140,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         name='coder',
         console=console,
         settings=settings,
-        workspace=lambda: candidate,
+        directory=lambda: candidate,
         resolve_model=resolver.resolve,
         model_settings=context.model_settings,
     )
@@ -301,16 +303,16 @@ async def test_model_menu_and_review_are_independent(
 def test_delegate_menu_settings_validate_save_and_reset() -> None:
     host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
     source = CoderSource(host)
-    row = next(row for row in source.rows() if row.key == 'delegate_models')
+    row = next(row for row in source.rows() if row.key == 'sub_agent_models')
     assert source.current(row) == '{}'
     assert source.problem(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"high"}}}') is None
     source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"high"}}}')
-    assert host.settings(CoderSettings).delegate_models['review-light'].model == 'chain:review-light'
+    assert host.settings(CoderSettings).sub_agent_models['review-light'].model == 'chain:review-light'
     review = next(row for row in source.rows() if row.key == 'review_agent')
     assert source.current(review) == 'false'
     source.apply(review, 'true')
     source.reset(row)
-    assert host.settings(CoderSettings).delegate_models == {}
+    assert host.settings(CoderSettings).sub_agent_models == {}
     assert host.settings(CoderSettings).review_agent is True
     source.reset(review)
     assert host.settings(CoderSettings).review_agent is False
@@ -329,6 +331,18 @@ def test_delegate_menu_settings_validate_save_and_reset() -> None:
     assert 'Set api_key and base_url in /model settings' in (source.problem(row, both) or '')
     with pytest.raises(ValidationError):
         CoderSettings.model_validate({'delegate_models': {'light': {'model': 'fixture:light', 'unexpected': True}}})
+
+
+def test_settings_saved_under_the_old_names_still_load() -> None:
+    """`delegate_models` and `session_recall` load as `sub_agent_models` and `conversation_search`, and save back under
+    the old keys, which older builds read. Local settings validation: no model request, so no VCR."""
+    settings = CoderSettings.model_validate(
+        {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
+    )
+    assert settings.sub_agent_models['light'].model == 'fixture:light'
+    assert settings.conversation_search is False
+    assert {'sub_agent_models', 'conversation_search'} <= settings.model_fields_set
+    assert settings.model_dump() == {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
 
 
 async def test_plugin_host_model_defaults_without_session() -> None:
@@ -555,3 +569,19 @@ async def test_saved_models_do_not_enable_delegation_when_sub_agents_disabled(tm
 
     agent = await _stock_agent(host, FunctionModel(inspect))
     await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+@pytest.mark.parametrize('cache_notices', [True, False])
+def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
+    """Not a VCR test: it pins the capabilities delegates share, and no request is sent."""
+    settings: dict[str, JsonValue] = {
+        'repo_context': False,
+        'skill_folders': [],
+        'sub_agents': True,
+        'cache_notices': cache_notices,
+    }
+    host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings=settings)
+    capabilities = [cap for cap in CoderPlugin[None].from_host(host).get_capabilities() if not callable(cap)]
+    (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
+    (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
+    assert any(isinstance(cap, ClampOversizedParts) for cap in delegation.shared_capabilities)
