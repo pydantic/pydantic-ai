@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
+import wave
 from collections.abc import Callable
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -32,7 +35,7 @@ from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, E
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
-from .conftest import TestEnv, try_import
+from .conftest import RequestCapture, TestEnv, try_import
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -1218,3 +1221,193 @@ async def test_cohere_transcribe_03_2026_vcr(co_api_key: str, audio_content: Bin
     assert result.provider_name == 'cohere'
     assert result.timestamps == []
     assert result.usage == RequestUsage(unmeasured_requests=1)
+
+
+_PUBLIC_AUDIO_URL = 'https://cdn.openai.com/API/docs/audio/alloy.wav'
+
+
+def _multipart_field_values(raw_body: bytes) -> list[tuple[str, str]]:
+    """Extract non-file multipart form `(name, value)` pairs for outbound wire assertions."""
+    text = raw_body.decode('utf-8', errors='replace')
+    boundary = text.split('\r\n', 1)[0]
+    fields: list[tuple[str, str]] = []
+    for part in text.split(boundary)[1:]:
+        if 'Content-Disposition: form-data;' not in part or 'filename=' in part:
+            continue
+        header, _, body = part.partition('\r\n\r\n')
+        name_prefix = 'name="'
+        start = header.index(name_prefix) + len(name_prefix)
+        name = header[start : header.index('"', start)]
+        fields.append((name, body.removesuffix('\r\n')))
+    return fields
+
+
+def _stereo_wav_from_pcm(pcm: bytes, *, sample_rate: int = 16_000) -> BinaryContent:
+    # Interleave mono 16-bit PCM frames across L/R channels for live multichannel tests.
+    stereo = bytearray()
+    for i in range(0, len(pcm), 2):
+        sample = pcm[i : i + 2]
+        stereo.extend(sample)
+        stereo.extend(sample)
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(stereo))
+    return BinaryContent(data=buf.getvalue(), media_type='audio/wav')
+
+
+@pytest.mark.parametrize(
+    'provider_name',
+    [
+        pytest.param('groq', marks=requires_groq),
+        'elevenlabs',
+        'deepgram',
+    ],
+)
+@pytest.mark.vcr
+async def test_hosted_url_passthrough_vcr(
+    provider_name: str,
+    request: pytest.FixtureRequest,
+    request_capture: RequestCapture,
+):
+    audio = AudioUrl(_PUBLIC_AUDIO_URL)
+    if provider_name == 'groq':
+        captured: list[bytes] = []
+
+        async def _capture(req: httpx.Request) -> None:
+            captured.append(req.read())
+
+        async with httpx.AsyncClient(event_hooks={'request': [_capture]}) as http_client:
+            groq_api_key: str = request.getfixturevalue('groq_api_key')
+            model = GroqTranscriptionModel(
+                'whisper-large-v3-turbo', provider=GroqProvider(api_key=groq_api_key, http_client=http_client)
+            )
+            result = await Transcriber(model).transcribe(audio)
+        assert _multipart_field_values(captured[0]) == snapshot(
+            [('model', 'whisper-large-v3-turbo'), ('response_format', 'verbose_json'), ('url', _PUBLIC_AUDIO_URL)]
+        )
+    elif provider_name == 'elevenlabs':
+        elevenlabs_api_key: str = request.getfixturevalue('elevenlabs_api_key')
+        model = ElevenLabsTranscriptionModel(
+            'scribe_v2', provider=ElevenLabsProvider(api_key=elevenlabs_api_key, http_client=request_capture.client)
+        )
+        result = await Transcriber(model).transcribe(audio)
+        assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+            [('model_id', 'scribe_v2'), ('cloud_storage_url', _PUBLIC_AUDIO_URL)]
+        )
+    else:
+        deepgram_api_key: str = request.getfixturevalue('deepgram_api_key')
+        model = DeepgramTranscriptionModel(
+            'nova-3', provider=DeepgramProvider(api_key=deepgram_api_key, http_client=request_capture.client)
+        )
+        result = await Transcriber(model).transcribe(audio)
+        assert request_capture.body() == snapshot({'url': _PUBLIC_AUDIO_URL})
+
+    assert result.provider_name == provider_name
+    assert 'sun rises in the east' in result.text.lower()
+    assert result.usage == snapshot(RequestUsage(audio_seconds=6.96))
+
+
+@pytest.mark.vcr
+async def test_deepgram_nova3_multilingual_keyterms_and_segment_vcr(
+    deepgram_api_key: str,
+    audio_content: BinaryContent,
+):
+    captured_params: list[list[tuple[str, str]]] = []
+
+    async def _capture(req: httpx2.Request) -> None:
+        captured_params.append(list(req.url.params.multi_items()))
+
+    async with httpx2.AsyncClient(event_hooks={'request': [_capture]}) as http_client:
+        model = DeepgramTranscriptionModel(
+            'nova-3', provider=DeepgramProvider(api_key=deepgram_api_key, http_client=http_client)
+        )
+        result = await Transcriber(model).transcribe(
+            audio_content,
+            settings=DeepgramTranscriptionSettings(
+                languages=['en', 'es'],
+                keyterms=['Marcelo', 'Pydantic'],
+                timestamps='segment',
+            ),
+        )
+
+    assert captured_params == snapshot(
+        [
+            [
+                ('model', 'nova-3'),
+                ('language', 'multi'),
+                ('language_hint', 'en'),
+                ('language_hint', 'es'),
+                ('utterances', 'true'),
+                ('keyterm', 'Marcelo'),
+                ('keyterm', 'Pydantic'),
+            ]
+        ]
+    )
+    assert result.text == snapshot('hello my name is marcelo')
+    assert result.timestamps == snapshot(
+        [SpeechTimestamp(text='hello my name is marcelo', start_ms=1600, duration_ms=3840, granularity='segment')]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+
+
+@pytest.mark.parametrize('case', ['scribe-v3-multilang-keyterms', 'multichannel'])
+@pytest.mark.vcr
+async def test_elevenlabs_features_vcr(
+    case: str,
+    elevenlabs_api_key: str,
+    audio_content: BinaryContent,
+    assets_path: Path,
+    request_capture: RequestCapture,
+):
+    if case == 'scribe-v3-multilang-keyterms':
+        model = ElevenLabsTranscriptionModel(
+            'scribe_v3',
+            provider=ElevenLabsProvider(api_key=elevenlabs_api_key, http_client=request_capture.client),
+        )
+        result = await Transcriber(model).transcribe(
+            audio_content,
+            settings=ElevenLabsTranscriptionSettings(
+                languages=['en', 'es'],
+                keyterms=['Marcelo', 'Pydantic'],
+            ),
+        )
+        assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+            [
+                ('model_id', 'scribe_v3'),
+                ('language_code', 'en'),
+                ('secondary_language_codes', 'es'),
+                ('keyterms', 'Marcelo'),
+                ('keyterms', 'Pydantic'),
+            ]
+        )
+        assert result.text == snapshot('Hello, my name is Marcelo.')
+        assert result.language == snapshot('eng')
+        assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+        assert result.provider_details == snapshot({'language_code': 'eng', 'language_probability': 1.0})
+    else:
+        model = ElevenLabsTranscriptionModel(
+            'scribe_v2',
+            provider=ElevenLabsProvider(api_key=elevenlabs_api_key, http_client=request_capture.client),
+        )
+        stereo_audio = _stereo_wav_from_pcm(assets_path.joinpath('marcelo_16khz.pcm').read_bytes())
+        result = await Transcriber(model).transcribe(
+            stereo_audio,
+            settings=ElevenLabsTranscriptionSettings(elevenlabs_use_multi_channel=True),
+        )
+        assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+            [('model_id', 'scribe_v2'), ('use_multi_channel', 'true')]
+        )
+        assert result.text == snapshot("""\
+Hello, my name is Marcelo.
+Hello, my name is Marcelo.\
+""")
+        assert result.language == snapshot('eng')
+        assert result.usage == snapshot(RequestUsage(audio_seconds=10.976))
+        assert result.provider_details is not None
+        assert [t['channel_index'] for t in result.provider_details['transcripts']] == [0, 1]
+        assert [t['text'] for t in result.provider_details['transcripts']] == snapshot(
+            ['Hello, my name is Marcelo.', 'Hello, my name is Marcelo.']
+        )

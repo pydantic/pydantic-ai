@@ -1,7 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
-
 from pydantic import SecretStr
 
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client, warn_if_legacy_httpx_client
@@ -15,6 +13,8 @@ class DeepgramProvider(Provider[AsyncHTTPClient]):
     The provider's `client` is a plain async HTTP client authenticated by `api_key` (sent as the
     `Authorization: Token <key>` header) and addressed to `base_url`.
     """
+
+    credential_env_vars = ('DEEPGRAM_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -50,7 +50,7 @@ class DeepgramProvider(Provider[AsyncHTTPClient]):
             http_client: An existing async HTTP client to use. If not provided, a new one is created
                 (and closed with the provider).
         """
-        api_key = secret_value(api_key) or os.getenv('DEEPGRAM_API_KEY')
+        api_key = secret_value(api_key) or self.credential_from_env()
         if not api_key:
             raise missing_api_key_error(
                 'Set the `DEEPGRAM_API_KEY` environment variable or pass it via '

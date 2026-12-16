@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, Required, cast
+from typing import TYPE_CHECKING, Any, Literal, Required, cast
 
-import httpx
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
@@ -30,6 +29,9 @@ from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings
+
+if TYPE_CHECKING:
+    import httpx
 
 try:
     from pydantic_ai.providers.cohere import CohereProvider

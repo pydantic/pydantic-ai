@@ -54,10 +54,10 @@ the audio is encoded, so `BinaryContent` must carry an audio type, or a video ty
 whose audio track is transcribed.
 
 Providers on their canonical hosted cloud endpoints (Groq, ElevenLabs, and Deepgram) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set (custom/self-hosted `base_url`s default to local download unless overridden with `profile={'supports_url_passthrough': True}`).
-OpenAI and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
+OpenAI, Cohere, and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
 file).
 
-OpenAI and Groq accept FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM; any other media type raises
+OpenAI and Groq accept FLAC, MP3, MP4, MPEG, MPGA, M4A, Ogg, WAV, and WebM; Cohere accepts FLAC, MP3, MPEG, MPGA, Ogg, and WAV; any other media type raises
 [`UserError`][pydantic_ai.exceptions.UserError] before a request is made.
 
 ## Using Transcription with an Agent

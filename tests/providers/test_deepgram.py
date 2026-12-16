@@ -12,6 +12,7 @@ from ..conftest import TestEnv
 def test_deepgram_provider(env: TestEnv):
     """Not a VCR test: verifies local env-var API key resolution and default client setup with no API call."""
     env.set('DEEPGRAM_API_KEY', 'env-api-key')
+    assert DeepgramProvider.credential_env_vars == ('DEEPGRAM_API_KEY',)
     provider = DeepgramProvider()
     assert provider.name == 'deepgram'
     assert provider.base_url == 'https://api.deepgram.com'
