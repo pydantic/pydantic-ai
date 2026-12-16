@@ -106,7 +106,7 @@ For more control over spec loading, use [`AgentSpec.from_file`][pydantic_ai.agen
 
 ### Where specs come from
 
-A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on.
+A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on. In a spec, an `MCP` `url` or `local` must be an `http(s)://` URL. To run an MCP server from a script, configure it in Python.
 
 Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`), and the `provider` of a [model spec](#models-with-a-configured-provider) (such as its `base_url`, and the environment variables its `{env: ...}` arguments name), against what that user may use before passing it to `Agent.from_spec`.
 
