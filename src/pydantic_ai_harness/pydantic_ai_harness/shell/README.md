@@ -40,16 +40,12 @@ stop by ID.
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Shell
 
 Path('./workspace').mkdir(exist_ok=True)
 agent = Agent(
     'anthropic:claude-opus-5-5',
-    capabilities=[
-        LocalWorkspace('./workspace'),
-        Shell(allowed_commands=['ls', 'cat', 'rg']),
-    ],
+    capabilities=[Shell(working_dir='./workspace', allowed_commands=['ls', 'cat', 'rg'])],
 )
 
 result = agent.run_sync('List the Python files and summarize the largest one.')
@@ -61,9 +57,14 @@ print(result.output)
 Commands run in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/):
 on your machine with `LocalWorkspace`, or in a sandbox. A run without a
 workspace fails at its start. Commands start in the workspace's working
-directory; to run them in a subdirectory, set it on the workspace:
-`LocalWorkspace('./repo')`. A read-only workspace can't run commands, so
-`Shell` offers no tools for that run.
+directory. To run them in a subdirectory, pass `Shell(working_dir='./repo')`:
+shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on Windows)
+next to `Shell()`. Use the workspace capability instead to set its `env`,
+`read_only` or `authority`, or to use a sandbox: a run that has another
+workspace as well fails at its start rather than picking one. A read-only
+workspace can't run commands, so `Shell` offers no tools for that run.
+
+[Why the workspace is a separate capability](https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
 
 ## Tools
 
@@ -247,6 +248,16 @@ command stopped by `SIGTERM` reports `[exit code: 143]`.
 A background command is not tied to the run: a conversation spans several
 runs, so a later run on the same workspace can check or stop it by its ID. It
 keeps running until it exits, `stop_command` stops it, or the workspace ends.
+
+Each job a run starts, with `start_command` or the `shell` tool, is listed on the run's
+[in-flight work](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work) as `'detach'` work of kind `'shell_job'`,
+under its command ID, so a UI or capability can show it. A `shell` job's command ID is the name of its job
+directory, the parent folder of the `Output:` and `Status:` paths in the result. The run never waits for it
+or cancels it. The entry settles when `check_command` or a foreground `shell` call sees the job exit, or when `stop_command`
+stops it. A job checked or stopped by a later run isn't settled on the earlier run's list, and a `shell` job
+still running when its call returns stays listed until the run ends. Nothing is listed when the tool runs
+inside a durable unit, such as a Temporal activity, or anywhere else `ctx.in_flight` isn't available.
+
 `stop_command` signals the entire process group, including children left after
 the wrapper exits, then removes the job's output files. When the command took
 write permission away from `.pydantic-ai-harness/shell/` (as `chmod -R a-w .`
@@ -265,12 +276,73 @@ capabilities = [Shell(), BackgroundTools(tools=['run_command'])]
 ```
 
 The model gets a started message at once and the command's output as a follow-up
-message when it exits, within its `timeout_seconds`; the run waits for it. To hear
+message when it exits, within its `timeout`; the run waits for it. To hear
 when a process prints something, have the command wait for it, such as
 `until grep -m1 ERROR server.log; do sleep 1; done`. Commands read stdin at end of
 file: there is no tool to write to a running command's input.
 
 Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
+
+### Watching background jobs from a host
+
+`Shell` does not wake an agent on its own when a background command exits. Instead, `Shell` emits `CommandBackgroundedEvent` (carrying an in-process `BackgroundShellJob` handle, excluded from serialization) whenever `start_command` or `shell` (in background mode or after a foreground timeout) leaves a job running, and `CommandCollectedEvent` when `check_command` collects a finished job or `stop_command` stops one.
+
+A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pydantic_ai_harness.shell` (also exported from `pydantic_ai_harness`) and its `ShellJobWatcher.reports()` delivery capability:
+
+| Export | Role |
+|---|---|
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (`job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path`, and in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one (`job_id`). |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
+
+`wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
+
+```python {test="skip - illustrative host loop: this page is not run by tests/test_examples.py, and the scripted model cannot start a background job that finishes"}
+from contextlib import suppress
+
+import anyio
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness.shell import Shell, ShellJobWatcher
+
+conversation_id = 'task-1'
+wake_ups, woken = anyio.create_memory_object_stream[None](1)
+
+
+def wake() -> None:
+    with suppress(anyio.WouldBlock):  # one pending wake-up is enough
+        wake_ups.send_nowait(None)
+
+
+watcher = ShellJobWatcher(
+    conversation_id=lambda: conversation_id,
+    can_wake=lambda: True,
+    wake=wake,
+)
+agent = Agent(
+    'openai:gpt-5.4-mini',
+    capabilities=[LocalWorkspace('.'), Shell(), watcher.reports()],
+)
+
+
+async def main() -> None:
+    async with watcher.opened():
+        result = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        # A job that finishes during a run is reported in that run; one that finishes while idle wakes us.
+        async for _ in woken:
+            # No new prompt: the job notice queued for the woken run is its input.
+            result = await agent.run(conversation_id=conversation_id, message_history=result.all_messages())
+
+
+anyio.run(main)
+```
+
 
 ## Persistent commands
 
@@ -291,8 +363,23 @@ file tools and stops the command with the `kill` command the result names.
 
 - **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
   most 270) for the command to exit, then returns the tail of the log followed
-  by the handles, even if the command is still running.
+  by the handles, even if the command is still running. Its exit code comes
+  from the launcher's wait on the process, as `run_command`'s does, so a write
+  to the status file does not change it. A command still running when the wait
+  ends reports `exit_code` null, even if it exits a moment later. So does a call that a durable retry attached to a
+  job launched by an earlier attempt, since no launcher in that call waited on the command.
 - **Background** returns the handles at once.
+
+The exit code of a background command, and the one `check_command` and
+`stop_command` report, is read from the status file, a file in the workspace
+that the command itself can write. Do not treat it as a verification result:
+run a check whose outcome must be trusted with `run_command` or a foreground
+`shell` call. `RequireVerification` does not count a background `shell` call,
+`start_command`, `check_command` or `stop_command` as a passing check.
+
+A job that can ptrace the harness's own processes, or on Windows end them with
+an exit code of its choosing, is outside this protection. On POSIX a signal can
+only make the call fail, report no exit code, or report a non-zero one.
 
 The handles come last so that `max_output_chars`, which keeps the tail of an
 over-long result, can't drop them. The 270-second cap keeps a tool call shorter
@@ -301,9 +388,9 @@ stall the conversation: the model gets the handles back, does other work, and
 polls the status file.
 
 The command outlives the agent run and the event loop, so a server the model
-starts keeps serving for as long as the workspace does. Nothing wakes the agent
-when the command finishes; the model polls, or uses `run_command` with
-`BackgroundTools` (above). Cancelling a foreground call kills the command. Logs
+starts keeps serving for as long as the workspace does. `Shell` does not wake the agent
+when the command finishes on its own; the model polls, uses `run_command` with
+`BackgroundTools`, or relies on a host using `ShellJobWatcher.reports()` (above). Cancelling a foreground call kills the command. Logs
 that were handed back are never deleted: clean them up yourself, and keep
 verbose commands' output bounded.
 
@@ -321,6 +408,8 @@ show output as it arrives without parsing the tool result:
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
+| `CommandBackgroundedEvent` | stream | `job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path` (plus in-process `job` handle) |
+| `CommandCollectedEvent` | stream | `job_id` |
 
 Output events are emitted only while a foreground call waits, and cover the
 start of the log; a background call emits only the started and finished events.
@@ -333,6 +422,17 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
+`ShellToolset.shell` returns a `ToolReturn[str]` whose `metadata` is `{'exit_code': ...}`: the command's exit code, as
+`CommandFinishedEvent` reports it, or `None` while it is still running or when the call attached to a job it did not launch. It is kept on the saved
+`ToolReturnPart.metadata` and not sent to the model, so a UI can show a reloaded command's outcome without parsing its
+text. Hooks (`after_tool_execute`, `wrap_tool_execute`) and result guards see the `ToolReturn[str]`; read the text from
+`.return_value`. For text result guards, wrap a text detector with
+[`for_tool_result_text`](../guardrails/#tool-calls) so `metadata` survives redaction.
+
+A result `max_output_chars` cut without leaving room for the `[... output truncated` marker is a bare tail that reads as
+the command's own output, so it comes back as a `ToolReturn` with `truncated: True` added to its `metadata` (alone, for the
+tools that return text). It is not the `truncated` of `CommandFinishedEvent`.
+
 ## Working directory
 
 By default each command runs in the workspace's working directory and `cd` has
@@ -340,8 +440,12 @@ no lasting effect. Set
 `persist_cwd=True` to make `cd` sticky across calls: each command is wrapped so
 that after it runs, its final working directory is recorded to a private file
 inside the workspace, and that directory is carried into subsequent calls. The path is only
-updated when the command exits `0`. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
-to stdout) so command output can never spoof the tracked directory.
+updated when the command finishes with status `0`, checked before any `EXIT` trap it set runs, and
+not for a path that contains a newline. The update happens in the workspace as the command finishes,
+in the same workspace call, so if the call fails after that (a dropped connection, a cancelled run),
+the directory may already have moved, like any file the command wrote. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
+to stdout) so command output can't change the tracked directory, and the paths it writes can't be reassigned. A command
+can still write the record itself, which only changes its own run's directory, as `cd` would.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
 many capabilities bring it, and starts a sandbox that isn't running to ask for it.
@@ -361,7 +465,7 @@ workspace.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.shell import RUN_SCOPED_TOOL_NAMES, Shell
+from pydantic_ai_harness import RUN_SCOPED_TOOL_NAMES, Shell
 
 Shell(
     allowed_commands=[],           # allowlist (mutually exclusive with denied)
@@ -410,6 +514,12 @@ workspace capability in Python).
 ## Durable execution
 
 `Shell` works under Temporal, DBOS, and Prefect, including background jobs and `persist_cwd`, and runs its `shell` tool under [Azure Durable Task](https://pydantic.dev/docs/ai/harness/azure-durable-task/) and [Render Workflows](https://pydantic.dev/docs/ai/harness/render-workflows/); the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows what works on each engine. A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, so a new worker continues in the same directory. A retried `start_command` or `shell` call reattaches to its job instead of starting a second process. If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call with an error rather than asking the model to call the tool again (Temporal retries the activity under its retry policy); once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`. On Temporal a command runs within its activity's timeout, 300 seconds for `run_command` and `shell`; see [command timeouts](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-command-timeouts) to raise it. A foreground `shell` call returns the command's handles before that timeout, and when Temporal gives up on an attempt that timed out or whose worker shut down and its retry policy has an attempt left, the command keeps running and the retry reattaches to it. Cancelling the run stops the command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
+
+## Telemetry
+
+`Shell` emits no spans of its own. Each of its tool calls (`shell`, `run_command`, `start_command`, `check_command`, `stop_command`) is recorded in core's tool spans, and a command's duration, output limits, and failures are in its result. A command the policy denies reaches the model as a retry. A background command outlives the call that started it, and its progress after the call ends is not traced. `ShellJobReports` emits none either: the notices it enqueues and the automated turns they start are in core's run spans, so an operator sees why a run was extended or a turn started.
+
+Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). The events carry command text and command output.
 
 ## Further reading
 

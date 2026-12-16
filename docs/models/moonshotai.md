@@ -11,6 +11,8 @@ covers `kimi-k3.1-pro` and `kimi-k3.1-pro-highspeed`.
 Use `thinking='low'`, `thinking='high'`, or `thinking='max'`
 to select a documented reasoning effort, or omit `thinking` to use the provider's default.
 
+To choose between Moonshot AI's Kimi models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=moonshot). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 Install Pydantic AI with the OpenAI SDK used by this integration:

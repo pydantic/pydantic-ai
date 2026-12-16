@@ -128,19 +128,31 @@ Every time an activity finishes, the SDK runs your orchestrator again from the s
 completed results from history. This shapes how you write agents for it:
 
 - **Activities run at least once.** A worker can fail after a tool's side effect but before its
-  result is recorded. Make tools and event handlers idempotent; `ctx.run_id` and `ctx.tool_call_id`
-  make good idempotency keys.
+  result is recorded. Make tools and event handlers idempotent. For a tool, build the
+  idempotency key from `ctx.run_id`, `ctx.run_step` and `ctx.tool_call_id`: some providers reuse
+  tool call IDs across responses, so the tool call ID isn't unique on its own.
 - **Orchestrator-side code runs on every replay.** Hooks, instruction functions, output validators and
   inline tools must be deterministic and do no network, file or thread I/O. Put I/O in tools or a
   capability's `@durable_operation` method.
+- **Code Mode runs each turn as an activity.** Nothing would stop a snippet that computes forever in
+  orchestrator code, so `CodeMode` needs a remote `monty_sandbox` and refuses configurations whose
+  turns can't run as activities; see [Code Mode's Azure Durable Task
+  section](../code_mode/README.md#azure-durable-task-durability). `DynamicWorkflow` isn't supported
+  ([#14974](https://github.com/pydantic/pydantic-ai/issues/14974)).
 - **Names are persisted.** Activity names come from the agent's `name`, toolset IDs and tool names.
   Don't rename them while orchestrations that use them are still running.
 - **Token counts are activities.** With `count_tokens_before_request=True`, the token count before
   each model request runs as an activity.
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
   `ModelResponseRejectedEvent` is delivered to it in an activity.
+- **A retried model activity doesn't report its attempt.** The SDK doesn't tell a running activity
+  which attempt it is, so the [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events stays `1`.
 - **Drain running orchestrations before upgrading.** A release can change which operations run as
   activities, which breaks replay for orchestrations already in flight.
+  For example, with [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) and a response handler in `fallback_on`, a
+  streamed response the handlers reject now makes another attempt instead of being accepted, which adds
+  activities to the run.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so
   orchestrator CPU grows with the square of the number of model and tool steps. Keep very long
   conversations in separate orchestrations.
@@ -150,6 +162,9 @@ completed results from history. This shapes how you write agents for it:
   orchestrator as `durabletask.task.TaskFailedError`. `UserError` keeps its type.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler
   stalls every other activity on that worker.
+- **In-flight work restarts each dispatch.** Work started with `ctx.in_flight` in orchestrator code
+  is started again by each replay and stopped at the end of each dispatch, so a `finally` in it runs
+  once per dispatch. See [Work that outlives a step](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work).
 
 ## Dependencies
 
@@ -195,7 +210,8 @@ def support(
 ```
 
 Inside activities, live run fields such as `ctx.messages` and `ctx.prompt` are unavailable and raise
-`UserError`, and tools cannot emit run events.
+`UserError`. An event a tool emits reaches the run's event stream when its activity completes, except one
+dispatched immediately, which raises `UserError`.
 
 ## Tool arguments
 
@@ -237,9 +253,22 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. The value is stored in the
+orchestration history in plaintext, as the model response that requested the call already is. A secret that isn't in the
+model response, because a hook added it to the arguments or a validator built it, say from a reference the model passed,
+is stored there too. Give the tool secrets your application owns, such as API keys, from the worker's environment rather
+than as tool arguments or [dependencies](#dependencies), which are stored in history as well, so the model never sees or
+chooses them. To keep a secret the model must pass out of history, pass a value that your tool decrypts. A call that an
+earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a
+secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json`
+value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, and a warning says so: see
+[Secrets in tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments).
+
 ## Approvals and deferred calls
 
-Approvals belong to your orchestrator. Include `DeferredToolRequests`
+Approvals can belong to your orchestrator, as here, or to a wait inside the run (see [Waiting for approvals and answers](#waiting-for-approvals-and-answers)). Include `DeferredToolRequests`
 in the output type, wait for an external event, then resume with the message history, usage and
 `DeferredToolResults`. No activity runs while the orchestration waits.
 
@@ -311,6 +340,63 @@ For argument overrides, denial messages and externally executed calls, see
 [Deferred Tools](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval) and
 [external tool execution](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#external-tool-execution).
 
+## Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), can get an answer on a deferred tool call
+without ending the run, through
+[`wait_for_external_event`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.wait_for_external_event). Inside an orchestration, the wait
+is an SDK external event, so the history records it and a person can take days to answer.
+
+- **The token names the orchestration**: it's `<instance ID>:<event key>`, where the event key is a UUID the
+  orchestration draws for each wait, so a token for an earlier wait never resolves a later one.
+- **The handler runs as the capability's own activity**, which the history records, so a replay doesn't call it
+  again, and an answer it returns in place is used without waiting. It has to be a durable operation: `AskUser`
+  with its default `id`, or a `HandleDeferredToolCalls` given an `id`. Without one the wait raises a `UserError`,
+  because orchestrator code can't do I/O. A crash before the activity completes runs it again: keep it quick and
+  idempotent, for example by keying the message it sends on the token.
+- **The answer is an external event**: `resolve_external_event(client, token, payload)` from
+  `pydantic_ai_harness.azure_durable_task` raises it on the orchestration with an `AsyncTaskHubGrpcClient`, and
+  `fail_external_event(client, token, reason)` ends the wait without an answer. Durable Task buffers an event
+  raised before the orchestration waits for it, so it doesn't matter whether the handler or the person answers
+  first. An event that `resolve_external_event` didn't raise ends the wait with an
+  [`ExternalEventError`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.ExternalEventError) instead of an answer.
+- **A `timeout` is a durable timer**: when it fires, the wait raises `ExternalEventError`, and
+  `HandleDeferredToolCalls` denies the pending calls. Without a `timeout`, the orchestration waits until the event
+  arrives.
+
+```python {test="skip" title="azure_durable_task_wait.py"}
+from durabletask.client import AsyncTaskHubGrpcClient
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, resolve_external_event
+
+
+async def ask_reviewer(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
+    ...  # Send `token` to the reviewer, for example in a message. Return `None` to wait for it.
+
+
+agent = Agent(
+    'openai:gpt-6.1-sol',
+    name='review',
+    capabilities=[AzureDurableTaskDurability(), HandleDeferredToolCalls(ask_reviewer, id='review')],
+)
+
+
+async def approve(client: AsyncTaskHubGrpcClient, token: str, tool_call_id: str) -> None:
+    await resolve_external_event(client, token, DeferredToolResults(approvals={tool_call_id: True}))
+```
+
+The event key is in the orchestration's history and isn't a secret: anyone who can raise events on the
+orchestration can resolve the wait without going through your approval endpoint, so authorize the caller of
+`resolve_external_event` yourself. Durable Task matches event names case-insensitively, and the waiter's events
+share a prefix, so keep your own orchestrator's event names clear of it.
+
+Waiting in your own orchestrator, as [Approvals and deferred calls](#approvals-and-deferred-calls) shows, works as
+before.
+
 ## Retries and inline tools
 
 Pass native `durabletask.task.RetryPolicy` values to set activity retries per role:
@@ -329,8 +415,15 @@ durability = AzureDurableTaskDurability(
 ```
 
 `event_options` and `capability_options` cover event handler activities and other capabilities'
-`@durable_operation` methods. `ModelRetry` and deferred calls
-are agent control flow, not activity failures. `UserError` and serialization failures are not retried.
+`@durable_operation` methods. `ModelRetry` and deferred calls are agent control flow, not activity
+failures. Serialization failures and errors a retry can't fix
+(`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as `UserError` or `UsageLimitExceeded`) are
+not retried: a `RetryPolicy` retries every activity failure, so the activity completes with the
+error instead, and the orchestration raises it again: its class, or the listed class it subclasses,
+with its message. A `FallbackExceptionGroup` whose every error is one of these, an
+`UnsupportedSettingWarning` raised for a `fallback_on` that names it, a `PydanticUserError` or a
+`WorkspaceOutputLimitError` comes back as a `UserError` that names it, and other attributes of the
+error are dropped.
 
 When `model_options` allows retries (`max_number_of_attempts > 1`) and a model error includes a
 `retry_after` delay (such as from a provider's `Retry-After` header), the orchestration waits on a
@@ -353,6 +446,12 @@ Async function tools can also opt out with the engine-neutral [`durable=False`](
 which works on every engine and wins over `resolve_tool_options`; an `'azure_durable_task'` key on
 the same tool wins over it.
 
+A `DynamicToolset`'s factory is re-resolved in each activity that lists or calls its tools, with that
+activity's run context. If the tool it returns for a call has a different argument schema or `kind`
+than the one it listed, such as one that needs approval when the listed one didn't, the call raises a
+`UserError` instead of running the tool. What a `prepare_tools` or other wrapper changes in the listed
+tool doesn't count.
+
 ## Configuration
 
 In addition to the retry and inline-tool options in [Retries and inline tools](#retries-and-inline-tools),
@@ -363,3 +462,7 @@ In addition to the retry and inline-tool options in [Retries and inline tools](#
 | `name` | Stable prefix for generated activity names. Defaults to the agent's `name`. |
 | `models` | Extra models keyed by model ID for `agent.run(model=...)`. |
 | `event_stream_handler` | Handler for agent stream events, run as activities. |
+
+## Telemetry
+
+`AzureDurableTaskDurability` emits no spans of its own. Pydantic AI spans created in orchestrator code are emitted again on every replay, so one instrumented run shows its agent run and model request spans several times (see [Replay and side effects](#replay-and-side-effects)); the spans of work done in activities are not repeated.

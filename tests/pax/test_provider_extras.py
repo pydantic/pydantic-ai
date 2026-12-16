@@ -42,7 +42,7 @@ EXCLUDED: dict[str, str] = {
 """The `pydantic-ai-slim` extras Pax does not mirror, each with the reason."""
 
 LOCAL = 'local'
-"""The `/sandbox` extra `all` leaves out: its SDKs have no Windows wheel."""
+"""The `/workspace` extra `all` leaves out: its SDKs have no Windows wheel."""
 
 
 def _extras(path: Path) -> dict[str, list[str]]:

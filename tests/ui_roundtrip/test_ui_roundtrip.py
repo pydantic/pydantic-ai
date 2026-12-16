@@ -163,6 +163,9 @@ def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
     dumped: dict[str, Any] = to_jsonable_python(part, bytes_mode='base64')
     if isinstance(part, ToolCallPart):
         dumped['args'] = part.args_as_dict()
+    if isinstance(part, CompactionPart):
+        # Its own `kind` field would collide with the part kind this projection is keyed by.
+        dumped['compaction_kind'] = dumped.pop('kind')
     return {'kind': part.part_kind} | {
         key: value for key, value in dumped.items() if key not in _INVISIBLE_PART_FIELDS and value is not None
     }
@@ -396,8 +399,6 @@ class Scenario:
     prompts: tuple[str, ...] = ('Question 1', 'Question 2')
     canonical_system: str | None = None
     """The `canonical_system` the script's streamed responses carry, as a provider model's do."""
-    server_held_warnings: tuple[str, ...] = ()
-    """`filterwarnings` specs for warnings a server-held run of the scenario emits, each with its reason beside it."""
     gaps: dict[GapKey, str] = field(default_factory=dict[GapKey, str])
     """Known round-trip losses, as `(property, path, protocol)` -> a reason naming the issue or PR.
 
@@ -857,6 +858,33 @@ SCENARIOS = [
         setup=_get_weather,
     ),
     Scenario(
+        id='part_provider_details',
+        script=_tool_call_script,
+        setup=_get_weather,
+        # Gemini's thought signatures, which only provider models put on text and tool calls.
+        seed=[
+            ModelRequest(parts=[UserPromptPart('Question 0')]),
+            ModelResponse(
+                parts=[
+                    TextPart(
+                        'Let me check.', provider_name='google', provider_details={'thought_signature': 'dGV4dA=='}
+                    ),
+                    ToolCallPart(
+                        'get_weather',
+                        {'city': 'Paris'},
+                        tool_call_id='call-0',
+                        provider_name='google',
+                        provider_details={'thought_signature': 'Y2FsbA=='},
+                    ),
+                ],
+                provider_name='google',
+                canonical_system='google',
+            ),
+            ModelRequest(parts=[ToolReturnPart('get_weather', 'Sunny in Paris', tool_call_id='call-0')]),
+            ModelResponse(parts=[TextPart('It is sunny in Paris.')]),
+        ],
+    ),
+    Scenario(
         id='canonical_system',
         script=_interleaved_thinking_script,
         setup=_get_weather,
@@ -932,9 +960,6 @@ SCENARIOS = [
         script=_skipped_calls_script,
         setup=_get_weather,
         agent_kwargs={'output_type': ToolOutput(str), 'end_strategy': 'early'},
-        # The stored history ends with the output tool's returns, which the client sends back too, and the
-        # server-held turn warns that it dropped them, though the provider requests match: #14738.
-        server_held_warnings=('ignore:3 client-submitted tool result:UserWarning',),
     ),
     Scenario(
         id='output_validation_feedback',
@@ -1331,12 +1356,7 @@ def _params(prop: Property) -> list[Any]:
                         gap = scenario.gaps.get((prop, path, protocol, provider), gap)
                     key = '-'.join([scenario.id, path, protocol, *([provider] if provider else [])])
                     values = (scenario, path, protocol) if provider is None else (scenario, path, protocol, provider)
-                    marks = (
-                        [pytest.mark.filterwarnings(spec) for spec in scenario.server_held_warnings]
-                        if prop == 'server_wire'
-                        else []
-                    )
-                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key, marks=marks))
+                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key))
     return params
 
 
@@ -1689,6 +1709,106 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
     )
 
 
+async def test_vercel_chat_continues_after_a_turn_stopped_mid_tool_input(js_driver: JSDriver) -> None:
+    """The chat goes on after the user stops a turn while a tool call's arguments are still streaming.
+
+    The AI SDK keeps the call in `input-streaming`, with the argument text received so far as `rawInput`, and sends
+    it back with the next message, so the request has to accept that field.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return _tool_call_script(messages, info)
+
+    agent, _ = Scenario(id='stopped_tool_input', script=script, setup=_get_weather).agent()
+    client = VercelClient(js_driver, 'stopped-tool-input', {})
+    adapter = client.adapter(agent, client.submit('Question 1', None))
+    encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream())]
+    # The user stops the turn right after the first argument delta.
+    stop = next(index for index, chunk in enumerate(encoded) if '"tool-input-delta"' in chunk) + 1
+    result = client.receive(encoded[:stop])
+    [tool_part] = [part for part in result['messages'][-1]['parts'] if part['type'] == 'tool-get_weather']
+    assert tool_part == snapshot(
+        {
+            'type': 'tool-get_weather',
+            'toolCallId': 'call-1',
+            'state': 'input-streaming',
+            'input': {},
+            'rawInput': '{"city":',
+        }
+    )
+
+    adapter = client.adapter(agent, client.submit('Never mind', None))
+    turn_start = len(seen)
+    client.receive([chunk async for chunk in adapter.encode_stream(adapter.run_stream())])
+    # The model gets the stopped call closed as interrupted, before the new prompt.
+    assert [
+        part for message in seen[turn_start] for part in message.parts if part.part_kind in ('tool-call', 'tool-return')
+    ] == snapshot(
+        [
+            ToolCallPart(tool_name='get_weather', args={}, tool_call_id='call-1'),
+            ToolReturnPart(
+                tool_name='get_weather',
+                content='The tool call was interrupted before a result was produced.',
+                tool_call_id='call-1',
+                metadata={'pydantic_ai_synthesized_tool_return': True},
+                timestamp=IsDatetime(),
+                outcome='interrupted',
+            ),
+        ]
+    )
+
+
+async def test_vercel_chat_hydrated_with_an_answered_approval_goes_on(js_driver: JSDriver) -> None:
+    """A chat hydrated from a snapshot holding an approval beside its call's output goes on, with the call sent once.
+
+    A conversation stored while an approved call ran can keep the `approval-responded` part beside the output part
+    the server streamed next, where a live chat replaces one with the other. The AI SDK sends both back with the next
+    message.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return _text_script(messages, info)
+
+    agent, _ = Scenario(id='hydrated_answered_approval', script=script).agent()
+    client = VercelClient(js_driver, 'hydrated-answered-approval', {})
+    call = {'type': 'tool-delete_file', 'toolCallId': 'call-1', 'input': {'path': 'a.txt'}}
+    stored = [
+        {'id': 'user-1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'Question 1'}]},
+        {
+            'id': 'assistant-1',
+            'role': 'assistant',
+            'parts': [
+                {**call, 'state': 'approval-responded', 'approval': {'id': 'approval-1', 'approved': True}},
+                {**call, 'state': 'output-available', 'output': 'Deleted a.txt'},
+                {'type': 'text', 'text': 'Done.'},
+            ],
+        },
+    ]
+    body = js_driver.request(
+        'vercel.submit', session=client.session, messages=stored, message=client.user_message('Question 2')
+    )
+    assert [part.get('state') for part in body['messages'][1]['parts']] == snapshot(
+        ['approval-responded', 'output-available', None]
+    )
+
+    adapter = client.adapter(agent, json.dumps(body).encode())
+    client.receive([chunk async for chunk in adapter.encode_stream(adapter.run_stream())])
+    assert [
+        part for message in seen[-1] for part in message.parts if part.part_kind in ('tool-call', 'tool-return')
+    ] == snapshot(
+        [
+            ToolCallPart(tool_name='delete_file', args={'path': 'a.txt'}, tool_call_id='call-1'),
+            ToolReturnPart(
+                tool_name='delete_file', content='Deleted a.txt', tool_call_id='call-1', timestamp=IsDatetime()
+            ),
+        ]
+    )
+
+
 async def test_vercel_discarded_tool_call_never_reaches_on_tool_call(js_driver: JSDriver) -> None:
     """A tool call that a run error discarded doesn't reach the AI SDK client's `onToolCall`, so a frontend never runs it.
 
@@ -1776,7 +1896,7 @@ async def test_vercel_skipped_tool_call_never_reaches_on_tool_call(js_driver: JS
             'state': 'output-error',
             'rawInput': {'query': 'hi'},
             'errorText': 'Tool not executed - a final result was already processed.',
-            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'success'}},
+            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'skipped'}},
         }
     )
 
@@ -1787,7 +1907,8 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
     The AI SDK keeps the `providerMetadata` of the `tool-input-error` chunk that closes the call as the part's
     `resultProviderMetadata`, so the request has to accept it and loading has to read the outcome claim from it. A
     unit test of the stream: no model in the test suite streams a tool call with an `id`, so the events are built by
-    hand, as the base class sends them for an output tool call the cancellation cut off before its call event.
+    hand, as the base class sends them for an output tool call the cancellation cut off before its call event. The
+    adapter's sanitizing drops the call's provider `id` before the model is sent the history.
     """
     call = ToolCallPart('final_result', {'response': 'done'}, tool_call_id='out_1', id='fc_1', provider_name='openai')
 
@@ -1815,7 +1936,6 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
                     tool_name='final_result',
                     args={'response': 'done'},
                     tool_call_id='out_1',
-                    id='fc_1',
                     provider_name='openai',
                 ),
                 ToolReturnPart(

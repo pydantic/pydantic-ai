@@ -14,6 +14,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -30,8 +31,12 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceTimeoutError,
 )
+from pydantic_ai.workspaces._host import _realpath  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
-from pydantic_ai.workspaces.windows import powershell_script
+from pydantic_ai.workspaces.windows import (
+    _job_objects,  # pyright: ignore[reportPrivateUsage]
+    powershell_script,
+)
 
 windows_only = pytest.mark.skipif(sys.platform != 'win32', reason='`WindowsWorkspaceBackend` runs only on Windows')
 
@@ -58,6 +63,22 @@ class TestWindowsCommands:
         result = await WindowsWorkspaceBackend(tmp_path).run('Get-Item missing.txt', shell=True)
         assert result.exit_code == 1
         assert 'missing.txt' in result.stderr
+
+    async def test_windows_powershell_errors_are_text(self, tmp_path: Path) -> None:
+        """Windows PowerShell 5.1 errors reach `stderr` as their text, without CLIXML."""
+        backend = WindowsWorkspaceBackend(tmp_path, powershell='powershell.exe')
+        result = await backend.run("Write-Warning 'careful'\nWrite-Error 'a <b> & _x000A_ \U0001f600'", shell=True)
+        assert result.exit_code == 1
+        assert result.stdout.strip() == 'WARNING: careful'
+        assert ' : a <b> & _x000A_ \U0001f600\r\n' in result.stderr
+        assert 'CLIXML' not in result.stderr
+
+    def test_a_refused_process_gets_no_job_object(self) -> None:
+        """Windows refuses `OpenProcess` for PID 0, as it can for a command that already exited.
+
+        A command exiting before `assign` is a timing race, so this calls `assign` directly.
+        """
+        assert _job_objects().assign(0) is None
 
     async def test_timeout_ends_the_whole_process_tree(self, tmp_path: Path) -> None:
         backend = WindowsWorkspaceBackend(tmp_path)
@@ -247,3 +268,35 @@ class TestPowerShellLaunch:
             await WindowsWorkspaceBackend(tmp_path, powershell=_POWERSHELL).run('Write-Output \ud800', shell=True)
         assert launches == []
         assert list(temp.iterdir()) == []
+
+
+def test_realpath_does_not_follow_a_link_to_a_network_share(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolving past a link to a network share would connect to the share and can send the user's credentials."""
+    links = {
+        r'C:\repo\vendor': r'\\attacker\share',
+        r'C:\repo\docs': 'vendor',
+        r'C:\repo\lib': r'\\?\C:\real',
+        r'\\?\C:\real\deep': '//host/s/d',
+        r'C:\repo\unc': r'\\?\UNC\host\s',
+        r'C:\loop': r'C:\loop',
+    }
+
+    def readlink(path: str) -> str:
+        if path.startswith(r'C:\gone'):
+            raise FileNotFoundError(path)
+        if path not in links:
+            raise OSError(path)
+        return links[path]
+
+    resolved: list[str] = []
+    fake_os = SimpleNamespace(name='nt', readlink=readlink, path=SimpleNamespace(realpath=resolved.append))
+    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
+    assert _realpath(r'C:\repo\docs\x\..\y') == r'\\attacker\share\y'
+    assert _realpath(r'C:\repo\lib\deep\z') == r'\\host\s\d\z'
+    assert _realpath(r'C:\repo\unc\z') == r'\\?\UNC\host\s\z'
+    with pytest.raises(OSError, match='too many symbolic links'):
+        _realpath(r'C:\loop\z')
+    assert resolved == []
+    for unresolved in (r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s\link'):
+        _realpath(unresolved)
+    assert resolved == [r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s\link']

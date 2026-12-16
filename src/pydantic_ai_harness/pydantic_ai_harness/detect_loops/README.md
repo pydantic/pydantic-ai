@@ -275,17 +275,17 @@ A response streams inside the durable model request unit (activity, step or task
 
 ## Telemetry
 
-Each detection emits a zero-duration `loop detected` span through `ctx.tracer`, so it shows in the run's trace next to the model request it changed. It's a no-op unless the agent is [instrumented](https://pydantic.dev/docs/ai/integrations/logfire/).
+Each detection emits a zero-duration `loop detected` span, so it shows in the run's trace next to the model request it changed. It's a no-op unless the agent is [instrumented](https://pydantic.dev/docs/ai/integrations/logfire/).
 
 | Attribute | Value |
 |---|---|
-| `detect_loops.pattern` | The pattern, such as `repeated_result` |
-| `detect_loops.action` | `nudge`, `error`, or `handler` |
-| `detect_loops.count` | `DetectedLoop.count` |
-| `detect_loops.window` | `DetectedLoop.window` |
-| `detect_loops.tool_names` | The tools involved |
-| `detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
-| `detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.pattern` | The pattern, such as `repeated_result` |
+| `pydantic_ai.detect_loops.action` | `nudge`, `error`, or `handler` |
+| `pydantic_ai.detect_loops.count` | `DetectedLoop.count` |
+| `pydantic_ai.detect_loops.window` | `DetectedLoop.window` |
+| `pydantic_ai.detect_loops.tool_names` | The tools involved. Without `trace_include_content`, only the ones the run offers, since a made-up name is model output |
+| `pydantic_ai.detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
 
 Without `trace_include_content`, the span contains no arguments, results, or response text. The fingerprints are left out too, because a short argument can be recovered from its hash. Checks that find nothing emit nothing.
 
@@ -293,6 +293,7 @@ When a `LoopJudge` fails or times out, a zero-duration `loop judge failed` span 
 
 ## Composition
 
+- [`Coder`](../coder/) already bundles `DetectLoops(repeated_call_threshold=None)`. Pass `Coder(detect_loops=...)` to configure it or `Coder(detect_loops=False)` if you bind your own, rather than listing a second copy next to `Coder`.
 - Several `DetectLoops` on one agent run independently. Each reports the loops its own settings describe, so you can, for example, nudge at the defaults and add a second one with higher thresholds and `action='error'` to stop a run that ignores the nudge.
 - [System Reminders](../system_reminders/) re-inject guidance on a cadence or condition, and [Trajectory Judge](../trajectory_judge/) asks a second model whether the run is on track. By default `DetectLoops` needs no second model and only acts on exact repetition; a [`LoopJudge`](#a-model-judge) adds a small model for loops within a response that aren't exact.
 - A loop found within a response while an [`InputGuardrail(parallel=True)`](../guardrails/#parallel-input-guards) is still deciding waits for its verdict, whatever the action. If the guard allows the prompt, the action runs as usual. If it blocks, the run ends with the guard's outcome instead of the action.

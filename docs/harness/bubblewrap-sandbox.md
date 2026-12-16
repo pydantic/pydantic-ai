@@ -50,7 +50,7 @@ The host the commands run on must run Linux, with the `bubblewrap` package insta
 
 `BubblewrappedWorkspace` wraps another workspace capability and runs its commands in `bwrap` on that workspace's host. Wrap [`SSHWorkspace`](ssh-workspace.md) to confine commands on a remote host, or `LocalWorkspace` to confine them on this one:
 
-```python {test="skip"}
+```python {test="skip - runs commands over SSH on a build box"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import BubblewrappedWorkspace, Coder, SSHWorkspace
 
@@ -63,7 +63,7 @@ result = agent.run_sync('Run the test suite and fix the first failure.')
 
 - Commands can write only to the working directory. They see the host's other files read-only, a private `/tmp` and an empty `/run`.
 - The file tools of [`FileSystem`](filesystem.md) and [`Coder`](coder.md) run in the wrapper too, so they can't write outside the working directory either, even through a swapped-in symlink.
-- There is no network, not even loopback or Unix sockets. A test suite that starts a local server needs `network=True`. See [Network](#network).
+- There is no network, not even loopback or Unix sockets. A test suite that starts a local server needs `allow_internet_access=True`. See [Network](#network).
 - Background jobs keep running after the call and the run that started them, until something stops them. Commands share the host's process list.
 - The run's ref and `backend` are the wrapped workspace's, so continuing a run works as it does for that workspace.
 
@@ -92,9 +92,11 @@ By default, a seccomp filter, a kernel-level list of blocked system calls, stops
 
 Stream socket pairs still work, which language runtimes use between their own processes.
 
-Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `network=True`.
+Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `allow_internet_access=True`.
 
-`network=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
+`allow_internet_access=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
+
+`network` is the deprecated name of `allow_internet_access` and still works, with a warning.
 
 ### What it doesn't stop
 
@@ -117,7 +119,7 @@ For an agent you don't trust, give it its own user on the host, or use a VM-back
 
 The capability builds a `BubblewrapWorkspace` around the wrapped workspace. You can also use it directly, around any workspace. It is a [`WrapperWorkspace`](../workspace-custom.md#wrapping-a-workspace):
 
-```python {test="skip"}
+```python
 from pydantic_ai.workspaces import CommandResult, Workspace
 from pydantic_ai_harness import BubblewrapWorkspace, SSHWorkspaceBackend
 

@@ -66,7 +66,7 @@ Inspect the change and report findings by severity.
 Then add the library to your agent, with a
 [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/) to read it from:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Skills
@@ -76,6 +76,8 @@ agent = Agent(
     capabilities=[LocalWorkspace('.'), Skills('.agents/skills')],
 )
 ```
+
+[Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
 
 `Skills` does not search `.agents`, `.claude`, or your home directory
 automatically. Pass each library you want it to load; to layer several the way
@@ -116,7 +118,7 @@ To load skills that ship inside your application, keep `Skills` and pass
 workspace, and discovers, validates, and selects `SKILL.md` packages the same
 way. The agent needs no workspace of its own:
 
-```python {test="skip"}
+```python
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -186,7 +188,7 @@ Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_
 By default, all discovered skills are included. Use `include` or `exclude` to
 change the catalog for a particular agent:
 
-```python {test="skip"}
+```python
 from pydantic_ai_harness import Skills
 
 review_skills = Skills(
@@ -265,7 +267,7 @@ and child directories without `SKILL.md` are ignored.
 
 You can pass several libraries:
 
-```python {test="skip"}
+```python
 from pydantic_ai_harness import Skills
 
 skills = Skills([
@@ -286,7 +288,7 @@ have, and let a project's skill take precedence over a personal one with the
 same name. `Skills` skips a missing location by default, and one more option
 gives it the same precedence:
 
-```python {test="skip"}
+```python
 from pydantic_ai_harness import Skills
 
 skills = Skills(
@@ -315,6 +317,14 @@ If `.agents/skills` is a symlink to `.claude/skills`, or holds byte-identical
 copies of its `SKILL.md` files, as in many repositories, each skill is listed
 once. Only `SKILL.md` is compared: the first directory's bundled files are the
 ones the model is pointed at.
+
+[`Coder`](coder.md) bundles `Skills('.agents/skills', '.claude/skills')`. A
+`Skills` you bind yourself, on the agent or the run, replaces that discovery
+rather than adding to it, even when it reads other folders: list the project
+folders in yours, or pass `Coder(skills=False)` and keep only yours.
+A `Skills` a capability function or `DynamicCapability` returns is only known
+once the run starts, too late for that: with a `Coder` passed to the run, pass
+`Coder(skills=False)` there.
 
 ## Bundled files
 
@@ -420,14 +430,21 @@ The model decides when to load a skill. A host that also lets a person invoke a
 skill, such as a `/code-review src/app.py` command in a terminal client, reads
 the same catalog with `load` and renders the skill as a prompt:
 
-```python {test="skip"}
+```python {test="skip - needs a code-review skill in .agents/skills"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Skills
 
 skills = Skills('.agents/skills')
-catalog = await skills.load(LocalWorkspaceBackend('.'))
-review = next(skill for skill in catalog.skills if skill.name == 'code-review')
-result = await agent.run(review.render('src/app.py'))
+agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), skills])
+
+
+async def main():
+    catalog = await skills.load(LocalWorkspaceBackend('.'))
+    review = next(skill for skill in catalog.skills if skill.name == 'code-review')
+    result = await agent.run(review.render('src/app.py'))
+    print(result.output)
 ```
 
 `load` reads the libraries as a run would, without emitting warnings. Each
@@ -436,7 +453,7 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 
 | `reason` | Left out |
 |---|---|
-| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name |
+| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name, or past [`Coder`](coder.md)'s bundled-discovery limits (or the rest of a library past them) |
 | `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'` |
 | `'not_a_directory'` | A library path that is a file, unless `missing_directories='error'` |
 | `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |
@@ -483,7 +500,7 @@ capabilities:
 
 Register `Skills` when loading the spec:
 
-```python {test="skip"}
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import Skills
 
@@ -514,7 +531,7 @@ A flagged skill is left out of the catalog with a `UserWarning`, and a zero-dura
 
 ## Configuration
 
-```python {test="skip"}
+```python {test="skip - signature listing with defaults, not a complete call" lint="skip"}
 Skills(
     directories: str | Path | Sequence[str | Path],
     *,
@@ -535,6 +552,12 @@ whether a missing library, a duplicate skill name, or an unknown `include` or
 `exclude` name fails the run at its start.
 
 Two `Skills` on one agent combine into one catalog.
+
+## Telemetry
+
+`Skills` emits no spans of its own, apart from the scan decision below. It reads skill libraries through the run's workspace at the start of a run, and the model's `load_capability` and file reads are ordinary tool calls in core's tool spans.
+
+With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `artifact_scan.artifact='skill'` and an action of `skipped` or `withheld` (see [Artifact Scanning](artifact-scanning.md)); the matched text is recorded only when instrumentation includes content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
 
 ## Further reading
 
