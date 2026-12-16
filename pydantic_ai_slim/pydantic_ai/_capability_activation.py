@@ -22,7 +22,7 @@ from .capabilities.combined import (
 
 def _dispatcher(ctx: RunContext[AgentDepsT]) -> CombinedCapability[AgentDepsT]:
     root = ctx.root_capability
-    assert root is not None, 'activation needs the run`s root capability'
+    assert root is not None, "activation needs the run's root capability"
     root_capability: AbstractCapability[AgentDepsT] = root
     # A run with a single capability has no combination to dispatch through.
     return root_capability if isinstance(root_capability, CombinedCapability) else CombinedCapability([root_capability])
