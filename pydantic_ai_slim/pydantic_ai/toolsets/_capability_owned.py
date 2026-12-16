@@ -126,7 +126,14 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         if self._gate is not None:
             if not self._is_active(ctx):
-                return {}
+                from .._deferred_capabilities import context_code_unloaded_capability_ids
+
+                # Reconstruct the last offered definitions without activating an unloaded capability.
+                if resolve_capability_id(ctx, self.capability) not in context_code_unloaded_capability_ids(ctx):
+                    return {}
+                if self._gate.toolset is None and not self._lists_without_entering():
+                    return {}
+                return await self.list_tools(ctx)
             await self._activate(ctx)
         return await self.list_tools(ctx)
 
