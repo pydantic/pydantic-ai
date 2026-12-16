@@ -6,6 +6,7 @@ provider response can show, so the runs use `TestModel`.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -30,7 +31,11 @@ with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the slim install.
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-pytestmark = pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+pytestmark = [
+    pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed'),
+    # `LocalWorkspaceBackend` only supports POSIX hosts.
+    pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host'),
+]
 
 
 def workspace_spans(exporter: InMemorySpanExporter, root: Path) -> list[dict[str, object]]:
@@ -118,7 +123,7 @@ async def test_a_ref_made_by_the_call_is_recorded(instrumented: Instrumented) ->
 
     @agent.tool
     async def look(ctx: RunContext[object]) -> bool:
-        return await ctx.workspace.exists('notes.txt')
+        return await ctx.workspace.exists('/workspace/notes.txt')
 
     await agent.run('go', workspace=backend)
 
