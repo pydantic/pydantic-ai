@@ -291,7 +291,7 @@ async def test_cold_revocation_prepares_the_frozen_tool_once() -> None:
 
     @tools.tool_plain(prepare=prepare)
     def refund_status(order_id: str) -> str:
-        raise AssertionError('revoked tool executed')
+        raise AssertionError('revoked tool executed')  # pragma: no cover
 
     refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[tools], defer_loading=True)
     script = Script([])
@@ -395,10 +395,10 @@ async def test_a_non_reloadable_unload_is_folded_from_history_when_the_conversat
     assert len(_records(second.all_messages())) == 1
 
 
-async def test_refusing_many_calls_to_an_unloaded_capabilitys_tools_folds_the_history_once(
+async def test_refusing_many_calls_to_an_unloaded_capabilitys_tools_does_not_fold_the_history_per_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The unloads in history are folded once for a step, however many of its calls are refused."""
+    """The unloads in history are not folded again for each refused call: the run folds as often for five as for one."""
     agent = Script(['load_capability', 'close_for_good']).agent()
     _with_unloading_tool(agent)
     history = (await agent.run('Was I refunded?')).all_messages()
@@ -434,7 +434,7 @@ async def test_refusing_many_calls_to_an_unloaded_capabilitys_tools_folds_the_hi
         assert returns == [_REFUSED_FOR_GOOD] * calls
         return len(folds)
 
-    assert await refused(5) == await refused(1)
+    assert await refused(5) == await refused(1) == 5
 
 
 async def test_model_cannot_load_a_capability_the_application_unloaded_for_good() -> None:
@@ -525,7 +525,7 @@ async def test_the_model_is_told_which_tools_an_unload_took_away() -> None:
 async def test_a_model_that_withholds_deferred_schemas_is_told_of_the_unload_without_a_tool_removal_note() -> None:
     """The other side of the `tool_deferral_mode` branch: the removal has no tool search form, so no note names the tools.
 
-    The model is still told the capability was unloaded, and its instructions withdrawn; a call to its tools is refused.
+    The model is still told the capability was unloaded.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -780,7 +780,11 @@ class _Hooked(AbstractCapability[object]):
 
 
 async def test_hooks_and_model_settings_stop_applying_with_the_unload() -> None:
-    """From the request the unload is recorded on, the capability's hooks and model settings no longer apply."""
+    """The capability's model settings stop applying on the request the unload is recorded on, its hooks from the next.
+
+    The unload is queued by another capability's `before_model_request` hook, after the unloaded one's ran for that
+    request.
+    """
     hooked = _Hooked()
     temperatures: list[float | None] = []
     hooks = Hooks[object]()
