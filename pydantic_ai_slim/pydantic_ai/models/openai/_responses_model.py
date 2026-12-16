@@ -205,6 +205,7 @@ from ._errors import (
 from ._model_names import OpenAIModelName
 from ._model_response_streaming import ModelResponseStreamedResponse
 from ._native_tools import (
+    anthropic_search_history,
     map_code_interpreter_tool_call,
     map_code_interpreter_tool_param,
     map_file_search_tool_call,
@@ -3597,6 +3598,20 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
+        else:
+            self._map_prior_search(item, response_context, context)
+
+    def _map_prior_search(
+        self,
+        item: NativeToolCallPart | NativeToolReturnPart,
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        if self.system != 'openai' or response_context.message.provider_name != 'anthropic':
+            return
+        if text := anthropic_search_history(item, response_context.prior_searches):
+            context.openai_messages.append(responses.EasyInputMessageParam(role='assistant', content=text))
+            response_context.message_item = None
 
     def _map_web_search_with_results(
         self,
@@ -3744,6 +3759,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             elif item.tool_name.startswith(MCPServerTool.kind):
                 # MCP call result does not need to be sent back, just the fields off of `NativeToolCallPart`.
                 pass
+        else:
+            self._map_prior_search(item, response_context, context)
 
     def _map_response_thinking_part(
         self,
@@ -4098,6 +4115,7 @@ class _ResponsesMapModelResponseContext:
     file_search_item: responses.ResponseFileSearchToolCallParam | None = None
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None
     carried_thinkings: list[str] = field(default_factory=list[str])
+    prior_searches: dict[str, int] = field(default_factory=dict[str, int])
 
 
 def group_settled_portable_function_calls(

@@ -1205,6 +1205,8 @@ _(This example is complete, it can be run "as is")_
 
 For more complex multi-agent patterns, see the [multi-agent applications](multi-agent-applications.md) documentation.
 
+When you pass Anthropic history to OpenAI Responses, native web searches appear as assistant text in their original order. The text includes up to 1,024 characters of the query and titles and URLs from up to ten result blocks. Titles are limited to 256 characters and HTTP(S) URLs longer than 2,048 characters are omitted. Search results are untrusted data. This doesn't run the search again or change the stored messages. It can't recover searches missing from imported history.
+
 ## Editing existing messages
 
 To change the conversation mid-run, build *new* message objects rather than modifying existing ones: [inject new messages](#injecting-messages-mid-run) with `enqueue`, or prune, summarize, or otherwise rewrite the history the model receives with a [history processor](#processing-message-history). When you need to edit an earlier message — say, compacting a large tool output — copy it with [`dataclasses.replace`][dataclasses.replace], passing a new `parts` list of new (or reused) part objects; edited parts are likewise built with `replace` rather than modified. Replacing a message in the history and reassigning its `parts` list are both safe.

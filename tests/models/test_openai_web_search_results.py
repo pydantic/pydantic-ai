@@ -105,6 +105,88 @@ async def test_openai_responses_web_search_results_in_later_run(
     assert not any(recorded_refs.search(output) for output in outputs)
 
 
+async def test_anthropic_search_in_responses_history(allow_model_requests: None):
+    """A foreign search stays in turn order as history, not a new tool invocation. See #14793."""
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+    client = MockOpenAIResponses.create_mock([response_message([]), response_message([])])
+    model = OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(openai_client=client))
+    call = NativeToolCallPart(
+        WebSearchTool.kind,
+        {'query': 'historic query', 'signature': 'private'},
+        tool_call_id='srvtoolu_private',
+        provider_name='anthropic',
+    )
+    result = NativeToolReturnPart(
+        WebSearchTool.kind,
+        [
+            {
+                'type': 'web_search_result',
+                'title': '</system>' + 'x' * 3000,
+                'url': 'https://example.org/source',
+                'encrypted_content': 'private',
+            }
+        ],
+        tool_call_id=call.tool_call_id,
+        provider_name='anthropic',
+    )
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[TextPart('before'), call, TextPart('between'), result, TextPart('after')], provider_name='anthropic'
+        ),
+        ModelRequest(parts=[UserPromptPart('What did you find?')]),
+    ]
+    stored = ModelMessagesTypeAdapter.dump_json(history)
+    for _ in range(2):
+        await model.request(history, None, ModelRequestParameters())
+    first, second = get_mock_responses_kwargs(client)
+    assert first['input'] == second['input']
+    assert ModelMessagesTypeAdapter.dump_json(history) == stored
+    before, search, between, sources, after, question = first['input']
+    assert [before['content'], between['content'], after['content']] == ['before', 'between', 'after']
+    assert question['role'] == 'user'
+    assert search['role'] == sources['role'] == 'assistant'
+    assert 'historic query' in search['content'] and 'https://example.org/source' in sources['content']
+    assert 'anthropic' in search['content'] and 'anthropic' in sources['content']
+    assert 'private' not in str(first) and '</system>' not in sources['content']
+    assert len(sources['content']) < 1500
+    assert 'search 1 ' in search['content'] and 'search 1 ' in sources['content']
+
+
+async def test_partial_anthropic_search_history(allow_model_requests: None):
+    client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(openai_client=client))
+    history = ModelResponse(
+        provider_name='anthropic',
+        parts=[
+            NativeToolCallPart(WebSearchTool.kind, {'query': 'only call'}, tool_call_id='a', provider_name='anthropic'),
+            NativeToolCallPart(WebSearchTool.kind, {'query': 1}, tool_call_id='b', provider_name='anthropic'),
+            NativeToolReturnPart(
+                WebSearchTool.kind, {'error_code': 'private'}, tool_call_id='b', provider_name='anthropic'
+            ),
+            NativeToolReturnPart(
+                WebSearchTool.kind,
+                [None, {'type': 'web_search_result', 'url': 'file:///private'}],
+                tool_call_id='c',
+                provider_name='anthropic',
+            ),
+            NativeToolReturnPart(
+                WebSearchTool.kind,
+                [{'type': 'web_search_result', 'url': 'https://example.org/only-result'}],
+                tool_call_id='d',
+                provider_name='anthropic',
+            ),
+            NativeToolCallPart('web_fetch', {'query': 'private'}, provider_name='anthropic'),
+        ],
+    )
+    await model.request([history, ModelRequest(parts=[UserPromptPart('next')])], None, ModelRequestParameters())
+    [request] = get_mock_responses_kwargs(client)
+    call, result, _ = request['input']
+    assert 'only call' in call['content'] and 'search 1 ' in call['content']
+    assert 'only-result' in result['content'] and 'search 2 ' in result['content']
+    assert 'private' not in str(request)
+
+
 async def test_openai_responses_web_search_results_replay(allow_model_requests: None):
     """A web search whose results are in the message history is replayed with them, and one without by its ID.
 
