@@ -5567,6 +5567,21 @@ async def test_stream_output_fenced_partial_arrives_before_closing_fence():
     )
 
 
+async def test_run_truncated_fenced_output_is_validated_unstripped():
+    """Only streaming partial validation strips an open fence: a finished truncated response is validated as received."""
+
+    class CityLocation(BaseModel):
+        city: str
+
+    agent = Agent(
+        TestModel(custom_output_text='```json\n{"city": "Mexico'), output_type=PromptedOutput(CityLocation), retries=1
+    )
+    with capture_run_messages() as messages, pytest.raises(UnexpectedModelBehavior):
+        await agent.run('')
+
+    assert 'expected value at line 1 column 1' in repr(messages)
+
+
 async def test_iter_stream_structured_output():
     class CityLocation(BaseModel):
         city: str

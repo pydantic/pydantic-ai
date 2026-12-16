@@ -1285,7 +1285,7 @@ _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```
 _MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
-def strip_markdown_fences(text: str) -> str:
+def strip_markdown_fences(text: str, *, partial: bool = False) -> str:
     if text.startswith('{'):
         return text
 
@@ -1297,10 +1297,11 @@ def strip_markdown_fences(text: str) -> str:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
             return match.group(1)
-        # While a still-open fenced response is streaming there is no closing fence yet, so return the partial JSON
-        # so consumers can validate it incrementally. Only a single opening counts as a stream in progress: with
-        # more than one, the partial pattern would also capture text after the JSON, so leave such text alone.
-        if not _MARKDOWN_FENCE_OPENING_PATTERN.search(text, opening.end()):
+        # While a still-open fenced response is streaming there is no closing fence yet, so with `partial` return the
+        # partial JSON so consumers can validate it incrementally. Only a single opening counts as a stream in
+        # progress: with more than one, the partial JSON would also capture text after the object, so leave such
+        # text alone.
+        if partial and not _MARKDOWN_FENCE_OPENING_PATTERN.search(text, opening.end()):
             return text[opening.end() - 1 :]
 
     return text
