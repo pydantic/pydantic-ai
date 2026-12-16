@@ -161,6 +161,8 @@ SECRETS = {
     'capability_run_assigned_id': 'sentinel_capability_class',
     'bundle_class': 'SENTINEL_bundle_class',
     'toolset_class': 'SENTINEL_toolset_class',
+    # An id taken from run content, like a Harness skill's name.
+    'content_id': 'SENTINEL-content-id',
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
@@ -1064,6 +1066,25 @@ async def test_no_content_reaches_telemetry_from_the_run_composition(include_con
     check(
         exporter, include_content, {'capability_class', 'capability_run_assigned_id', 'toolset_class', 'bundle_class'}
     )
+
+
+class ContentIdCapability(AbstractCapability[object]):
+    """A capability whose `id` comes from run content, as a Harness skill's name does."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_content_id_a_factory_returns(include_content: bool) -> None:
+    """A content-derived id stays content when a capability function returns it, whose wrapper adopts the id."""
+    settings, exporter = redacted_setup(include_content)
+    content_id = ContentIdCapability()
+    content_id.id = SECRETS['content_id']
+    agent = Agent(TestModel(), capabilities=[lambda ctx: content_id, Instrumentation(settings=settings)])
+    await agent.run('go')
+
+    check(exporter, include_content, {'content_id'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])
