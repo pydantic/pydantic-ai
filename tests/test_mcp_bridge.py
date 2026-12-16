@@ -1383,7 +1383,8 @@ def deletes_server(deleted: list[str]) -> FastMCP:
     @server.tool
     def x_delete() -> str:
         """Delete the draft."""
-        deleted.append('x_delete')  # pragma: no cover - runs once the `RenamedToolset` xfail below is fixed
+        # Runs once the `RenamedToolset` fix lands; see `RENAMED_REDIRECTS`.
+        deleted.append('x_delete')  # pragma: no cover
         return 'deleted the draft'  # pragma: no cover
 
     return server
@@ -1405,10 +1406,7 @@ class RenameOutside(AbstractCapability[None]):
 RENAMED_REDIRECTS = pytest.mark.xfail(
     raises=AssertionError,
     strict=True,
-    reason=(
-        '`RenamedToolset.call_tool` maps a `name_map` key to its original name even for an inner tool it listed under '
-        "that key unrenamed, as the original wasn't there to rename: a native call to `x_delete` runs `delete` too."
-    ),
+    reason="`RenamedToolset` maps a call for a tool it didn't rename; fixed separately.",
 )
 
 
@@ -1453,7 +1451,7 @@ async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_c
 
     assert deleted == ([] if how == 'prefixed' else ['x_delete'])
     if how == 'renamed':
-        # Reached once the `RenamedToolset` xfail is fixed: until then, the assertion on `deleted` above fails.
+        # Reached once the `RenamedToolset` fix lands; until then, the assertion on `deleted` above fails.
         outcome = ('success', 'deleted the draft')  # pragma: no cover
     elif case == 'tool_search':
         # Search, inside the prefix, reveals `x_delete`, not `x_x_delete`, so the gate tool is never offered.
