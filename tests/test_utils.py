@@ -1469,11 +1469,11 @@ def test_strip_markdown_fences():
     assert strip_markdown_fences('```json\n{"foo": "bar"}\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\r\n{"foo": "bar"}\r\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\n{\n  "foo": "bar"\n}') == '{\n  "foo": "bar"\n}'
-    assert strip_markdown_fences('```json\n{"foo": "ba', partial=True) == '{"foo": "ba'
-    assert strip_markdown_fences('```json\r\n{"foo": "ba', partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\r\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
     assert strip_markdown_fences('```json\n{"foo": "ba') == '```json\n{"foo": "ba'
     assert (
-        strip_markdown_fences('```json\n{"a": 1\n```json\n{"b": 2', partial=True)
+        strip_markdown_fences('```json\n{"a": 1\n```json\n{"b": 2', allow_partial=True)
         == '```json\n{"a": 1\n```json\n{"b": 2'
     )
     assert (
