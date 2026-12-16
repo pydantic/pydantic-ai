@@ -63,7 +63,7 @@ from pydantic_ai_harness.code_mode import (
     SpeculativeCallEvictedEvent,
     SpeculativeCallMissedEvent,
 )
-from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.file_system import FILE_MANAGEMENT_TOOL_NAMES, FileSystem
 from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DelegationTasks
@@ -330,7 +330,9 @@ _READ_TOOLS = frozenset({'read_file'})
 
 _RUN_CODE = frozenset({'run_code'})
 
-_WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'create_directory', 'shell', 'run_code'})
+_WRITING_TOOLS = frozenset(
+    {'write_file', 'edit_file', 'create_directory', *FILE_MANAGEMENT_TOOL_NAMES, 'shell', 'run_code'}
+)
 """Tools whose guard a writable mount would bypass; eager `pathlib` writes run before `run_code`'s."""
 
 HOST_GUARDED_TOOLS = _READ_TOOLS | _WRITING_TOOLS

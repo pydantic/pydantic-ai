@@ -9,7 +9,13 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
-from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystem, FileSystemToolset, Replacement
+from pydantic_ai_harness.file_system import (
+    FILE_MANAGEMENT_TOOL_NAMES,
+    FILE_SYSTEM_TOOL_NAMES,
+    FileSystem,
+    FileSystemToolset,
+    Replacement,
+)
 
 from .._tool_calls import call_tool, call_tools
 
@@ -31,24 +37,24 @@ async def call(
 
 class TestContentHashes:
     async def test_schema_omits_expected_hash(self, tmp_path: Path) -> None:
+        tools = [*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]
+        hashed = ['write_file', 'edit_file', 'delete_file', 'move_file']
         model = TestModel(call_tools=[])
-        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path, content_hashes=False)]).run(
+        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path, content_hashes=False, tools=tools)]).run(
             'Inspect', workspace=LocalWorkspaceBackend(tmp_path)
         )
         assert model.last_model_request_parameters is not None
         schemas = {t.name: t.parameters_json_schema for t in model.last_model_request_parameters.function_tools}
-        assert 'expected_hash' not in schemas['write_file']['properties']
-        assert 'expected_hash' not in schemas['edit_file']['properties']
+        assert [name for name in hashed if 'expected_hash' in schemas[name]['properties']] == []
         assert 'replacements' in schemas['edit_file']['properties']
 
         model = TestModel(call_tools=[])
-        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path)]).run(
+        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path, tools=tools)]).run(
             'Inspect', workspace=LocalWorkspaceBackend(tmp_path)
         )
         assert model.last_model_request_parameters is not None
         schemas = {t.name: t.parameters_json_schema for t in model.last_model_request_parameters.function_tools}
-        assert 'expected_hash' in schemas['write_file']['properties']
-        assert 'expected_hash' in schemas['edit_file']['properties']
+        assert [name for name in hashed if 'expected_hash' in schemas[name]['properties']] == hashed
 
     async def test_results_omit_hashes(self, tmp_path: Path) -> None:
         written = await call(tmp_path, 'write_file', {'path': 'f.txt', 'content': 'one\ntwo\n'}, content_hashes=False)
@@ -262,12 +268,21 @@ class TestRootAboveTheWorkingDirectory:
         model = TestModel(call_tools=[])
         await Agent(
             model,
-            capabilities=[FileSystem(root_dir=tmp_path, tools=FILE_SYSTEM_TOOL_NAMES, content_hashes=content_hashes)],
+            capabilities=[
+                FileSystem(
+                    root_dir=tmp_path,
+                    tools=[*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES],
+                    content_hashes=content_hashes,
+                )
+            ],
         ).run('Inspect tools', workspace=LocalWorkspaceBackend(tmp_path))
         assert model.last_model_request_parameters is not None
         for tool in model.last_model_request_parameters.function_tools:
-            description = tool.parameters_json_schema['properties']['path']['description']
-            assert 'relative to the working directory' in description
+            properties = tool.parameters_json_schema['properties']
+            # `move_file` and `copy_file` take two paths, `source` and `destination`; the other tools take `path`.
+            names = ['source', 'destination'] if 'source' in properties else ['path']
+            for name in names:
+                assert 'relative to the working directory' in properties[name]['description']
 
     async def test_relative_paths_resolve_from_the_working_directory(self, tmp_path: Path) -> None:
         project = tmp_path / 'project'

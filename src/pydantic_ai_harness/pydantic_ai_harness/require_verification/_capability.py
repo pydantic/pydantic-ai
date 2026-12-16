@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from typing import Any
@@ -33,7 +33,14 @@ from pydantic_ai_harness._shell_command import (
 )
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness._warn import warn_deferred_control
-from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
+from pydantic_ai_harness.file_system._tool_kinds import (
+    COPY_FILE_KIND,
+    DELETE_FILE_KIND,
+    EDIT_FILE_KIND,
+    MOVE_FILE_KIND,
+    WRITE_FILE_KIND,
+    written_paths,
+)
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -106,7 +113,7 @@ _FAILED = (
 _CUT_TAIL = re.compile(re.escape(TRUNCATION_MARKER_START) + r', showing last (\d+) chars')
 _TRAILER_ROOM = 200
 """Characters a failure trailer needs at the end of a result: a tail cut shorter than this may have lost one."""
-_FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id)
+_FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, DELETE_FILE_KIND.id, MOVE_FILE_KIND.id, COPY_FILE_KIND.id)
 _SUPERVISOR = re.compile(r'PID: \d+ \(supervisor\b')
 """The handles header of the `shell` tool's result, before its output, log, and status lines."""
 
@@ -129,9 +136,10 @@ class VerificationRequiredPart(
 class RequireVerification(AbstractCapability[AgentDepsT]):
     """Send the agent back to verify its code edits before the run ends.
 
-    A successful `FileSystem` `write_file` or `edit_file` call, an ACP editor `write_file` call, or a shell
-    command matching `edit_commands`, is an edit and makes earlier verification results stale. A shell command matching
-    `verification_commands` records whether it passed. When the run would end after an edit and the
+    A successful `FileSystem` `write_file`, `edit_file`, `delete_file`, `move_file` or `copy_file` call, an ACP
+    editor `write_file` call, or a shell command matching `edit_commands`, is an edit and makes earlier verification
+    results stale. A shell command matching `verification_commands` records whether it passed. When the run would end
+    after an edit and the
     latest run of every verification command since then did not pass, a
     [`VerificationRequiredPart`][pydantic_ai_harness.require_verification.VerificationRequiredPart] carrying
     `instructions` is added and the model answers again, up to `max_attempts` times per run. A run that
@@ -228,14 +236,16 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         self._calls += 1
         edits_before = self._started.pop(call.tool_call_id, None)
         if tool_def.tool_kind in _FILE_EDIT_KINDS:
-            if not self._exempt(args.get('path')):
+            if not self._exempt(tool_def.tool_kind, args):
                 self._mark_edit()
         elif (command := shell_command(tool_def, args)) is not None:
             self._record_command(command, edits_before, result, background=starts_background_command(tool_def))
         return result
 
-    def _exempt(self, path: object) -> bool:
-        return isinstance(path, str) and any(fnmatch(path, pattern) for pattern in self.exempt_paths)
+    def _exempt(self, tool_kind: str | None, args: Mapping[str, Any]) -> bool:
+        """Whether every path a file edit changes, both of a move's, matches `exempt_paths`."""
+        paths = written_paths(tool_kind, args)
+        return paths is not None and all(any(fnmatch(path, pattern) for pattern in self.exempt_paths) for path in paths)
 
     def _edited_before_resume(self, messages: Sequence[ModelMessage], run_id: str | None) -> bool:
         """Whether an earlier run in this turn, which paused for its caller, made an edit."""
@@ -265,7 +275,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         """Whether a call from history was an edit: a `FileSystem` or ACP editor write, or a shell command matching `edit_commands`."""
         args = call.args_as_dict()
         if call.tool_kind in _FILE_EDIT_KINDS:
-            return not self._exempt(args.get('path'))
+            return not self._exempt(call.tool_kind, args)
         name = self._command_args.get(call.tool_name)
         command = None if name is None else args.get(name)
         return isinstance(command, str) and self._is_edit_command(command)

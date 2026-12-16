@@ -178,7 +178,8 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """
 
     content_hashes: bool = True
-    """Whether tool results report content hashes and `write_file`/`edit_file` accept `expected_hash`.
+    """Whether tool results report content hashes, and `write_file`, `edit_file`, `delete_file` and `move_file`
+    accept `expected_hash`.
 
     The hashes give a model optimistic concurrency control over a workspace
     that something else may also be editing. Turn them off for a single-writer
@@ -186,13 +187,23 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """
 
     tools: Sequence[str] = DEFAULT_TOOL_NAMES
-    """Which tools to register, from `FILE_SYSTEM_TOOL_NAMES`.
+    """Which tools to register, from `FILE_SYSTEM_TOOL_NAMES` and `FILE_MANAGEMENT_TOOL_NAMES`.
 
     The default is every tool that needs only the workspace's filesystem. Name
     `list_files` and `grep` to add the ripgrep-backed listing and search tools,
     which run the `rg` executable inside the workspace (the `coder` extra
-    installs it for a local workspace) and respect `.gitignore`.
+    installs it for a local workspace) and respect `.gitignore`. Name
+    `delete_file`, `move_file` and `copy_file` (`FILE_MANAGEMENT_TOOL_NAMES`) to
+    let the model delete, move and copy files, with the same path checks as `write_file`.
     `read_only` further narrows the selection to `READ_ONLY_TOOL_NAMES`.
+    """
+
+    create_parents: bool = field(default=False, kw_only=True)
+    """Whether `write_file`, `move_file` and `copy_file` create a missing parent directory of the file they write.
+
+    Off by default: a missing parent asks the model to call `create_directory` first. When on, each missing
+    directory passes the same path checks as `create_directory` and is announced to listeners as a
+    `create_directory` change before the file's own change.
     """
 
     max_retries: int | None = field(default=None, kw_only=True)
@@ -287,5 +298,6 @@ class FileSystem(AbstractCapability[AgentDepsT]):
                 max_retries=self.max_retries,
                 max_image_side=self.max_image_side,
                 max_media_bytes=self.max_media_bytes,
+                create_parents=self.create_parents,
             )
         return self._toolset

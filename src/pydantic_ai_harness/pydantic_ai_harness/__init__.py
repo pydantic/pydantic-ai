@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from .exa import ExaAgent, ExaSearch
     from .file_system import (
         DEFAULT_TOOL_NAMES as FILE_SYSTEM_DEFAULT_TOOL_NAMES,
+        FILE_MANAGEMENT_TOOL_NAMES,
         FILE_SYSTEM_TOOL_NAMES,
         READ_ONLY_TOOL_NAMES,
         RIPGREP_TOOL_NAMES,
@@ -248,6 +249,7 @@ __all__ = [
     'ExaAgent',
     'ExaSearch',
     'FallbackCompaction',
+    'FILE_MANAGEMENT_TOOL_NAMES',
     'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
     'FirecrawlSearch',
@@ -432,6 +434,7 @@ _LAZY_EXPORTS = {
     'ExaAgent': 'exa',
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
+    'FILE_MANAGEMENT_TOOL_NAMES': 'file_system',
     'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
     'FirecrawlSearch': 'firecrawl',

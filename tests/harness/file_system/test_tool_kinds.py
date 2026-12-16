@@ -24,18 +24,24 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
+    COPY_FILE_KIND,
     CREATE_DIRECTORY_KIND,
+    DELETE_FILE_KIND,
     EDIT_FILE_KIND,
     FILE_INFO_KIND,
+    FILE_MANAGEMENT_TOOL_NAMES,
     FILE_SYSTEM_TOOL_NAMES,
     FIND_FILES_KIND,
     GREP_KIND,
     LIST_DIRECTORY_KIND,
     LIST_FILES_KIND,
+    MOVE_FILE_KIND,
     READ_FILE_KIND,
     SEARCH_FILES_KIND,
     WRITE_FILE_KIND,
+    CopyFileCallPart,
     CreateDirectoryCallPart,
+    DeleteFileCallPart,
     EditFileCallPart,
     FileInfoCallPart,
     FileSystem,
@@ -43,11 +49,14 @@ from pydantic_ai_harness.file_system import (
     GrepCallPart,
     ListDirectoryCallPart,
     ListFilesCallPart,
+    MoveFileCallPart,
     ReadFileCallPart,
     ReadFileReturnPart,
     SearchFilesCallPart,
     WriteFileCallPart,
 )
+
+ALL_TOOL_NAMES = (*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES)
 
 KINDS: dict[str, ToolKind] = {
     'read_file': READ_FILE_KIND,
@@ -60,6 +69,9 @@ KINDS: dict[str, ToolKind] = {
     'file_info': FILE_INFO_KIND,
     'list_files': LIST_FILES_KIND,
     'grep': GREP_KIND,
+    'delete_file': DELETE_FILE_KIND,
+    'move_file': MOVE_FILE_KIND,
+    'copy_file': COPY_FILE_KIND,
 }
 
 CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
@@ -76,6 +88,9 @@ CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
     'file_info': (FileInfoCallPart, {'path': 'a.txt'}),
     'list_files': (ListFilesCallPart, {'glob': '*.py'}),
     'grep': (GrepCallPart, {'pattern': 'x', 'ignore_case': True, 'literal': False, 'context': 2}),
+    'delete_file': (DeleteFileCallPart, {'path': 'a.txt', 'expected_hash': 'abc'}),
+    'move_file': (MoveFileCallPart, {'source': 'a.txt', 'destination': 'b.txt', 'expected_hash': None}),
+    'copy_file': (CopyFileCallPart, {'source': 'a.txt', 'destination': 'b.txt'}),
 }
 
 
@@ -88,14 +103,14 @@ async def _tool_defs(tmp_path: Path, capability: AbstractCapability[object]) -> 
 
 class TestFileSystemToolKinds:
     def test_every_tool_has_a_kind(self) -> None:
-        assert set(KINDS) == set(FILE_SYSTEM_TOOL_NAMES)
+        assert set(KINDS) == set(ALL_TOOL_NAMES)
         assert {name: kind.id for name, kind in KINDS.items()} == {
-            name: f'file_system.{name}' for name in FILE_SYSTEM_TOOL_NAMES
+            name: f'file_system.{name}' for name in ALL_TOOL_NAMES
         }
 
     @pytest.mark.parametrize('content_hashes', [True, False])
     async def test_definitions_carry_kinds(self, tmp_path: Path, content_hashes: bool) -> None:
-        capability = FileSystem[object](tools=FILE_SYSTEM_TOOL_NAMES, content_hashes=content_hashes)
+        capability = FileSystem[object](tools=ALL_TOOL_NAMES, content_hashes=content_hashes)
         assert await _tool_defs(tmp_path, capability) == {name: kind.id for name, kind in KINDS.items()}
 
     async def test_kinds_survive_a_prefix(self, tmp_path: Path) -> None:
@@ -105,7 +120,7 @@ class TestFileSystemToolKinds:
             'fs_grep': GREP_KIND.id,
         }
 
-    @pytest.mark.parametrize('name', FILE_SYSTEM_TOOL_NAMES)
+    @pytest.mark.parametrize('name', ALL_TOOL_NAMES)
     def test_call_part_round_trips(self, name: str) -> None:
         part_type, args = CALLS[name]
         response = ModelResponse(parts=[ToolCallPart(f'renamed_{name}', args, tool_kind=KINDS[name].id)])

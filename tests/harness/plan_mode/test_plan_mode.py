@@ -49,6 +49,7 @@ from pydantic_ai_harness import (
     Planning,
     SlidingWindowCompaction,
 )
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FILE_MANAGEMENT_TOOL_NAMES
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, approval_ask
 from pydantic_ai_harness.plan_mode import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS as MODULE_INSTRUCTIONS,
@@ -162,6 +163,30 @@ async def test_active_plan_mode_denies_writes_commands_and_writable_delegates(tm
     assert (tmp_path / 'hello.txt').read_text() == 'hello'
     assert ran_commands == []
     assert delegated == ['reader']
+
+
+async def test_active_plan_mode_denies_deleting_moving_and_copying(tmp_path: Path) -> None:
+    (tmp_path / 'hello.txt').write_text('hello')
+    agent = Agent(
+        _calls(
+            ('delete_file', {'path': 'hello.txt'}),
+            ('move_file', {'source': 'hello.txt', 'destination': 'moved.txt'}),
+            ('copy_file', {'source': 'hello.txt', 'destination': 'copied.txt'}),
+        ),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+            PlanMode(),
+        ],
+    )
+
+    result = await agent.run('plan this')
+
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['denied'] * 3
+    assert all('file writes are disabled' in str(part.content) for part in returns)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['hello.txt']
 
 
 async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -> None:
