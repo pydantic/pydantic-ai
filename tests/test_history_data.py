@@ -166,6 +166,7 @@ def test_a_cap_smaller_than_any_element_keeps_the_newest_inside_its_own_tags() -
 def test_the_note_says_the_history_is_data() -> None:
     assert 'data for you to read' in HISTORY_AS_DATA_NOTE
     assert '`authority`' in HISTORY_AS_DATA_NOTE
+    assert '`origin`' in HISTORY_AS_DATA_NOTE
 
 
 def test_a_cap_too_small_for_an_element_and_its_tags_shows_nothing() -> None:
