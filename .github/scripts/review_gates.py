@@ -577,42 +577,66 @@ def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
     return names
 
 
-def _effective_cooldown(github: ReviewGitHub, directory: str, ref: str) -> _Uv | None:
-    """The cutoffs uv applies in `directory` at `ref`: `uv.toml` when it exists, else `pyproject.toml`. `None`: neither."""
+def _cooldown_text(github: ReviewGitHub, path: str, ref: str) -> str | None:
+    """A cooldown file's text; a file that is not UTF-8 is unreadable, and its raw bytes tell it from another."""
+    try:
+        return github.file_text(path, ref)
+    except UnicodeDecodeError as error:
+        raise _UnreadableCooldown(
+            f'Cannot read the dependency cooldown keys of {path}: UnicodeDecodeError.',
+            hashlib.sha256(error.object).hexdigest(),
+        ) from error
+
+
+def _cooldown_file(github: ReviewGitHub, directory: str, ref: str) -> tuple[str, str] | None:
+    """The file uv reads in `directory` at `ref`, as its path and text: `uv.toml` when it exists, else `pyproject.toml`."""
     for name in ('uv.toml', COOLDOWN_PROJECT):
         path = str(PurePosixPath(directory, name))
-        if (text := github.file_text(path, ref)) is not None:
-            return _uv_config(path, text)
+        if (text := _cooldown_text(github, path, ref)) is not None:
+            return path, text
     return None
+
+
+def _effective_cooldown(github: ReviewGitHub, directory: str, ref: str) -> _Uv | None:
+    """The cutoffs uv applies in `directory` at `ref`. `None`: neither file exists."""
+    found = _cooldown_file(github, directory, ref)
+    return None if found is None else _uv_config(*found)
 
 
 def _widened_directories(
     github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile]
-) -> tuple[dict[str, list[str]], dict[str, str]]:
-    """The widened keys of each directory a changed file is in or left, and the source directory of each move."""
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """The widened keys of each directory a changed file is in or left, and the source directories of each move."""
     merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
-    # A directory a file moved into starts from the cutoffs of the directory it came from.
-    sources: dict[str, str] = {}
+    # A directory that a renamed file moved into starts from the directory the file set the cutoffs of.
+    sources: dict[str, list[str]] = {}
     directories: set[str] = set()
     for file in files:
         directory = str(PurePosixPath(file.filename).parent)
         directories.add(directory)
-        if file.previous_filename:
-            sources[directory] = str(PurePosixPath(file.previous_filename).parent)
-            directories.add(sources[directory])
+        if file.status == 'renamed' and file.previous_filename:
+            source = str(PurePosixPath(file.previous_filename).parent)
+            directories.add(source)
+            if (found := _cooldown_file(github, source, merge_base)) and found[0] == file.previous_filename:
+                sources.setdefault(directory, []).append(source)
         if (
             PurePosixPath(file.filename).name in COOLDOWN_FILES
             and file.status != 'removed'
-            and github.file_text(file.filename, pull.head.sha) is None
+            and _cooldown_text(github, file.filename, pull.head.sha) is None
         ):
             raise GateError(f'Cannot read {file.filename} at the head.')
     widened: dict[str, list[str]] = {}
     for directory in sorted(directories):
+        new = _effective_cooldown(github, directory, pull.head.sha) or _Uv()
         old = _effective_cooldown(github, directory, merge_base)
-        if old is None and directory in sources:
-            old = _effective_cooldown(github, sources[directory], merge_base)
-        new = _effective_cooldown(github, directory, pull.head.sha)
-        if names := widened_exemptions(old or _Uv(), new or _Uv()):
+        bases = (
+            [old]
+            if old is not None
+            else [_effective_cooldown(github, src, merge_base) for src in sources.get(directory, [])]
+        )
+        if names := list(
+            dict.fromkeys(name for base in bases or [None] for name in widened_exemptions(base or _Uv(), new))
+        ):
             widened[directory] = names
     return widened, sources
 
@@ -660,7 +684,10 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
             try:
                 config = (
                     _effective_cooldown(github, directory, sha)
-                    or (_effective_cooldown(github, sources[directory], sha) if directory in sources else None)
+                    or next(
+                        filter(None, (_effective_cooldown(github, src, sha) for src in sources.get(directory, []))),
+                        None,
+                    )
                     or _Uv()
                 )
             except _UnreadableCooldown as error:

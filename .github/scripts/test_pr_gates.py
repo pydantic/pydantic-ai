@@ -3518,3 +3518,49 @@ def test_two_different_unreadable_pushed_states_exclude_the_pusher_between_them(
 @pytest.mark.parametrize('cutoff', [f'{"9" * 30} days', f'P{"9" * 5000}D'])
 def test_a_duration_no_timedelta_holds_counts_as_a_later_cutoff(cutoff: str) -> None:
     assert verdicts(cooldown_github(pyproject(), pyproject(cutoff), reviews=[]))['cooldown'].failures
+
+
+@dataclass
+class NonUtf8(ReviewGitHub):
+    """A cooldown file whose bytes are not UTF-8 at the given commits."""
+
+    broken: set[str] = field(default_factory=set[str])
+
+    def file_text(self, path: str, ref: str) -> str | None:
+        if path == PYPROJECT and ref in self.broken:
+            raise UnicodeDecodeError('utf-8', ref.encode(), 0, 1, 'invalid start byte')
+        return super().file_text(path, ref)
+
+
+def non_utf8(
+    *refs: str, reviews: list[review_gates.Review] | None = None, pushes: list[review_gates.Push] | None = None
+) -> NonUtf8:
+    github = cooldown_github(pyproject(), WIDENED, reviews=reviews, pushes=pushes)
+    return NonUtf8(**vars(github), broken=set(refs))
+
+
+def test_a_cooldown_file_that_is_not_utf8_fails_only_the_cooldown_status() -> None:
+    github = non_utf8(HEAD, reviews=[review()])
+    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert {gate: state for _, gate, state in github.statuses} == {
+        'douwebot': 'success',
+        'github-dir': 'success',
+        'dispositions': 'success',
+        'cooldown': 'failure',
+    }
+
+
+def test_a_pushed_commit_with_a_cooldown_file_that_is_not_utf8_excludes_its_pusher() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = non_utf8(BRANCHED, pushes=pushes)
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_renamed_file_carries_over_only_cutoffs_it_set() -> None:
+    """A file that did not set the source directory's cutoffs does not hand them to its new directory."""
+    github = cooldown_github(pyproject(), pyproject(), reviews=[])
+    github.files = [ChangedFile(filename='newproj/uv.toml', previous_filename='notes.toml', status='renamed')]
+    github.texts[('newproj/uv.toml', HEAD)] = '[exclude-newer-package]\nlogfire = false'
+    assert verdicts(github)['cooldown'].failures
+    github.files = [ChangedFile(filename='newproj/uv.toml', previous_filename='uv.toml', status='copied')]
+    assert verdicts(github)['cooldown'].failures

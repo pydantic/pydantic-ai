@@ -299,8 +299,9 @@ It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves 
 `exclude-newer` moving later, to `false` or being removed. Removing or tightening an exemption does not trigger it. A
 cutoff the gate cannot order against the old one (a timestamp against a duration, or a value it cannot parse) counts as
 later. A changed file that does not parse, at the merge base or the head, fails this gate only, and the job. A directory
-that a file left or entered is judged against itself, and a directory a file moved into starts from the cutoffs of the
-directory it came from. Moving the file that sets the global cutoff away from a directory removes it there. A duration
+that a file left or entered is judged against itself. A directory with no `uv.toml` or `pyproject.toml` at the merge
+base starts from the cutoffs of each directory a renamed file came from, when that file set them there (its `uv.toml`, or
+its `pyproject.toml` when the directory had no `uv.toml`). A file that is not UTF-8 reads as unreadable. Moving the file that sets the global cutoff away from a directory removes it there. A duration
 no timedelta can hold counts as later.
 When it triggers, it passes only when a `User` with `write` or `admin` permission has an `APPROVED` review on the current
 head (the review's `commit_id` is the head) that no later review of theirs requested changes on or dismissed. That
