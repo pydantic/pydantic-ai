@@ -46,18 +46,20 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
     matchers = _compile_schema_patterns(json_schema)
     # `pattern` checks use pydantic-core's linear-time regex engine rather than Python's backtracking `re`, so
     # crafted model output can't stall the event loop on a pattern like `^(a+)+$`.
+    overrides: dict[str, Callable[..., Iterator[Any]]] = {
+        # `jsonschema` compares every pair of items when it can't sort them, as for objects, which is quadratic.
+        'uniqueItems': _unique_items,
+        # `jsonschema` collects every error in each branch, so only the first ones per branch are kept.
+        'anyOf': _any_of,
+        'oneOf': _one_of,
+        'pattern': _pattern_keyword(matchers),
+        'patternProperties': _pattern_properties_keyword(matchers),
+        'additionalProperties': _additional_properties_keyword(matchers),
+    }
+    # Only keywords the dialect has are replaced, so a Draft 3 schema doesn't start enforcing `anyOf` and `oneOf`.
     validator_class: Any = cast(Any, extend)(
         base_validator,
-        {
-            # `jsonschema` compares every pair of items when it can't sort them, as for objects, which is quadratic.
-            'uniqueItems': _unique_items,
-            # `jsonschema` collects every error in each branch, so only the first ones per branch are kept.
-            'anyOf': _any_of,
-            'oneOf': _one_of,
-            'pattern': _pattern_keyword(matchers),
-            'patternProperties': _pattern_properties_keyword(matchers),
-            'additionalProperties': _additional_properties_keyword(matchers),
-        },
+        {keyword: check for keyword, check in overrides.items() if keyword in base_validator.VALIDATORS},
     )
     # An empty registry resolves references inside the schema and never fetches a remote one.
     # A `$schema` would make `jsonschema` switch back to its stock validator, which checks patterns with Python's `re`,

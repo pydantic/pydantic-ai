@@ -4324,6 +4324,22 @@ def test_structured_dict_validate_keeps_a_bounded_number_of_branch_problems(
     assert len(reported) == 21
 
 
+def test_structured_dict_validate_ignores_any_of_and_one_of_in_draft_3():
+    """Draft 3 has no `anyOf` or `oneOf`, so they're ignored there, as `jsonschema` does.
+
+    It feeds output only a later dialect would reject, which no provider sends on demand, so this is a unit test.
+    """
+    schema = {
+        '$schema': 'http://json-schema.org/draft-03/schema#',
+        'type': 'object',
+        'properties': {'n': {'anyOf': [{'type': 'string'}], 'oneOf': [{'type': 'string'}]}},
+    }
+    assert validator_for(schema)(schema).is_valid({'n': 1})
+    agent = Agent(TestModel(custom_output_args={'n': 1}), output_type=StructuredDict(schema, validate=True))
+
+    assert agent.run_sync('Count').output == {'n': 1}
+
+
 def test_structured_dict_validate_one_of_rejects_output_valid_under_several_branches():
     """`oneOf` still rejects output that more than one branch accepts, and accepts output exactly one branch does.
 
