@@ -27,7 +27,6 @@ import anyio
 import pydantic_core
 import pytest
 from anyio.from_thread import BlockingPortal, start_blocking_portal
-from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, create_model
 from pydantic_core import SchemaValidator, core_schema
@@ -1665,23 +1664,23 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
     async def test_a_single_unawaited_call_is_named_in_the_singular(self) -> None:
         """The note counts one call as one call."""
 
-        async def hang() -> str:
-            """Never return."""
-            await anyio.Event().wait()
-            raise AssertionError('unreachable')
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
 
-        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(hang))
+        # A `sequential=True` tool's call runs to completion where it's made, so it has always run by the end.
+        wrapper = CodeMode[object]().get_wrapper_toolset(FunctionToolset[object](tools=[Tool(record, sequential=True)]))
         assert isinstance(wrapper, CodeModeToolset)
         ctx = await build_ctx(None, wrapper)
         tools = await wrapper.get_tools(ctx)
 
-        result = await wrapper.call_tool('run_code', {'code': 'a = hang()\n"done"'}, ctx, tools['run_code'])
+        result = await wrapper.call_tool('run_code', {'code': 'a = record(value=1)\n"done"'}, ctx, tools['run_code'])
 
         assert result.return_value == snapshot(
             {
                 'output': """\
 1 nested tool call was not awaited, so the code got an unresolved future instead of its result, but it started anyway:
-- hang({}) was stopped when the code finished, before it returned, and may already have applied its change: check its effect before calling it again
+- record({'value': 1}) returned 'recorded 1'
 Calling it again repeats whatever it already did. Use `await` to get a result.\
 """,
                 'result': 'done',
@@ -1750,7 +1749,7 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
 
     async def test_issue_17207_unawaited_calls_returned_from_a_function_are_listed(self) -> None:
-        """The issue's snippet: both calls are listed, whether or not each finished before the code did."""
+        """The issue's snippet: both calls are listed with what they returned."""
         responses = iter(
             [
                 ModelResponse(
@@ -1777,8 +1776,10 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             FunctionModel(lambda _messages, _info: next(responses)), capabilities=[CodeMode(tools=['record'])]
         )
 
-        @agent.tool_plain
-        def record(value: int) -> str:
+        # `sequential=True` runs each call to completion where it's made, so the output doesn't depend on
+        # whether a call got to start before the code ended.
+        @agent.tool_plain(sequential=True)
+        async def record(value: int) -> str:
             """Record a value."""
             return f'recorded {value}'
 
@@ -1786,14 +1787,17 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         [returned] = [
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
         ]
-        # Whether each call finished before the code did is a race, so only the listing itself is pinned.
-        assert returned.content == {
-            'result': ['<coroutine external_future(0)>', '<coroutine external_future(1)>'],
-            'output': IsStr(
-                regex=r"2 nested tool calls were not awaited.*\n- record\(\{'value': 1\}\) .*\n- record\(\{'value': 2\}\) .*",
-                regex_flags=re.DOTALL,
-            ),
-        }
+        assert returned.content == snapshot(
+            {
+                'output': """\
+2 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- record({'value': 2}) returned 'recorded 2'
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': ['<coroutine external_future(0)>', '<coroutine external_future(1)>'],
+            }
+        )
 
     async def test_awaited_calls_add_nothing_to_the_result(self) -> None:
         """A snippet that awaits every call gets the same result as before unawaited calls were listed."""
