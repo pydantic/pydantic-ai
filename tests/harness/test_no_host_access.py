@@ -1,0 +1,192 @@
+"""A capability given a run workspace reaches files and processes only through it, never the host (#18133).
+
+The host holds the same paths as the workspace with different content, and is the process's working
+directory and home. An audit hook trips on any file or directory the process opens under the host
+directory or at a workspace path, and on any process it starts, while a capability runs.
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import sys
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.skills import Skills
+
+from ..workspace_fakes import FakeWorkspace
+
+_PROCESS_EVENTS = frozenset({'subprocess.Popen', 'os.posix_spawn', 'os.exec', 'os.system', 'os.spawn', 'os.fork'})
+_PATH_EVENTS = frozenset({'open', 'os.listdir', 'os.scandir'})
+
+
+class _Tripwire:
+    def __init__(self, roots: tuple[str, ...]) -> None:
+        # The first root is the process's working directory, against which a relative path resolves.
+        self.roots = roots
+        self.armed = False
+        self.trips: list[tuple[str, str]] = []
+
+    def check(self, event: str, args: tuple[Any, ...]) -> None:
+        if not self.armed:
+            return
+        if event in _PROCESS_EVENTS:
+            self.trips.append((event, repr(args[:2])))
+        elif event in _PATH_EVENTS and args and isinstance(args[0], str | bytes | os.PathLike):
+            # Not `os.path.abspath`, which reads the working directory: a blocking call on the event loop.
+            path = posixpath.normpath(posixpath.join(self.roots[0], os.fsdecode(args[0])))  # pyright: ignore[reportUnknownArgumentType]
+            if any(path == root or path.startswith(f'{root}/') for root in self.roots):
+                self.trips.append((event, path))
+
+
+_tripwires: list[_Tripwire] = []
+
+
+def _audit(event: str, args: tuple[Any, ...]) -> None:
+    for tripwire in _tripwires:
+        tripwire.check(event, args)
+
+
+# An audit hook can't be removed, so one is installed for the module and does nothing unless a test arms it.
+sys.addaudithook(_audit)
+
+
+_WORKSPACE_FILES = {
+    '/workspace/AGENTS.md': b'Workspace rules.',
+    '/workspace/notes.txt': b'Workspace notes.',
+    '/workspace/skills/guide/SKILL.md': b'---\ndescription: Workspace guide.\n---\n\nWorkspace directions.\n',
+}
+
+
+@pytest.fixture
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Tripwire]:
+    """A host that holds the workspace's paths with other content, as the working directory and home."""
+    root = tmp_path / 'host'
+    for path in _WORKSPACE_FILES:
+        relative = path.removeprefix('/workspace/')
+        for base in (root, root / 'workspace', root / 'home'):
+            (base / relative).parent.mkdir(parents=True, exist_ok=True)
+            (base / relative).write_text(
+                f'---\ndescription: Host {relative}.\n---\n\nHost content.\n', encoding='utf-8'
+            )
+    monkeypatch.chdir(root)
+    monkeypatch.setenv('HOME', str(root / 'home'))
+    tripwire = _Tripwire((str(root), '/workspace'))
+    _tripwires.append(tripwire)
+    try:
+        yield tripwire
+    finally:
+        _tripwires.remove(tripwire)
+
+
+def _tool_returns(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.model_response_str()
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+def _calling(*calls: tuple[str, dict[str, Any]], seen: list[list[ModelMessage]]) -> FunctionModel:
+    """Make `calls` in one step, then finish; record the messages of every step."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(name, args, tool_call_id=f'call-{i}') for i, (name, args) in enumerate(calls)]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        response = respond(messages, info)
+        if calls := response.tool_calls:
+            yield {
+                i: DeltaToolCall(name=call.tool_name, json_args=call.args_as_json_str(), tool_call_id=call.tool_call_id)
+                for i, call in enumerate(calls)
+            }
+        else:
+            yield response.text or ''
+
+    return FunctionModel(respond, stream_function=stream)
+
+
+async def _run(
+    host: _Tripwire, workspace: FakeWorkspace, capability: Any, *calls: tuple[str, dict[str, Any]]
+) -> list[list[ModelMessage]]:
+    seen: list[list[ModelMessage]] = []
+    agent: Agent[None, str] = Agent(_calling(*calls, seen=seen), capabilities=[capability])
+    host.armed = True
+    try:
+        await agent.run('go', workspace=workspace)
+    finally:
+        host.armed = False
+    return seen
+
+
+class TestNoHostAccess:
+    async def test_a_direct_host_read_trips_the_fixture(self, host: _Tripwire) -> None:
+        host.armed = True
+        Path('notes.txt').read_text(encoding='utf-8')
+        host.armed = False
+
+        assert host.trips == [('open', str(Path.cwd() / 'notes.txt'))]
+
+    async def test_file_system_reads_lists_and_writes_the_workspace(self, host: _Tripwire) -> None:
+        workspace = FakeWorkspace('files', dict(_WORKSPACE_FILES))
+
+        seen = await _run(
+            host,
+            workspace,
+            FileSystem(),
+            ('read_file', {'path': 'notes.txt'}),
+            ('list_directory', {'path': '.'}),
+            ('write_file', {'path': 'out.txt', 'content': 'written'}),
+        )
+
+        returns = _tool_returns(seen[-1])
+        assert 'Workspace notes.' in returns[0]
+        assert 'Host' not in ''.join(returns)
+        assert workspace.files['/workspace/out.txt'] == b'written'
+        assert not (Path.cwd() / 'out.txt').exists()
+        assert host.trips == []
+
+    async def test_shell_runs_commands_in_the_workspace(self, host: _Tripwire) -> None:
+        workspace = FakeWorkspace('commands', dict(_WORKSPACE_FILES))
+
+        await _run(host, workspace, Shell(), ('run_command', {'command': 'cat notes.txt'}))
+
+        assert any('cat notes.txt' in str(command) for command in workspace.commands)
+        assert host.trips == []
+
+    async def test_repo_context_loads_instructions_from_the_workspace(self, host: _Tripwire) -> None:
+        workspace = FakeWorkspace('repo', dict(_WORKSPACE_FILES))
+
+        seen = await _run(host, workspace, RepoContext[None]())
+
+        instructions = seen[0][0].instructions if isinstance(seen[0][0], ModelRequest) else None
+        assert instructions is not None and 'Workspace rules.' in instructions
+        assert 'Host' not in instructions
+        assert host.trips == []
+
+    async def test_skills_discovers_skills_in_the_workspace(self, host: _Tripwire) -> None:
+        workspace = FakeWorkspace('skills', dict(_WORKSPACE_FILES))
+
+        seen = await _run(host, workspace, Skills[None]('skills'))
+
+        instructions = seen[0][0].instructions if isinstance(seen[0][0], ModelRequest) else None
+        assert instructions is not None and 'Workspace guide.' in instructions
+        assert 'Host' not in instructions
+        assert host.trips == []
