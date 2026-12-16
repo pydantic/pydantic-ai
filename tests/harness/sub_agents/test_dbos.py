@@ -8,14 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, SetToolMetadata
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, SetToolMetadata
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
+from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
@@ -333,3 +334,57 @@ async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(d
         await workflow()
     assert await dbos.list_workflow_steps_async(workflow_id) == []
     assert calls == []
+
+
+async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(dbos: DBOS, tmp_path: Path) -> None:
+    """Skills can journal discovery before DBOS refuses the delegate toolset, but agent discovery never starts."""
+    calls: list[str] = []
+
+    class DiskAgents(SubAgents[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            calls.append('agent folders')  # pragma: no cover
+            await super().before_run(ctx)  # pragma: no cover
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def run(name: str, capabilities: list[AbstractCapability[None]]) -> list[str]:
+        agent = Agent(
+            FunctionModel(model),
+            name=name,
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path, authority='user'),
+                *capabilities,
+                DBOSDurability[None](parallel_execution_mode='sequential'),
+            ],
+        )
+
+        @DBOS.workflow(name=name)
+        async def workflow() -> str:
+            return (await agent.run('go')).output
+
+        workflow_id = str(uuid.uuid4())
+        with SetWorkflowID(workflow_id):
+            if name == 'skills_only':
+                assert await workflow() == 'done'
+            else:
+                with pytest.raises(UserError, match='DynamicToolset cannot be added at runtime with DBOS'):
+                    await workflow()
+        return [
+            step['function_name'].removeprefix(f'{name}__')
+            for step in await dbos.list_workflow_steps_async(workflow_id)
+        ]
+
+    control = await run('skills_only', [Skills[None]('skills')])
+    assert calls == ['model']
+    calls.clear()
+    for name in ('skills_first', 'disk_first'):
+        skills = Skills[None]('skills')
+        disk = DiskAgents(agent_folders='agents')
+        steps = await run(name, [skills, disk] if name == 'skills_first' else [disk, skills])
+        assert calls == []
+        assert steps == control[: len(steps)]
+        assert steps[0] == 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
+        assert 'capability__workspace.call' in steps

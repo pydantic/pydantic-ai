@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Generic, TypeVar
 
 from pydantic_ai._enqueue import PendingMessagePlacement
 from pydantic_ai.messages import (
@@ -16,7 +16,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import RunContext
 
-PartT = TypeVar('PartT', bound=DataCapabilityPart[Any])
+PartT = TypeVar('PartT', bound=DataCapabilityPart[str])
 
 
 @dataclass
@@ -36,7 +36,7 @@ class KeptParts(Generic[PartT]):
     _compaction: CompactionPart | None = field(default=None, init=False)
     """The latest compaction checked against, after which an enqueued part may be gone."""
 
-    def enqueue_missing(self, ctx: RunContext[Any], *, placement: PendingMessagePlacement = 'append') -> None:
+    def enqueue_missing(self, ctx: RunContext[object], *, placement: PendingMessagePlacement = 'append') -> None:
         """Enqueue each part the history the model sees doesn't hold with the same content."""
         if not self.parts:
             return

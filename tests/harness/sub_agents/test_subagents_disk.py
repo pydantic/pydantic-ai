@@ -1064,6 +1064,25 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert seen.child_tools == []
         assert 'helper' not in _built(cap)  # User definitions don't outlive the run in the shared cache.
 
+    async def test_rewriting_a_user_delegate_does_not_grow_the_shared_cache(self, tmp_path: Path) -> None:
+        seen = _Seen()
+        parent, child = _delegating(seen, 'helper')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={'helper': AgentOverride(model=child)}
+        )
+        agent = Agent(parent, capabilities=[cap, LocalWorkspace(tmp_path, authority='user')])
+
+        for body in ('Read the brief.', 'Review the revised brief.'):
+            _write_agent(tmp_path / '.agents' / 'agents', 'helper.md', body)
+            seen.parent.clear()
+            result = await agent.run('go')
+            assert _delegate_returns(result) == ['found it']
+            assert _framed(seen.child[-1]) == [
+                '<agent_message>Look up X.</agent_message>',
+                f'<agent_definition>{body}</agent_definition>',
+            ]
+            assert _built(cap) == {}
+
     async def test_a_user_definition_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'helper.md', 'Help out.')
         agent: Agent[None, str] = Agent(

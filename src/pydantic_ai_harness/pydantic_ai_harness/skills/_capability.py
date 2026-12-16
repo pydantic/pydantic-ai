@@ -707,7 +707,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         return advice
 
 
-async def _operator_wins(ctx: RunContext[Any]) -> bool:
+async def _operator_wins(ctx: RunContext[object]) -> bool:
     """Whether this run settles a name clash by authority: not a durable run's replay recorded before that rule.
 
     `Skills.durable_traits` declares the patch, so the run first asks it before any `for_run`.
