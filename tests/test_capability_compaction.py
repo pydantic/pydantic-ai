@@ -73,7 +73,9 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CapabilitySource,
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
@@ -2314,6 +2316,131 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
     assert len(result.compactions) == 1
     # Request 1 is the compacted one.
     assert user_channel_statements(sent[1], 'Weather runbook.') == 0
+
+
+@dataclass
+class CompactPastFour(AbstractCapability[None]):
+    """Requests compaction once a request has more than four messages, keeping only the request being answered.
+
+    Only the `primary` model's requests are compacted.
+    """
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if len(request_context.messages) > 4:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        if request.conversation_request.model.model_name != 'primary':
+            return None
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='h', kept_from=1
+        )
+
+
+async def run_status_turns(
+    model: FunctionModel, *capabilities: AbstractCapability[None], turns: int = 4, stream: bool = False
+) -> list[ModelMessage]:
+    """Run `turns` turns continuing one history, with an `on_change='append'` block that's `v1`, then `v2`.
+
+    Returns the history they leave.
+    """
+    status = {'value': 'v1'}
+    agent = Agent(
+        model, deps_type=type(None), instructions='Be brief.', capabilities=[*capabilities, CompactPastFour()]
+    )
+
+    @agent.instructions(name='status', on_change='append')
+    def status_block() -> str:
+        return f'STATUS={status["value"]}'
+
+    history: list[ModelMessage] = []
+    for turn in range(turns):
+        status['value'] = 'v1' if turn == 0 else 'v2'
+        if stream:
+            async with agent.run_stream('hi', message_history=history) as streamed:
+                await streamed.get_output()
+            history = streamed.all_messages()
+        else:
+            history = (await agent.run('hi', message_history=history)).all_messages()
+    return history
+
+
+def baselines(messages: Sequence[ModelMessage]) -> list[tuple[int, list[str]]]:
+    """Where `messages` open an instruction window, with the append-mode values each opens it with."""
+    return [
+        (index, [block.content for block in part.instructions if isinstance(block, InstructionPart)])
+        for index, message in enumerate(messages)
+        for part in message.parts
+        if isinstance(part, InstructionBaselinePart)
+    ]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_compacting_request_opens_the_new_instruction_window(stream: bool):
+    """The request a compaction is sent with opens the instruction window it starts, with the current values.
+
+    A regression test for #18218: the request was sent the old window's prefix, without the change the compaction
+    dropped the statement of, and the window opened on the next request, whose prefix then differed from it.
+    """
+    instructions: list[str | None] = []
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        respond(messages, info)
+        yield 'ok'
+
+    history = await run_status_turns(
+        FunctionModel(respond, stream_function=respond_stream, model_name='primary'), stream=stream
+    )
+
+    # Request 3 is the compacted one: its prefix has the block's current value, and request 4 is sent the same prefix.
+    assert isinstance(sent[2][0].parts[0], CompactionPart)
+    assert ['STATUS=v1' in (text or '') for text in instructions] == [True, True, False, False]
+    assert 'STATUS=v2' in (instructions[2] or '')
+    assert instructions[3] == instructions[2]
+    # The window opens on the compacted request, after the summary (merged into it), and the next one continues it.
+    assert [type(part).__name__ for part in history[0].parts] == snapshot(
+        ['CompactionPart', 'UserPromptPart', 'InstructionBaselinePart']
+    )
+    assert baselines(history) == [(0, ['STATUS=v2'])]
+
+
+async def test_a_discarded_compaction_leaves_the_steps_instruction_window():
+    """An attempt that isn't sent its compaction is sent the window the step recorded, which history keeps."""
+    instructions: list[str | None] = []
+    sent: list[list[ModelMessage]] = []
+    down = [False, False, True]
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if down.pop(0):
+            raise ModelAPIError('primary', 'down')
+        return answer(messages, info)
+
+    history = await run_status_turns(
+        FunctionModel(primary, model_name='primary'),
+        ModelFallback(FunctionModel(answer, model_name='fallback')),
+        turns=3,
+    )
+
+    # The primary's compacted attempt failed, and the fallback isn't compacted for: it answers request 3 with the
+    # history uncompacted, in the window request 1 opened, which history keeps.
+    assert not any(isinstance(part, CompactionPart) for message in sent[2] for part in message.parts)
+    assert instructions[2] == instructions[0]
+    assert baselines(history) == [(0, ['STATUS=v1'])]
 
 
 @dataclass
