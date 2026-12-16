@@ -81,9 +81,15 @@ commit, not the pull request's live head, which can change after you check out. 
 case, because on a case-insensitive filesystem `Agents.md` or `claude.md` still loads:
 
 ```bash
+cd "${CANDIDATE_DIR:?substitute the literal path noted in Step 1}" || { echo "candidate worktree gone; stop"; exit 1; }
+base="${POLICY_BASE_SHA:?substitute the literal SHA noted in Step 1}"
+git merge-base "$base" HEAD >/dev/null || {
+  git fetch --unshallow upstream 2>/dev/null || git fetch --unshallow origin 2>/dev/null \
+    || git fetch --deepen=200 upstream 2>/dev/null || git fetch --deepen=200 origin
+  git merge-base "$base" HEAD >/dev/null || { echo "no merge base with the policy base; stop"; exit 1; }
+}
 changed=$(mktemp)
-git -C "${CANDIDATE_DIR:?substitute the literal path noted in Step 1}" diff --name-only -z \
-  "${POLICY_BASE_SHA:?substitute the literal SHA noted in Step 1}"...HEAD >"$changed" \
+git diff --name-only -z "$base"...HEAD >"$changed" \
   || { echo "could not list the changed paths; stop"; exit 1; }
 grep -ziE '(^|/)(AGENTS\.md|CLAUDE\.md|CLAUDE\.local\.md|\.mcp\.json)$|(^|/)(\.claude|\.agents|agent_docs)/' \
   "$changed" | tr '\0' '\n'
@@ -92,6 +98,9 @@ grep -ziE '(^|/)(AGENTS\.md|CLAUDE\.md|CLAUDE\.local\.md|\.mcp\.json)$|(^|/)(\.c
 `-z` separates the paths with NUL bytes and turns off git's path quoting. Without it, git prints a path
 with a non-ASCII byte, a tab, a quote or a backslash in quotes (`"\303\251t\303\251/CLAUDE.md"`), and the
 closing quote keeps the `$` anchor from matching.
+
+A shallow checkout may not have the merge base the three-dot range needs, so the check deepens first,
+as Step 3 does, and stops only if there is still none. Fetching reads no working-tree file.
 
 The check fails closed: an unset variable or any git error (a bad SHA, a missing worktree) stops it
 before the match, so a failed `diff` never looks like a clean result. On a PR you did not author, any
