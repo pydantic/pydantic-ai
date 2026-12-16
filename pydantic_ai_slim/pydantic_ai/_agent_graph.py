@@ -5391,6 +5391,22 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ):
             ctx.deps.resumed_request = located
 
+    def _loaded_block_authorities(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> dict[str, _messages.Authority]:
+        """The authority each block a load in history names is stated at: its capability's, lowered to its block's.
+
+        A load comes from history, which a client can write, so one naming a block below operator authority, such as a
+        tool gate's catalog, which may not be a capability's at all, never states it above the authority it has.
+        """
+        authorities: dict[str, _messages.Authority] = {
+            capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+            for capability_id, capability in ctx.deps.capabilities.items()
+        }
+        for block_id, authority in self._lowered_authorities.items():
+            authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+        return authorities
+
     async def _resolve_lowered_blocks_of_changed_gates(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -5499,10 +5515,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 for capability_id, capability in ctx.deps.capabilities.items()
                 if capability.defer_loading is not True
             },
-            authorities={
-                capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-                for capability_id, capability in ctx.deps.capabilities.items()
-            },
+            authorities=self._loaded_block_authorities(ctx),
         )
         update_lowered_instruction_history(
             messages, loaded_parts, self._lowered_authorities, recording_targets, loaded=loaded
