@@ -17,7 +17,9 @@ from dirty_equals import IsJson, IsList
 from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import Context, attach, detach
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import Link, SpanKind, StatusCode
+from opentelemetry.trace.span import TraceState
+from opentelemetry.util.types import Attributes
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -5212,14 +5214,14 @@ def test_a_rejected_call_under_a_sampler_that_drops_the_run_span_records_argumen
     class DropRunSpan(Sampler):
         def should_sample(
             self,
-            parent_context: Any,
+            parent_context: Context | None,
             trace_id: int,
             name: str,
-            kind: Any = None,
-            attributes: Any = None,
-            links: Any = None,
-            trace_state: Any = None,
-        ):
+            kind: SpanKind | None = None,
+            attributes: Attributes = None,
+            links: Sequence[Link] | None = None,
+            trace_state: TraceState | None = None,
+        ) -> SamplingResult:
             dropped = name.startswith('invoke_agent')
             return SamplingResult(Decision.DROP if dropped else Decision.RECORD_AND_SAMPLE, attributes)
 
