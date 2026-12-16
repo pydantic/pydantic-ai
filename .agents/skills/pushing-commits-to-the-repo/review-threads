@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     body = ''
     if args.command == 'reply':
         try:
-            body = args.body_file.read_text()
+            body = args.body_file.read_text(encoding='utf-8')
         except (OSError, UnicodeDecodeError) as error:
             parser.error(f'cannot read {args.body_file}: {error}')
         if not body.strip():
