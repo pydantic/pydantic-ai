@@ -412,7 +412,7 @@ def test_sanitize_messages_holds_every_loaded_file_to_what_a_client_may_send(lis
     a provider file URL is dropped, at any depth of a tool's output and in a user prompt. Saved again and loaded, what
     it kept is what comes back.
     """
-    content = [
+    content: list[Any] = [
         _FILE_SHAPES['uploaded-file'],
         {**_FILE_SHAPES['image-url'], 'force_download': 'allow-local'},
         {'kind': 'document-url', 'url': 's3://bucket/report.pdf', 'media_type': 'application/pdf'},
@@ -576,8 +576,11 @@ def test_a_deferred_tool_return_lists_its_positions_whatever_the_dump():
     """A `ToolReturn` in `DeferredToolResults` writes `file_positions`, an empty list included, whatever is excluded."""
     results = DeferredToolResults(calls={'a': ToolReturn('x'), 'b': ToolReturn(ImageUrl('https://example.com/a.png'))})
 
-    for options in ({}, {'exclude_defaults': True, 'exclude_none': True, 'exclude_unset': True}):
-        dumped = json.loads(_RESULTS_ADAPTER.dump_json(results, **options))
+    for dump in (
+        _RESULTS_ADAPTER.dump_json(results),
+        _RESULTS_ADAPTER.dump_json(results, exclude_defaults=True, exclude_none=True, exclude_unset=True),
+    ):
+        dumped = json.loads(dump)
         assert dumped['calls']['a']['file_positions'] == []
         assert dumped['calls']['b']['file_positions'] == [['return_value']]
         journaled = JSON_CODEC.dump(CallToolResult, _ToolReturn(result=results.calls['a']))
@@ -589,7 +592,9 @@ def test_a_deferred_answer_without_positions_survives_a_durable_payload_round_tr
     pytest.importorskip('temporalio')
     from temporalio.api.common.v1 import Payload
 
-    from pydantic_ai.durable_exec.temporal import _payload_converter as temporal_payload_converter
+    from pydantic_ai.durable_exec.temporal import (
+        _payload_converter as temporal_payload_converter,  # pyright: ignore[reportPrivateUsage]
+    )
 
     answer = {
         'calls': {

@@ -1422,8 +1422,8 @@ def _record_file(serialized: Any, *, digest: bool = True) -> Any:
     serialized as a file, where it serialized it.
     """
     digests = _dumped_file_digests.get()
-    if digest and digests is not None and isinstance(serialized, Mapping):
-        file_digest = _file_digest(cast(Mapping[str, Any], serialized))
+    if digest and digests is not None and isinstance(item := serialized, Mapping):
+        file_digest = _file_digest(cast(Mapping[str, Any], item))
         if file_digest is not None:
             digests.append(file_digest)
     record = _marking_files.get()
@@ -1574,7 +1574,8 @@ class _RecordsContentFiles:
         # Only the listed paths hold files: a `content_file_digests` next to them designates nothing, and a result
         # without them, nested in one that lists its own or answering a deferred call, has none.
         payload = {key: item for key, item in mapping.items() if key not in (_FILE_POSITIONS_KEY, _FILE_DIGESTS_KEY)}
-        fields = (cls._content_field, 'content') if issubclass(cls, ToolReturn) else (cls._content_field,)
+        content_field = cls._content_field
+        fields = (content_field, 'content') if issubclass(cls, ToolReturn) else (content_field,)
         positions = _FilePositions()
         for path in _listed_paths(mapping.get(_FILE_POSITIONS_KEY), fields):
             positions.add(payload, path)
@@ -1592,8 +1593,8 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(tokens[2])
             _positions_required.reset(tokens[1])
             _output_as_data.reset(tokens[0])
-        if isinstance(result, ToolReturn):
-            result.content = content
+        if isinstance(tool_return := result, ToolReturn):
+            tool_return.content = content
         return result
 
     @staticmethod
@@ -1738,7 +1739,7 @@ def _child_key(node: Any, key: str | int) -> str | int | None:
 class _FilePositions:
     """Group paths by their actual keys so each container is copied and each listed item validated at most once."""
 
-    children: dict[str | int, _FilePositions] = field(default_factory=dict)
+    children: dict[str | int, _FilePositions] = field(default_factory=dict[str | int, '_FilePositions'])
     listed: bool = False
 
     def add(self, node: Any, path: list[str | int]) -> None:
@@ -1752,8 +1753,8 @@ class _FilePositions:
         positions.listed = True
 
     def load(self, node: Any) -> Any:
-        if self.listed and isinstance(node, Mapping):
-            item = cast(Mapping[str, Any], node)
+        if self.listed and isinstance(listed := node, Mapping):
+            item = cast(Mapping[str, Any], listed)
             if not _has_extra_file_keys(item):
                 try:
                     return _file_item_ta.validate_python(item)
@@ -1818,7 +1819,7 @@ def _check_file_provenance(value: Any) -> Any:
     if _has_extra_file_keys(mapping):
         raise PydanticCustomError('extra_file_keys', 'Tool output contains fields outside the file format')
     if record is None or isinstance(record, _RebuildAll):
-        return value
+        return mapping
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
         if (
@@ -8726,7 +8727,7 @@ def _sanitize_file_url(
     return file_url
 
 
-def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[Any]:
+def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[Any]:  # pyright: ignore[reportUnusedFunction]
     """`tool_return` with its files checked as [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] checks a client's, by its defaults.
 
     For a `ToolReturn` a deferred call was answered with in JSON form: whoever answers the call types its files,
