@@ -1654,6 +1654,67 @@ async def test_a_revocation_queued_by_a_hook_that_retries_the_request_holds_on_t
     assert returns and all(content == _REFUSED_FOR_GOOD for content in returns)
 
 
+async def test_an_unload_from_after_model_request_rides_the_request_with_the_tool_results() -> None:
+    """An unload queued by `after_model_request` on a response whose calls the run executes lands after their results.
+
+    The calls in that response run as the model made them; a later call to the unloaded capability's tools is refused.
+    """
+    hooks = Hooks[object]()
+    unloaded: list[bool] = []
+
+    @hooks.on.after_model_request
+    async def revoke(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if not unloaded and any(isinstance(part, ToolCallPart) for part in response.parts):
+            unloaded.append(ctx.unload_capability('refunds', reloadable=False))
+        return response
+
+    history = await _loaded_history()
+    script = Script(['refund_status', 'refund_status'], skip=3)
+
+    result = await script.agent(hooks).run('And the other one?', message_history=history)
+
+    assert unloaded == [True]
+    request = result.new_messages()[2]
+    assert isinstance(request, ModelRequest)
+    tool_return, withdrawal, record, removal, catalog = request.parts
+    assert isinstance(tool_return, ToolReturnPart) and tool_return.content == 'A1: refunded'
+    assert withdrawal == InstructionDeltaPart(
+        id=InstructionId(source=CapabilityInstructionSource(id='refunds')), content=None
+    )
+    assert isinstance(record, CapabilityLoadDeltaPart)
+    assert (record.loaded, record.unloaded, record.reloadable) == ([], ['refunds'], False)
+    assert (removal, catalog) == (_REMOVED, _CATALOG_WITHDRAWN)
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': False}
+    refused = result.new_messages()[4]
+    assert isinstance(refused, ModelRequest)
+    assert [part.content for part in refused.parts if isinstance(part, ToolReturnPart)] == [_REFUSED_FOR_GOOD]
+
+
+async def test_an_unload_from_after_model_request_is_not_recorded_next_to_the_models_own_load() -> None:
+    """`unload_capability()` returns `False` on a response whose own `load_capability` call loads the capability."""
+    hooks = Hooks[object]()
+    unloaded: list[bool] = []
+
+    @hooks.on.after_model_request
+    async def revoke(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if not unloaded and any(isinstance(part, ToolCallPart) for part in response.parts):
+            unloaded.append(ctx.unload_capability('refunds'))
+        return response
+
+    script = Script(['load_capability', 'refund_status'])
+
+    result = await script.agent(hooks).run('Was I refunded?')
+
+    assert unloaded == [False]
+    assert not any(record.unloaded for record in _records(result.all_messages()))
+    assert parse_loaded_capabilities(result.all_messages()) == {'refunds'}
+    assert _tool_returns(result.new_messages())['refund_status'] == 'A1: refunded'
+
+
 @dataclass
 class _Redacting(AbstractCapability[object]):
     """A deferred capability whose `prepare_tools` redacts one tool's description and hides the other tool."""
