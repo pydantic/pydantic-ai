@@ -1670,8 +1670,9 @@ as other connections may use it; delete it with `/keys` when nothing needs it.
 If a key of that name exists and you would rather not replace it, cancel and pick
 or add a different key in `/keys` first. Existing connections with inline
 credentials and browser logins remain unchanged. To switch an existing connection
-to a reference, reconfigure it through `/model add` and select a saved key. Changes do not
-alter an already running request or revoke credentials at the provider.
+to a reference, reconfigure it through `/model add` and select a saved key.
+Changes do not alter an already running request or revoke credentials at the
+provider.
 
 ### Usage and cost
 

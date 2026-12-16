@@ -935,12 +935,12 @@ class MyPlugin(Plugin[MySettings]):
 
 `SavedKey` is a capability `auth` function. It looks the key up on every run and
 raises with `setup` when the key is missing, so a deleted key fails closed rather
-than falling back to something else. To let the user choose a key, call `choose_key` (below): it
-returns a `KeyReference` to a saved key or to a new one it saved, or `None` when cancelled. Then call
-`self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.current_settings()` (or
-`self.host.settings(Model)`) returns the new
-values from then on. `prompt_api_key` is deprecated in its favour.
+than falling back to something else. To let the user choose a key, call
+`choose_key` (below): it returns a `KeyReference` to a saved key or to a new one
+it saved, or `None` when cancelled. Then call `self.host.save_settings(settings)`
+with the new reference. It saves your plugin's declaration as `plugins add`
+would, and `self.current_settings()` (or `self.host.settings(Model)`) returns the
+new values from then on. `prompt_api_key` is deprecated in its favour.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -1082,9 +1082,11 @@ For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pyd
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
 opened. `check`, if given, raises `ValueError` for a picked or typed value the
-service would reject. It runs in a worker thread, so it must be a blocking, thread-safe callable, and it is abandoned if the user cancels. It saves a new value under `name` only after confirming a
-replacement, and returns a `KeyReference` to persist in place of the secret, or
-`None` when the user backed out. The built-in `slack` plugin is a complete
+service would reject. It runs in a worker thread, so it must be a blocking,
+thread-safe callable, and it is abandoned if the user cancels. It saves a new
+value under `name` only after confirming a replacement, and returns a
+`KeyReference` to persist in place of the secret, or `None` when the user backed
+out. The built-in `slack` plugin is a complete
 example.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
@@ -1102,7 +1104,8 @@ saved in plugin settings is protected from renames the same way:
 - `.save(ref)` saves a reference under the `/keys` lock.
 - `.clear()` forgets the slot reference without touching `/keys`.
 - `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
-  optional `label` and `check`, which runs in a worker thread as there) and saves the picked reference.
+  optional `label` and `check`, which runs in a worker thread as there) and saves
+  the picked reference.
 - `.pick_action(*, label, chosen, unchanged=(), check=...)` returns a settings menu
   action that runs `.choose` and answers `[chosen(reference)]`, `unchanged` when the
   user backed out, or the error when the key was rejected or deleted meanwhile.
