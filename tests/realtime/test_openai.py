@@ -1749,7 +1749,7 @@ async def test_connect_seeds_each_state_statement_in_full_with_a_withdrawal_kept
     The live channel has no lookalike notes, so a framing tag in state below operator authority is neutralized.
     """
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(
             parts=[
@@ -1810,7 +1810,7 @@ async def test_connect_seeds_each_state_statement_in_full_with_a_withdrawal_kept
 async def test_connect_seeds_only_the_latest_statement_of_a_rewrite_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """A statement of an `on_change='rewrite'` key that a later one replaces isn't seeded, nor is its withdrawal."""
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(
             parts=[
