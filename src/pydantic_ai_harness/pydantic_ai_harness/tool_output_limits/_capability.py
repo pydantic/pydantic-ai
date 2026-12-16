@@ -473,13 +473,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             new_value, value_handle, value_bytes = await self._reduce_data_beside_files(ctx, call, bands, items)
         else:
             value_unit = self._make_unit(return_value, tool_name=call.tool_name, suffix='')
-            value_reduction = await self._reduce(ctx, call, bands, value_unit)
-            new_value = value_reduction.text if value_reduction else None
-            value_handle = value_reduction.handle if value_reduction else None
+            new_value, value_handle = _text_and_handle(await self._reduce(ctx, call, bands, value_unit))
             value_bytes = len(value_unit.data)
-        content_reduction = await self._reduce_content(ctx, call, bands, content)
-        content_text = content_reduction.text if content_reduction else None
-        content_handle = content_reduction.handle if content_reduction else None
+        content_text, content_handle = _text_and_handle(await self._reduce_content(ctx, call, bands, content))
 
         if new_value is None and content_text is None:
             return original
@@ -882,6 +878,13 @@ async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: d
         return False
     spill_dir = posixpath.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
     return (await workspace.resolve(path)).startswith(spill_dir + '/')
+
+
+def _text_and_handle(reduction: _Reduction | None) -> tuple[str | None, str | None]:
+    """A reduction's replacement text and spill handle, both `None` when the unit passed through."""
+    if reduction is None:
+        return None, None
+    return reduction.text, reduction.handle
 
 
 def _text_size_unit(over_tokens: bool) -> Literal['chars', 'tokens']:
