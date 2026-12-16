@@ -429,13 +429,20 @@ class TestMCPToolsetConstruction:
         assert authorization_headers == ['Basic b3ZlcnJpZGU6YXV0aA==', None]
         await client.aclose()
 
-    async def test_connect_error_status_is_cut_to_the_url_origin(self):
+    @pytest.mark.parametrize(
+        'path',
+        [
+            '/sse',
+            pytest.param('/mcp', marks=pytest.mark.skipif(MCP_SDK_V2, reason='SDK v2 replaces the status error text')),
+        ],
+    )
+    async def test_connect_error_status_is_cut_to_the_url_origin(self, path: str):
         """A connect error answered with an HTTP status names only the status and the URL's origin.
 
-        Goes through `MCPToolset`'s SSE transport, which raises the status error on every supported fastmcp
-        (Streamable HTTP does only on fastmcp 3): a `MockTransport` answers each request with a 401. The
-        transport's own error text names the whole URL, so a test double for the status error would not show
-        that the toolset cuts it.
+        Goes through `MCPToolset`'s SSE transport, which raises the status error on every supported fastmcp,
+        and Streamable HTTP where the SDK still does (fastmcp 3): a `MockTransport` answers each request
+        with a 401. The transport's own error text names the whole URL, so a test double for the status
+        error would not show that the toolset cuts it.
         """
         httpx_module = cast(Any, httpx2 if MCP_SDK_V2 else httpx)
 
@@ -443,10 +450,9 @@ class TestMCPToolsetConstruction:
             return httpx_module.Response(401, request=request)
 
         client = httpx_module.AsyncClient(transport=httpx_module.MockTransport(handle_request))
-        toolset = MCPToolset('https://user:pass@example.com:8443/sse?api_key=SECRET', http_client=client)
+        toolset = MCPToolset(f'https://user:pass@example.com:8443{path}?api_key=SECRET', http_client=client)
         with pytest.raises(httpx_module.HTTPStatusError) as exc_info:
-            async with toolset:
-                pass  # pragma: no cover
+            await toolset.__aenter__()
         assert str(exc_info.value) == 'HTTP status 401 from https://example.com:8443'
         assert exc_info.value.response.status_code == 401
         assert isinstance(exc_info.value.__cause__, httpx_module.HTTPStatusError)

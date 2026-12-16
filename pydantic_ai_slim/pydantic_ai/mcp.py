@@ -1519,6 +1519,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             except _HTTP_STATUS_ERRORS as e:
                 # The text of an HTTP status error carries the server's full URL, path and query included,
                 # and an error's text can reach logs and UI clients: report only the status and the origin.
+                # `type(e)` is one of two HTTPX families' errors, and pyright can't pair it with its own
+                # `request` and `response`, so it flags the arguments below as the other family's.
                 origin = urlsplit(str(e.request.url))
                 raise type(e)(
                     f'HTTP status {e.response.status_code} from {origin.scheme}://{origin.netloc.rpartition("@")[2]}',
