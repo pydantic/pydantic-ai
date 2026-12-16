@@ -207,7 +207,6 @@ try:
         PrefectAgentInputs,
         _cacheable_value,  # pyright: ignore[reportPrivateUsage]
         _replace_run_context,  # pyright: ignore[reportPrivateUsage]
-        _strip_cache_excluded_fields,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.durable_exec.prefect._mcp_toolset import prefectify_mcp_toolset
     from pydantic_ai.durable_exec.prefect._operation_backend import PrefectOperationConfig
@@ -7911,14 +7910,15 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
 def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowered_one_is_kept() -> None:
     """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart.
 
-    Not a VCR test: the claim is about how a `ToolDefinition` is projected for hashing, so no provider request is
-    involved.
+    The digest was computed before `ToolDefinition.description_authority` existed. Unit test because key stability
+    across the upgrade can't be observed through a recorded run.
     """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
     tool_def = ToolDefinition(name='tool', description='Do it')
 
-    operator_key = _strip_cache_excluded_fields(tool_def)
-    lowered_key = _strip_cache_excluded_fields(replace(tool_def, description_authority='none'))
+    def key_for(value: ToolDefinition) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'tool_def': value}, flow_parameters={})
 
-    assert 'description_authority' not in operator_key
-    assert lowered_key['description_authority'] == 'none'
-    assert {key: value for key, value in lowered_key.items() if key != 'description_authority'} == operator_key
+    assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
+    assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
