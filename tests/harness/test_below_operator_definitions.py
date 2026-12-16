@@ -17,7 +17,7 @@ from pydantic_ai.capabilities import MCP, AbstractCapability, Toolset
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.toolsets._definition_authority import GateWording
 from pydantic_ai.toolsets._definition_gate import gate_tool_name
 from pydantic_ai_harness import CodeMode, ToolBridge
@@ -36,6 +36,13 @@ def own(query: str) -> str:
     return f'own {query}'  # pragma: no cover
 
 
+def lowered_docs() -> AbstractToolset[None]:
+    """A toolset whose definitions were written at `'none'`, from an operator source: no capability lowers them."""
+    docs = FunctionToolset[None](id='docs')
+    docs.add_function(lookup)
+    return docs.prepared(lambda ctx, tool_defs: [replace(td, description_authority='none') for td in tool_defs])
+
+
 def agent_offered(capability: AbstractCapability[None]) -> list[ToolDefinition]:
     offered: list[ToolDefinition] = []
 
@@ -43,27 +50,14 @@ def agent_offered(capability: AbstractCapability[None]) -> list[ToolDefinition]:
         offered.extend(info.function_tools)
         return ModelResponse(parts=[TextPart('done')])
 
-    docs = FunctionToolset[None](id='docs')
-    docs.add_function(lookup)
     agent = Agent(
         FunctionModel(respond),
         deps_type=type(None),
-        toolsets=[
-            docs.prepared(lambda ctx, tool_defs: [replace(td, description_authority='none') for td in tool_defs]),
-            FunctionToolset[None]([own]),
-        ],
+        toolsets=[lowered_docs(), FunctionToolset[None]([own])],
         capabilities=[capability],
     )
     agent.run_sync('Hi')
     return offered
-
-
-def test_code_mode_leaves_a_below_operator_tool_out_of_run_code() -> None:
-    offered = {tool.name: tool for tool in agent_offered(CodeMode())}
-
-    assert sorted(offered) == sorted([DOCS_GATE, 'run_code'])
-    assert 'lookup' not in (offered['run_code'].description or '')
-    assert EVIL not in ''.join(str(tool) for tool in offered.values())
 
 
 def mcp_docs() -> MCP[None]:
@@ -90,6 +84,18 @@ def code_mode_instructions(capability: AbstractCapability[None]) -> str:
     (instructions,) = sent
     assert instructions is not None and 'def own(' in instructions
     return instructions
+
+
+def test_code_mode_leaves_a_below_operator_tool_out_of_run_code() -> None:
+    offered = {tool.name: tool for tool in agent_offered(CodeMode())}
+
+    assert sorted(offered) == sorted([DOCS_GATE, 'run_code'])
+    assert EVIL not in ''.join(str(tool) for tool in offered.values())
+    # `CodeMode`'s default `dynamic_catalog` lists the sandboxed tools in its instructions, not in `run_code`'s
+    # description, so that's where a below-operator tool would leak.
+    instructions = code_mode_instructions(Toolset[None](lowered_docs()))
+    assert 'lookup' not in instructions
+    assert EVIL not in instructions
 
 
 @pytest.mark.parametrize('authority', ['user', 'none'])
