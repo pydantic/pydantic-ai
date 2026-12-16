@@ -15977,7 +15977,10 @@ async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(all
 
 
 async def test_responses_count_tokens_rejects_extra_body_without_string_keys(allow_model_requests: None) -> None:
-    """A non-mapping or non-string-keyed `extra_body` raises, as the WebSocket request does, instead of being dropped."""
+    """A non-mapping or non-string-keyed `extra_body` raises, as the WebSocket request does, instead of being dropped.
+
+    Not a VCR test: the guard raises before any request is sent, so there is no exchange to record.
+    """
     mock_client = MockOpenAIResponses.create_mock([])
     model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
     settings = OpenAIResponsesModelSettings(extra_body={1: 'x'})
