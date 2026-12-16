@@ -12,7 +12,6 @@ from __future__ import annotations as _annotations
 import re
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from typing import Any
 
 import pytest
 
@@ -40,6 +39,7 @@ from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_co
 
 with try_import() as imports_successful:
     from anthropic import (
+        AsyncAnthropic,
         AsyncAnthropicAWS,
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
@@ -343,7 +343,7 @@ def _suspended_history(pinned_model_id: str | None = None, *, provider_name: str
     ]
 
 
-def _claude(restricts: bool = True) -> tuple[AnthropicModel, Any]:
+def _claude(restricts: bool = True) -> tuple[AnthropicModel, AsyncAnthropic]:
     mock_client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text=_REPLY, type='text')], BetaUsage(input_tokens=5, output_tokens=5))
     )
@@ -355,7 +355,7 @@ def _claude(restricts: bool = True) -> tuple[AnthropicModel, Any]:
     return model, mock_client
 
 
-def _sent_ids(mock_client: Any) -> list[str]:
+def _sent_ids(mock_client: AsyncAnthropic) -> list[str]:
     (kwargs,) = get_mock_chat_completion_kwargs(mock_client)
     return [
         block.get('id') or block['tool_use_id']
@@ -423,7 +423,7 @@ async def test_foreign_tool_call_id_is_hashed_when_continuing_under_temporal_usi
         models={'claude': model},
     )
 
-    async def run_activity_inline(activity: Callable[..., Awaitable[ModelResponse]], args: list[Any], **_: Any):
+    async def run_activity_inline(activity: Callable[..., Awaitable[ModelResponse]], args: list[object], **_: object):
         return await activity(*args)
 
     monkeypatch.setattr(temporal_model_module.workflow, 'in_workflow', lambda: True)
@@ -449,7 +449,10 @@ class _FailsWhenPrepared(FunctionModel):
 
 
 async def test_another_models_continuation_over_a_foreign_id_is_not_prepared() -> None:
-    """A model without the flag resumes a suspended response over a foreign ID as it did before: unprepared."""
+    """A unit test, not a VCR one: a recording can't show `prepare_messages` not running, so the model raises if it does.
+
+    A model without the flag resumes a suspended response over a foreign ID as it did before: unprepared.
+    """
     model = _FailsWhenPrepared(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='other')
     result = await Agent(model).run(None, message_history=_suspended_history(provider_name='function'))
     assert result.output.endswith('done')
