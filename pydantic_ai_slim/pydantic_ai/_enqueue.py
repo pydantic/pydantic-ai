@@ -858,7 +858,8 @@ def recording_hook_enqueues(queue: PendingMessageQueue) -> Generator[set[str]]:
     Around the request hooks of a run with a capability that screens what enters the request, so content they enqueue
     themselves is delivered into the request they prepare, while content enqueued from outside in the meantime (with
     `AgentRun.enqueue`, or by a task started earlier) waits for the next request, whose hooks see it. Without such a
-    capability, everything queued by then is delivered with the request being prepared. `queue` is compared by identity, so a run nested in a hook keeps its own.
+    capability, everything queued by then is delivered with the request being prepared. `queue` is compared by
+    identity, so a run nested in a hook keeps its own.
 
     A task a hook starts while the hooks run (including with `ctx.in_flight.start`) copies this context, so what it
     queues before the hooks finish also counts as the hooks' own and joins this request.

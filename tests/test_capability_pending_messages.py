@@ -1636,6 +1636,9 @@ async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the
     The task enqueues `b` between the delivery ahead of the hooks and the one after them. With a capability that
     screens what enters the request, that delivery takes only what the hooks enqueued themselves, so `b` goes to the
     next request, whose hooks see it. Without one, `b` goes into the request being prepared, as before.
+
+    A `FunctionModel` test, not VCR: the claim is the in-process order in which queued content is delivered, which a
+    recording can't pin.
     """
     first_delivered, b_enqueued = anyio.Event(), anyio.Event()
 
@@ -1686,6 +1689,9 @@ async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_lat
 
     The hook's own content goes into the request it prepares either way. Without a capability that screens what
     enters the request, the outside content joins it too, as before.
+
+    A `FunctionModel` test, not VCR: the claim is the in-process order in which queued content is delivered, which a
+    recording can't pin.
     """
     sent: list[list[str]] = []
     runs: list[AgentRun[None, str]] = []

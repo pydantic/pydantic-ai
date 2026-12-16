@@ -304,9 +304,10 @@ def _standing_system_prompt(messages: Sequence[ModelMessage]) -> list[SystemProm
 
 
 class _PartIndex:
-    """System prompt parts looked up by equality in constant time, which a client's thousands of parts can't make quadratic.
+    """System prompt parts looked up by equality in constant time.
 
-    Parts are bucketed by the fields that are hashable, and compared only within a bucket.
+    Parts are bucketed by the fields that are hashable, and compared only within a bucket, so a client's thousands of
+    parts can't make the lookups quadratic.
     """
 
     def __init__(self, parts: Sequence[ModelRequestPart]) -> None:
@@ -350,7 +351,10 @@ def _dynamic_refs(parts: Sequence[ModelRequestPart]) -> set[str]:
 
 @dataclass
 class _Dropped:
-    """Which parts `_without_parts` drops: the ones given, and a dynamic system prompt sharing a `dynamic_ref` with one."""
+    """Which parts `_without_parts` drops.
+
+    The ones given, and a dynamic system prompt sharing a `dynamic_ref` with one.
+    """
 
     system_parts: _PartIndex
     lowered_records: set[tuple[str, str]]

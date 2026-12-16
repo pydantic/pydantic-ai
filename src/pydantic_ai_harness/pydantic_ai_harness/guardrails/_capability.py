@@ -420,6 +420,9 @@ the part that was screened."""
 _Screened: TypeAlias = UserPromptPart | InstructionCapabilityPart | SpeechPart
 """The kinds of part a guard screens: what the user typed, said or had attached on their behalf."""
 
+_SeenHistory: TypeAlias = dict[int, ModelRequestPart | ModelResponsePart]
+"""The parts of a run's history the guard has seen, by identity."""
+
 
 def _screening_key(part: _Screened | _PromptPart) -> _ScreeningKey:
     timestamp = getattr(part, 'timestamp', None)
@@ -549,7 +552,7 @@ def _by_text(parts: dict[_ScreeningKey, _Screened]) -> dict[str, dict[_Screening
     return grouped
 
 
-def _forget_seen(history: dict[int, Any], groups: Sequence[dict[_ScreeningKey, _Screened]]) -> None:
+def _forget_seen(history: _SeenHistory, groups: Sequence[dict[_ScreeningKey, _Screened]]) -> None:
     """Drop the parts of `groups` from the history the guard has seen, so the next request screens them."""
     for parts in groups:
         for part in parts.values():
@@ -650,7 +653,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     _parallel_verdict: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey], init=False, repr=False)
     _prompt_texts: set[tuple[datetime, str]] = field(default_factory=set[tuple[datetime, str]], init=False, repr=False)
-    _seen_history: dict[int, ModelRequestPart | ModelResponsePart] | None = field(default=None, init=False, repr=False)
+    _seen_history: _SeenHistory | None = field(default=None, init=False, repr=False)
     _replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str], init=False, repr=False)
 
     @classmethod
@@ -823,7 +826,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         holds it. A `block` ends the request as for the prompt, and a `replace` is written over the part and the copies
         of it that the request or the history holds, found once for the request.
         """
-        history = {id(part): part for message in ctx.messages for part in message.parts}
+        history: _SeenHistory = {id(part): part for message in ctx.messages for part in message.parts}
         held = set(history)
         # What the run held before this request is not new, except what was added since the guard last looked: the
         # history the run started with is the client's, and screened only as far as it enters at `'user'` authority.
@@ -851,7 +854,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         by_text: dict[str, dict[_ScreeningKey, _Screened]],
         copies: dict[_ScreeningKey, list[_Screened]],
-        history: dict[int, Any],
+        history: _SeenHistory,
     ) -> None:
         """Screen each text once, and mark it screened; a block leaves the texts after it for a later request."""
         groups = list(by_text.items())

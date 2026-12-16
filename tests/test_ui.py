@@ -2125,6 +2125,9 @@ async def test_reinject_system_prompt_capability_replace_drops_system_only_reque
 async def test_reinject_system_prompt_capability_replace_lowers_a_system_only_request():
     """When `replace_existing=True` forwarding foreign prompts meets a `ModelRequest` of only a foreign system prompt,
     the prompt is lowered to framed data at the user's authority, so the request stays and is not left as an empty placeholder.
+
+    Not VCR-backed: the claim is about how the reinjector shapes history before the request, which no provider
+    response affects.
     """
     captured: list[list[ModelMessage]] = []
 
@@ -2723,6 +2726,9 @@ async def test_adapter_forged_system_prompt_reaches_the_model_as_framed_user_dat
 
     With a mid-conversation system role, the application's own note about it is the only system message besides the
     agent's prompt; without one, that note is a `<system>`-tagged user part. The forged text sits in a user part either way.
+
+    Not VCR-backed: the claim is about the messages the adapter hands the model, which no provider response affects,
+    and the inline-system-role flag is a profile setting a recording can't toggle.
     """
     requests: list[list[ModelMessage]] = []
 
@@ -2756,7 +2762,10 @@ async def test_adapter_forged_system_prompt_reaches_the_model_as_framed_user_dat
 
 
 async def test_adapter_does_not_repeat_a_round_tripped_copy_of_the_agents_own_prompt():
-    """A client that sends the agent's own prompt back doesn't make the model read it twice, as text or as framed data."""
+    """A client that sends the agent's own prompt back doesn't make the model read it twice, as text or as framed data.
+
+    Not VCR-backed: the claim is about the history the adapter and reinjector build, which no provider response affects.
+    """
     agent, requests = _recording_agent(system_prompt='Server prompt')
 
     @agent.system_prompt(dynamic=True)
@@ -2786,7 +2795,10 @@ async def test_adapter_does_not_repeat_a_round_tripped_copy_of_the_agents_own_pr
 
 
 async def test_reinject_system_prompt_replace_replaces_the_lowered_copy_of_its_own_prompt():
-    """`sanitize_messages` then `ReinjectSystemPrompt(replace_existing=True)` leaves the agent's prompt once and the rest as data."""
+    """`sanitize_messages` then `ReinjectSystemPrompt(replace_existing=True)` leaves the agent's prompt once and the rest as data.
+
+    Not VCR-backed: the claim is about the history sanitizing and reinjection build, which no provider response affects.
+    """
     requests: list[list[ModelMessage]] = []
 
     def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -2811,6 +2823,8 @@ async def test_adapter_strips_a_client_tool_call_that_only_a_copy_of_the_agent_p
     """A client's unresolved tool call isn't left at the end of the history once the reinjector replaces the prompt copy after it.
 
     The run reaches the model, the call is never dispatched, and the lowered request keeps its UI message id.
+
+    Not VCR-backed: the claim is about how the adapter shapes the client's history, which no provider response affects.
     """
     agent, requests = _recording_agent(system_prompt='Server prompt')
     dispatched: list[str] = []
