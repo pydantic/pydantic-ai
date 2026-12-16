@@ -397,6 +397,21 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
+@contextmanager
+def outside_tool_call_scope() -> Generator[None]:
+    """Run capability hooks a tool call fires, such as the `on_activate` of a `load_capability` call, on the run's values.
+
+    Hooks read and change the run's values, not a tool call's copies: a copy is written back even when the call
+    fails, so a failed load's `on_activate` would otherwise leave its `scope='activation'` value to the next load.
+    """
+    previous = _TOOL_CALL_SCOPE.get()
+    _TOOL_CALL_SCOPE.set(None)
+    try:
+        yield
+    finally:
+        _TOOL_CALL_SCOPE.set(previous)
+
+
 class CapabilityStateValues:
     """One run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, by capability.
 

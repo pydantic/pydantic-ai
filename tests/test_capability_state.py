@@ -176,6 +176,16 @@ class Tally(AbstractCapability[None]):
         return result
 
 
+@dataclass
+class CopiedTally(Tally):
+    """A `Tally` whose state tools get a copy of, so a tool call, such as `load_capability`, works on its own copy."""
+
+    run_counts: ClassVar[CapabilityState[Tally.Counts]] = CapabilityState(Tally.Counts, tool_access='copy')
+    activation_counts: ClassVar[CapabilityState[Tally.Counts]] = CapabilityState(
+        Tally.Counts, scope='activation', tool_access='copy'
+    )
+
+
 def _loads(log: list[str], *names: str):
     """Loads each of `names` in turn, one per response, then answers."""
 
@@ -189,14 +199,17 @@ def _loads(log: list[str], *names: str):
     return model_fn
 
 
-async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again() -> None:
+@pytest.mark.parametrize('tally', [Tally, CopiedTally])
+async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again(tally: type[Tally]) -> None:
     """A load that fails deactivates what it activated, and loading again activates it from fresh state.
 
-    Run-scoped state carries on, so a limit kept there can't be reset by unloading and reloading.
+    Run-scoped state carries on, so a limit kept there can't be reset by unloading and reloading. The hooks a
+    `load_capability` call fires change the run's values, not the call's copies, so that holds for
+    `tool_access='copy'` state too.
     """
     log: list[str] = []
     group = CombinedCapability[None](
-        [Tally(log=log, id='one'), Tally(log=log, id='two', fail_activate=1)],
+        [tally(log=log, id='one'), tally(log=log, id='two', fail_activate=1)],
         id='group',
         description='A group.',
         defer_loading=True,
