@@ -3,7 +3,7 @@
 import io
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from anyio import CancelScope, Event, create_task_group
 from prompt_toolkit import PromptSession
@@ -19,7 +19,9 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import color_system
 from pydantic_ai_pax.ui.terminal_background import drain_late_reply
+from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.cli.self_update import WebHandoff
@@ -69,6 +71,8 @@ class Terminal(Generic[DepsT, OutputT]):
         self.history = history
         self.images = ImageInput()
         """Images pasted for the next prompt of the session shown."""
+        self.title_state = TerminalTitleState()
+        """OSC 0 title-stack ownership shared across the sessions this terminal shows."""
         self.editor: LivePrompt | None = None
         """The editor, while `drive` runs and the console is a terminal."""
         self.prompt: PromptSession[str] | None = None
@@ -90,7 +94,7 @@ class Terminal(Generic[DepsT, OutputT]):
     def session_console(self) -> Console:
         """A console for a session this terminal may show later: it prints nowhere until then, in its colours."""
         return Console(
-            file=NOWHERE, color_system=_color_system(self.console), legacy_windows=self.console.legacy_windows
+            file=NOWHERE, color_system=color_system(self.console), legacy_windows=self.console.legacy_windows
         )
 
     def attach(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
@@ -176,6 +180,7 @@ class Terminal(Generic[DepsT, OutputT]):
             toolbar=lambda: self._shown().status.toolbar(width=self.console.width),
             steer=lambda text: self._shown().steer(text),
             run_now=lambda text: self._shown().run_now(text),
+            selected=lambda spans: self._shown().select(spans),
             transcript=self.transcript,
             chords={
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),
@@ -245,11 +250,3 @@ class Terminal(Generic[DepsT, OutputT]):
         prompt.key_bindings = self.images.bindings()
         prompt.app.on_reset += self.images.resume_notice
         return prompt
-
-
-def _color_system(console: Console) -> Literal['standard', '256', 'truecolor', 'windows'] | None:
-    match console.color_system:
-        case 'standard' | '256' | 'truecolor' | 'windows' as system:
-            return system
-        case _:
-            return None

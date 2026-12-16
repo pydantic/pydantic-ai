@@ -10,19 +10,17 @@ from __future__ import annotations
 
 import functools
 import inspect
-import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, assert_never
+from typing import Annotated, Any, Literal, TypeAlias, assert_never
 
 from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
-from pydantic_core import core_schema
+from pydantic_core import core_schema, to_json
 from typing_extensions import TypeIs
 
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._callable import takes_context
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.guardrails._exceptions import GuardrailError, InputBlocked, OutputBlocked, ToolBlocked
 
 
@@ -154,6 +152,13 @@ GuardOutcome = bool | GuardrailResult
 """What a guard callable returns: a bare `bool` (`True` = allow), or a `GuardrailResult`."""
 
 
+GuardrailDirection: TypeAlias = Literal['input', 'output', 'stream', 'tool args', 'tool result']
+"""The edge of the run where a guardrail made its decision."""
+
+SpanAction: TypeAlias = Literal['block', 'replace', 'retry', 'approve']
+"""The `GuardrailResult` actions that record a span; `allow` records none."""
+
+
 GuardCallable = Callable[..., object]
 """A guard as the helpers below handle it.
 
@@ -175,10 +180,10 @@ def takes_ctx(func: Callable[..., object]) -> bool:
     parameter's annotation: `RunContext` (also in a union or `Annotated`)
     means the run context, and any other type means the guarded value. A first
     parameter with no annotation, `Any`, `object`, or a type that cannot be
-    resolved still gets the run context, as it always has, with a
-    `HarnessDeprecationWarning`, unless the unresolved annotation names
-    `RunContext`, which needs no warning. A callable whose signature cannot be
-    introspected is treated as taking the value only.
+    resolved raises `UserError`, unless the unresolved annotation names
+    `RunContext`: either reading would hand some guards the wrong argument. A
+    callable whose signature cannot be introspected is treated as taking the
+    value only.
     """
     try:
         parameters = tuple(inspect.signature(func).parameters.values())
@@ -194,15 +199,11 @@ def takes_ctx(func: Callable[..., object]) -> bool:
         return has_args and len(parameters) > 1
     decision = takes_context(func, parameters=parameters)
     if decision is None:
-        warnings.warn(
-            f'Guard {_guard_name(func)} has a second positional parameter with a default and a first parameter '
-            'that is unannotated, `Any`, `object` or unresolvable, so it is passed the RunContext first, as before. '
-            "Annotate the first parameter, with `RunContext[...]` or with the guarded value's type: a future "
-            'release will pass the guarded value to it.',
-            HarnessDeprecationWarning,
-            stacklevel=2,
+        raise UserError(
+            f'Guard {_guard_name(func)} has a second positional parameter with a default and a first parameter that '
+            "is unannotated, `Any`, `object` or unresolvable, so it can't tell whether the first takes the RunContext "
+            "or the guarded value. Annotate it with `RunContext[...]` or with the guarded value's type."
         )
-        return True
     return decision
 
 
@@ -218,15 +219,10 @@ async def evaluate(
     if isinstance(outcome, GuardrailResult):
         return outcome
     if not isinstance(outcome, bool):
-        # Still read for truthiness, as before, but flagged: a classifier label such as `'unsafe'`
-        # is truthy and lets the value through.
-        warnings.warn(
-            f'A guard should return True, False, or a GuardrailResult; {_guard_name(guard)} returned '
-            f"{type(outcome).__name__}, which is read for truthiness, so a truthy label such as 'unsafe' "
-            'allows the value. A future release will raise UserError instead. Return bool(...) or a '
-            'GuardrailResult.',
-            HarnessDeprecationWarning,
-            stacklevel=2,
+        # Not read for truthiness: a classifier label such as `'unsafe'` is truthy and would let the value through.
+        raise UserError(
+            f'A guard must return True, False, or a GuardrailResult; {_guard_name(guard)} returned '
+            f'{type(outcome).__name__}. Return bool(...) or a GuardrailResult.'
         )
     return GuardrailResult.allow() if outcome else GuardrailResult.block()
 
@@ -408,71 +404,142 @@ def replay_verdict(recorded: RecordedVerdict, original: object) -> tuple[Guardra
     return verdict, recorded.position
 
 
-def direction_attributes(direction: str, action: str, tool_name: str | None) -> dict[str, str]:
-    """Attributes every guardrail span carries, regardless of content settings."""
-    attributes = {'guardrail.direction': direction, 'guardrail.action': action}
+def guard_at(guard: GuardCallable | Sequence[GuardCallable], position: int) -> GuardCallable | None:
+    """The guard at `position` in a `guard` field, or `None` when the chain is shorter.
+
+    It only names a guard on a span, so it never raises: a durable run replays the position
+    recorded with its verdict, not the guard, so the chain can have changed since. The verdict
+    still applies as it did before; the span names the guard now at that position, a different
+    one if the chain was reordered, or none if it is now shorter.
+    """
+    guards = tuple(guard) if is_guard_chain(guard) else (guard,)
+    return guards[position] if position < len(guards) else None
+
+
+def decision_attributes(
+    direction: GuardrailDirection,
+    action: SpanAction,
+    *,
+    guard: GuardCallable | None,
+    position: int | None,
+    tool_name: str | None,
+) -> dict[str, str | int]:
+    """Attributes every guardrail span carries, regardless of content settings.
+
+    `pydantic_ai.guardrail.guard` is the deciding guard's qualified name, defined by code, never by its `repr`,
+    which can show bound arguments such as keys. It is left out when `guard` is `None` (see `guard_at`).
+    `pydantic_ai.guardrail.position` is its index in the chain, left out when `position` is `None`.
+    """
+    attributes: dict[str, str | int] = {
+        'pydantic_ai.guardrail.direction': direction,
+        'pydantic_ai.guardrail.action': action,
+    }
+    if guard is not None:
+        attributes['pydantic_ai.guardrail.guard'] = _guard_name(guard)
+    if position is not None:
+        attributes['pydantic_ai.guardrail.position'] = position
     if tool_name is not None:
-        attributes['guardrail.tool'] = tool_name
+        attributes['gen_ai.tool.name'] = tool_name
     return attributes
 
 
 def trace_block(
     ctx: RunContext[AgentDepsT],
     *,
-    direction: str,
+    direction: GuardrailDirection,
+    guard: GuardCallable | None,
     message: str,
+    position: int | None = None,
     tool_name: str | None = None,
 ) -> None:
-    """Record a zero-duration span marking a guardrail refusal.
+    """Record a zero-duration span marking a guardrail refusal by `guard`, at `position` in its chain.
+
+    A tool guardrail passes no `position`: each of its stages takes a single guard.
 
     The refusal message is attached only when `ctx.trace_include_content` is
     set -- it can quote sensitive content from the guarded value, and ops
     audiences are broader than the user who sees the refusal text.
     """
-    attributes = direction_attributes(direction, 'block', tool_name)
-    if ctx.trace_include_content:
-        attributes['guardrail.message'] = message
-    ctx.tracer.start_span(f'guardrail blocked {direction}', attributes=attributes).end()
+    ctx.instrumentation.record_decision(
+        f'guardrail blocked {direction}',
+        attributes=decision_attributes(direction, 'block', guard=guard, position=position, tool_name=tool_name),
+        content={'pydantic_ai.guardrail.message': message},
+    )
+
+
+def trace_retry(
+    ctx: RunContext[AgentDepsT],
+    *,
+    direction: GuardrailDirection,
+    guard: GuardCallable | None,
+    position: int,
+    message: str,
+) -> None:
+    """Record a zero-duration span marking a guardrail sending the value back to the model to try again.
+
+    Without it a retry leaves no trace of the guard: the run's only sign is a second model request.
+    The retry message, which can quote the value, is content.
+    """
+    ctx.instrumentation.record_decision(
+        f'guardrail retried {direction}',
+        attributes=decision_attributes(direction, 'retry', guard=guard, position=position, tool_name=None),
+        content={'pydantic_ai.guardrail.message': message},
+    )
 
 
 def trace_redaction(
     ctx: RunContext[AgentDepsT],
     *,
-    direction: str,
+    direction: GuardrailDirection,
     replacement: object,
     tool_name: str | None = None,
 ) -> None:
     """Record a zero-duration span marking a guardrail redaction.
 
+    It names no guard or position: several guards in a chain can each replace part of the value.
+
     The replacement value is attached only when `ctx.trace_include_content` is
-    set. The original value never is: it is the content the guard removed, and
-    recording it would put a redacted secret into the trace that core's own
-    spans, which see the rewritten value, keep out.
+    set, and only then turned into text (JSON unless it is already text), since
+    serializing a guard's replacement can raise or be costly. The original value never is: it is the content the
+    guard removed. This covers this span only: core spans opened before the
+    guard ran, such as a tool call's `execute_tool` span, can record the original.
     """
-    attributes = direction_attributes(direction, 'replace', tool_name)
-    if ctx.trace_include_content:
-        attributes['guardrail.replacement'] = str(replacement)
-    ctx.tracer.start_span(f'guardrail redacted {direction}', attributes=attributes).end()
+    ctx.instrumentation.record_decision(
+        f'guardrail redacted {direction}',
+        attributes=decision_attributes(direction, 'replace', guard=None, position=None, tool_name=tool_name),
+        content={
+            'pydantic_ai.guardrail.replacement': replacement
+            if isinstance(replacement, str)
+            else to_json(replacement, fallback=str).decode()
+        }
+        if ctx.trace_include_content
+        else None,
+    )
 
 
 def trace_approval(
     ctx: RunContext[AgentDepsT],
     *,
-    direction: str,
+    direction: GuardrailDirection,
+    guard: GuardCallable | None,
     tool_name: str,
     tool_call_id: str,
     args: object,
 ) -> None:
     """Record a zero-duration span marking a tool call deferred for approval.
 
-    Deferring means the tool never executes, so no `execute_tool` span is ever
-    created and this is the only record of what was asked for. It therefore
-    carries the call id, to correlate with the `DeferredToolRequests` an
-    application answers, and the arguments when `trace_include_content` allows
-    it -- the one case where an operator most needs to see them.
+    It names the guard that asked for approval and carries the call id, to correlate
+    with the `DeferredToolRequests` an application answers, and the arguments when
+    `trace_include_content` allows it. In an instrumented run the call's `execute_tool`
+    span records the deferral too.
     """
-    attributes = direction_attributes(direction, 'approve', tool_name)
-    attributes['guardrail.tool_call_id'] = tool_call_id
-    if ctx.trace_include_content:
-        attributes['guardrail.arguments'] = str(args)
-    ctx.tracer.start_span(f'guardrail deferred {direction}', attributes=attributes).end()
+    ctx.instrumentation.record_decision(
+        f'guardrail deferred {direction}',
+        attributes={
+            **decision_attributes(direction, 'approve', guard=guard, position=None, tool_name=tool_name),
+            'gen_ai.tool.call.id': tool_call_id,
+        },
+        content={'pydantic_ai.guardrail.arguments': to_json(args, fallback=str).decode()}
+        if ctx.trace_include_content
+        else None,
+    )

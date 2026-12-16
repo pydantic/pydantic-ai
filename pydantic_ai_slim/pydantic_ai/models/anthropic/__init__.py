@@ -11,17 +11,23 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import registered_media_type
+from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
+from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
 from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
 from ...computer_use import COMPUTER_KIND
-from ...exceptions import ModelEmptyResponseError, UserError
+from ...exceptions import (
+    ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -71,6 +77,7 @@ from ...native_tools._tool_search import ToolSearchTool
 from ...output import StructuredOutputMode
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.anthropic import (
+    _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
     AnthropicCodeExecutionToolVersion,
@@ -104,6 +111,7 @@ from .. import (
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
+    _fit_tool_call_ids,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
@@ -258,6 +266,7 @@ try:
     from ._containers import is_tool_result_only
     from ._deferred_loading import (
         append_revealed_tool_params,
+        declare_deferred_tools_placeholder,
         revealed_deferred_tool_order,
         validate_wire_tools_not_all_deferred,
     )
@@ -329,6 +338,7 @@ try:
         response_provider_details,
     )
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
+    from ._strict_schema_warning import AnthropicLossyStrictSchemaWarning, warn_lossy_strict_tool
     from ._thinking_binding import (
         ANTHROPIC_THINKING_BINDING_BETA,
         AnthropicStaleThinkingBlockWarning,
@@ -361,6 +371,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     'AnthropicCompaction',
+    'AnthropicLossyStrictSchemaWarning',
     'AnthropicModel',
     'AnthropicModelName',
     'AnthropicModelSettings',
@@ -1153,6 +1164,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
         other models served over the same API, unless the provider's profile already sets it.
 
+        `restricts_tool_call_id_characters` is on for the `AsyncAnthropic` client itself, where the rejection it avoids
+        is verified, and off for every other client, its subclasses included, unless the provider's profile already
+        sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1238,6 +1253,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
             profile = merge_profile(
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
+            )
+
+        if 'restricts_tool_call_id_characters' not in profile:
+            profile = merge_profile(
+                profile,
+                # Absent from `DEFAULT_PROFILE` on purpose: the `not in profile` check above needs it unset.
+                # The rejection of a `tool_use.id` outside `^[a-zA-Z0-9_-]+$` was reproduced on the Claude API,
+                # directly and through the Gateway, and not on the other clients:
+                # https://github.com/pydantic/pydantic-ai/issues/14062
+                AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
             )
         return profile
 
@@ -1506,6 +1531,46 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             )[0].values(),
         )
 
+    def _warn_lossy_strict_tools(
+        self,
+        model_settings: AnthropicModelSettings,
+        requested: ModelRequestParameters,
+        prepared: ModelRequestParameters,
+    ) -> None:
+        """Warn about each tool whose strict schema loses constraints in Anthropic's transformation.
+
+        A function or output tool the request sends, which `requested` marks with an explicit `strict=True`, warns when
+        `transform_schema()` removes or moves into the description a keyword the model could have been constrained by,
+        naming the tool and the keywords. Only the tools that remain after a `tool_choice` restriction warn. Native
+        output is always sent strict, and strictness the profile chose isn't the user's, so neither warns.
+        `suppress_warnings()` silences it for requests that are prepared and not sent.
+        """
+        transformer = self.profile.get('json_schema_transformer')
+        if (
+            PREPARE_WARNINGS_SUPPRESSED.get()
+            or not self.profile.get('supports_json_schema_output', False)
+            or transformer is None
+            or not issubclass(transformer, AnthropicJsonSchemaTransformer)
+        ):
+            return
+        strict_tools = [tool for tool in requested.declared_tool_defs.values() if tool.strict is True]
+        if not strict_tools:
+            return
+        sent = self._tool_choice_declarations(model_settings, prepared)[0]
+        for tool in strict_tools:
+            if tool.name not in sent:
+                continue
+            # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
+            # that walk's other warnings.
+            schema_transformer = transformer(tool.parameters_json_schema, strict=True)
+            token = _COUNTING_STRICT_SCHEMAS.set(True)
+            try:
+                schema_transformer.walk()
+            finally:
+                _COUNTING_STRICT_SCHEMAS.reset(token)
+            if removed := schema_transformer._lost_keywords:  # pyright: ignore[reportPrivateUsage]
+                warn_lossy_strict_tool(tool.name, removed)
+
     def prepare_request(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
@@ -1544,6 +1609,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 model_request_parameters, output_object=replace(model_request_parameters.output_object, strict=True)
             )
 
+        requested = model_request_parameters
         prepared_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
         anthropic_settings = cast(AnthropicModelSettings, prepared_settings or {})
         model_request_parameters = self._drop_native_tools_beside_forced_computer(
@@ -1551,6 +1617,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         if exceeded := self._strict_schema_limit_exceeded(prepared_settings, model_request_parameters):
             raise limit_exceeded_error(exceeded, self.model_name)
+        self._warn_lossy_strict_tools(anthropic_settings, requested, model_request_parameters)
         if not extends_max_output(self._request_betas(anthropic_settings)):
             prepared_settings = cap_max_tokens(prepared_settings, profile.get('anthropic_max_output_tokens'))
         if prepared_settings:
@@ -2135,6 +2202,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             native_tool_parameters,
             model_settings,
             code_execution_in_open_turn=open_turn_has_code_execution(messages, self.system),
+        )
+        declare_deferred_tools_placeholder(
+            tools, model_request_parameters, standalone=self.tool_deferral_mode == 'standalone'
         )
         append_revealed_tool_params(tools, revealed_tool_order)
         # Without a server tool, a request whose function tools are all deferred can't be counted either: the endpoint
@@ -3208,6 +3278,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
+        # `Model.prepare_messages` fits the IDs first, and this pass then changes nothing. A request it didn't
+        # prepare, like the continuation of a suspended response or a direct `Model.request`, is fitted here.
+        messages = _fit_tool_call_ids(messages, self.profile)
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
@@ -4270,9 +4343,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """
         add_cache_control_param(params, self._build_cache_control(ttl))
 
-    @staticmethod
     def _map_binary_data(
-        data: bytes, media_type: str, *, include_citations: bool = False
+        self, data: bytes, media_type: str, *, include_citations: bool = False
     ) -> BetaImageBlockParam | BetaRequestDocumentBlockParam:
         if media_type.startswith('image/'):
             return BetaImageBlockParam(
@@ -4304,23 +4376,25 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         else:
-            raise RuntimeError(f'Unsupported binary content media type for Anthropic: {media_type}')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'document_input', f'Unsupported binary content media type for Anthropic: {media_type}'
+            )
 
-    @staticmethod
-    async def _map_image_url(item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
+    async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
+            return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], item.media_type, include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 
-    @staticmethod
-    async def _map_document_url(item: DocumentUrl, *, include_citations: bool = False) -> BetaRequestDocumentBlockParam:
+    async def _map_document_url(
+        self, item: DocumentUrl, *, include_citations: bool = False
+    ) -> BetaRequestDocumentBlockParam:
         if item.media_type == 'application/pdf':
             if item.force_download:
                 downloaded = await _download_item(item, data_format='bytes')
-                return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
+                return self._map_binary_data(  # pyright: ignore[reportReturnType]
                     downloaded['data'], item.media_type, include_citations=include_citations
                 )
             return with_document_citations(
@@ -4339,10 +4413,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         else:
-            raise RuntimeError(f'Unsupported document media type: {item.media_type}')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'document_input', f'Unsupported document media type: {item.media_type}'
+            )
 
-    @staticmethod
     async def _map_file_to_content_block(
+        self,
         item: BinaryContent | ImageUrl | DocumentUrl | AudioUrl | VideoUrl,
         context: str,
         *,
@@ -4351,16 +4427,24 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Map a multimodal file item to its Anthropic API content block."""
         if isinstance(item, BinaryContent):
             if item.is_image or item.is_document:
-                return AnthropicModel._map_binary_data(item.data, item.media_type, include_citations=include_citations)
-            raise NotImplementedError(f'Unsupported binary content type in Anthropic {context}: {item.media_type}')
+                return self._map_binary_data(item.data, item.media_type, include_citations=include_citations)
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                f'Unsupported binary content type in Anthropic {context}: {item.media_type}',
+            )
         elif isinstance(item, ImageUrl):
-            return await AnthropicModel._map_image_url(item, include_citations=include_citations)
+            return await self._map_image_url(item, include_citations=include_citations)
         elif isinstance(item, DocumentUrl):
-            return await AnthropicModel._map_document_url(item, include_citations=include_citations)
+            return await self._map_document_url(item, include_citations=include_citations)
         elif isinstance(item, AudioUrl):
-            raise NotImplementedError(f'AudioUrl is not supported in Anthropic {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'audio_input', f'AudioUrl is not supported in Anthropic {context}'
+            )
         else:
-            raise NotImplementedError(f'VideoUrl is not supported in Anthropic {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', f'VideoUrl is not supported in Anthropic {context}'
+            )
 
     async def _map_user_prompt(
         self,
@@ -4383,7 +4467,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 case UploadedFile():
                     yield self._map_uploaded_file(item, include_citations=include_citations)
                 case _ if is_multi_modal_content(item):
-                    yield await AnthropicModel._map_file_to_content_block(
+                    yield await self._map_file_to_content_block(
                         item,  # pyright: ignore[reportArgumentType]
                         'user prompts',
                         include_citations=include_citations,

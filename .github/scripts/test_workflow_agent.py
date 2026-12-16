@@ -10,15 +10,12 @@ from contextvars import Context
 from functools import partial
 from pathlib import Path
 
-import httpx2
 import pytest
 from fastmcp.exceptions import McpError
 from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
-from tenacity import stop_after_attempt, wait_none
 
 from pydantic_ai import Agent, ModelRetry, PydanticAIDeprecationWarning, RunContext
 from pydantic_ai.exceptions import ModelHTTPError
@@ -33,12 +30,14 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.models import ModelResolutionContext
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.retries import AsyncHTTPX2TenacityTransport
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_pax.cli.headless import run_headless
@@ -48,7 +47,6 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import agent_provider_health as health
 import agentic_workflow_guard as guard
 from pydantic_ai_gh_aw_shim import agent as workflow, cli
 
@@ -110,15 +108,15 @@ async def test_clai2_headless_keeps_coder_tools_and_read_only_task(
     assert tools == {'read_file', 'write_file', 'edit_file', 'list_files', 'grep', 'shell', 'Task'}
     output = capsys.readouterr()
     assert 'Review completed' in output.out
-    artifact = tmp_path / 'agent-stdio.log'
-    artifact.write_text(output.err)
-    assert health.parse_run_result(artifact) == health.RunResult(
-        'Pydantic AI Bug Hunter',
-        'Pydantic AI Bug Hunter:workflow_dispatch:branch:head:run',
-        'workflow_dispatch',
-        2,
-        None,
-    )
+    result_lines = [json.loads(line) for line in output.err.splitlines() if line.startswith('{')]
+    expected_health = {
+        'workflow': 'Pydantic AI Bug Hunter',
+        'task_key': 'Pydantic AI Bug Hunter:workflow_dispatch:branch:head:run',
+        'trigger_event': 'workflow_dispatch',
+        'run_attempt': 2,
+    }
+    assert result_lines == [{'type': 'result', 'provider_health': expected_health}]
+    assert workflow.result_metadata == {'provider_health': expected_health}
 
 
 WORKFLOW_SOURCES = sorted((Path(__file__).parents[1] / 'workflows').glob('pydantic-ai-*.md'))
@@ -367,17 +365,10 @@ async def test_attention_request_limit_is_enforced_and_reported(
         )
     assert exit_code == 1
     assert requests == 50
-    artifact = tmp_path / 'agent-stdio.log'
-    artifact.write_text(capsys.readouterr().err)
-    result = health.parse_run_result(artifact)
-    assert result is not None
-    assert result.failure == health.Failure('request_limit', None, None)
-    canonical = tmp_path / 'agent-session.jsonl'
-    canonical.write_text(
-        json.dumps({'type': 'session.result', 'data': {'status': 'failure', 'metadata': workflow.result_metadata}})
-        + '\n'
-    )
-    assert health.parse_run_result(canonical) == result
+    result_lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
+    assert len(result_lines) == 1
+    assert result_lines[0]['provider_health']['failure'] == {'kind': 'request_limit'}
+    assert workflow.result_metadata['provider_health'] == result_lines[0]['provider_health']
 
 
 async def test_request_limit_after_safe_output_preserves_success(
@@ -498,36 +489,34 @@ async def test_deadline_reports_time_limit_without_waiting(
         )
     assert result == 1
     assert stream_stopped
-    artifact = tmp_path / 'agent-stdio.log'
-    artifact.write_text(capsys.readouterr().err)
-    result = health.parse_run_result(artifact)
-    assert result is not None
-    assert result.failure == health.Failure('time_limit', None, None)
-    canonical = tmp_path / 'agent-session.jsonl'
-    canonical.write_text(
-        json.dumps({'type': 'session.result', 'data': {'status': 'failure', 'metadata': workflow.result_metadata}})
-        + '\n'
-    )
-    assert health.parse_run_result(canonical) == result
+    result_lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
+    assert len(result_lines) == 1
+    assert result_lines[0]['provider_health']['failure'] == {'kind': 'time_limit'}
+    assert workflow.result_metadata['provider_health'] == result_lines[0]['provider_health']
 
 
 async def test_workflow_finished_names_the_provider_failure(capfire: CaptureLogfire) -> None:
-    """A Z.AI plan limit ends the run with its failure kind, HTTP status and Z.AI error code in `Workflow finished`."""
+    """A provider budget limit ends the run with its failure kind, HTTP status and error code in `Workflow finished`."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages, info
-        raise ModelHTTPError(429, 'glm-5.3-flash', {'error': {'code': '1310', 'message': 'Weekly limit reached'}})
+        raise ModelHTTPError(
+            402,
+            'deepseek-v4.1-flash-fast',
+            # `AsyncOpenAI._make_status_error` unwraps `{"error": {...}}` before attaching `body` to `ModelHTTPError`.
+            {'code': 'key_budget_exceeded', 'message': 'Key budget exceeded', 'type': 'api_error'},
+        )
 
     agent = workflow.build_agent()
     with agent.override(model=streaming_model(respond)), pytest.raises(ModelHTTPError):
         await agent.run('Review', usage_limits=UsageLimits(request_limit=400))
     [finished] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'Workflow finished']
-    fields = ('outcome', 'failure_kind', 'http_status', 'zai_error_code')
+    fields = ('outcome', 'failure_kind', 'http_status', 'provider_error_code')
     assert {field: finished['attributes'][field] for field in fields} == {
         'outcome': 'error',
         'failure_kind': 'plan_limit',
-        'http_status': 429,
-        'zai_error_code': '1310',
+        'http_status': 402,
+        'provider_error_code': 'key_budget_exceeded',
     }
 
 
@@ -690,187 +679,58 @@ async def test_compaction_fallback_resumes_at_the_tail_after_the_task(monkeypatc
     assert isinstance(compacted[1], ModelResponse)
 
 
-_ZAI_OVERLOADED = {
-    'type': 'error',
-    'error': {
-        'type': 'overloaded_error',
-        'code': '1305',
-        'message': '[1305][The service may be temporarily overloaded]',
-    },
-}
-
-
-def zai_message(model: str) -> httpx2.Response:
-    """A Z.ai Messages API answer from `model`."""
-    return httpx2.Response(
-        200,
-        json={
-            'id': 'msg_1',
-            'type': 'message',
-            'role': 'assistant',
-            'model': model,
-            'content': [{'type': 'text', 'text': 'ok'}],
-            'stop_reason': 'end_turn',
-            'stop_sequence': None,
-            'usage': {'input_tokens': 1, 'output_tokens': 1},
-        },
-    )
-
-
-def zai_stream(model: str) -> httpx2.Response:
-    """The answer of `zai_message`, streamed as Z.ai's Anthropic endpoint streams it."""
-    message: dict[str, object] = {
-        'id': 'msg_1',
-        'type': 'message',
-        'role': 'assistant',
-        'model': model,
-        'content': [],
-        'stop_reason': None,
-        'stop_sequence': None,
-        'usage': {'input_tokens': 1, 'output_tokens': 1},
-    }
-    events: list[tuple[str, dict[str, object]]] = [
-        ('message_start', {'message': message}),
-        ('content_block_start', {'index': 0, 'content_block': {'type': 'text', 'text': ''}}),
-        ('content_block_delta', {'index': 0, 'delta': {'type': 'text_delta', 'text': 'ok'}}),
-        ('content_block_stop', {'index': 0}),
-        ('message_delta', {'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 1}}),
-        ('message_stop', {}),
-    ]
-    return httpx2.Response(
-        200,
-        headers={'content-type': 'text/event-stream'},
-        content=''.join(f'event: {kind}\ndata: {json.dumps(dict(data, type=kind))}\n\n' for kind, data in events),
-    )
-
-
-def zai_workflow_model(
-    monkeypatch: pytest.MonkeyPatch, respond: Callable[[str], httpx2.Response], *, fallback: str = 'glm-5.3-flash'
-) -> tuple[Model, list[dict[str, object]]]:
-    """Resolve the workflow's `glm-5.4` with its overload fallback on a mock Z.ai, and the request bodies it sends.
-
-    `respond` answers each request from the model the request names. Neither the SDK nor the shim's transport
-    retries, so each body is one attempt.
-    """
-    bodies: list[dict[str, object]] = []
-
-    def handle(request: httpx2.Request) -> httpx2.Response:
-        body = json.loads(request.content)
-        bodies.append(body)
-        return respond(body['model'])
-
-    def transport() -> AsyncHTTPX2TenacityTransport:
-        retrying = rate_limit_retry_transport(httpx2.MockTransport(handle))
-        retrying.config['wait'] = wait_none()
-        retrying.config['stop'] = stop_after_attempt(1)
-        return retrying
-
-    rate_limit_retry_transport = cli.rate_limit_retry_transport
-    monkeypatch.setattr(cli, 'rate_limit_retry_transport', transport)
-    monkeypatch.setattr(cli, '_LLM_MAX_RETRIES', 0)
-    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'http://api-proxy:10001')
-    monkeypatch.setenv(workflow.OVERLOAD_FALLBACK_MODEL_ENV, fallback)
+def test_workflow_model_resolves_openai_chat_deepseek(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`openai-chat:deepseek-*` resolves to `OpenAIChatModel` with `DeepSeekProvider` and the AWF proxy base URL."""
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.setenv('OPENAI_API_KEY', 'awf-copilot-proxy')
     monkeypatch.setattr(workflow, '_model', None)
-    monkeypatch.setattr(workflow, '_run_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
     context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
-    return workflow.workflow_model(context, 'anthropic:glm-5.4'), bodies
+
+    model = workflow.workflow_model(context, 'openai-chat:deepseek-v4.1-flash-fast')
+
+    assert isinstance(model, OpenAIChatModel)
+    assert isinstance(model._provider, DeepSeekProvider)  # pyright: ignore[reportPrivateUsage]
+    assert model.model_name == 'deepseek-v4.1-flash-fast'
+    assert model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert model.profile.get('supports_thinking') is True
+    assert model.profile.get('thinking_enabled_by_default') is True
+    assert model.profile.get('openai_chat_thinking_field') == 'reasoning_content'
+    assert workflow.workflow_model(context, 'openai-chat:deepseek-v4.1-flash-fast') is model
+    with pytest.raises(ValueError, match='cannot change its configured model'):
+        workflow.workflow_model(context, 'openai-chat:other-model')
+    with pytest.raises(ValueError, match='cannot change its configured model'):
+        workflow.workflow_model(context, 'anthropic:deepseek-v4.1-flash-fast')
 
 
-@pytest.mark.parametrize(
-    ('status', 'body', 'reason'),
-    [
-        pytest.param(529, _ZAI_OVERLOADED, 'HTTP 529, Z.ai code 1305', id='anthropic-endpoint'),
-        # Z.ai's code table lists `1305` under HTTP 429.
-        pytest.param(
-            429,
-            {'type': 'error', 'error': {'type': 'rate_limit_error', 'code': '1305', 'message': 'overloaded'}},
-            'HTTP 429, Z.ai code 1305',
-            id='code-table',
-        ),
-        pytest.param(
-            529,
-            {'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'overloaded'}},
-            'HTTP 529',
-            id='no-code',
-        ),
-    ],
-)
-# gh-aw runs stream: Pax passes an `event_stream_handler`, so `FallbackModel.request_stream` serves them.
-@pytest.mark.parametrize('streamed', [False, True], ids=['request', 'stream'])
-async def test_overloaded_model_falls_back_for_that_request(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    agent_spans: InMemorySpanExporter,
-    status: int,
-    body: dict[str, object],
-    reason: str,
-    streamed: bool,
-) -> None:
-    """An overload refusal sends that request to GLM-5.3-Flash at low effort; the next request tries GLM-5.4 again."""
-    refusals = [httpx2.Response(status, json=body)]
-    answer = zai_stream if streamed else zai_message
-    model, bodies = zai_workflow_model(monkeypatch, lambda name: refusals.pop() if refusals else answer(name))
+def test_workflow_model_resolves_non_deepseek_openai_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-DeepSeek `openai-chat:` models use `OpenAICompatibleProvider`."""
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
 
-    async def drain(ctx: RunContext[object], events: AsyncIterable[object]) -> None:
-        async for _ in events:
-            pass
+    model = workflow.workflow_model(context, 'openai-chat:qwen/qwen3-coder')
 
-    handler = drain if streamed else None
-    first = await Agent(model).run('hi', event_stream_handler=handler)
-    second = await Agent(model).run('hi', event_stream_handler=handler)
-
-    assert [(body['model'], body['output_config'], body.get('stream', False)) for body in bodies] == [
-        ('glm-5.4', {'effort': 'low'}, streamed),
-        ('glm-5.3-flash', {'effort': 'low'}, streamed),
-        ('glm-5.4', {'effort': 'low'}, streamed),
-    ]
-    [served_first] = [m for m in first.new_messages() if isinstance(m, ModelResponse)]
-    [served_second] = [m for m in second.new_messages() if isinstance(m, ModelResponse)]
-    assert (served_first.model_name, served_second.model_name) == ('glm-5.3-flash', 'glm-5.4')
-    assert f'glm-5.4 is overloaded ({reason}); this request falls back to glm-5.3-flash' in capsys.readouterr().err
-    spans = agent_spans.get_finished_spans()
-    chat_models = [
-        (span.attributes or {}).get('gen_ai.request.model') for span in spans if span.name.startswith('chat ')
-    ]
-    assert chat_models == ['glm-5.3-flash', 'glm-5.4']
-    [refused] = [span for span in spans if span.status.status_code is StatusCode.ERROR]
-    assert (refused.attributes or {}).get('gen_ai.request.model') == 'glm-5.4'
+    assert isinstance(model, OpenAIChatModel)
+    assert isinstance(model._provider, OpenAICompatibleProvider)  # pyright: ignore[reportPrivateUsage]
+    assert model.model_name == 'qwen/qwen3-coder'
+    assert model.base_url == 'http://host.docker.internal:10000/v1/'
 
 
-@pytest.mark.parametrize(
-    ('status', 'error', 'models_tried'),
-    [
-        pytest.param(401, {'type': 'authentication_error', 'message': 'invalid key'}, ['glm-5.4'], id='401'),
-        pytest.param(403, {'type': 'permission_error', 'message': 'forbidden'}, ['glm-5.4'], id='403'),
-        pytest.param(
-            429, {'type': 'rate_limit_error', 'code': '1302', 'message': 'rate limit'}, ['glm-5.4'], id='1302'
-        ),
-        pytest.param(
-            429, {'type': 'rate_limit_error', 'code': '1308', 'message': 'usage limit'}, ['glm-5.4'], id='1308'
-        ),
-        pytest.param(
-            429, {'type': 'rate_limit_error', 'code': '1310', 'message': 'weekly limit'}, ['glm-5.4'], id='1310'
-        ),
-        pytest.param(500, {'type': 'api_error', 'message': 'internal error'}, ['glm-5.4'], id='500'),
-        pytest.param(529, _ZAI_OVERLOADED['error'], ['glm-5.4', 'glm-5.3-flash'], id='fallback-overloaded'),
-    ],
-)
-async def test_other_refusals_fail_the_run_with_their_own_error(
-    monkeypatch: pytest.MonkeyPatch, status: int, error: dict[str, str], models_tried: list[str]
-) -> None:
-    """Only the configured model's overload falls back; every other refusal, and the fallback's own, fails as is."""
-    model, bodies = zai_workflow_model(
-        monkeypatch, lambda _: httpx2.Response(status, json={'type': 'error', 'error': error})
-    )
-    with pytest.raises(ModelHTTPError) as raised:
-        await Agent(model).run('hi')
-    assert [body['model'] for body in bodies] == models_tried
-    assert (raised.value.status_code, raised.value.model_name) == (status, models_tried[-1])
+def test_workflow_model_still_accepts_anthropic_and_rejects_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`anthropic:` remains supported and unrecognized providers raise `ValueError`."""
+    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'http://host.docker.internal:10001')
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
 
-
-@pytest.mark.parametrize('fallback', ['', 'glm-5.4'])
-def test_no_fallback_without_another_model(monkeypatch: pytest.MonkeyPatch, fallback: str) -> None:
-    """With no fallback, or one naming the configured model, the workflow runs the configured model alone."""
-    model, _ = zai_workflow_model(monkeypatch, zai_message, fallback=fallback)
+    model = workflow.workflow_model(context, 'anthropic:claude-sonnet-4-6')
     assert isinstance(model, AnthropicModel)
-    assert model.model_name == 'glm-5.4'
+    assert model.model_name == 'claude-sonnet-4-6'
+
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    with pytest.raises(ValueError, match='expects an `openai-chat:` or `anthropic:` model ID'):
+        workflow.workflow_model(context, 'google-gla:gemini-2.5-pro')

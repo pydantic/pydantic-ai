@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from collections.abc import Callable
 from functools import partial
 from types import TracebackType
@@ -47,6 +46,8 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
 
     _client_closed: bool = False
     """Whether the `AsyncInferenceClient` this provider built was closed on exit, so the next use needs a new one."""
+
+    credential_env_vars = ('HF_TOKEN',)
 
     @property
     def name(self) -> str:
@@ -145,7 +146,7 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
                 If `base_url` is passed, then `provider_name` is not used.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('HF_TOKEN')
+        api_key = api_key or self.credential_from_env()
 
         if api_key is None:
             raise UserError(

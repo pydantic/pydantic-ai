@@ -2,7 +2,7 @@ r"""Claude Code CLI compatibility and shared policy for gh-aw workflows.
 
 Production workflows load `agent.py` through the public `pydantic-ai` engine.
 This module provides the local/development runner and shared policy helpers
-(`run_request_limit`, `failure_details`, `zai_error_code`, `compact_history`) used by that agent.
+(`run_request_limit`, `failure_details`, `provider_error_code`, `compact_history`) used by that agent.
 
 The legacy runner accepts Claude Code CLI arguments:
 
@@ -13,19 +13,15 @@ The legacy runner accepts Claude Code CLI arguments:
 
 With `engine.command` pointing to this shim, `<command>` speaks Claude
 Code's argv, recovers the prompt, builds a `pydantic-ai` agent backed by
-the gh-aw-injected Anthropic-compatible proxy, exposes Claude-named
+the gh-aw-injected API proxy (`OPENAI_BASE_URL` for `openai-chat:` models or
+`ANTHROPIC_BASE_URL` for Anthropic models), exposes Claude-named
 tools plus gh-aw's MCP servers (GitHub + the `safeoutputs` write-sink),
 enforces gh-aw's `--allowed-tools` allow-list, and emits Claude-compatible
 `stream-json` so gh-aw's log parser and token accounting keep working.
 
-Like Claude Code itself, the shim only talks to Anthropic-shape APIs
-(`ANTHROPIC_BASE_URL` → Anthropic or another Anthropic-compatible endpoint).
-No OpenAI path — the legacy `engine.id: claude` contract is
-Anthropic-shape end to end.
-
 Credentials note: under gh-aw the real API key is *excluded* from the
-agent container (`awf --exclude-env ANTHROPIC_API_KEY`). The AWF
-api-proxy injects it transparently; the shim only ever sends a
+agent container (`awf --exclude-env OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
+The AWF api-proxy injects it transparently; the shim only ever sends a
 placeholder bearer to the proxy base URL — never a real upstream key.
 
 This module is loaded as the `pydantic_ai_gh_aw_shim.cli` submodule;
@@ -59,6 +55,7 @@ import httpx2
 import logfire
 from anthropic import APITimeoutError, AsyncAnthropic
 from fastmcp.exceptions import McpError
+from openai import APITimeoutError as OpenAIAPITimeoutError, AsyncOpenAI
 from opentelemetry.trace import Span, Status, StatusCode, get_current_span, get_tracer
 from pydantic import Field, TypeAdapter, ValidationError
 from tenacity import RetryCallState, wait_random_exponential
@@ -109,10 +106,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
     repair_messages,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.native_tools import WebFetchTool
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.retries import AsyncHTTPX2TenacityTransport, RetryConfig
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, PrefixedToolset, ToolsetTool, WrapperToolset
@@ -145,12 +145,14 @@ def _is_anthropic(base_url: str | None) -> bool:
     return not base_url or urlparse(base_url).hostname == 'api.anthropic.com'
 
 
-def _anthropic_native_capabilities() -> list[NativeTool]:
+def _anthropic_native_capabilities(model: AbstractModel) -> list[NativeTool]:
     """`NativeTool(WebFetchTool())` for real Anthropic only.
 
-    Anthropic-compatible endpoints may not implement Anthropic's
+    Anthropic-compatible and OpenAI-compatible endpoints may not implement Anthropic's
     `web_fetch_20250910` server-side tool.
     """
+    if not isinstance(model, AnthropicModel):
+        return []
     if _is_anthropic(os.environ.get('ANTHROPIC_BASE_URL')):
         return [NativeTool(WebFetchTool())]
     return []
@@ -457,21 +459,21 @@ def require_safe_output(output: str) -> str:
 _LLM_TIMEOUT = httpx2.Timeout(timeout=120.0, connect=10.0)
 _LLM_MAX_RETRIES = 4
 
-# Transient rate limits can outlast the SDK's retry window. Retry 429 responses
-# below the SDK with jittered exponential backoff for up to this long. Jitter
-# spreads retries when parallel sub-agents hit the limit together.
-#
-# Z.ai `1302` bursts throttle rather than block, and can last hours. During the
-# 2026-11-04 burst, each retry passed about one time in five, however long its
-# request had waited. At that rate, an estimated one request in a million or fewer
-# exhausts this window.
+# Transient rate limits (e.g. HTTP 429 `rate_limit_exceeded`, `model_busy`, `model_warming`)
+# can outlast the SDK's retry window. Retry 429 responses below the SDK with jittered
+# exponential backoff for up to this long. Jitter spreads retries when parallel sub-agents
+# hit the limit together.
 RATE_LIMIT_RETRY_SECS = 10 * 60
 # Every request retries for at least this long, inside the run's time reserve too.
 RATE_LIMIT_MIN_RETRY_SECS = 60
 
-# Z.ai 429 codes for account and plan limits, which cannot clear inside the retry
-# window. Other 429s, such as `1302` request-rate limits and `1305` overload, are transient.
-# Keep these codes aligned with https://docs.z.ai/api-reference/api-code.
+# Refuseless HTTP 402 credit/budget limit codes (https://docs.refuseless.com/guides/errors).
+_REFUSELESS_BUDGET_LIMIT_CODES = frozenset(
+    {'insufficient_credits', 'insufficient_credits_for_hold', 'key_budget_exceeded', 'key_daily_budget_exceeded'}
+)
+
+# Legacy Anthropic-compatible (Z.AI) 429 codes for account and plan limits, which cannot clear
+# inside the retry window (https://docs.z.ai/api-reference/api-code). Kept for the legacy CLI path.
 _ZAI_PLAN_LIMIT_CODES = frozenset(
     {'1113', '1308', '1309', '1310', '1311', '1313', '1314', '1315', '1316', '1317', '1318', '1319', '1320', '1321'}
 )
@@ -479,17 +481,22 @@ _ERROR_BODY_ADAPTER = TypeAdapter(dict[str, object])
 
 
 def _error_field(body: object, name: str) -> str | None:
-    """Return `error.<name>` of a decoded error body, or `None` when it has none."""
+    """Return `error.<name>` (wrapped) or `<name>` (unwrapped) of a decoded error body, or `None`.
+
+    Anthropic SDK errors and raw HTTP JSON keep the `{"error": {...}}` envelope, whereas
+    `AsyncOpenAI._make_status_error` unwraps `body["error"]` before attaching `body` to `ModelHTTPError`.
+    """
     try:
-        error = _ERROR_BODY_ADAPTER.validate_python(_ERROR_BODY_ADAPTER.validate_python(body).get('error'))
+        parsed = _ERROR_BODY_ADAPTER.validate_python(body)
+        error = _ERROR_BODY_ADAPTER.validate_python(parsed['error']) if 'error' in parsed else parsed
     except ValidationError:
         return None
     value = error.get(name)
     return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else None
 
 
-def zai_error_code(body: object) -> str | None:
-    """Return the `error.code` of a decoded Z.ai error body, or `None` when it has none."""
+def provider_error_code(body: object) -> str | None:
+    """Return the `error.code` of a decoded provider error body, or `None` when it has none."""
     return _error_field(body, 'code')
 
 
@@ -548,7 +555,7 @@ def rate_limit_retry_transport(wrapped: httpx2.AsyncBaseTransport | None = None)
             body = _ERROR_BODY_ADAPTER.validate_json(await response.aread())
         except ValidationError:
             return True
-        if zai_error_code(body) in _ZAI_PLAN_LIMIT_CODES:
+        if provider_error_code(body) in _ZAI_PLAN_LIMIT_CODES:
             response.headers['x-should-retry'] = 'false'
             return False
         return True
@@ -1086,32 +1093,63 @@ def resolve_prompt(args: Args) -> str:
 def build_model(args: Args) -> tuple[Model, str]:
     """Build the `pydantic-ai` model and a human-readable label.
 
-    Anthropic-only — the shim behaves like the stock Claude Code CLI:
-    gh-aw sets `ANTHROPIC_BASE_URL` (its in-cluster transparent proxy)
-    and the AWF api-proxy injects the real key on outgoing requests.
+    Supports `openai-chat:<name>` (OpenAI Chat Completions via `OPENAI_BASE_URL`,
+    using `DeepSeekProvider` for `deepseek-*` models and `OpenAICompatibleProvider`
+    for other models) as well as Anthropic (`anthropic:<name>` or bare model name
+    for the legacy CLI runner via `ANTHROPIC_BASE_URL`).
 
-    **Why we construct `AsyncAnthropic` ourselves** instead of letting
-    `pydantic-ai`'s `AnthropicProvider` auto-configure: gh-aw runs the
-    agent step in a sandbox that excludes `ANTHROPIC_API_KEY` from the
-    container env (`awf --exclude-env ANTHROPIC_API_KEY` — a security
-    measure so the real key never reaches the agent). `pydantic-ai`'s
-    auto-config requires that env var to be present, so it errors out
-    under gh-aw. The explicit `AsyncAnthropic(auth_token=...)` path lets
-    the SDK construct a request with a bearer `Authorization` header
-    (the non-secret placeholder under AWF). The api-proxy sidecar strips
-    client-supplied `Authorization` and `x-api-key` headers, then injects
-    the real `x-api-key` from its isolated `ANTHROPIC_API_KEY`.
-    This is a gh-aw constraint, not a pydantic-ai one; upstream gh-aw
-    could lift it by allowing the agent to read the key directly, but
-    that would break the credential-isolation guarantee.
+    **Why we construct `AsyncOpenAI` / `AsyncAnthropic` ourselves** instead of letting
+    `pydantic-ai` auto-configure: gh-aw runs the agent step in a sandbox that excludes
+    `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` from the container env (`awf --exclude-env`
+    so the real key never reaches the agent). Constructing the SDK client explicitly
+    lets it send a non-secret placeholder token to the AWF api-proxy sidecar, which
+    replaces the auth header with the real upstream key on the outbound wire.
 
     Model name resolution (in priority order):
-      1. `--model X` argv flag (from Claude Code's CLI surface).
-      2. `ANTHROPIC_MODEL` env var (standard Anthropic SDK convention;
-         gh-aw populates this from the workflow's `engine.model:` field).
+      1. `--model X` argv flag (with optional `openai-chat:` or `anthropic:` prefix).
+      2. `ANTHROPIC_MODEL` env var (legacy CLI convention).
       3. Fallback default `claude-sonnet-4-6`.
     """
-    model_name = args.model or os.environ.get('ANTHROPIC_MODEL') or 'claude-sonnet-4-6'
+    raw_model = args.model
+    if raw_model and raw_model.startswith('openai-chat:'):
+        model_name = raw_model.removeprefix('openai-chat:')
+        openai_base = os.environ.get('OPENAI_BASE_URL')
+        api_key = os.environ.get('OPENAI_API_KEY') or PROXY_BEARER_PLACEHOLDER
+        logger.info('openai-chat model=%s base_url=%s', model_name, openai_base or '(default)')
+        client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=openai_base,
+            timeout=_LLM_TIMEOUT,
+            max_retries=_LLM_MAX_RETRIES,
+            http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
+        )
+        # Refuseless's Chat Completions API returns and accepts `reasoning_content` for DeepSeek
+        # reasoning models and uses `max_tokens` rather than `max_completion_tokens`
+        # (https://docs.refuseless.com/api/chat-completions, https://docs.refuseless.com/guides/reasoning,
+        # https://github.com/anomalyco/models.dev/blob/dev/providers/refuseless/models/deepseek-v4.1-flash-fast.toml).
+        # `DeepSeekProvider.model_profile()` matches that wire contract on the pinned runtime.
+        # Refuseless documents `reasoning_efforts: ["off", "low", "high", "max"]` and
+        # `reasoning_default: "low"` for `deepseek-v4.1-flash-fast` (https://docs.refuseless.com/api/models),
+        # rejecting `minimal`, `medium`, and `xhigh` with HTTP 400; pin `'low'` explicitly to keep
+        # low reasoning effort and avoid accidental `'medium'` translation.
+        is_deepseek = model_name.lower().startswith('deepseek-')
+        provider = (
+            DeepSeekProvider(openai_client=client)
+            if is_deepseek
+            else OpenAICompatibleProvider('openai-compatible', openai_client=client)
+        )
+        return (
+            OpenAIChatModel(
+                model_name,
+                provider=provider,
+                settings=OpenAIChatModelSettings(openai_reasoning_effort='low') if is_deepseek else None,
+            ),
+            f'openai-chat:{model_name}',
+        )
+
+    if raw_model and raw_model.startswith('anthropic:'):
+        raw_model = raw_model.removeprefix('anthropic:')
+    model_name = raw_model or os.environ.get('ANTHROPIC_MODEL') or 'claude-sonnet-4-6'
     anthropic_base = os.environ.get('ANTHROPIC_BASE_URL')
     auth_token = (
         os.environ.get('ANTHROPIC_AUTH_TOKEN') or os.environ.get('ANTHROPIC_API_KEY') or PROXY_BEARER_PLACEHOLDER
@@ -1124,11 +1162,10 @@ def build_model(args: Args) -> tuple[Model, str]:
         max_retries=_LLM_MAX_RETRIES,
         http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
     )
-    # Z.AI's Anthropic-compatible endpoint, which the workflows reach through the AWF api-proxy, maps
-    # `output_config.effort` to its own effort levels, and any enabled `thinking`, a token budget included,
-    # to its default `max`: https://docs.z.ai/devpack/latest-model. Unified `thinking` sends a budget to a
-    # model its profile does not know, so the effort is set directly. A base URL that is unset or names
-    # `api.anthropic.com` keeps Anthropic's default; any other endpoint, the AWF api-proxy included, gets it.
+    # Legacy Anthropic-compatible endpoints (e.g. Z.AI via AWF api-proxy) map `output_config.effort`
+    # to provider effort levels and any enabled `thinking` budget to `max`:
+    # https://docs.z.ai/devpack/latest-model. A base URL that is unset or names `api.anthropic.com`
+    # keeps Anthropic's default; any other Anthropic-compatible endpoint gets `'low'`.
     return (
         AnthropicModel(
             model_name,
@@ -1317,7 +1354,7 @@ def emit_result(
 
 
 def provider_health() -> dict[str, object]:
-    """The run's identity in the record `agent_provider_health.py` reads; callers add `failure`."""
+    """The run's identity in `PAI_RESULT_METADATA` and the legacy result record; callers add `failure`."""
     run_attempt: int | None = None
     try:
         parsed_attempt = int(os.environ.get('PYDANTIC_AI_RUN_ATTEMPT', ''))
@@ -1344,18 +1381,22 @@ def failure_details(error: BaseException | None) -> dict[str, object]:
         kind = 'time_limit'
     elif isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         kind = 'timeout'
-    elif isinstance(error, ModelAPIError) and isinstance(error.__cause__, (APITimeoutError, httpx2.TimeoutException)):
+    elif isinstance(error, ModelAPIError) and isinstance(
+        error.__cause__, (APITimeoutError, OpenAIAPITimeoutError, httpx2.TimeoutException)
+    ):
         kind = 'timeout'
     elif isinstance(error, ModelHTTPError):
         http_status = error.status_code
         # AWF's API proxy refuses every request once the run's consecutive cache misses reach its cap.
-        # Its counter spans this run's root agent and sub-agents, so the refusal says nothing about Z.ai.
+        # Its counter spans this run's root agent and sub-agents, independent of the upstream provider.
         if error.status_code == 403 and _error_field(error.body, 'type') == 'max_cache_misses_exceeded':
             kind = 'cache_miss_limit'
         elif error.status_code in (401, 403):
             kind = 'authentication'
+        elif error.status_code == 402 and provider_error_code(error.body) in _REFUSELESS_BUDGET_LIMIT_CODES:
+            kind = 'plan_limit'
         elif error.status_code == 429:
-            kind = 'plan_limit' if zai_error_code(error.body) in _ZAI_PLAN_LIMIT_CODES else 'rate_limit'
+            kind = 'plan_limit' if provider_error_code(error.body) in _ZAI_PLAN_LIMIT_CODES else 'rate_limit'
     failure: dict[str, object] = {'kind': kind}
     if http_status is not None:
         failure['http_status'] = http_status
@@ -1551,7 +1592,7 @@ async def task(ctx: RunContext[object], description: str, prompt: str) -> str:
         capabilities=[
             local_workspace(),
             MarkTimedOutSpans(),
-            *_anthropic_native_capabilities(),
+            *_anthropic_native_capabilities(ctx.model),
             ProcessEventStream(_stream_events),
         ],
     )
@@ -1635,7 +1676,7 @@ async def _run_with_timeout(
     usage = RunUsage()
     try:
         async with AsyncExitStack() as stack:
-            if isinstance(model, AnthropicModel):
+            if isinstance(model, (AnthropicModel, OpenAIChatModel)):
                 await stack.enter_async_context(model.client)
             async with _wall_clock_cap(budget):
                 return await run(prompt, model, label, claude_code_toolset, mcp_servers, session_id, usage=usage)
@@ -1686,7 +1727,7 @@ async def run(
             # The Claude tools act on `ctx.workspace`: the checkout at `$GITHUB_WORKSPACE`.
             local_workspace(),
             RecoverMCPToolErrors(),
-            *_anthropic_native_capabilities(),
+            *_anthropic_native_capabilities(model),
             ProcessHistory(compact_history),
             ProcessEventStream(_stream_events),
             MarkTimedOutSpans(),
