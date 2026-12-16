@@ -77,6 +77,7 @@ from ...tools import (
 from ...toolsets import AbstractToolset
 from .._adapter import (
     DEFAULT_ALLOWED_CONTENT_TYPES,
+    answered_tool_call_ids,
     capability_load_delta_from_payload,
     capability_load_delta_payload,
     compaction_part_from_payload,
@@ -92,6 +93,7 @@ from .._adapter import (
     tool_availability_delta_payload,
     warn_dropped_tool_results,
 )
+from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     MCP_APPS_UI_TYPE,
     client_error_text,
@@ -481,6 +483,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
         include_usage: bool = False,
         **kwargs: Any,
     ) -> AGUIAdapter[AgentDepsT, OutputDataT]:
@@ -499,6 +502,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
+            keepalive_interval=keepalive_interval,
             include_usage=include_usage,
             **kwargs,
         )
@@ -523,17 +527,19 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         A `ToolMessage` carries no tool name, so it only loads after the `AssistantMessage` that made the
         call, which a client sending only its new messages leaves out. The stored history's pending call
         stands in for it, so nothing the client sends decides which call it answers. A result for a call
-        that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway.
+        that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway. The
+        exception is a call of the stored history's last response that the history already answers: a plain
+        continuation echoes the stored history back and so resends that result, which drops without a warning.
         """
         messages = self.run_input.messages
         orphaned = _orphaned_tool_call_ids(messages)
         if not orphaned:
             return self.messages
         pending = [call for call in pending_tool_calls(message_history) if call.tool_call_id in orphaned]
-        if dropped := len(orphaned) - len(pending):
+        pending_ids = {call.tool_call_id for call in pending}
+        if dropped := len(orphaned - pending_ids - answered_tool_call_ids(message_history)):
             warn_dropped_tool_results(dropped, stacklevel=5)
-        answered = {call.tool_call_id for call in pending}
-        dropped_ids = orphaned - answered
+        dropped_ids = orphaned - pending_ids
         kept = [m for m in messages if not isinstance(m, ToolMessage) or m.tool_call_id not in dropped_ids]
         if pending:
             calls = [

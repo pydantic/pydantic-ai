@@ -1250,12 +1250,14 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
         '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
+        '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
+        '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))

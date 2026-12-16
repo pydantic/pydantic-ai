@@ -2,7 +2,14 @@
 
 Subclass `DurableEngineSuite` in a pytest module and provide an `engine` fixture: each test runs one cell, a
 capability case's calls or a scenario, under the engine, recovers it, and checks the cell's declared
-[`Support`][pydantic_ai.durable_exec.conformance.Support] level. Requires pytest and the anyio pytest plugin.
+[`Support`][pydantic_ai.durable_exec.conformance.Support] level. The cases and scenarios are the core capabilities'
+[`CALLS`][pydantic_ai.capabilities.conformance.CALLS] and
+[`SCENARIO_RUNS`][pydantic_ai.capabilities.conformance.SCENARIO_RUNS]; `pydantic_ai_harness.conformance`'s
+`HarnessDurableEngineSuite` adds the Pydantic AI Harness cases. Requires pytest and the anyio pytest plugin.
+
+A case whose capability needs an optional dependency that isn't installed is skipped, naming the missing module. Set
+the `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` environment variable to `1` to fail it instead, so a CI job that installs
+every extra can't skip a case unnoticed.
 
 The suite's class, fixtures, `DurableEngine`, `EngineRun`, `Support`, `Recovery` and the level names are stable in 2.x.
 Minor releases can add cases, scenarios and checks, or tighten them: a new cell runs as `supported`, so an engine that
@@ -12,18 +19,22 @@ fails it declares its support on upgrade, or sets `unlisted = 'pending'`.
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
+import anyio.lowlevel
 import anyio.to_thread
 import pytest
 
 from ..agent import Agent
-from ..capabilities import AbstractCapability
+from ..capabilities import AbstractCapability, ValidatedToolArgs, durable_operation
+from ..capabilities.conformance import CALLS, SCENARIO_RUNS, Calls, ScenarioRun, ToolCall
 from ..exceptions import UserError
 from ..messages import (
     AgentStreamEvent,
@@ -39,7 +50,7 @@ from ..messages import (
 from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from ..profiles import ModelProfile
 from ..run import AgentRunResult
-from ..tools import RunContext
+from ..tools import RunContext, Tool, ToolDefinition
 from ..toolsets import AbstractToolset
 from ._base import BaseDurabilityCapability
 from ._support import EngineRun, Recovery, RecoveryMode, Support, SupportLevel
@@ -60,8 +71,6 @@ PROMPT = 'go'
 ANSWER = 'done'
 """What the suite's model answers once it has made its calls: every run's output."""
 
-_ToolCall = tuple[str, dict[str, Any]]
-
 _UNPROMPTED_REQUEST = 'model.unprompted_request'
 """What the suite counts a model request without `PROMPT` under: a capability's own run on the run's model.
 
@@ -71,45 +80,11 @@ one gets a key of its own, and a recovery that makes them again counts keys the 
 """
 
 _NESTED: Counter[str] = Counter()
-"""The model requests the suite's model counted itself, since the current cell started."""
+"""The requests the suite counted itself since the current cell started: its model's, and those of the stand-ins
+`pydantic_ai_harness.conformance` counts."""
 
 _OBSERVED: dict[str, list[str]] = {}
 """What each scenario agent's recorder saw in its latest run, by agent name: an engine may run a copy of it."""
-
-
-class _Script(Protocol):
-    """What the suite runs for a case: the tool calls its model makes, and what they run against.
-
-    A later release makes the public counterpart; until then a subclass supplies these from its own cases.
-    """
-
-    @property
-    def made(self) -> Sequence[_ToolCall]:
-        """The tool calls the suite's model makes, one per response, before it answers."""
-        ...
-
-    @property
-    def follow_ups(self) -> int:
-        """How many more model requests the calls' results cause in all, such as a background call's later result."""
-        ...
-
-    @property
-    def model_profile(self) -> ModelProfile | None:
-        """The profile of the suite's model, for a capability that reads it, such as the image types a model accepts."""
-        ...
-
-    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
-        """The capabilities and toolsets the calls run against, built offline in `directory`."""
-        ...
-
-
-class _ScenarioScript(_Script, Protocol):
-    """What the suite runs for a scenario: a case's script, and what a correct run observes."""
-
-    @property
-    def observed(self) -> Sequence[str]:
-        """What a correct run observes, each once, in the form of `EngineRun.observed`."""
-        ...  # pragma: no cover
 
 
 class DurableEngine(Protocol):
@@ -143,7 +118,7 @@ class DurableEngine(Protocol):
         ...
 
 
-def _scripted_model(made: Sequence[_ToolCall], profile: ModelProfile | None) -> FunctionModel:
+def _scripted_model(made: Sequence[ToolCall], profile: ModelProfile | None) -> FunctionModel:
     """A model that makes the calls in `made`, one per response, then answers `ANSWER`; call `i` has the ID `call_{i}`.
 
     Every request past the calls, such as one a call's follow-up causes, gets the answer. It streams when the run
@@ -209,6 +184,88 @@ class _Recorder(AbstractCapability[None]):
         return result
 
 
+CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
+"""The cell of `test_concurrent_units_keep_their_results`, for `support`."""
+
+_CONCURRENT_CALLS = ('first', 'second')
+_second_unit_started = threading.Event()
+"""Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
+_first_unit_returned: list[anyio.Event] = []
+"""Set once the first call's first unit returned, which the second call waits for, for at most half a second."""
+_swapped: list[str] = []
+"""Each unit that returned another unit's recorded result."""
+
+
+class _EchoAfterToolCall(AbstractCapability[None]):
+    """After each tool call, records labels in durable units: two for the first call, one for the second.
+
+    The second call starts its unit once the first call's first unit returned, or after half a second, and that unit
+    only completes once the second call's unit has started: it starts between the first call's two. A replay that
+    returns the first unit without reproducing when it completed starts the first call's second unit first, so an
+    engine that identifies units by start order swaps them.
+    """
+
+    id = 'conformance_echo'
+
+    @durable_operation('echo')
+    async def echo(self, label: str) -> str:
+        if label == f'{_CONCURRENT_CALLS[0]}:1':
+            # A thread-safe event, with a timeout, as an engine may run units on a thread or in a process of its own.
+            await anyio.to_thread.run_sync(_second_unit_started.wait, 5)  # workflow-nondeterminism-ok: in a unit
+        elif label == _CONCURRENT_CALLS[1]:
+            _second_unit_started.set()
+        return label
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if not _first_unit_returned:
+            _first_unit_returned.append(anyio.Event())
+        if call.tool_name == _CONCURRENT_CALLS[0]:
+            await self._check_echo(f'{call.tool_name}:1')
+            _first_unit_returned[0].set()
+            await self._check_echo(f'{call.tool_name}:2')
+        else:
+            with anyio.move_on_after(0.5):
+                await _first_unit_returned[0].wait()
+            # Lets the first call start its second unit first, once its first returned.
+            for _ in range(20):
+                await anyio.lowlevel.checkpoint()
+            await self._check_echo(call.tool_name)
+        return result
+
+    async def _check_echo(self, label: str) -> None:
+        if (echoed := await self.echo(label)) != label:
+            _swapped.append(f'{label!r} returned {echoed!r}')
+
+
+def _no_result() -> None:
+    return None
+
+
+def _concurrent_calls_agent(durability: BaseDurabilityCapability[None]) -> Agent[None, str]:
+    """An agent whose model makes the `_CONCURRENT_CALLS` in one response, then answers `ANSWER`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart(ANSWER)])
+        return ModelResponse(parts=[ToolCallPart(name, {}, tool_call_id=name) for name in _CONCURRENT_CALLS])
+
+    return Agent(
+        FunctionModel(respond),
+        name='concurrent_units_agent',
+        deps_type=type(None),
+        tools=[Tool(_no_result, name=name, takes_ctx=False) for name in _CONCURRENT_CALLS],
+        capabilities=[_EchoAfterToolCall(), durability],
+    )
+
+
 def _describe(output: str | BaseException) -> str:
     return f'{type(output).__name__}: {output}' if isinstance(output, BaseException) else repr(output)
 
@@ -260,10 +317,10 @@ class DurableEngineSuite:
     unlisted: ClassVar[Literal['supported', 'pending']] = 'supported'
     """How to treat a cell `support` doesn't list. `'pending'` reports one that fails as an expected failure rather
     than an error, so a case or scenario a new release adds doesn't fail your CI until you declare its support."""
-    cases: ClassVar[Mapping[str, _Script]] = {}
-    """The cases the suite runs, by capability class name."""
-    scenarios: ClassVar[Mapping[str, _ScenarioScript]] = {}
-    """The scenarios the suite runs, named `<owner>.<scenario>`."""
+    cases: ClassVar[Mapping[str, Calls]] = CALLS
+    """The cases the suite runs, by capability class name: the core capabilities' `CALLS` by default."""
+    scenarios: ClassVar[Mapping[str, ScenarioRun]] = SCENARIO_RUNS
+    """The scenarios the suite runs, named `<owner>.<scenario>`: `SCENARIO_RUNS` by default."""
 
     @pytest.fixture
     def engine(self) -> DurableEngine | AsyncIterator[DurableEngine]:
@@ -276,12 +333,13 @@ class DurableEngineSuite:
 
     @pytest.fixture
     def count_requests(self) -> Callable[[], Mapping[str, int]]:
-        """Count the requests the cases' stand-ins make from now on, by kind: override it when they count any.
+        """Count the requests the cases' stand-ins make from now on, by kind.
 
-        The suite counts the model requests of a capability's own runs itself.
+        The suite counts the model requests of a capability's own runs itself, and `HarnessDurableEngineSuite` the
+        stores its cases use; the core cases' stand-ins make no other request. Override it to count the stand-ins
+        of a case of your own.
         """
-        # Every built-in engine's suite counts its stand-ins, so only a third-party engine's runs this default.
-        return dict  # pragma: no cover
+        return dict
 
     def expected_units(self, name: str) -> Sequence[str] | None:
         """The units a run of the case `name` records besides its model requests, in order, to pin their names.
@@ -305,6 +363,10 @@ class DurableEngineSuite:
 
     def model_request_unit(self, name: str) -> str | None:
         """The unit the engine records for a model request of the case `name`, which `expected_units` leaves out.
+
+        A unit counts as a model request when it is this name or starts with this name and a `:`, so an engine that
+        names its unit after the model returns the name without it: under `ModelFallback`, the fallback model's
+        request then counts as a model request too, rather than as one of the case's own units.
 
         A run streams its requests when a capability listens for events, which can rename the unit. Pinning needs it.
         """
@@ -340,15 +402,41 @@ class DurableEngineSuite:
         tmp_path: Path,
     ) -> None:
         """What a scenario's run observes, its events and enqueued messages, comes back the same, each once."""
-        script = self.scenarios[scenario_name]
+        scenario = self.scenarios[scenario_name]
         await self._check(
-            scenario_name, script, tuple(script.observed), engine, can_fork_mid_run, count_requests, tmp_path
+            scenario_name, scenario.calls, scenario.observed, engine, can_fork_mid_run, count_requests, tmp_path
         )
+
+    async def test_concurrent_units_keep_their_results(self, engine: DurableEngine) -> None:
+        """Units of concurrent tool calls, which start in another order on a replay, each return their own result.
+
+        An engine that identifies units by the order they start in swaps them, so it must set
+        [`steps_identified_by_start_order`][pydantic_ai.durable_exec.DurabilityEngineSpec.steps_identified_by_start_order]
+        on its spec, which skips this: the features that run work concurrently then handle it.
+        """
+        durability = engine.durability()
+        if durability.engine_spec.steps_identified_by_start_order:
+            pytest.skip(f'{engine.name} sets `steps_identified_by_start_order`')
+        _swapped.clear()
+        _second_unit_started.clear()
+        _first_unit_returned.clear()
+        run = await engine.run(_concurrent_calls_agent(durability), PROMPT)
+        breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
+        _first_unit_returned.clear()
+        recovered = await engine.recover(run)
+        if recovered.output != run.output:
+            breaks.append(f'recovery returned {_describe(recovered.output)}, not {_describe(run.output)}')
+        if _swapped:
+            breaks.append(
+                f"a unit returned another unit's recorded result ({', '.join(_swapped)}): set "
+                '`steps_identified_by_start_order` on the engine spec'
+            )
+        self._assert_cell(CONCURRENT_UNITS, engine, run, breaks)
 
     async def _check(
         self,
         name: str,
-        script: _Script,
+        calls: Calls,
         observed: tuple[str, ...] | None,
         engine: DurableEngine,
         can_fork_mid_run: bool,
@@ -365,10 +453,10 @@ class DurableEngineSuite:
         agent_name = re.sub(r'\W', '_', name) + '_agent'
         observer = None if observed is None else agent_name
         try:
-            # A script may write the files its stand-ins read, so it's built off the event loop. A capability that
-            # refuses the engine may already refuse when it's built, which the cell's level judges like any refusal.
-            built = await anyio.to_thread.run_sync(script.build, directory)  # workflow-nondeterminism-ok: test-side
-            agent = _agent(agent_name, script, built, engine.durability(), observer=observer)
+            # A capability that refuses the engine may already refuse when it's built, which the cell's level judges
+            # like any refusal.
+            built = await _build(name, calls, directory)
+            agent = _agent(agent_name, calls, built, engine.durability(), observer=observer)
         except UserError as error:
             run = EngineRun('', error)
         else:
@@ -378,12 +466,12 @@ class DurableEngineSuite:
             breaks = [f'the run raised {_describe(run.output)}']
             breaks += await self._refusal_breaks(engine, run, observer, counts) if run.units or run.failed else []
         else:
-            breaks = self._run_breaks(name, script, observed, run, await counts())
+            breaks = self._run_breaks(name, calls, observed, run, await counts())
             breaks += await self._recovery_breaks(engine, run, observer, can_fork_mid_run, counts)
         self._assert_cell(name, engine, run, breaks)
 
     def _run_breaks(
-        self, name: str, script: _Script, observed: tuple[str, ...] | None, run: EngineRun, first: Counter[str]
+        self, name: str, calls: Calls, observed: tuple[str, ...] | None, run: EngineRun, first: Counter[str]
     ) -> list[str]:
         """How the first run breaks the cell: its answer, its requests, its units and what it observed."""
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
@@ -397,10 +485,10 @@ class DurableEngineSuite:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')
         expected = self.expected_units(name)
         if expected is not None:
-            breaks += self._unit_breaks(name, script, run, expected)
+            breaks += self._unit_breaks(name, calls, run, expected)
         return breaks
 
-    def _unit_breaks(self, name: str, script: _Script, run: EngineRun, expected: Sequence[str]) -> list[str]:
+    def _unit_breaks(self, name: str, calls: Calls, run: EngineRun, expected: Sequence[str]) -> list[str]:
         """How the first run's units break the pin of `expected_units`: one model request per response, and the rest."""
         model_request = self.model_request_unit(name)
         if model_request is None:
@@ -410,13 +498,17 @@ class DurableEngineSuite:
                 pytrace=False,
             )
         breaks: list[str] = []
-        requests = run.units.count(model_request)
-        if requests != len(script.made) + script.follow_ups + 1:
+
+        def is_request(unit: str) -> bool:
+            return unit == model_request or unit.startswith(f'{model_request}:')
+
+        requests = sum(map(is_request, run.units))
+        if requests != len(calls.made) + calls.follow_ups + 1:
             breaks.append(
                 f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
                 'one to answer'
             )
-        recorded = tuple(unit for unit in run.units if unit != model_request)
+        recorded = tuple(unit for unit in run.units if not is_request(unit))
         if recorded != tuple(expected):
             breaks.append(
                 f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
@@ -506,20 +598,72 @@ class DurableEngineSuite:
             )
 
 
+_REQUIRE_EXTRAS_VARIABLE = 'PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS'
+"""The environment variable that, set to `1` or `true`, fails a case whose extra isn't installed instead of skipping."""
+
+_OWN_PACKAGES = ('pydantic_ai', 'pydantic_ai_harness')
+"""Packages a case's build imports from, which are installed whenever the suite is: a module missing from one is a
+broken install, not an extra."""
+
+
+def _extras_required() -> bool:
+    """Whether `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` asks to fail a case whose extra isn't installed."""
+    value = os.environ.get(_REQUIRE_EXTRAS_VARIABLE, '').strip().lower()  # workflow-nondeterminism-ok: test-side
+    if value in ('', '0', 'false'):
+        return False
+    if value in ('1', 'true'):
+        return True
+    raise ValueError(f'`{_REQUIRE_EXTRAS_VARIABLE}` must be `1`, `true`, `0` or `false`, not {value!r}')
+
+
+async def _build(
+    name: str, calls: Calls, directory: Path
+) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
+    """What the case `name`'s calls run against, skipping the case when its build can't find an optional module.
+
+    Only a module that isn't installed skips it, and only one outside `pydantic_ai` and `pydantic_ai_harness`: any
+    other `ImportError`, such as a name a mismatched version lacks, fails it. With
+    `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` set, a missing module fails it too.
+    """
+    try:
+        # A build may write the files its stand-ins read, so it runs off the event loop.
+        return await anyio.to_thread.run_sync(calls.build, directory)  # workflow-nondeterminism-ok: test-side
+    except ImportError as error:
+        missing = _missing_module(error)
+        if missing is None or missing.partition('.')[0] in _OWN_PACKAGES:
+            raise
+        message = f'{name} needs `{missing}`, from an optional dependency that is not installed'
+        if _extras_required():
+            pytest.fail(f'{message}, and `{_REQUIRE_EXTRAS_VARIABLE}` is set: {error}')
+        pytest.skip(f'{message}: {error}')
+
+
+def _missing_module(error: BaseException) -> str | None:
+    """The module `error` says isn't installed, following the chain an install hint re-raises it under."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ModuleNotFoundError):
+            return current.name or str(current)
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _agent(
     name: str,
-    script: _Script,
+    calls: Calls,
     built: Sequence[AbstractCapability[None] | AbstractToolset[None]],
     durability: BaseDurabilityCapability[None],
     *,
     observer: str | None,
 ) -> Agent[None, str]:
-    """The agent that makes the calls of `script` against `built`, under `durability`.
+    """The agent that makes the calls of `calls` against `built`, under `durability`.
 
     With an `observer`, it streams, and records what it observes under that name.
     """
     return Agent(
-        _scripted_model(script.made, script.model_profile),
+        _scripted_model(calls.made, calls.model_profile),
         name=name,
         deps_type=type(None),
         toolsets=[part for part in built if isinstance(part, AbstractToolset)],

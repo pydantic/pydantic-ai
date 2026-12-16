@@ -3,20 +3,24 @@
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from textwrap import fill
 
 from anyio import to_thread
 from rich.console import Console
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu, MenuResult
+from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
+from pydantic_ai_pax.config.settings_store import MODEL_PREFERENCES
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -61,7 +65,7 @@ _USAGE = (
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
-_HINT = 'type to filter - Enter select - Ctrl+E edit chain - Ctrl+R rename chain - Ctrl+D/Del delete - Esc close'
+_HINTS = ('Enter select', 'Ctrl+E edit chain', 'Ctrl+R rename chain', 'Ctrl+D/Del delete')
 
 
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
@@ -79,12 +83,19 @@ def _configured(name: str) -> str:
     return f'chain:{name} is set in the models.chains setting; change it there.'
 
 
+_SAVED_DEFAULT = 'This is your saved default model. Choose another with /set model first.'
+
+
 def _protected_models(context: CommandContext) -> dict[str, str]:
-    """Explain why the current model, the saved default, and chains the settings set cannot be deleted."""
+    """Explain why the current model, saved model preferences, and chains the settings set cannot be deleted."""
     protected = {f'chain:{name}': _configured(name) for name in context.settings.chains}
-    saved_default = context.store.overrides().get('model')
-    if isinstance(saved_default, str):
-        protected[saved_default] = 'This is your saved default model. Choose another with /set model first.'
+    overrides = context.store.overrides()
+    # The saved default comes last, so its reason wins.
+    for key in reversed(MODEL_PREFERENCES):
+        if isinstance(model := overrides.get(key), str):
+            protected[model] = (
+                _SAVED_DEFAULT if key == 'model' else f'{key} uses this model. Change it with /set {key} first.'
+            )
     if context.settings.model is not None:
         protected[context.settings.model] = 'Select another model before deleting the current model.'
     return protected
@@ -116,21 +127,21 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     # Headings and the status row have no value, so neither `None` target can land on them.
     rows = [(index, item.value) for index, item in enumerate(items) if not item.disabled]
     initial = next((index for target in (focus, current) for index, value in rows if value == target), 0)
-    return (
+    builder = (
         MenuBuilder('Select model')
         .style(markdown_style())
         .items(items)
-        .searchable()
         .initial_index(initial)
         .preview(partial(_picker_preview, chains=chains, protected=protected))
-        .on_key('ctrl-d', _delete_key)
-        .on_key('delete', _delete_key)
-        .on_key('ctrl-e', partial(_chain_key, EditChain))
-        .on_key('ctrl-r', partial(_chain_key, RenameChain))
-        .footer_hint(_HINT)
-        .key_source(menu_key)
-        .build()
     )
+    hotkeys = {
+        'ctrl-d': _delete_key,
+        'delete': _delete_key,
+        'ctrl-e': partial(_chain_key, EditChain),
+        'ctrl-r': partial(_chain_key, RenameChain),
+    }
+    footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len(SEARCH_HINT), last='Esc close')
+    return slash_search(builder, footer=footer, key_source=menu_key, hotkeys=hotkeys)
 
 
 def _status(context: CommandContext, name: str, protected: dict[str, str]) -> str:
@@ -138,7 +149,9 @@ def _status(context: CommandContext, name: str, protected: dict[str, str]) -> st
         return ' (current)'
     if chain_name(name) in context.settings.chains:
         return ' (settings)'
-    return ' (saved default)' if name in protected else ''
+    if name not in protected:
+        return ''
+    return ' (saved default)' if protected[name] == _SAVED_DEFAULT else ' (in use)'
 
 
 def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
@@ -153,6 +166,10 @@ def _chain_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: Me
 
 
 def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
+    return '\n'.join(wrap(_picker_details(item, chains=chains, protected=protected), preview_width()))
+
+
+def _picker_details(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
     if item.disabled:
         return item.label
     if isinstance(item.value, str):
@@ -161,14 +178,14 @@ def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: 
         )
         if (chain := chain_name(item.value)) is not None:
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
-            lines += ['Ctrl+E changes its models,', 'Ctrl+R renames it.', '', fill(deletion, width=35)]
+            lines += ['Ctrl+E changes its models, Ctrl+R renames it.', '', deletion]
             return '\n'.join(lines)
-        return f'{item.value}\n\nEnter selects this model\nfor the next prompt.\n\n{fill(deletion, width=35)}'
+        return f'{item.value}\n\nEnter selects this model for the next prompt.\n\n{deletion}'
     if item.value is ModelPickerAction.NEW_CHAIN:
-        return 'Create a fallback chain:\nmodels tried in order, each\ntaking over when the one\nbefore it fails.'
+        return 'Create a fallback chain: models tried in order, each taking over when the one before it fails.'
     if item.value is ModelPickerAction.DECISION:
-        return 'Pick the decision model\nthat smart_search, relevance\ncompaction, and system_one\nuse, or turn it off.'
-    return 'Browse providers to add\nand select a model.'
+        return 'Pick the decision model that smart_search, relevance compaction, and system_one use, or turn it off.'
+    return 'Browse providers to add and select a model.'
 
 
 def _chain_action(context: CommandContext, value: object, runners: Runners) -> ChainChange | None:
@@ -229,9 +246,9 @@ def _confirm_delete(context: CommandContext, name: str, runners: Runners, *, mes
 
 
 def _remove(context: CommandContext, name: str) -> tuple[bool, str]:
-    """Delete a saved model and its settings unless another session just made it the saved default; what to say."""
+    """Delete a saved model and its settings unless another session just saved a preference naming it; what to say."""
     if not context.store.remove_model(name=name):
-        return False, f'Kept {name}: it became the saved default.'
+        return False, f'Kept {name}: a saved model setting now uses it.'
     return True, f'Deleted {name}.'
 
 
@@ -381,16 +398,14 @@ def _saved(names: list[str]) -> list[str]:
 
 
 def models_menu(context: CommandContext) -> SettingsMenu:
-    """Bare `/model`'s menu, which the web UI shows: each saved model's row opens `/model settings NAME`'s menu.
-
-    Reads the saved models, so build it off the event loop.
-    """
+    """Bare `/model`'s menu, which the web UI shows: each saved model's row opens `/model settings NAME`'s menu."""
     from pydantic_ai_pax.ui.menus.model_menu import add_model
 
+    source = ModelsSource(context)
     return SettingsMenu(
-        source=ModelsSource(context),
+        source=source,
         actions={_ADD: partial(add_model, context), _REMOVE: partial(remove_model, context)},
-        menus={name: partial(_settings_menu, context, name) for name in _saved(context.models())},
+        menus=RowHandlers(source, lambda name: partial(_settings_menu, context, name), lambda key: key not in _ROWS),
     )
 
 

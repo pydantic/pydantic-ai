@@ -228,7 +228,7 @@ function actions(tool: Item): string[] {
   return calls.length ? calls : ['run_code']
 }
 
-export function groupSummary(tools: Item[]): string {
+function groupSummary(tools: Item[]): string {
   const names = tools.flatMap(actions)
   const explored = names.filter((name) => EXPLORING.has(name)).length
   const commands = names.filter((name) => COMMANDS.has(name)).length

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 import signal
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, TypeVar, cast
+from typing import Any, Self, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -44,6 +45,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai.capabilities import (
+    Capability,
     DynamicCapability,
     Instrumentation,
     LocalWorkspace,
@@ -60,6 +62,7 @@ from pydantic_ai.durable_exec._utils import (
     resolved_output_mode,
     streamed_before_failing,
 )
+from pydantic_ai.durable_exec.conformance import Support
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
@@ -87,6 +90,13 @@ from pydantic_ai.workspaces import (
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..capability_cases import (
+    FILE_SHAPED_DATA_KEPT,
+    engine_table,
+    file_shaped_data_model,
+    file_shaped_data_tool,
+    refusing_file_downloads,
+)
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
 from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
@@ -981,6 +991,40 @@ def _build_dynamic_retry(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+class _PerRunInstructions(AbstractCapability[Any]):
+    def get_instructions(self) -> str:
+        return 'Be brief.'
+
+
+class _PerRunOperation(AbstractCapability[Any]):
+    id = 'per_run_operation'
+
+    @durable_operation('fetch')
+    async def fetch(self, ctx: RunContext[Any]) -> str:  # pragma: no cover
+        return 'fetched'
+
+
+def _build_per_run(hatchet: Hatchet, name: str, capability: AbstractCapability[Any]) -> Scenario:
+    """A capability added for the run, inside the durable task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(custom_output_text='done'), name=name, capabilities=[durability])
+    return _scenario(hatchet, agent, durability, capabilities=[capability])
+
+
+def _build_registered_model(hatchet: Hatchet) -> Scenario:
+    """A test model registered after the agent was built, selected by key for the run."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(type(hatchet.current_context).__name__)
+        return ModelResponse(parts=[TextPart('from the registered model')])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(), name='registered_model', capabilities=[durability])
+    durability.register_model('test', FunctionModel(respond))
+    return _scenario(hatchet, agent, durability, calls, model='test')
+
+
 def _fail_once(calls: list[str], error: Exception) -> FunctionModel:
     """A model whose first request fails with `error`, and whose next one answers."""
 
@@ -1081,6 +1125,19 @@ def _build_json_argument(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+def _build_file_shaped_data(hatchet: Hatchet) -> Scenario:
+    """A tool returning plain data shaped like serialized file parts, which its task must hand back as data."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        file_shaped_data_model(),
+        name='file_shaped_data',
+        deps_type=type(None),
+        toolsets=[file_shaped_data_tool()],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability)
+
+
 def _build_unencodable_model_error(hatchet: Hatchet) -> Scenario:
     """A model error whose response body isn't UTF-8, so the model request task can't encode it."""
 
@@ -1121,6 +1178,54 @@ def _build_strict_deps(hatchet: Hatchet, name: str, *, deps_type_on_capability: 
     return _scenario(hatchet, agent, durability, calls, deps=StrictDeps(day=date(2026, 1, 1)))
 
 
+def _build_deferred_capability(hatchet: Hatchet, name: str, loads: bool) -> Scenario:
+    """A deferred capability's toolset, which the model loads in `loads` runs and ignores in the others.
+
+    Its `calls` are, in order, the model requests (`model`) and its tool running.
+    """
+    calls: list[str] = []
+
+    class BillingToolset(FunctionToolset[None]):
+        def __init__(self) -> None:
+            super().__init__(id='billing-tools')
+
+            @self.tool_plain
+            def invoice_status() -> str:
+                calls.append('invoice_status')
+                return 'Invoice paid.'
+
+        # Entering a function toolset inside a Hatchet task would be a regression.
+        async def __aenter__(self) -> Self:  # pragma: no cover
+            raise AssertionError('Hatchet entered the deferred function toolset inside a task')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        if not loads:
+            return ModelResponse(parts=[TextPart('Nothing to bill.')])
+        # The load's own return comes back too: answer only once the tool it reveals has returned.
+        if any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'invoice_status'
+            for message in messages
+            for part in message.parts
+        ):
+            return ModelResponse(parts=[TextPart('Invoice paid.')])
+        if 'invoice_status' in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        FunctionModel(respond),
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='billing', description='Billing.', toolsets=[BillingToolset()], defer_loading=True),
+            durability,
+        ],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenario]:
     continuation, continuation_model = _build_continuation(hatchet)
     CONTINUATION_MODELS.append(continuation_model)
@@ -1142,10 +1247,16 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'continuation': continuation,
         'construct_in_task': _build_construct_in_task(hatchet),
         'dynamic_retry': _build_dynamic_retry(hatchet),
+        'per_run_instructions': _build_per_run(hatchet, 'per_run_instructions', _PerRunInstructions()),
+        'per_run_operation': _build_per_run(hatchet, 'per_run_operation', _PerRunOperation()),
+        'registered_model': _build_registered_model(hatchet),
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
+        'deferred_quiet': _build_deferred_capability(hatchet, 'deferred_quiet', loads=False),
+        'deferred_loading': _build_deferred_capability(hatchet, 'deferred_loading', loads=True),
         'json_argument': _build_json_argument(hatchet),
+        'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
@@ -1286,6 +1397,7 @@ def test_hatchet_durability_engine_spec_declares_how_durable_task_code_runs() ->
     """
     spec = HatchetDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_agent_run_in_durable_task(app: App):
@@ -1543,10 +1655,10 @@ async def test_non_durable_tool_runs_in_the_durable_task(app: App):
     """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
-    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
+    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (see #16537).
     assert app.inline_in_flight_errors == snapshot(
         [
-            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         ]
     )
 
@@ -1685,6 +1797,15 @@ async def test_json_tool_argument_crosses_into_its_task(app: App):
     assert app.scenarios['json_argument'].calls == ['dict']
 
 
+async def test_file_shaped_tool_data_comes_back_as_data(app: App):
+    """`FunctionToolset.returns_file_shaped_data`: the tool's task hands its plain data back unchanged, with no file
+    part in the request after it and no file downloaded, as in process. Hatchet's support table lists the cell."""
+    with refusing_file_downloads() as attempted:
+        assert await _run(app, 'file_shaped_data') == {'output': FILE_SHAPED_DATA_KEPT}
+    assert attempted == []
+    assert engine_table('hatchet').support.get('FunctionToolset.returns_file_shaped_data') == Support('supported')
+
+
 async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.MonkeyPatch):
     """A scenario's task runs once even when the client can't read the reply to its trigger and sends it again."""
     # gRPC has no public hook that damages a reply after the server has handled the request, so patch where it parses one.
@@ -1760,6 +1881,21 @@ async def test_retry_on_model_errors_added_for_the_run_is_refused(app: App):
     output = await _run(app, 'dynamic_retry')
     assert output['error'] == 'UserError'
     assert 'must be one of the capabilities the agent is built with' in output['message']
+
+
+async def test_per_run_capability_adding_only_instructions_is_allowed(app: App):
+    assert await _run(app, 'per_run_instructions') == {'output': 'done'}
+
+
+async def test_per_run_capability_with_durable_operation_is_refused(app: App):
+    output = await _run(app, 'per_run_operation')
+    assert output['error'] == 'UserError'
+    assert 'not supported: _PerRunOperation' in output['message']
+
+
+async def test_model_registered_after_construction_runs_in_the_model_task(app: App):
+    assert await _run(app, 'registered_model') == {'output': 'from the registered model'}
+    assert app.scenarios['registered_model'].calls == ['Context']
 
 
 async def test_tool_with_false_metadata_runs_in_the_durable_task(app: App):
@@ -2066,6 +2202,38 @@ async def test_tools_of_capability_without_id_replay(app: App):
     assert scenario.calls == ['note']
 
 
+async def _child_task_count(app: App, scenario: Scenario) -> int:
+    """How many child tasks a run of `scenario`'s durable task started, from the durable task's event log."""
+    ref = await _trigger(scenario)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    return sum(entry.kind.value == 'RUN' for entry in log)
+
+
+async def test_deferred_capability_toolset_runs_in_tasks_only_once_loaded(app: App):
+    """Hatchet runs the tool only after the capability loads.
+
+    A provider cassette can't show which child tasks Hatchet records or whether a task enters the toolset.
+    """
+    quiet, loading = app.scenarios['deferred_quiet'], app.scenarios['deferred_loading']
+
+    # Only the model request, as a child task: nothing was listed, entered or run for the unloaded toolset.
+    assert await _child_task_count(app, quiet) == 1
+    assert quiet.calls == ['model']
+
+    loading_tasks = await _child_task_count(app, loading)
+    # The request that loads the capability comes before the toolset is entered or listed, and the tool, which only the
+    # load makes visible, runs after it.
+    assert loading.calls[0] == 'model'
+    assert loading.calls.count('invoice_status') == 1
+    # Three model requests (the load, the tool call, the answer) and the tool call's task, which the quiet run has none of.
+    assert loading_tasks >= 4
+
+
 async def test_run_cancelled_from_outside_publishes_no_outcome(app: App):
     """A run cancelled by its durable task, not by itself, publishes no error: Hatchet may yet resume an evicted task.
 
@@ -2104,6 +2272,26 @@ def test_context_rebuilt_in_a_task_has_no_capability_keys(app: App):
     with pytest.raises(UserError, match="is not available on 'HatchetRunContext' inside a Hatchet task"):
         rebuilt.capabilities
     assert stable_capability_ids(rebuilt) == {}
+
+
+async def test_tool_capability_without_an_id_serializes_its_stable_key():
+    """The capability a tool call's payload names gets the same stable key as the capability sets do.
+
+    A capability with no `id` is keyed with a random suffix every run, which a replayed child task's input would not
+    match. A unit test: it checks the payload, which every task run would only show by its replay passing.
+    """
+    payloads: list[dict[str, Any]] = []
+    owner = Capability[None]()
+
+    @owner.tool
+    def owned(ctx: RunContext[None]) -> str:
+        payloads.append(HatchetRunContext.serialize_run_context(ctx))
+        return 'ok'
+
+    await Agent(TestModel(), deps_type=type(None), capabilities=[owner]).run('hello')
+    [payload] = payloads
+    assert re.fullmatch(r'<[a-z0-9_]+:0>', payload['_tool_capability_id'])
+    assert payload['_tool_capability_id'] in payload['active_capability_ids']
 
 
 def _bound_durability(app: App, agent_name: str) -> HatchetDurability[Any]:

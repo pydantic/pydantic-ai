@@ -24,7 +24,7 @@ __all__ = (
 )
 
 BUBBLEWRAP_FEATURE = 'sandbox-bubblewrap'
-"""The feature the `sandbox` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
+"""The feature the `workspace` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
 
 OFF_HINT = '/workspace bubblewrap off runs them without it.'
 
@@ -75,7 +75,7 @@ def _refuse_unsupported() -> None:
 
 def wrap_in_bubblewrap(local: AbstractCapability[None]) -> AbstractCapability[None]:
     """Wrap the capability supplying Pax's folder, as `ConversationWorkspace.local_wrapper` does."""
-    return PaxBubblewrap(local, network=NETWORK)
+    return PaxBubblewrap(local, allow_internet_access=NETWORK)
 
 
 def bubblewrapped(local: WorkspaceBackend) -> BubblewrapWorkspace:
