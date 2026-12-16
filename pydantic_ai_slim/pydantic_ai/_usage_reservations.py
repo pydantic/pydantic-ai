@@ -107,6 +107,9 @@ def claimed_request(usage: RunUsage) -> Generator[None]:
     A caller that adds one to `usage.requests` before it awaits a nested run, so that runs sharing `usage` see the
     request in flight, has counted it. That request is checked but not reserved again, or other runs would count
     it twice. Later requests of the nested run, a retry say, reserve as usual.
+
+    The token is a `ContextVar`, so any request on `usage` made from a task started inside the block consumes it: only
+    wrap the one nested run the claim is for.
     """
     token = _claim.set(_Claim(usage))
     try:
