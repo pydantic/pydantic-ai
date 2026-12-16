@@ -1888,7 +1888,10 @@ async def test_computed_field_tool_argument_crosses_into_its_task(app: App):
 
 async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
     """The task input of a call whose argument has computed fields still carries them, as it did before they were
-    left out at revalidation, so a durable task recorded before that replays its child task with the same input."""
+    left out at revalidation, so a durable task recorded before that replays its child task with the same input.
+
+    Not a VCR test: no model request is involved, only the transport's dump of a call's arguments.
+    """
 
     async def place(order: _Order) -> int:  # pragma: no cover - only its schema is used
         return order.doubled

@@ -881,10 +881,12 @@ def _computed_field_names(arguments: _ArgumentSchemas) -> frozenset[str]:
     names: set[str] = set()
 
     def collect(node: dict[str, Any]) -> bool:
-        for computed in node.get('computed_fields') or ():
-            names.add(computed['property_name'])
-            if (alias := computed.get('alias')) is not None:
-                names.add(alias)
+        # Only a model or dataclass schema's list of them: a `fields` mapping can have a field named `computed_fields`.
+        if isinstance(computed_fields := node.get('computed_fields'), list):
+            for computed in cast(list[dict[str, Any]], computed_fields):
+                names.add(computed['property_name'])
+                if (alias := computed.get('alias')) is not None:
+                    names.add(alias)
         # Never a match, so every schema is visited.
         return False
 

@@ -42,7 +42,7 @@ from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
-from pydantic_ai._function_schema import _secret_bytes_mode  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._function_schema import _secret_bytes_mode, function_schema  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import permission_layers, set_permission_layers
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
@@ -72,7 +72,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import GenerateToolJsonSchema, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 
@@ -1144,6 +1144,10 @@ async def test_without_rejected_computed_fields_leaves_out_only_those():
 
     invalid = {'orders': [{'qty': 'many', 'doubled': 2}], 'label': 'x'}
     assert without_rejected_computed_fields(toolset, tool, invalid, rejection(invalid)) is None
+
+    # An extra input that isn't a computed field is the caller's, so it stays rejected.
+    unknown = {'orders': [{'qty': 1, 'bogus': 2}], 'label': 'x'}
+    assert without_rejected_computed_fields(toolset, tool, unknown, rejection(unknown)) is None
 
     for loc in [('orders', 'StrictOrder', 'doubled'), ('orders', 0, 'doubled')]:
         error = ValidationError.from_exception_data('ship', [{'type': 'extra_forbidden', 'loc': loc, 'input': 2}])
@@ -2238,3 +2242,18 @@ async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_mode
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
+
+
+def test_a_field_named_computed_fields_is_not_read_as_a_schemas_computed_fields():
+    """A tool argument model with an ordinary field named `computed_fields` registers, and isn't read as having any.
+
+    Not a VCR test: no model request is involved, only building the tool's schema.
+    """
+
+    class Named(BaseModel):
+        computed_fields: dict[str, int]
+
+    def tool(named: Named) -> int:
+        return len(named.computed_fields)  # pragma: no cover
+
+    assert function_schema(tool, GenerateToolJsonSchema).computed_field_names == frozenset()
