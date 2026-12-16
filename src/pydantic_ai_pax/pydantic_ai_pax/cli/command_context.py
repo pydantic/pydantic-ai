@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import JsonValue
 
@@ -19,6 +19,7 @@ from pydantic_ai_pax.config import (
     PermissionMode,
     Settings,
     parse_setting_text,
+    resolve_settings,
 )
 from pydantic_ai_pax.config.managed import LoadedManaged, layer_settings, load_managed_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
@@ -280,7 +281,7 @@ class CommandContext:
         with self.edits:
             self.store.reset(key)
             updated = self.settings.model_dump(exclude_unset=True)
-            updated.pop(SETTING_FIELDS[key], None)
+            self._fall_back(updated, key)
             self._apply(key, Settings.model_validate(updated))
         self.saved(key)
         return f'Reset {key}. ' + self._when(key)
@@ -313,9 +314,17 @@ class CommandContext:
             if field in source.model_fields_set:
                 updated[field] = source.model_dump(include={field})[field]
             else:
-                updated.pop(field, None)
+                self._fall_back(updated, key)
             self.settings = Settings.model_validate(updated)
             self.apply_setting(key, self.settings)
+
+    def _fall_back(self, updated: dict[str, Any], key: str) -> None:
+        """Drop `key` from `updated`, so it falls back to the managed `defaults`' value if any, else Pax's default."""
+        field = SETTING_FIELDS[key]
+        updated.pop(field, None)
+        if self.managed is not None and key in self.managed.defaults:
+            managed = resolve_settings({key: self.managed.defaults[key]}, stored=True)
+            updated[field] = managed.model_dump(include={field})[field]
 
     def _refuse_managed(self, key: str, raw: str | None = None) -> None:
         """Raise for a locked key, and for a permission mode wider than the managed ceiling."""

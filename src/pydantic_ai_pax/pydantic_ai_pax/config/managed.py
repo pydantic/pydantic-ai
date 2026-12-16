@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
 
-"""The layer that set a setting's value; a setting nothing set is absent, and reads as Pax's default."""
 FILE_NAME: Final = 'managed-settings.json'
 MODEL_SETTING: Final = 'model'
 

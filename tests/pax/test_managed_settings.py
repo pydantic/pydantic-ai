@@ -399,6 +399,18 @@ def test_a_project_file_loads_as_before_without_a_managed_file(tmp_path: Path, m
     assert load_project_settings(project).pending == {'run.request_limit': 5}
 
 
+def test_a_reset_falls_back_to_the_managed_default(tmp_path: Path, store: SettingsStore) -> None:
+    """Resetting a key here, or in another live session, applies the managed default, not Pax's own."""
+    managed = loaded(tmp_path, {'defaults': {'run.request_limit': 200}})
+    store.set('run.request_limit', 500)
+    shown = context(store, managed, request_limit=500)
+    other = context(store, managed, request_limit=500)
+    shown.reset_setting('run.request_limit')
+    assert shown.settings.request_limit == 200
+    other.adopt('run.request_limit')
+    assert other.settings.request_limit == 200
+
+
 def test_the_context_adopts_a_project_file_with_the_managed_layers(tmp_path: Path, store: SettingsStore) -> None:
     managed = loaded(tmp_path, {'requirements': {'locked': ['run.tool_retries']}, 'defaults': {'run.tool_retries': 5}})
     applied: list[str] = []
