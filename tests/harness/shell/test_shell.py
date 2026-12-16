@@ -353,9 +353,9 @@ class TestCommandValidation:
         )
         ts._check_command('echo hello')  # pyright: ignore[reportPrivateUsage]
 
-    async def test_unparseable_command_refused(self, toolset: ShellToolset[None]) -> None:
-        with pytest.raises(PermissionError, match='could not be parsed'):
-            toolset._check_command("echo 'unterminated")  # pyright: ignore[reportPrivateUsage]
+    async def test_unparseable_command_refused(self, toolset: ShellToolset[None], shell_dir: Path) -> None:
+        with pytest.raises(ModelRetry, match='could not be parsed'):
+            await toolset.run_command(_ctx(shell_dir), "ech'o unterminated")
 
     async def test_empty_command_allowed(self, toolset: ShellToolset[None]) -> None:
         toolset._check_command('')  # pyright: ignore[reportPrivateUsage]
@@ -391,7 +391,28 @@ class TestCommandValidation:
             allow_interactive=False,
         )
         with pytest.raises(ModelRetry, match='could not be parsed'):
-            await ts.run_command(_ctx(shell_dir), "ls #'")
+            await ts.run_command(_ctx(shell_dir), "l's #")
+
+    async def test_an_unbalanced_quote_after_the_first_word_still_checks_it(self, shell_dir: Path) -> None:
+        """The shell runs `touch x #'`, reading `#'` as a comment, so its first word is checked."""
+        ts = ShellToolset(
+            allowed_commands=['ls'],
+            denied_commands=[],
+            denied_operators=[],
+            default_timeout=10.0,
+            max_output_chars=50_000,
+            persist_cwd=False,
+            allow_interactive=False,
+        )
+        with pytest.raises(ModelRetry, match="'touch' is not in the allowed list"):
+            await ts.run_command(_ctx(shell_dir), "touch x #'")
+
+    async def test_an_unbalanced_quote_after_the_first_word_runs_under_the_default_denylist(
+        self, shell_dir: Path
+    ) -> None:
+        toolset = Shell().get_toolset()
+
+        assert 'hi' in await toolset.run_command(_ctx(shell_dir), "echo hi #'")
 
     async def test_unparsable_command_passes_without_a_command_filter(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -403,7 +424,7 @@ class TestCommandValidation:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), "echo 'unterminated")
+        result = await ts.run_command(_ctx(shell_dir), "ech'o unterminated")
 
         assert 'could not be parsed' not in result
 

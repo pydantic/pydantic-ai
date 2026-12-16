@@ -478,18 +478,22 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if matched_op:
             raise PermissionError(f'Shell operator {matched_op!r} is not allowed.')
 
+        # Only the first word is checked, so read just that one: a quote left open later in the command, as in a
+        # heredoc or a comment, doesn't keep the shell from running it, and mustn't keep the check from running.
+        lexer = shlex.shlex(command, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ''
         try:
-            tokens = shlex.split(command)
+            executable = lexer.get_token()
         except ValueError as exc:
             if self._allowed_commands or self._denied_commands:
                 raise PermissionError(
-                    f'The command could not be parsed to check it against the command filter ({exc}). '
-                    f'Rewrite it without unbalanced quotes or escapes. Command: {command!r}'
+                    f'The first word of the command could not be parsed to check it against the command filter '
+                    f'({exc}). Rewrite it without unbalanced quotes or escapes. Command: {command!r}'
                 ) from exc
             return
-        if not tokens:
+        if executable is None:
             return
-        executable = tokens[0]
 
         if self._denied_commands and executable in self._denied_commands:
             raise PermissionError(f'Command {executable!r} is denied.')
