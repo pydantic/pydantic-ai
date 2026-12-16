@@ -33,6 +33,8 @@ For any code change:
   `cancel()` Or `veto()`"
 - Deciding what a capability emits to OpenTelemetry, or documenting that it
   emits nothing: `capability-authoring.md` "Telemetry"
+- Which capabilities still record through `ctx.tracer` or have untraced
+  hidden work: `telemetry-inventory.md`
 - `src/pydantic_ai_harness/README.md`, `docs/harness/` pages, or capability READMEs: `docs-conventions.md`
 - Review, pre-PR check, or final self-check: `review-checklist.md`
 - Commands/parsers, processes/containers, network endpoints, resource cleanup,
