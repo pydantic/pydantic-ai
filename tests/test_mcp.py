@@ -13,6 +13,7 @@ import asyncio
 import base64
 import functools
 import gc
+import importlib.metadata
 import itertools
 import json
 import os
@@ -38,6 +39,7 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry import propagate
+from packaging.version import Version
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
@@ -829,7 +831,10 @@ class TestMCPToolsetIntegration:
             pytest.param(
                 True,
                 id='cancelled',
-                marks=pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 suppresses cancellation during shutdown'),
+                marks=pytest.mark.skipif(
+                    imports_successful() and Version(importlib.metadata.version('fastmcp-slim')) < Version('4.0.6'),
+                    reason='FastMCP before 4.0.6 suppresses cancellation during shutdown',
+                ),
             ),
         ],
     )
