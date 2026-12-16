@@ -19,6 +19,7 @@ from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import AgentRunResult
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import (
     ModelMessage,
@@ -37,6 +38,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
+from pydantic_ai_harness._run_capability import recording_context
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -234,16 +236,17 @@ def claimed_request_limits(limits: UsageLimits | None) -> UsageLimits:
 
 
 def judge_span(
-    ctx: RunContext[Any], name: str, prefix: str, call: ToolCallPart, args: dict[str, Any]
+    ctx: RunContext[Any], capability: AbstractCapability[Any], name: str, call: ToolCallPart, args: dict[str, Any]
 ) -> AbstractContextManager[Span]:
-    """Open the span for judging one call; its arguments are recorded only when the run traces content.
-
-    `prefix` is the calling capability's attribute prefix, `pydantic_ai.<telemetry_namespace>`.
-    """
-    content = {f'{prefix}.arguments': json.dumps(args, default=str)} if ctx.trace_include_content else None
-    return ctx.instrumentation.open_span(
+    """Open `capability`'s span for judging one call; its arguments are recorded only when the run traces content."""
+    content = (
+        {f'pydantic_ai.{capability.telemetry_namespace}.arguments': json.dumps(args, default=str)}
+        if ctx.trace_include_content
+        else None
+    )
+    return recording_context(ctx, capability).instrumentation.open_span(
         name,
-        attributes={f'{prefix}.tool': call.tool_name, f'{prefix}.tool_call_id': call.tool_call_id},
+        attributes={'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id},
         content=content,
     )
 

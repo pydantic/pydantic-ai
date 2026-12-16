@@ -345,8 +345,8 @@ Every review opens a `review tool approval` span on the run's tracer:
 
 | Attribute | Value |
 |---|---|
-| `pydantic_ai.approval_reviewer.tool` | tool name |
-| `pydantic_ai.approval_reviewer.tool_call_id` | call identifier |
+| `gen_ai.tool.name` | tool name |
+| `gen_ai.tool.call.id` | call identifier |
 | `pydantic_ai.approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
 | `pydantic_ai.approval_reviewer.decision` | `approve` or `ask` |
 | `pydantic_ai.approval_reviewer.confidence` | answer confidence from provider metadata, when reported |

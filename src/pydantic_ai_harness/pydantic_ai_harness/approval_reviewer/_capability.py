@@ -284,7 +284,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        with judge_span(ctx, 'review tool approval', 'pydantic_ai.approval_reviewer', call, args) as span:
+        with judge_span(ctx, self, 'review tool approval', call, args) as span:
             answer, confidence = await ask_claimed(
                 ctx, span, 'pydantic_ai.approval_reviewer', lambda: self._ask(ctx, prompt)
             )

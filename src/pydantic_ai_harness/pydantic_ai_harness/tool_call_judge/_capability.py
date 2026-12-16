@@ -311,7 +311,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        with judge_span(ctx, 'judge tool call', 'pydantic_ai.tool_call_judge', call, args) as span:
+        with judge_span(ctx, self, 'judge tool call', call, args) as span:
             answer, confidence = await ask_claimed(
                 ctx, span, 'pydantic_ai.tool_call_judge', lambda: self._ask(ctx, prompt)
             )

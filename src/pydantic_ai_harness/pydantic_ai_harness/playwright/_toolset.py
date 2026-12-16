@@ -192,6 +192,7 @@ from opentelemetry import trace
 from opentelemetry.trace import NoOpTracer
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -209,6 +210,7 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
+from pydantic_ai_harness._run_capability import unwrap
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
@@ -998,11 +1000,14 @@ def _traced_calling_ctx() -> tuple[RunContext[Any] | None, bool]:
         return None, ctx.trace_include_content
     if isinstance(tracer, NoOpTracer):
         return None, True
-    try:
-        # A toolset used directly, not through `PlaywrightBrowser`, records for a stand-in in the same namespace.
-        ctx = ctx.attributed_to(_STANDALONE_BROWSER)
-    except UserError:
-        pass  # The call already belongs to `PlaywrightBrowser`, which records it.
+    if isinstance(ctx, DurableRunContext):
+        return ctx, ctx.trace_include_content  # Records without a capability, as it carries none.
+    tool_def = ctx.tools.get(ctx.tool_name or '')
+    owner = ctx.capabilities.get(tool_def.capability_id or '') if tool_def is not None else None
+    if owner is None or unwrap(owner).telemetry_namespace != 'playwright':
+        # A toolset used directly, or contributed by another capability such as `Toolset`, records for a stand-in
+        # in the `playwright` namespace, as its keys are outside any other capability's.
+        ctx = ctx._attributed_to(_STANDALONE_BROWSER)  # pyright: ignore[reportPrivateUsage]
     return ctx, ctx.trace_include_content
 
 
@@ -1281,22 +1286,8 @@ class PlaywrightBrowserSession:
         operation's span cannot be recovered from the OpenTelemetry context there.
         The toolset publishes it here for the length of an operation instead.
         """
-        self._content_free_span: Span | None = None
-        """The toolset's operation span whose run leaves content out of traces, so `record` leaves it out too.
-
-        Bound to the span rather than held as a flag, so a span a caller assigns to `operation_span` itself
-        keeps every event attribute.
-        """
-
-    def _begin_operation(self, span: Span, *, include_content: bool) -> None:
-        """Publish the running operation's span, with whether its run includes content in traces."""
-        self.operation_span = span
-        self._content_free_span = None if include_content else span
-
-    def _end_operation(self) -> None:
-        """Clear what `_begin_operation` published, once the operation ends."""
-        self.operation_span = None
-        self._content_free_span = None
+        self._omit_content = False
+        """Whether the toolset's running operation belongs to a run that leaves content out of traces."""
 
     def record(self, event: BrowserEvent) -> None:
         """Log a browser event and attach it to the operation that was running.
@@ -1317,7 +1308,7 @@ class PlaywrightBrowserSession:
         span = self.operation_span
         if span is not None and span.is_recording():
             attributes = event.attributes()
-            if span is self._content_free_span:
+            if self._omit_content:
                 # The message and URL can quote page text, form values or tokens in a query string.
                 attributes.pop('pydantic_ai.playwright.event.message', None)
                 attributes.pop('url.full', None)
@@ -2774,9 +2765,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                     'pydantic_ai.playwright.outcome': 'ok',
                 },
             ) as span:
-                self._session._begin_operation(  # pyright: ignore[reportPrivateUsage]
-                    span, include_content=include_content
-                )
+                self._session.operation_span = span
+                self._session._omit_content = not include_content  # pyright: ignore[reportPrivateUsage]
                 self._session.operation_events_mark = self._session.events_recorded
                 page: _Page | None = None
                 try:
@@ -2801,7 +2791,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                     ended_on = self._session.page if self._session.page is not None else page
                     if ended_on is not None and include_content:
                         span.set_attribute('url.full', _without_credentials(ended_on.url))
-                    self._session._end_operation()  # pyright: ignore[reportPrivateUsage]
+                    self._session.operation_span = None
+                    self._session._omit_content = False  # pyright: ignore[reportPrivateUsage]
 
     async def _refuse(self, action: str, timeout_ms: int | None, message: str) -> str:
         """Return a bounded refusal without acquiring a page.

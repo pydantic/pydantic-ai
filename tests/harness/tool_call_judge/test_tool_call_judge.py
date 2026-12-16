@@ -44,7 +44,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
-from tests.conftest import legacy_retry_prompt_part
+from tests.conftest import Instrumented, legacy_retry_prompt_part
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
@@ -1097,6 +1097,34 @@ assistant: spoken reply
 
 
 class TestObservability:
+    async def test_a_capability_can_delegate_to_the_judge_with_its_own_context(
+        self, instrumented: Instrumented
+    ) -> None:
+        @dataclass
+        class Delegating(AbstractCapability[None]):
+            judge: ToolCallJudge[None]
+
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+            ) -> dict[str, Any]:
+                return await self.judge.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+
+        tracing, exporter = instrumented(True)
+        agent = Agent(
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            deps_type=type(None),
+            capabilities=[tracing, Delegating(_judge(_judge_model('no')))],
+        )
+
+        @agent.tool_plain
+        def danger(x: int) -> str:
+            return f'danger ran with {x!r}'
+
+        assert (await agent.run('go')).output == 'done'
+        # The delegated context is another capability's, so the span is recorded for the judge instead.
+        (span,) = [span for span in exporter.get_finished_spans() if span.name == 'judge tool call']
+        assert (span.attributes or {})['pydantic_ai.capability.namespace'] == 'tool_call_judge'
+
     async def test_the_run_span_records_the_matched_call_count(self) -> None:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
@@ -1130,8 +1158,8 @@ class TestObservability:
                 args={'x': 1},
             )
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['pydantic_ai.tool_call_judge.tool'] == 'danger'
-        assert attributes['pydantic_ai.tool_call_judge.tool_call_id'] == 'call-1'
+        assert attributes['gen_ai.tool.name'] == 'danger'
+        assert attributes['gen_ai.tool.call.id'] == 'call-1'
         assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'yes'
         assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
         assert attributes['pydantic_ai.tool_call_judge.confidence'] == 0.75

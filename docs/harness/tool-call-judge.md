@@ -240,8 +240,8 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 
 | Attribute | Value |
 |---|---|
-| `pydantic_ai.tool_call_judge.tool` | tool name |
-| `pydantic_ai.tool_call_judge.tool_call_id` | call identifier |
+| `gen_ai.tool.name` | tool name |
+| `gen_ai.tool.call.id` | call identifier |
 | `pydantic_ai.tool_call_judge.model_result` | `yes`, `no`, `unsure`, or `error` |
 | `pydantic_ai.tool_call_judge.verdict` | `allow`, `block`, or `ask` |
 | `pydantic_ai.tool_call_judge.confidence` | answer confidence from provider metadata, when reported |

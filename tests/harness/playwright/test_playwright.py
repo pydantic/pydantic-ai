@@ -33,7 +33,7 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Tracer
+from opentelemetry.trace import NoOpTracer, Tracer
 from playwright._impl._errors import TargetClosedError
 from playwright.async_api import (
     Error as PlaywrightError,
@@ -47,7 +47,7 @@ import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, Toolset, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
@@ -4597,24 +4597,6 @@ class TestBrowserEvents:
         assert await toolset.console_messages() == 'No console messages recorded.'
         assert await toolset.network_requests() == 'No network requests recorded.'
 
-    async def test_a_span_assigned_to_the_session_keeps_every_event_attribute(self) -> None:
-        # A caller driving the session itself publishes its own span: nothing says to leave content out.
-        session = self._session(_FakePage())
-        tracer, exporter = _recording_tracer()
-        with tracer.start_as_current_span('my operation') as span:
-            session.operation_span = span
-            session.record(
-                toolset_module.BrowserEvent(
-                    kind='console', level='error', message='error: boom', url='https://example.com/page'
-                )
-            )
-            session.operation_span = None
-        (finished,) = exporter.get_finished_spans()
-        (event,) = finished.events
-        assert event.attributes is not None
-        assert event.attributes['pydantic_ai.playwright.event.message'] == 'error: boom'
-        assert event.attributes['url.full'] == 'https://example.com/page'
-
     async def test_operation_span_carries_the_action_and_page_events(self) -> None:
         page = _FakePage()
         session = self._session(page)
@@ -4641,16 +4623,20 @@ class TestBrowserEvents:
         assert event.attributes is not None
         assert event.attributes['pydantic_ai.playwright.event.message'] == 'error: boom'
 
-    async def test_a_durable_call_that_did_not_carry_the_tracer_traces_on_the_session(self) -> None:
+    @pytest.mark.parametrize('carries_tracer', [False, True])
+    async def test_a_durable_call_traces_on_the_tracer_it_carried_or_the_session(self, carries_tracer: bool) -> None:
         # Reading an uncarried `tracer` raises, so the operation takes the session's tracer instead of failing.
         page = _FakePage()
         session = self._session(page)
         tracer, exporter = _recording_tracer()
-        session.tracer = tracer
+        ctx = (
+            DurableRunContext[None](deps=None, tracer=tracer) if carries_tracer else DurableRunContext[None](deps=None)
+        )
+        session.tracer = NoOpTracer() if carries_tracer else tracer
         toolset = _toolset(page, session=session)
         tools = await toolset.get_tools(_ctx())
-        # The rebuilt context didn't carry the content setting either, so it reads as `False` and the URL is left out.
-        await toolset.call_tool('get_text', {}, DurableRunContext[None](deps=None), tools['get_text'])
+        # The rebuilt context didn't carry the content setting, so it reads as `False` and the URL is left out.
+        await toolset.call_tool('get_text', {}, ctx, tools['get_text'])
         (span,) = exporter.get_finished_spans()
         assert span.name == 'browser get_text'
         assert span.attributes is not None and 'url.full' not in span.attributes
@@ -4752,6 +4738,21 @@ class TestBrowserEvents:
                     ],
                 )
             )
+
+    async def test_a_toolset_another_capability_contributes_records_in_the_playwright_namespace(
+        self, instrumented: Instrumented
+    ) -> None:
+        page = _FakePage()
+        tracing, exporter = instrumented(False)
+        agent = Agent(
+            TestModel(call_tools=['get_text']),
+            deps_type=type(None),
+            capabilities=[tracing, Toolset(_toolset(page, session=self._session(page)))],
+        )
+
+        await agent.run('read the page')
+        (span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('browser ')]
+        assert dict(span.attributes or {})['pydantic_ai.capability.namespace'] == 'playwright'
 
     async def test_a_capability_run_names_the_capability_on_the_operation_span(
         self, monkeypatch: pytest.MonkeyPatch, instrumented: Instrumented

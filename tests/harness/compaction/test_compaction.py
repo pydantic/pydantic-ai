@@ -21,7 +21,7 @@ from uuid import uuid4
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
-from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
+from opentelemetry.trace import get_tracer
 from pydantic import Field, JsonValue
 from typing_extensions import TypedDict
 
@@ -106,7 +106,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
-from pydantic_ai.tools import RunContext, RunInstrumentation
+from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
@@ -222,47 +222,27 @@ def _make_ctx(
     output_tokens: int = 0,
     usage_limits: UsageLimits | None = None,
 ) -> Any:
-    """Build a minimal RunContext-like object for testing hooks."""
+    """A context outside an agent run, as a hook gets it: attributed to a compaction capability.
 
-    usage = RunUsage(requests=requests, input_tokens=input_tokens, output_tokens=output_tokens)
+    Typed `Any`, as tests put test doubles in its `capabilities`.
+    """
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(requests=requests, input_tokens=input_tokens, output_tokens=output_tokens),
+        run_id=str(uuid4()),
+        run_step=1,
+        messages=list(messages or ()),
+        usage_limits=usage_limits,
+        pending_messages=[],
+    )
+    return ctx.attributed_to(_CompactionCapability())
 
-    @dataclasses.dataclass
-    class _FakeCtx:
-        usage: RunUsage
-        run_id: str = dataclasses.field(default_factory=lambda: str(uuid4()))
-        run_step: int = 1
-        messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
-        usage_limits: UsageLimits | None = None
-        model: Model = dataclasses.field(default_factory=TestModel)
-        model_settings: ModelSettings | None = None
-        deps: None = None
-        conversation_id: str | None = None
-        tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
-        trace_include_content: bool = False
-        # Like a context outside an agent run's event stream, so no compaction events are emitted.
-        _event_stream_buffer: None = None
-        # A declared field, like the real `RunContext`: a strategy reached from
-        # `before_model_request` sees a context rebuilt for the request's model, and an
-        # attribute merely assigned onto the fake would not survive that rebuild.
-        capabilities: dict[str, AbstractCapability[None]] = dataclasses.field(
-            default_factory=dict[str, AbstractCapability[None]]
-        )
-        enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
-        # The capability a hook's context is attributed to, which `instrumentation` requires.
-        _capability: AbstractCapability[None] = dataclasses.field(default_factory=_CompactionCapability)
 
-        @property
-        def instrumentation(self) -> RunInstrumentation:
-            return RunInstrumentation(self)  # type: ignore[arg-type]
-
-        def enqueue(self, *content: Any) -> None:
-            self.enqueued.extend(content)
-
-        def _calling_capability_id(self) -> str | None:
-            # As outside any capability's hook: a strategy called directly runs under none.
-            return None
-
-    return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
+def _enqueued(ctx: RunContext[None]) -> list[Any]:
+    """The parts enqueued on `ctx`."""
+    assert ctx.pending_messages is not None
+    return [part for pending in ctx.pending_messages for message in pending.messages for part in message.parts]
 
 
 def _make_request_context(messages: list[ModelMessage], model: Model | None = None) -> ModelRequestContext:
@@ -320,7 +300,7 @@ def _legacy_warning() -> ModelRequest:
 
 def _enqueued_warning(ctx: Any) -> str:
     """The text of the one warning `WarnNearLimits` enqueued, checking it's a request-scoped `LimitWarningPart`."""
-    [part] = ctx.enqueued
+    [part] = _enqueued(ctx)
     assert isinstance(part, LimitWarningPart)
     assert part.scope == 'request'
     return part.content
@@ -1009,7 +989,7 @@ class TestWarnNearLimits:
         ctx = _make_ctx(requests=10)
         result = await lw.before_model_request(ctx, rc)
         assert len(result.messages) == 1
-        assert ctx.enqueued == []
+        assert _enqueued(ctx) == []
 
     async def test_iteration_warning_urgent(self):
         lw = WarnNearLimits(max_iterations=20, warning_threshold=0.7, critical_remaining_iterations=3)
@@ -1061,7 +1041,7 @@ Complete the current task efficiently and avoid unnecessary tool calls.\
         result = await lw.before_model_request(ctx, rc)
         # Old warning removed, no new warning added (below threshold).
         assert len(result.messages) == 1
-        assert ctx.enqueued == []
+        assert _enqueued(ctx) == []
 
     async def test_keeps_text_that_only_looks_like_a_warning(self):
         """Warnings are recognized by their metadata, never by text a user could also write."""
@@ -1088,7 +1068,7 @@ Complete the current task efficiently and avoid unnecessary tool calls.\
         ctx = _make_ctx(requests=9)
         result = await lw.before_model_request(ctx, rc)
         assert result.messages == messages
-        assert ctx.enqueued == []
+        assert _enqueued(ctx) == []
 
     async def test_user_prompt_quoting_the_marker_survives_a_run(self):
         """A user prompt that quotes the warning marker reaches every request and stays in history."""

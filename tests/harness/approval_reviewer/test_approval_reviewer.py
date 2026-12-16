@@ -899,8 +899,8 @@ class TestObservability:
     async def test_the_span_records_the_decision_without_arguments(self) -> None:
         [span] = await self._run_traced(_reviewer(_reviewer_model('no', confidence=0.75)), include_content=False)
         attributes = span.attributes or {}
-        assert attributes['pydantic_ai.approval_reviewer.tool'] == 'danger'
-        assert attributes['pydantic_ai.approval_reviewer.tool_call_id'] == 'call-1'
+        assert attributes['gen_ai.tool.name'] == 'danger'
+        assert attributes['gen_ai.tool.call.id'] == 'call-1'
         assert attributes['pydantic_ai.approval_reviewer.model_result'] == 'no'
         assert attributes['pydantic_ai.approval_reviewer.decision'] == 'approve'
         assert attributes['pydantic_ai.approval_reviewer.confidence'] == 0.75
