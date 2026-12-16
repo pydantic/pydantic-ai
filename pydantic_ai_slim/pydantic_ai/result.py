@@ -850,7 +850,8 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
                 )
             elif self._stream_response._terminally_rejected:  # pyright: ignore[reportPrivateUsage]
                 raise exceptions.UserError(
-                    'A model request hook rejected the streamed response, so it has no settled result.'
+                    'A model request hook rejected the streamed response, so it has no settled result. The messages '
+                    'recorded so far are still available from `all_messages()`.'
                 )
             elif self._settled is not None:
                 return self._settled

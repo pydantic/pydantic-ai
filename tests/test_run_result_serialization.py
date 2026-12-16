@@ -417,8 +417,9 @@ async def test_settling_a_run_after_model_request_rejection_is_refused(late: boo
 
     [streamed] = streams
     assert streamed.is_complete
-    with pytest.raises(UserError, match='rejected'):
+    with pytest.raises(UserError, match=r'rejected.*all_messages\(\)'):
         streamed.result
+    assert isinstance(streamed.all_messages()[-1], ModelResponse)
 
 
 async def test_settling_a_run_cancelled_while_it_finishes_is_refused() -> None:
