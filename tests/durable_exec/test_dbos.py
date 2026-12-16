@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import httpx2
 import pytest
 from httpx import AsyncClient
@@ -39,6 +40,7 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     InstructionBaselinePart,
+    InstructionDeltaPart,
     InstructionId,
     InstructionPart,
     ModelMessage,
@@ -71,6 +73,7 @@ from pydantic_ai.capabilities import (
     MCP,
     BatchModelRequests,
     Capability,
+    CombinedCapability,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
@@ -157,6 +160,7 @@ from dbos._error import (
     DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,
     DBOSUnexpectedStepError,
+    DBOSWorkflowCancelledError,
 )
 
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -1178,6 +1182,127 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert [event.event_kind for event in _rejection_events] == handled
 
 
+def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+# The wrapper isn't lowered itself: the container it wraps is, so the MCP server's instructions are its child's block.
+wrapper_relay_agent = Agent(
+    FunctionModel(_relay_done),
+    name='wrapper_relay_agent',
+    capabilities=[
+        WrapperCapability(
+            CombinedCapability(
+                [
+                    Capability(
+                        id='relay_child',
+                        toolsets=[
+                            MCPToolset(
+                                FastMCPTransport(test_mcp_server),
+                                init_timeout=READINESS_WAIT_TIMEOUT,
+                                id='relay_mcp',
+                                include_instructions=True,
+                            )
+                        ],
+                    )
+                ]
+            ).with_authority('user')
+        ),
+        DBOSDurability(),
+    ],
+)
+_relay_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def _wrapper_relay_workflow() -> list[str | None]:
+    result = await wrapper_relay_agent.run('Hi')
+    if _relay_crash_armed.is_set():
+        _relay_crash_armed.clear()
+        raise _ProcessCrash
+    return [
+        part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker states the lowered blocks of a container under a wrapper.
+
+    Resolving them asks the MCP server for its instructions in a step a workflow recorded before doesn't have.
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
+    another step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    with SetWorkflowID(workflow_id):
+        statements = await _wrapper_relay_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    relay_steps = [
+        step
+        for step in steps
+        if step
+        in (
+            'DBOS.patch-pydantic_ai:wrapper_relays_lowered_instructions',
+            'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
+        )
+    ]
+    assert 'wrapper_relay_agent__model.request' in steps
+    if patch == 'patched':
+        assert any(statement and 'Be a helpful assistant.' in statement for statement in statements)
+        assert relay_steps == [
+            'DBOS.patch-pydantic_ai:wrapper_relays_lowered_instructions',
+            'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
+        ]
+    else:
+        assert statements == []
+        assert relay_steps == []
+
+
+async def test_dbos_workflow_recorded_before_the_wrapper_relay_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before the relay recovers without the MCP instructions step it never recorded.
+
+    Recovery's `DBOS.patch_async` finds the recorded model request where the marker would be, so it takes the
+    unpatched branch. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    workflow_id = f'relay-recovery-{uuid.uuid4()}'
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    _relay_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await _wrapper_relay_workflow()
+    monkeypatch.undo()
+    recorded = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == []
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == recorded
+
+
 reattempt_stream_agent = Agent(
     FunctionModel(stream_function=always_announce, model_name='announcing'),
     name='reattempt_stream_agent',
@@ -1343,8 +1468,10 @@ async def test_dbos_workflow_that_accepted_a_streamed_response_before_the_patch_
     async def before_the_patch(patch_name: str) -> bool:
         return False
 
-    async def judging_streamed_responses(self: DBOSDurability[object]) -> bool:
-        return True
+    real_patched = DBOSDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def judging_streamed_responses(self: DBOSDurability[object], patch_id: str) -> bool:
+        return patch_id == 'pydantic_ai:model_fallback_judges_streamed_responses' or await real_patched(self, patch_id)
 
     async def start_before_the_patch_and_crash() -> str:
         workflow_id = f'reattempt-recovery-{uuid.uuid4()}'
@@ -1369,7 +1496,7 @@ async def test_dbos_workflow_that_accepted_a_streamed_response_before_the_patch_
         ['reattempt_stream_agent__model.request_stream', '_keep_output']
     )
 
-    monkeypatch.setattr(DBOSDurability, '_model_fallback_judges_streamed_responses', judging_streamed_responses)
+    monkeypatch.setattr(DBOSDurability, '_patched', judging_streamed_responses)
     handle = await DBOS.resume_workflow_async(ungated_id)
     with pytest.raises(DBOSUnexpectedStepError):
         await handle.get_result()
@@ -4393,43 +4520,53 @@ async def test_dbos_durability_rejects_cancellation_token_in_workflow(dbos: DBOS
     assert result.output == 'Echo: Hello'
 
 
-def _cancel_own_workflow_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _wait_for_external_cancel_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if len(messages) == 1:
-        return ModelResponse(parts=[ToolCallPart('cancel_own_workflow')])
+        return ModelResponse(parts=[ToolCallPart('wait_for_external_cancel')])
     return ModelResponse(parts=[TextPart('never reached')])  # pragma: no cover
 
 
-async def cancel_own_workflow() -> str:
-    workflow_id = DBOS.workflow_id
-    assert workflow_id is not None
-    await DBOS.cancel_workflow_async(workflow_id)
-    # On `dbos` 3.x a workflow cancelling itself doesn't return from `cancel_workflow_async`; older versions do.
-    return 'workflow cancelled'  # pragma: lax no cover
-
-
 async def test_dbos_durability_workflow_cancellation_carries_run_state(dbos: DBOS) -> None:
-    """Cancelling a DBOS workflow aborts the run with a DBOS `BaseException` rather than a `CancelledError`
-    (`DBOSWorkflowCancelledError`, or `DBOSWorkflowConflictIDError` on dbos 3.2+). The run still
-    attaches its state to it, so `RunCancelled.from_cancellation()` recovers the history inside the workflow."""
+    """Cancelling a DBOS workflow from outside aborts the run with `DBOSWorkflowCancelledError`, a DBOS
+    `BaseException`, rather than a `CancelledError`. The run still attaches its state to it, so
+    `RunCancelled.from_cancellation()` recovers the history inside the workflow."""
+    in_tool = anyio.Event()
+    cancelled_externally = anyio.Event()
+
+    async def wait_for_external_cancel() -> str:
+        in_tool.set()
+        await cancelled_externally.wait()
+        return 'workflow cancelled'
+
     agent = Agent(
-        FunctionModel(_cancel_own_workflow_model_fn),
+        FunctionModel(_wait_for_external_cancel_model_fn),
         name='durability_workflow_cancel',
-        tools=[cancel_own_workflow],
+        tools=[wait_for_external_cancel],
         capabilities=[DBOSDurability()],
     )
     recovered: list[RunCancelled | None] = []
+    caught: list[BaseException] = []
 
     @DBOS.workflow()
     async def run_durable_agent() -> None:
         try:
             await agent.run('Hello')
         except BaseException as exc:
+            caught.append(exc)
             recovered.append(RunCancelled.from_cancellation(exc))
             raise
 
+    handle = await DBOS.start_workflow_async(run_durable_agent)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await in_tool.wait()
+    # Newer `dbos` (3.8.0) refuses a workflow cancelling itself, so cancel it from outside, while its tool is running.
+    await DBOS.cancel_workflow_async(handle.workflow_id)
+    cancelled_externally.set()
     with pytest.raises(DBOSAwaitedWorkflowCancelledError):
-        await run_durable_agent()
+        await handle.get_result()
 
+    [exc] = caught
+    assert isinstance(exc, DBOSWorkflowCancelledError)
     [cancelled] = recovered
     assert cancelled is not None
     tool_parts = [
@@ -4438,7 +4575,7 @@ async def test_dbos_durability_workflow_cancellation_carries_run_state(dbos: DBO
         for part in message.parts
         if isinstance(part, (ToolCallPart, ToolReturnPart))
     ]
-    assert tool_parts[0] == ('ToolCallPart', 'cancel_own_workflow')
+    assert tool_parts[0] == ('ToolCallPart', 'wait_for_external_cancel')
 
 
 async def test_dbos_durability_registers_legacy_workflows_opt_in(dbos: DBOS) -> None:

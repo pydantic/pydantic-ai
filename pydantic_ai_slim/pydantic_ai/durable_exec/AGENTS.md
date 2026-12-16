@@ -91,8 +91,11 @@ engine stands:
   workspace calls in a run share one counter. So when a flow in flight retries on code that adds or removes
   workspace calls, every later workspace call's ordinal shifts: the call runs again, or, if its parameters
   match those of the call recorded at its new ordinal, reuses that call's result.
-- AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
-  now: a run they recorded before a gated change replays along the new path.
+- AWS Lambda answers from the next recorded operation: one of the execution's own steps means it was recorded
+  past this point without the patch, the marker means it took the patch, and nothing recorded ahead takes the
+  patch (`pydantic_ai_harness.aws_lambda`'s `_answer_patch`).
+- Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for now: a run they
+  recorded before a gated change replays along the new path.
 
 [#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
 answer `True` for now.

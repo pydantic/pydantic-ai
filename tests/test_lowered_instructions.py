@@ -13,6 +13,7 @@ from __future__ import annotations as _annotations
 import json
 import pickle
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,10 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     AgentInstructions,
     Capability,
     CombinedCapability,
@@ -31,7 +34,9 @@ from pydantic_ai.capabilities import (
     Hooks,
     ModelFallback,
     PrefixTools,
+    WrapperCapability,
 )
+from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -959,6 +964,143 @@ async def test_a_wrapper_that_replaces_its_lowered_childs_instructions_is_what_t
 
     assert received.instructions == ['Replaced.']
     assert statements(result.all_messages()) == []
+
+
+async def test_a_lowered_wrapper_that_replaces_its_childs_instructions_states_its_own():
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    child = Capability[None](id='lowered_replaced_child', instructions='Child note.')
+    wrapper = _ReplacingWrapper(wrapped=CombinedCapability[None]([child]), prefix='n').with_authority('user')
+    with pytest.warns(
+        UserWarning, match="capability 'lowered_replaced_child' are below operator authority, but _ReplacingWrapper"
+    ):
+        agent = Agent(
+            FunctionModel(model_fn, profile=INLINE),
+            deps_type=type(None),
+            instructions='Be brief.',
+            capabilities=[wrapper],
+        )
+        result = await agent.run('Hi')
+
+    assert received.instructions == snapshot(['Be brief.'])
+    assert [(delta.content, delta.authority) for delta in statements(result.all_messages())] == snapshot(
+        [('Replaced.', 'user')]
+    )
+
+
+def _children_with_instructions() -> CombinedCapability[None]:
+    return CombinedCapability[None](
+        [
+            Capability[None](id='first', instructions='First note.'),
+            Capability[None](id='second', instructions='Second note.').with_authority('none'),
+        ]
+    )
+
+
+async def _run_with(capability: AbstractCapability[None]) -> tuple[Received, list[ModelMessage]]:
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        instructions='Be brief.',
+        capabilities=[capability],
+    )
+    result = await agent.run('Hi')
+    return received, result.all_messages()
+
+
+@pytest.mark.parametrize(
+    'lowered',
+    [
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions()).with_authority('user'), id='wrapper'
+        ),
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions().with_authority('user')), id='container'
+        ),
+    ],
+)
+async def test_a_wrapper_relays_a_wrapped_containers_lowered_instructions(
+    lowered: Callable[[], AbstractCapability[None]],
+):
+    """Each lowered child states its own instructions at its own authority, rather than the relay dropping them."""
+    received, messages = await _run_with(lowered())
+
+    assert received.instructions == ['Be brief.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(messages)] == [
+        (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
+    ]
+
+
+class _RecordedBeforeTheRelay:
+    """Stands in for a durable engine replaying a run it recorded before a wrapper relayed lowered instructions."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.asked: list[str] = []
+
+        async def patched(durability: RunDurability, patch_id: str) -> bool:
+            self.asked.append(patch_id)
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', patched)
+
+
+async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lowered_instructions_out(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A run recorded while the wrapper dropped them replays that way: no blocks, so no toolset `get_instructions`."""
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received, messages = await _run_with(WrapperCapability[None](_children_with_instructions().with_authority('user')))
+
+    assert received.instructions == ['Be brief.']
+    assert statements(messages) == []
+    assert recorded_before.asked == [WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH]
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions()).with_authority('user'), id='lowered_wrapper'
+        ),
+        pytest.param(lambda: WrapperCapability[None](_children_with_instructions()), id='unlowered_wrapper'),
+        # The two lowerings can't be told apart afterwards, so this shape takes the new path even for an old recording.
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions().with_authority('user')).with_authority(
+                'user'
+            ),
+            id='lowered_wrapper_over_lowered_container',
+        ),
+    ],
+)
+async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_that_relayed_then_too(
+    capability: Callable[[], AbstractCapability[None]], monkeypatch: pytest.MonkeyPatch
+):
+    """A wrapper whose own `with_authority` lowered the tree, or one at operator authority, stated the same then."""
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    _, messages = await _run_with(capability())
+
+    assert recorded_before.asked == []
+    assert statements(messages) != []
+
+
+async def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_the_prefix():
+    received, messages = await _run_with(WrapperCapability[None](_children_with_instructions()))
+
+    assert received.instructions == ['Be brief.\n\nFirst note.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(messages)] == [
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none')
+    ]
 
 
 async def test_an_operator_container_that_writes_its_own_instructions_warns_it_replaces_a_lowered_childs():

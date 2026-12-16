@@ -36,7 +36,7 @@ Pax adds what a terminal session needs around that: the TUI and its plugins, ses
 model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
 (backed by harness [`Permissions`](permissions.md)): file edits and most commands run without asking, while
 commands that delete, push, rewrite history, use `sudo`, reach the network, or install packages, and changes
-to Pax's own settings, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
+to Pax's own settings or the web orchestrator's state, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
 every file write and command, and `/permissions full` runs everything without asking). And Pax works in the
 directory you started it in until you run [`/workspace`](#sandboxes), which starts a conversation somewhere
 isolated instead: a micro-VM on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with
@@ -75,7 +75,7 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
 Pax runs commands and edits files as you, outside any sandbox: by default,
 [`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
-packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+packages, and before changes to Pax's own settings or the web orchestrator's state, a convenience rather than a sandbox. Run it in a
 project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
@@ -673,8 +673,8 @@ repository can also pin settings for everyone who works in it with a
 and [project settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#project-settings)
 in the reference.
 
-Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, a
-project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
+Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, the web
+orchestrator's chat file or workspace registry, a project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
 them, and before it runs `pax config set` or `pax plugins enable`. This is a best-effort check, not a
 sandbox: see [permissions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 in the reference.
