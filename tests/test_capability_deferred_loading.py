@@ -10,7 +10,7 @@ import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -4745,6 +4745,61 @@ async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_alway
 
     assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
     assert 'ALWAYS-ON [redacted]' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
+
+
+@pytest.mark.parametrize('level', ['user', 'none'])
+async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Literal['user', 'none']):
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert 'catalog_demo' not in (info.instructions or '')
+        assert 'Catalog marker' not in (info.instructions or '')
+        assert 'catalog_demo: Catalog marker' in repr(messages)
+        assert 'load_capability' in [tool.name for tool in info.function_tools]
+        return ModelResponse(parts=[TextPart('ok')])
+
+    plugin = Capability[object](id='catalog_demo', defer_loading=True, description='Catalog marker').with_authority(level)
+    await Agent(FunctionModel(respond), capabilities=[plugin]).run('hi')
+
+
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_a_lowered_catalog_entry():
+    """A hook that loads a deferred group and redacts a lowered deferred capability's catalog entry keeps the redaction.
+
+    The entry is stated as a block of data, which the group's load doesn't change, so it isn't resolved again.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    plugin = Capability[object](id='plugin', defer_loading=True, description='A secret plugin.').with_authority('user')
+    result = await Agent(FunctionModel(respond), capabilities=[group, plugin, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'plugin: A [redacted] plugin.' in seen[0]
     assert 'secret' not in seen[0]
     assert 'secret' not in repr(result.all_messages())
 

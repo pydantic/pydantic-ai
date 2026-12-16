@@ -2512,7 +2512,48 @@ async def _get_lowered_instructions(
             )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+    await _add_lowered_catalog_entries(ctx, run_context, parts, authorities, only)
     return parts, authorities, gate_ids
+
+
+async def _add_lowered_catalog_entries(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+    run_context: RunContext[DepsT],
+    parts: dict[str, list[_messages.InstructionPart]],
+    authorities: dict[str, _messages.Authority],
+    only: Collection[str] | None,
+) -> None:
+    """State each deferred capability below `'operator'` (its id and description) as a block of data at its authority.
+
+    The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
+    lower authority wrote. With `only`, just those blocks are resolved, but the authorities are still added for all.
+    """
+    from .capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
+
+    loader = next(
+        (
+            capability
+            for capability in ctx.deps.capabilities.values()
+            if isinstance(capability, DeferredCapabilityLoader)
+        ),
+        None,
+    )
+    if loader is None:
+        return
+    await loader.catalog(run_context)
+    for capability_id, (description, authority) in loader.lowered_entries.items():
+        block_id = lowered_catalog_block_id(capability_id)
+        authorities[block_id] = authority
+        if only is not None and block_id not in only:
+            continue  # Not held back by a deferred group, so a hook's edits to it stand.
+        parts[block_id] = [
+            _messages.InstructionPart(
+                content=f'{capability_id}: {description}' if description else capability_id,
+                dynamic=True,
+                name='description',
+                id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name='description'),
+            )
+        ]
 
 
 def _split_loaded_instruction_parts(
