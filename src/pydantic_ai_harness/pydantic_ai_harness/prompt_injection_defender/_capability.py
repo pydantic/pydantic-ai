@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from collections.abc import Awaitable, Callable
+from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
@@ -14,7 +15,12 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import TextContent, ToolCallPart, ToolReturn
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
+from pydantic_ai_harness._from_spec import use_default_from_spec
+from pydantic_ai_harness._judge import SerializableToolSelector
+from pydantic_ai_harness._tool_names import SelectorCoverage
+from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -46,6 +52,10 @@ return value and additional content. May be sync or async. Raising fails the run
 """
 
 
+def _has_onnx_runtime() -> bool:
+    return importlib.util.find_spec('onnxruntime') is not None
+
+
 def _flagged(verdict: DefenseResult) -> bool:
     """Whether a verdict is worth reporting to `on_detection`.
 
@@ -70,6 +80,28 @@ def _diagnostics(verdict: DefenseResult) -> dict[str, object]:
         'tier2_score': verdict.tier2_score,
         'latency_ms': verdict.latency_ms,
     }
+
+
+def _trace(ctx: RunContext[Any], call: ToolCallPart, verdict: DefenseResult) -> None:
+    """Mark a flagged verdict with a zero-duration span.
+
+    Sanitized field names come from the tool result, so they are only recorded with `trace_include_content`.
+    """
+    span = ctx.tracer.start_span('prompt_injection flagged')
+    if span.is_recording():
+        attributes: dict[str, str | float | list[str]] = {
+            'gen_ai.tool.name': call.tool_name,
+            'gen_ai.tool.call.id': call.tool_call_id,
+            'prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
+            'prompt_injection.risk_level': verdict.risk_level,
+            'prompt_injection.detections': list(verdict.detections),
+        }
+        if verdict.tier2_score is not None:
+            attributes['prompt_injection.tier2_score'] = verdict.tier2_score
+        if ctx.trace_include_content:
+            attributes['prompt_injection.fields_sanitized'] = list(verdict.fields_sanitized)
+        span.set_attributes(attributes)
+    span.end()
 
 
 def _payload(value: object) -> object:
@@ -107,8 +139,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     returns. A result passes through unchanged unless the defense rejects it. With
     `block_high_risk=True`, the built-in defense rejects detected high or critical risk
     results, which are replaced with `blocked_message` so their content never reaches the
-    model. Every flagged verdict is reported through
-    `on_detection`, and a withheld result carries a diagnostics summary on
+    model. Every flagged verdict is recorded as a `prompt_injection flagged` span and reported
+    through `on_detection`, and a withheld result carries a diagnostics summary on
     `ToolReturn.metadata` (not visible to the model).
 
     Pass `semantic_detection=True` to add the local ML classifier, which is what catches
@@ -118,6 +150,11 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
+
+    When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`), `classify`
+    loads the classifier first and raises `UserError` if it can't: always with `semantic_detection=True`, and for
+    a supplied `defense` when the classifier's dependencies are installed.
+    A classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -134,6 +171,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         )
         ```
     """
+
+    telemetry_namespace = 'prompt_injection'
 
     defense: PromptDefense | None = None
     """An optional custom `stackone_defender.PromptDefense` to classify with.
@@ -159,7 +198,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     Cannot be combined with `defense`; configure Tier 2 on the `PromptDefense` instead.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability classifies. Non-matching tools always pass through."""
 
     on_detection: OnDetection[AgentDepsT] | None = None
@@ -171,9 +210,53 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
+    tool_filter: ToolSelector[AgentDepsT] | None = None
+    """Deprecated: renamed to `tools`."""
+
     _defense: PromptDefense = field(init=False, repr=False)
+    _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
+    _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
+
+    # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and `defense`'s
+    # `PromptDefense` has no JSON schema, so only the bare `'PromptInjectionDefender'` is published.
+    @classmethod
+    def from_spec(
+        cls,
+        defense: None = None,
+        *,
+        id: str | None = None,
+        description: str | None = None,
+        defer_loading: bool = False,
+        block_high_risk: bool | None = None,
+        semantic_detection: bool = False,
+        tools: SerializableToolSelector = 'all',
+        on_detection: None = None,
+        blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
+        tool_filter: SerializableToolSelector | None = None,
+    ) -> PromptInjectionDefender[AgentDepsT]:
+        """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
+        return cls(
+            defense,
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+            block_high_risk=block_high_risk,
+            semantic_detection=semantic_detection,
+            tools=tools,
+            on_detection=on_detection,
+            blocked_message=blocked_message,
+            tool_filter=tool_filter,
+        )
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
+        self.tools, self.tool_filter = (
+            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
+            None,
+        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
@@ -194,7 +277,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 )
             self._defense = self.defense
         else:
-            if self.semantic_detection and importlib.util.find_spec('onnxruntime') is None:
+            if self.semantic_detection and not _has_onnx_runtime():
                 # The ML extra skips ONNX Runtime on 3.15, which it has no wheels for yet (tracked in #9455).
                 # A conditional expression rather than an `if`, so branch coverage doesn't need one interpreter
                 # to take both arms of this version check.
@@ -214,6 +297,20 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 enable_tier2=self.semantic_detection,
             )
 
+    @property
+    def _classifier_runtime_installed(self) -> bool:
+        """Whether the optional dependencies the semantic classifier loads with are installed.
+
+        Probed on first use rather than at construction, which can happen away from the worker that classifies,
+        and only once, since searching the import path is file I/O. `_probe` is shared with per-run copies.
+        """
+        if not self._probe:
+            self._probe.append(
+                _has_onnx_runtime()
+                and all(importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy'))
+            )
+        return self._probe[0]
+
     def get_ordering(self) -> CapabilityOrdering:
         """Classify closest to tool execution, before other capabilities reshape the result."""
         return CapabilityOrdering(position='innermost')
@@ -227,6 +324,27 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     async def _warmup(self, ctx: RunContext[AgentDepsT]) -> None:
         await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> PromptInjectionDefender[AgentDepsT]:
+        """Count this run's tools and matches apart from other runs'."""
+        run = copy(self)
+        run._coverage = SelectorCoverage()
+        return run
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Note the tools offered this step, unchanged."""
+        self._coverage.offered.update(tool_def.name for tool_def in tool_defs)
+        return tool_defs
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        """Warn about a listed tool name the run never had, and record the matched count."""
+        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        return result
+
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        """Report a failed run's coverage too, then let the error propagate."""
+        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        raise error
+
     async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -237,8 +355,9 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Classify each model-visible part; withhold the whole result when any part is blocked."""
-        if not await matches_tool_selector(self.tool_filter, ctx, tool_def):
+        if not await matches_tool_selector(self.tools, ctx, tool_def):
             return result
+        self._coverage.matched += 1
         payloads = [_payload(value) for value in _model_visible_values(result)]
         # A supplied defense may run Tier 2 or Tier 3, which can't run in workflow code either.
         if self.semantic_detection or self.defense is not None:
@@ -260,12 +379,46 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], payloads: list[object], tool_name: str
     ) -> list[DefenseResult]:
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
+        # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
+        # durable histories gain no operation. A no-op once loaded or without Tier 2.
+        if self._defense.get_config().block_high_risk and (
+            self.semantic_detection or self._classifier_runtime_installed
+        ):
+            try:
+                await anyio.to_thread.run_sync(self._defense.warmup_tier2)
+            except Exception as error:
+                # Durable engines don't retry a `UserError`: a bad model path or runtime fails the same way every time.
+                raise UserError(f'PromptInjectionDefender could not load the semantic classifier: {error}') from error
         return await self._defend(payloads, tool_name)
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
-        return [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
+        verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
+        # Report-only mode has nothing to withhold. Without the classifier's dependencies, pattern detection decides.
+        # A blocked part withholds the whole result, so it is reported rather than raised over.
+        if not self._defense.get_config().block_high_risk or any(not verdict.allowed for verdict in verdicts):
+            return verdicts
+        # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
+        nothing_to_classify = {
+            'No strings found in tier2_fields',
+            'No strings extracted from tool result',
+            'Text below minTextLength',
+            'No classifiable sentences',
+        }
+        for verdict in verdicts:
+            reason = verdict.tier2_skip_reason
+            if reason is None:
+                continue
+            parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
+            # Probed last, so a clean verdict never searches the import path from workflow code.
+            if not nothing_to_classify.issuperset(parts) and self._classifier_runtime_installed:
+                if reason.startswith('multihead configured'):
+                    # A config error, so durable engines shouldn't retry it.
+                    raise UserError(f'PromptInjectionDefender cannot use this `multihead` config: {reason}')
+                raise RuntimeError(f'Semantic prompt injection detection failed: {reason}')
+        return verdicts
 
     async def _notify(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, verdict: DefenseResult) -> None:
+        _trace(ctx, call, verdict)
         if self.on_detection is None:
             return
         outcome = self.on_detection(ctx, call, verdict)

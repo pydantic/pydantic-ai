@@ -4,6 +4,7 @@ import re
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from pytest_mock import MockerFixture
 
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
@@ -34,6 +35,13 @@ def test_groq_provider():
     assert provider.base_url == 'https://api.groq.com'
     assert isinstance(provider.client, AsyncGroq)
     assert provider.client.api_key == 'api-key'
+
+
+def test_groq_provider_with_secret_str_api_key():
+    """The API key can be a `SecretStr`, which is how an agent spec gives it, read from an environment variable."""
+    # Unit (not VCR): this only constructs the provider, which sends no request.
+    provider = GroqProvider(api_key=SecretStr('groq-key'))
+    assert provider.client.api_key == 'groq-key'
 
 
 def test_groq_provider_need_api_key(env: TestEnv) -> None:
@@ -84,7 +92,7 @@ def test_groq_provider_model_profile(mocker: MockerFixture):
     meta_profile = provider.model_profile('meta-llama/Llama-Guard-4-12B')
     meta_model_profile_mock.assert_called_with('llama-guard-4-12b')
     assert meta_profile is not None
-    assert meta_profile.get('supports_json_object_output', False) is False
+    assert meta_profile.get('supports_json_object_output', False) is True
     assert meta_profile.get('supports_json_schema_output', False) is False
     assert meta_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
 
@@ -151,6 +159,8 @@ def test_groq_provider_model_profile(mocker: MockerFixture):
     assert openai_profile is not None
     assert openai_profile.get('supports_json_object_output', False) is True
     assert openai_profile.get('supports_json_schema_output', False) is True
+    # Groq hoists a mid-conversation system message on gpt-oss: https://github.com/pydantic/pydantic-ai/issues/14516
+    assert openai_profile.get('supports_inline_system_prompts') is False
 
     unknown_profile = provider.model_profile('unknown-model')
     assert unknown_profile is not None

@@ -25,6 +25,8 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, CostCalculationFailedWarning
 from pydantic_ai._genai_prices import best_effort_price, lookup_context_window
+from pydantic_ai.embeddings import EmbeddingResult
+from pydantic_ai.images import ImageGenerationResult
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -251,6 +253,36 @@ def test_service_tier_only_changes_openai_prices():
     assert prices == snapshot({'openai': Decimal('0.4'), 'google': Decimal('0.03')})
 
 
+def test_pricing_provider_wins_over_the_url_match():
+    """An explicit `pricing_provider` decides the prices even when genai-prices recognises the response's URL.
+
+    The URL here matches OpenAI, which also prices `gpt-4o`; without `pricing_provider` that's what prices it.
+    """
+    response = ModelResponse(
+        parts=[],
+        usage=RequestUsage(input_tokens=100, output_tokens=50),
+        model_name='gpt-4o',
+        provider_name='openai',
+        provider_url='https://api.openai.com/v1',
+    )
+    assert response.cost().provider.id == 'openai'
+
+    overridden = replace(response, pricing_provider='azure')
+    price = overridden.cost()
+    assert price.provider.id == 'azure'
+    # The other pricing paths read it the same way.
+    assert (
+        best_effort_price(
+            overridden.usage,
+            model_name=overridden.model_name,
+            provider_api_url=overridden.provider_url,
+            provider_name=overridden.provider_name,
+            pricing_provider=overridden.pricing_provider,
+        )
+        == price
+    )
+
+
 async def test_cost_is_silent_for_unpriceable_model(allow_model_requests: None):
     """`TestModel` isn't in `genai-prices`, so cost stays unknown and no warning is emitted."""
     agent = Agent(TestModel())
@@ -373,14 +405,27 @@ def test_run_usage_subtraction_keeps_every_counter():
     assert before.details == {}
 
 
-def test_model_response_cost_requires_model_name():
-    """`ModelResponse.cost()` is the public entry point, so it owns the "can this be priced at all?" guard.
+@pytest.mark.parametrize(
+    'result',
+    [
+        pytest.param(ModelResponse(parts=[]), id='model-response'),
+        pytest.param(
+            EmbeddingResult([[0.1]], inputs=['x'], input_type='query', model_name='', provider_name='openai'),
+            id='embedding',
+        ),
+        pytest.param(ImageGenerationResult(images=[], prompt='p', model_name='', provider_name='openai'), id='image'),
+    ],
+)
+def test_cost_requires_model_name(result: ModelResponse | EmbeddingResult | ImageGenerationResult):
+    """`cost()` is the public entry point, so it owns the "can this be priced at all?" guard.
 
     `calculate_price_for_usage` takes a non-optional `model_name`, so the check can't live there; a response
-    without one (e.g. synthetic, from a capability) has nothing to look up.
+    without one (e.g. synthetic, from a capability) has nothing to look up. It's a `ValueError`, like omitted usage,
+    so callers that fall back to their own pricing catch only `ValueError` and `LookupError`; an `assert` would
+    vanish under `python -O`: https://github.com/pydantic/pydantic-ai/issues/14698
     """
-    with pytest.raises(AssertionError, match='Model name is required to calculate price'):
-        ModelResponse(parts=[]).cost()
+    with pytest.raises(ValueError, match='Model name is required to calculate price'):
+        result.cost()
 
 
 def test_lookup_context_window_by_url_or_provider_name():

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .._durable_replay import record_durable_unit, replay_scope
     from ..external_events import ExternalEventError, ExternalEventWaiter, external_event_scope
-    from ._base import BaseDurabilityCapability, conversation_id_from_run_id
+    from ._base import BaseDurabilityCapability, UnitRunner, conversation_id_from_run_id
     from ._capability_operation import (
         CapabilityMethodDeclaration,
         CapabilityOperationParams,
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         capability_operation_result_type,
     )
     from ._codec import IDENTITY_CODEC, JSON_CODEC, DurabilityCodec
+    from ._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable
     from ._operation import (
         CacheIdentity,
         CapabilityOperationId,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
         ModelCancelSuspendedResponseParams,
         ModelCompactMessagesId,
         ModelCompactMessagesParams,
+        ModelCountTokensId,
         ModelRequestId,
         ModelRequestParams,
         OperationConfigRole,
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
         durable_unit_scope,
     )
     from ._operation_names import DurableOperationNamer, JournalOperationNamer
+    from ._retry_after import model_error_retry_after
     from ._run_context import DurableRunContext
     from ._spec import DurabilityEngineSpec
     from ._toolset import CallToolResult, DynamicToolsResult, revalidate_function_call
@@ -68,12 +71,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     'BaseDurabilityCapability',
+    'UnitRunner',
     'conversation_id_from_run_id',
     'ToolsetCallToolId',
     'CallableOperationBackend',
     'ModelCancelSuspendedResponseId',
     'CapabilityOperationId',
     'ModelCompactMessagesId',
+    'ModelCountTokensId',
     'DurabilityCodec',
     'DurabilityEngineSpec',
     'DurableOperationBackend',
@@ -123,10 +128,14 @@ __all__ = [
     'external_event_scope',
     'record_durable_unit',
     'replay_scope',
+    'model_error_retry_after',
+    'NON_RETRYABLE_ERRORS',
+    'is_non_retryable',
 ]
 
 _exports = {
     'BaseDurabilityCapability': ('._base', 'BaseDurabilityCapability'),
+    'UnitRunner': ('._base', 'UnitRunner'),
     'record_durable_unit': ('.._durable_replay', 'record_durable_unit'),
     'replay_scope': ('.._durable_replay', 'replay_scope'),
     'conversation_id_from_run_id': ('._base', 'conversation_id_from_run_id'),
@@ -138,6 +147,7 @@ _exports = {
     'ModelCancelSuspendedResponseId': ('._operation', 'ModelCancelSuspendedResponseId'),
     'CapabilityOperationId': ('._operation', 'CapabilityOperationId'),
     'ModelCompactMessagesId': ('._operation', 'ModelCompactMessagesId'),
+    'ModelCountTokensId': ('._operation', 'ModelCountTokensId'),
     'DurableOperationId': ('._operation', 'DurableOperationId'),
     'EventStreamHandlerId': ('._operation', 'EventStreamHandlerId'),
     'ToolsetGetInstructionsId': ('._operation', 'ToolsetGetInstructionsId'),
@@ -182,6 +192,9 @@ _exports = {
     'ExternalEventError': ('..external_events', 'ExternalEventError'),
     'ExternalEventWaiter': ('..external_events', 'ExternalEventWaiter'),
     'external_event_scope': ('..external_events', 'external_event_scope'),
+    'model_error_retry_after': ('._retry_after', 'model_error_retry_after'),
+    'NON_RETRYABLE_ERRORS': ('._non_retryable', 'NON_RETRYABLE_ERRORS'),
+    'is_non_retryable': ('._non_retryable', 'is_non_retryable'),
 }
 
 

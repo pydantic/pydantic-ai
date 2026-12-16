@@ -6,11 +6,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
-from typing import Any, Self
+from typing import Annotated, Any, Self, cast
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Json, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr, computed_field
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
     Agent,
@@ -18,17 +19,24 @@ from pydantic_ai import (
     Choices,
     RunContext,
 )
+from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.messages import (
+    BinaryContent,
+    ImageUrl,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
     ToolKind,
+    UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -138,6 +146,200 @@ def test_typed_tool_arguments_are_restored_from_json(durable_worker: 'InMemoryWo
         assert run_agent(durable_worker, agent, 'Hi', deps=7).output == 'done'
     assert observed == [42]
     assert validated == [42]
+
+
+def test_aliased_tool_arguments_are_restored_from_json(durable_worker: 'InMemoryWorker') -> None:
+    """The activity input carries validated arguments by Python name, while the tool's schema reads `guestName`."""
+    observed: list[tuple[str, int]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'guestName': 'Ada', 'nights': 2}
+        return ModelResponse(parts=[ToolCallPart('book', args)] if len(messages) == 1 else [TextPart('done')])
+
+    agent = Agent(FunctionModel(model), name='aliased-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def book(guest: Annotated[str, Field(alias='guestName')], nights: int) -> str:
+        observed.append((guest, nights))
+        return 'booked'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert observed == [('Ada', 2)]
+
+
+def test_nested_aliased_tool_arguments_cross_the_activity_input_by_alias(durable_worker: 'InMemoryWorker') -> None:
+    """By Python name, the required `roomName` would fail revalidation and `maxPrice` would revalidate to its default.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Room(BaseModel):
+        name: str = Field(alias='roomName')
+        max_price: float | None = Field(None, alias='maxPrice')
+
+    @pydantic_dataclass
+    class Guest:
+        name: Annotated[str, Field(alias='guestName')]
+
+    observed: list[tuple[str, float | None, str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'room': {'roomName': 'A1', 'maxPrice': 10}, 'guest': {'guestName': 'Ada'}}
+        return ModelResponse(parts=[ToolCallPart('book', args)] if len(messages) == 1 else [TextPart('done')])
+
+    agent = Agent(FunctionModel(model), name='nested-aliased-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def book(room: Room, guest: Guest) -> str:
+        observed.append((room.name, room.max_price, guest.name))
+        return 'booked'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert observed == [('A1', 10.0, 'Ada')]
+
+
+def test_json_tool_arguments_cross_the_activity_input_as_json_strings(durable_worker: 'InMemoryWorker') -> None:
+    """A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` in the activity.
+
+    So it crosses as a JSON string again: a top-level parameter's too, which the activity input's untyped dump
+    can't tell apart from a list.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Batch(BaseModel):
+        nums: Json[list[int]]
+
+    seen: dict[str, list[int]] = {}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('sum_nums', {'nums': '[1, 2]'}, tool_call_id='nums'),
+                ToolCallPart('sum_batch', {'nums': '[3, 4]'}, tool_call_id='batch'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model), name='json-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def sum_nums(nums: Json[list[int]]) -> int:
+        seen['sum_nums'] = nums
+        return sum(nums)
+
+    @agent.tool_plain
+    def sum_batch(batch: Batch) -> int:
+        seen['sum_batch'] = batch.nums
+        return sum(batch.nums)
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == {'sum_nums': [1, 2], 'sum_batch': [3, 4]}
+
+
+def test_secret_tool_arguments_cross_the_activity_input_as_their_values(durable_worker: 'InMemoryWorker') -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret in the activity.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Creds(BaseModel):
+        token: SecretStr = Field(alias='apiToken')
+
+    seen: list[tuple[str, str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}}
+        return ModelResponse(parts=[ToolCallPart('login', args)] if len(messages) == 1 else [TextPart('done')])
+
+    agent = Agent(FunctionModel(model), name='secret-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == [('hunter2', 'swordfish')]
+
+
+def test_computed_field_tool_arguments_cross_the_activity_input(durable_worker: 'InMemoryWorker') -> None:
+    """Arguments with computed fields run in the activity with the values the orchestrator validated.
+
+    The computed field of a model with `extra='forbid'` is left out, which the activity's validation would reject
+    with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, which `round_trip=True` leaves out with the
+    computed fields, so the URL with no extension has a media type and the identifiers aren't derived from the data
+    or file ID instead.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Order(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+
+        qty: int
+
+        @computed_field
+        @property
+        def doubled(self) -> int:
+            return self.qty * 2
+
+    seen: dict[str, object] = {}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('place', {'order': {'qty': 2}}, tool_call_id='place'),
+                ToolCallPart(
+                    'show',
+                    {
+                        'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
+                        'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+                        'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                        'upload': {
+                            'file_id': 'file-abc',
+                            'provider_name': 'openai',
+                            'media_type': 'image/png',
+                            'identifier': 'upload-1',
+                        },
+                    },
+                    tool_call_id='show',
+                ),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model), name='computed-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def place(order: Order) -> str:
+        seen['place'] = order, order.doubled
+        return 'placed'
+
+    @agent.tool_plain
+    def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+        seen['show'] = (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier)
+        return 'shown'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == {
+        'place': (Order(qty=2), 4),
+        'show': ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1'),
+    }
 
 
 def test_choice_action_output_and_partial_output(durable_worker: 'InMemoryWorker') -> None:
@@ -509,3 +711,177 @@ def test_mcp_discovery_instructions_and_calls(durable_worker: 'InMemoryWorker') 
         'mcp__mcp_server__calc.get_instructions',
         'mcp__model.request',
     ]
+
+
+def test_mcp_app_tool_input_crosses_into_its_activity(durable_worker: 'InMemoryWorker') -> None:
+    with try_import() as mcp_imports:
+        from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
+    if not mcp_imports():
+        # Optional-extra probes can skip here; all-extras coverage does not.
+        pytest.skip('mcp not installed')  # pragma: lax no cover
+
+    agent = Agent(
+        mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[AzureDurableTaskDurability()]
+    )
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == "{'city': 'a'}"
+    assert 'mcp_app__mcp_server__app.call_tool' in durable_worker.activity_calls
+
+
+async def test_model_request_transport_carries_the_attempt() -> None:
+    """The activity gets the attempt at the request step, which its stream events record as their origin's.
+
+    Not a worker test: the attempt only goes above 1 once a fallback or retry capability moves on, and this pins
+    the wire field it travels in.
+    """
+    from pydantic_ai.durable_exec import ModelRequestParams
+    from pydantic_ai.messages import ModelRequest
+
+    agent = Agent(TestModel(), name='attempt-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transport = capability.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
+    params = ModelRequestParams(
+        None,
+        messages=[ModelRequest.user_text_prompt('hi')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        run_context=RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1),
+        attempt=3,
+    )
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        assert transport.load(transport.dump(params), runtime=None).attempt == 3
+
+
+async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> None:
+    """The activity redacts a URL-derived MCP identity on the model unit's span, as in-process runs do."""
+    identity = 'mcp.example.test'
+    agent = Agent(TestModel(), name='telemetry-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    def parameters() -> ModelRequestParameters:
+        return ModelRequestParameters(
+            function_tools=[ToolDefinition(name='ping', capability_id=identity)],
+            _telemetry_mcp_url_ids={identity},
+            _telemetry_mcp_url_toolset_ids={identity},
+            _telemetry_mcp_url_tool_names={'ping'},
+        )
+
+    def assert_restored(restored: ModelRequestParameters) -> None:
+        assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
+        assert identity not in str(model_request_parameters_attributes(restored))
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        request_transport = transports.model_request(ModelResponse)
+        params = ModelRequestParams(
+            None,
+            messages=[ModelRequest.user_text_prompt('hi')],
+            model_settings=None,
+            model_request_parameters=parameters(),
+            run_context=ctx,
+            attempt=1,
+        )
+        assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
+
+        compact_transport = transports.compact_messages()
+        compact = ModelCompactMessagesParams(
+            None,
+            request_context=ModelRequestContext(
+                model=TestModel(),
+                messages=[ModelRequest.user_text_prompt('hi')],
+                model_settings=None,
+                model_request_parameters=parameters(),
+            ),
+            instructions=None,
+            run_context=ctx,
+        )
+        assert_restored(
+            compact_transport.load(
+                compact_transport.dump(compact), runtime=None
+            ).request_context.model_request_parameters
+        )
+
+
+async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint() -> None:
+    """A function tool call's activity input has no `discovered_fingerprint` key, so it's what it was before.
+
+    A dynamic tool call's input recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    from pydantic_ai.durable_exec import DynamicToolsetCallToolParams, ToolsetCallToolParams
+    from pydantic_ai.toolsets import DynamicToolset
+
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    agent = Agent(TestModel(), name='fingerprint-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[object]([double], id='tools')
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+    tool = (await toolset.get_tools(ctx))['double']
+
+    function_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert isinstance(function_input, dict) and isinstance(function_input['parameters'], dict)
+    assert 'discovered_fingerprint' not in function_input['parameters']
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        dynamic_transport = transports.dynamic_call(DynamicToolset[object](lambda ctx: toolset, id='dynamic'))
+        dynamic_input = dynamic_transport.dump(
+            DynamicToolsetCallToolParams(
+                'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+            )
+        )
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint == 'fingerprint'
+
+        assert isinstance(dynamic_input, dict) and isinstance(dynamic_input['parameters'], dict)
+        del dynamic_input['parameters']['discovered_fingerprint']
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
+
+
+async def test_only_capability_operation_activity_inputs_after_processed_history_carry_the_flag() -> None:
+    """A capability operation's activity input carries the history processed flag only when it's set.
+
+    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    """
+    from pydantic_ai.durable_exec import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[object]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        name='history-processed-transport',
+        capabilities=[BeforeModelRequest(), AzureDurableTaskDurability()],
+    )
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    declaration = capability._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = capability.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+        unset_context = cast(dict[str, Any], unset)['parameters']['context']['context']
+        assert '_history_processed' not in unset_context
+        assert not transport.load(unset, runtime=None).history_processed
+
+        processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+        processed_context = cast(dict[str, Any], processed)['parameters']['context']['context']
+        assert processed_context['_history_processed'] is True
+        assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
+        assert transport.load(processed, runtime=None).history_processed

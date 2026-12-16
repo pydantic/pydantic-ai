@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, NotRequired, Self
 
@@ -10,6 +11,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
+from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
@@ -17,21 +19,25 @@ from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, To
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._code_tools import (
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
 
 
-class _RunCodeArguments(TypedDict):
+class _RunCodeArgs(TypedDict):
     code: Annotated[str, Field(description='The Python code to run in the IPython kernel.')]
     restart: NotRequired[
         Annotated[
@@ -46,7 +52,7 @@ class _FunctionCall(TypedDict):
     args: dict[str, Any]
 
 
-_RUN_CODE_ADAPTER = TypeAdapter(_RunCodeArguments)
+_RUN_CODE_ADAPTER = TypeAdapter(_RunCodeArgs)
 _RUN_CODE_JSON_SCHEMA = _RUN_CODE_ADAPTER.json_schema()
 _RUN_CODE_ARGS_VALIDATOR: SchemaValidatorProt = _RUN_CODE_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
 _FUNCTION_CALL_ADAPTER = TypeAdapter(_FunctionCall)
@@ -125,8 +131,10 @@ class _Cell:
     call_count: int = 0
     calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
-    user_content: dict[str, list[UserContent]] = field(default_factory=dict[str, list[UserContent]])
-    usage_limit_exceeded: UsageLimitExceeded | None = None
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
+        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
+    )
+    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
 
     async def call_function(self, request: str) -> str:
         """Run the tool behind one function call from the kernel and return the JSON reply."""
@@ -149,7 +157,7 @@ class _Cell:
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
         # Reserved before the call runs, so `ToolReturn.content` reaches the model in call order.
-        self.user_content[tool_call_id] = []
+        self.user_content[tool_call_id] = (None, [])
         call_part = ToolCallPart(
             tool_name=self.tool.sanitized_to_original.get(name, name),
             args=schema_arg_names(self.tool.callable_defs[name], call['args']),
@@ -158,8 +166,8 @@ class _Cell:
         outcome = await run_nested_call(self.tool_manager, call_part)
         record_nested_call(call_part, outcome, calls=self.calls, returns=self.returns, user_content=self.user_content)
         if outcome.error is not None:
-            if outcome.usage_limit_exceeded is not None:
-                self.usage_limit_exceeded = outcome.usage_limit_exceeded
+            if outcome.run_ending_error is not None:
+                self.run_ending_error = outcome.run_ending_error
             return json.dumps({'error': f'{type(outcome.error).__name__}: {outcome.error}'})
         return '{"value": ' + _TOOL_RETURN_CONTENT_TA.dump_json(outcome.content, warnings=False).decode() + '}'
 
@@ -179,7 +187,7 @@ class _Cell:
             return_value = {'output': output, 'result': result}
         return ToolReturn(
             return_value=return_value,
-            content=[item for items in self.user_content.values() for item in items] or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
             metadata={'code_mode': True, 'tool_calls': self.calls, 'tool_returns': self.returns},
         )
 
@@ -197,6 +205,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
 
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool; a cell that raises counts as one."""
+
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
 
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum function calls one `run_code` call may make; calls past it raise in the kernel."""
@@ -217,11 +228,13 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         """Return a fresh toolset instance for this agent run, so concurrent runs don't share an owned kernel.
 
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
-        recovery, and a kernel's state can't be rebuilt that way.
+        recovery, and a kernel's state can't be rebuilt that way. `IPythonCodeMode` is refused earlier,
+        when its agent is built or its run starts; this covers the toolset used without the capability.
         """
-        if ctx.in_durable_context:
+        if (durability := ctx.durability).active:
             raise UserError(
-                "`IPythonCodeMode` is not supported under durable execution: a kernel's state cannot be replayed."
+                f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
+                f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
             )
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
@@ -264,6 +277,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
             if (
                 can_be_sandboxed(tool_def)
                 and ctx.is_tool_available(tool_def)
+                and not from_native_capability(ctx, tool_def, self.native_capabilities)
                 and await matches_tool_selector(self.tool_selector, ctx, tool_def)
             ):
                 in_kernel[name] = tool
@@ -291,6 +305,8 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 capability_id=capability_id,
+                tool_kind=IPYTHON_RUN_CODE_KIND.id,
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,
@@ -328,8 +344,8 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
             call_function=cell.call_function,
             timeout=self.timeout,
         )
-        if cell.usage_limit_exceeded is not None:
-            raise cell.usage_limit_exceeded
+        if cell.run_ending_error is not None:
+            raise cell.run_ending_error
         if result.outcome == 'ok':
             return cell.tool_return(result)
         raise ModelRetry(self._failure_message(result))

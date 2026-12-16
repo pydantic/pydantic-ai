@@ -45,7 +45,8 @@ from pydantic_ai_harness.bubblewrap_sandbox import (
 from pydantic_ai_harness.bubblewrap_sandbox._seccomp import NETWORK_FILTER_BASE64
 from pydantic_ai_harness.ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
 
-from .._fake_remote_tools import BWRAP_WORKS, FakeRemoteTools, install_fake_remote_tools
+from .. import _fake_remote_tools
+from .._fake_remote_tools import FakeRemoteTools, install_fake_remote_tools, require_bwrap
 
 pytestmark = [
     pytest.mark.anyio,
@@ -674,7 +675,9 @@ async def test_capability_wraps_the_ssh_workspace(tools: FakeRemoteTools, tmp_pa
     assert BubblewrappedWorkspace is SubmoduleBubblewrappedWorkspace
     agent = Agent(
         TestModel(call_tools=['probe']),
-        capabilities=[BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), network=True)],
+        capabilities=[
+            BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), allow_internet_access=True)
+        ],
     )
 
     @agent.tool
@@ -715,16 +718,47 @@ async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Pat
         _ = bubblewrap_sandbox.DoesNotExist
 
     wrapped = LocalWorkspace(tmp_path)
-    assert from_root(wrapped, network=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
-        wrapped, network=True, bwrap_args=('--tmpfs', '/opt')
+    assert from_root(wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
+        wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')
     )
     agent = Agent(TestModel(), capabilities=[from_root(wrapped)])
     result = await agent.run('go')
     assert workspace_layers(result.workspace) == [BubblewrapWorkspace, LocalWorkspaceBackend]
 
 
-@pytest.mark.skipif(not BWRAP_WORKS, reason='needs a working `bwrap` (Linux with user namespaces)')
+def test_network_is_a_deprecated_name_for_allow_internet_access(tmp_path: Path) -> None:
+    wrapped = LocalWorkspace(tmp_path)
+    renamed = r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed to `BubblewrappedWorkspace\(allow_internet_access=\.\.\.\)`'
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=False).allow_internet_access is False
+    with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
+        BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
+
+
+@pytest.mark.parametrize(
+    ('works', 'require_live', 'outcome'),
+    [(True, '1', None), (False, '', pytest.skip.Exception), (False, '1', pytest.fail.Exception)],
+)
+def test_require_bwrap_fails_only_where_ci_needs_it(
+    monkeypatch: pytest.MonkeyPatch, works: bool, require_live: str, outcome: type[BaseException] | None
+) -> None:
+    """Without `bwrap` the real-sandbox tests skip, unless `BWRAP_REQUIRE_LIVE` is set, where they must fail."""
+    monkeypatch.setattr(_fake_remote_tools, 'BWRAP_WORKS', works)
+    monkeypatch.setenv('BWRAP_REQUIRE_LIVE', require_live)
+    if outcome is None:
+        require_bwrap()
+    else:
+        with pytest.raises(outcome, match='needs a working `bwrap`'):
+            require_bwrap()
+
+
 class TestRealBubblewrap:  # pragma: lax no cover - CI hosts may not have bubblewrap
+    @pytest.fixture(autouse=True)
+    def _require_bwrap(self) -> None:
+        require_bwrap()
+
     @pytest.fixture
     def host_dir(self) -> Iterator[Path]:
         """A host directory outside `/tmp`, which the sandbox replaces with its own, so only the read-only root guards it."""
@@ -885,7 +919,8 @@ class TestRealBubblewrap:  # pragma: lax no cover - CI hosts may not have bubble
                         while True:
                             try:
                                 state = status.read_text(encoding='utf-8').rsplit(')', 1)[1].split()[0]
-                            except FileNotFoundError:
+                            # Reaped before the open, or between the open and the read, which then fails with ESRCH.
+                            except (FileNotFoundError, ProcessLookupError):
                                 break
                             if state == 'Z':
                                 break

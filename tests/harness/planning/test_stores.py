@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -220,9 +222,52 @@ class TestSqliteSpecifics:
         assert child.parent_id == parent.id
         assert child.depends_on == [parent.id]
 
+    async def test_uses_wal_and_a_long_busy_timeout(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Concurrent sessions share `plan.db`; local SQLite setup with no provider request, so not a VCR test."""
+        database = str(tmp_path / 'p.db')
+        timeouts: list[float] = []
+        connect = sqlite3.connect
+
+        def recording_connect(database: str, timeout: float) -> sqlite3.Connection:
+            timeouts.append(timeout)
+            return connect(database, timeout=timeout)
+
+        monkeypatch.setattr(sqlite3, 'connect', recording_connect)
+        await SqlitePlanStore(database).get_items()
+        monkeypatch.undo()
+        assert timeouts == [30]
+        with closing(sqlite3.connect(database)) as connection:
+            assert connection.execute('PRAGMA journal_mode').fetchone() == ('wal',)
+
     def test_invalid_table_name_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match='invalid table name'):
             SqlitePlanStore(str(tmp_path / 'p.db'), table='bad name;drop')
+
+    async def test_connection_whose_schema_setup_fails_is_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A database another writer holds locked can't get the plan table, and the connection opened for it is closed.
+
+        Left open, it would be garbage-collected later, as an unclosed-database `ResourceWarning` in whatever test is
+        running then.
+        """
+        database = tmp_path / 'p.db'
+        opened: list[sqlite3.Connection] = []
+        connect = sqlite3.connect
+
+        def connect_without_waiting(database: str, timeout: float) -> sqlite3.Connection:
+            connection = connect(database, timeout=0, check_same_thread=False)
+            opened.append(connection)
+            return connection
+
+        with closing(connect(database, isolation_level=None)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            monkeypatch.setattr(sqlite3, 'connect', connect_without_waiting)
+            with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                await SqlitePlanStore(str(database)).get_items()
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
+            opened[0].execute('SELECT 1')
 
 
 class TestValidateTableName:

@@ -1,24 +1,35 @@
 from __future__ import annotations as _annotations
 
-import os
 import warnings
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from contextlib import suppress
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TypeAlias, overload
 
+from pydantic import JsonValue, SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai._utils import secret_value
+from pydantic_ai.native_tools import ComputerTool
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.anthropic import (
     _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     _INLINE_SYSTEM_PROMPT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    AnthropicComputerToolVersion,
     AnthropicModelProfile,
     anthropic_model_profile,
 )
 from pydantic_ai.providers import Provider, missing_api_key_error
 from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
+from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas
+from .._utils import is_str_dict
+from ..exceptions import UserError
 
 try:
     from anthropic import (
@@ -123,8 +134,54 @@ and Microsoft Foundry are documented as supported, but weren't reachable with ou
 """
 
 
+_COMPUTER_TOOLSET_MODEL_PREFIXES = (
+    'claude-fable-5',
+    'claude-mythos-5',
+    'claude-opus-5',
+    'claude-sonnet-5',
+    'claude-haiku-5',
+    'claude-opus-4-8',
+)
+"""The models that take Anthropic's `computer_toolset_20260801`."""
+
+
+def _computer_tool_version(model_name: str) -> AnthropicComputerToolVersion | None:
+    """The model's computer use tool from Anthropic's compatibility table, or `None` if it gets the function tool.
+
+    Claude 5.5 and later take only the toolset. Retired and retiring models (Opus 4 and 4.1, Sonnet 4 and 4.5) get the
+    function tool.
+    https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions
+    """
+    if model_name.startswith(_COMPUTER_TOOLSET_MODEL_PREFIXES):
+        return 'computer_toolset_20260801'
+    if model_name.startswith(('claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-opus-4-5')):
+        return 'computer_20251124'
+    if model_name.startswith('claude-haiku-4-5'):
+        return 'computer_20250124'
+    return None
+
+
+def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> AnthropicModelProfile:
+    """The computer use facts to merge onto `profile`, the model's profile from `anthropic_model_profile()`.
+
+    Only `AnthropicProvider` adds these, since the tool is part of Anthropic's own request format. The Bedrock Converse
+    API and OpenAI-compatible gateways that share `anthropic_model_profile()` get the `computer` function tool.
+    """
+    computer_tool_version = _computer_tool_version(model_name)
+    if computer_tool_version is None:
+        return AnthropicModelProfile()
+    # `anthropic_model_profile()` always sets `supported_native_tools`, so the empty fallback is never used.
+    supported_native_tools = (profile or {}).get('supported_native_tools', frozenset())
+    return AnthropicModelProfile(
+        supported_native_tools=supported_native_tools | {ComputerTool},
+        anthropic_computer_tool_version=computer_tool_version,
+    )
+
+
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
     """Provider for Anthropic API."""
+
+    credential_env_vars = ('ANTHROPIC_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -146,6 +203,8 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
+        # The Claude API's deprecations are looked up by the unstripped name, so a Bedrock id never matches one.
+        deprecation = ANTHROPIC_MODEL_DEPRECATIONS.get(model_name)
         # When the underlying client is `AsyncAnthropicBedrock`/`AsyncAnthropicBedrockMantle`, the model
         # name carries a Bedrock `anthropic.` provider segment (and, on the legacy InvokeModel API, a
         # `-v<n>(:<m>)?` version suffix and optional cross-region geo prefix), e.g.
@@ -190,16 +249,23 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # Verified live on the Messages API and both Bedrock transports; `AnthropicModel` narrows it per client.
             AnthropicModelProfile(anthropic_enforces_strict_schema_limits=True),
             # On-demand compaction is likewise a Messages API feature, so the Bedrock Converse API and the
-            # OpenAI-compatible gateways that share `anthropic_model_profile()` don't get it.
+            # OpenAI-compatible gateways that share `anthropic_model_profile()` don't get it. Its `instructions`
+            # replace Anthropic's summarization prompt.
             AnthropicModelProfile(
-                anthropic_supports_on_demand_compaction=model_name.startswith(_ON_DEMAND_COMPACTION_MODEL_PREFIXES)
-            ),
+                supports_compaction_on_demand=True,
+                compaction_instructions='replaces_prompt',
+            )
+            if model_name.startswith(_ON_DEMAND_COMPACTION_MODEL_PREFIXES)
+            else AnthropicModelProfile(supports_compaction_on_demand=False),
+            _computer_use_profile(model_name, profile),
             AnthropicModelProfile(
                 # Anthropic-managed caches have a 5-minute minimum TTL refreshed on use across the direct,
                 # Bedrock, and Vertex SDK paths. Paid 1-hour cache points are handled by `prompt_cache_outlook`.
                 # https://platform.claude.com/docs/en/docs/build-with-claude/prompt-caching#cache-lifetime
                 default_cache_retention=timedelta(minutes=5)
             ),
+            # `AnthropicModel` drops it for the clients of platforms that retire Claude models on their own schedule.
+            AnthropicModelProfile() if deprecation is None else AnthropicModelProfile(deprecation=deprecation),
         )
 
     @overload
@@ -209,7 +275,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None: ...
@@ -217,7 +283,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         anthropic_client: AsyncAnthropicClient | None = None,
         http_client: httpx2.AsyncClient | None = None,
@@ -237,12 +303,13 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
                 If provided, the `api_key` and `http_client` arguments will be ignored.
             http_client: An existing `httpx2.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         if anthropic_client is not None:
             assert http_client is None, 'Cannot provide both `anthropic_client` and `http_client`'
             assert api_key is None, 'Cannot provide both `anthropic_client` and `api_key`'
             self._client = anthropic_client
         else:
-            api_key = api_key or os.getenv('ANTHROPIC_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise missing_api_key_error(
                     'Set the `ANTHROPIC_API_KEY` environment variable or pass it via `AnthropicProvider(api_key=...)`'
@@ -259,6 +326,75 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
         assert isinstance(http_client, httpx2.AsyncClient)
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage]
+
+
+def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name_map: bool = False) -> set[str]:
+    """The schema keywords whose information `after` lost from `before`.
+
+    Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
+    1.15.0 and 2.21.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its
+    siblings, 2.x drops a `type` beside a primitive `enum` or `const`, and unsupported keywords fold into the
+    description. Compare against that file when an SDK bump changes them.
+
+    `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
+    `properties`.
+    """
+    if isinstance(before, dict):
+        return {keyword} if not isinstance(after, dict) else _removed_dict_keywords(before, after, keyword, name_map)
+    if isinstance(before, list):
+        return {keyword} if not isinstance(after, list) else _removed_list_keywords(before, after, keyword)
+    return set() if before == after else {keyword}
+
+
+_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'description', 'examples', 'discriminator'})
+"""Keywords whose loss isn't a lost constraint.
+
+`default`, `deprecated`, `description`, `examples` and `discriminator` annotate a schema without restricting what
+validates against it. The SDK drops the `description` beside a `$ref`.
+"""
+
+
+def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: dict[str, JsonValue]) -> bool:
+    """Whether the SDK's removal of `key` from the schema `before`, which became `after`, loses no constraint."""
+    return (
+        key in _NON_CONSTRAINT_KEYWORDS
+        # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
+        # about a `dict` field's own.
+        or (key == 'additionalProperties' and before.get('type') == 'object')
+        # From SDK 2.x, `type` beside a primitive `enum` or `const` is dropped: the literals already restrict it.
+        or (key == 'type' and ('enum' in after or 'const' in after))
+    )
+
+
+def _removed_dict_keywords(
+    before: dict[str, JsonValue], after: dict[str, JsonValue], keyword: str, name_map: bool
+) -> set[str]:
+    removed: set[str] = set()
+    for key, value in before.items():
+        # In a map of names to schemas, these are a property or definition name, and its schema still counts.
+        if not name_map and _is_unconstraining_keyword(key, before, after):
+            continue
+        child_keyword = keyword if name_map else key
+        # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.
+        remapped = key == 'oneOf' and 'anyOf' not in before and 'anyOf' in after and not name_map
+        after_key = 'anyOf' if remapped else key
+        if after_key in after:
+            child_name_map = not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
+            removed |= _removed_keywords(value, after[after_key], child_keyword, name_map=child_name_map)
+        else:
+            removed.add(child_keyword)
+    return removed
+
+
+def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyword: str) -> set[str]:
+    if len(before) > len(after):
+        return {keyword}
+    removed: set[str] = set()
+    # `transform_schema()` keeps list order, so each item is compared with the one at its own position. A client can
+    # submit a list of any length, so the comparison stays linear.
+    for before_item, after_item in zip(before, after):
+        removed |= _removed_keywords(before_item, after_item, keyword)
+    return removed
 
 
 @dataclass(init=False)
@@ -289,6 +425,9 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes title and $schema fields
     """
 
+    _lost_keywords: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
+    """The schema keywords whose information `transform_schema()` removed in the last `strict=True` walk, sorted."""
+
     def walk(self) -> JsonSchema:
         schema = super().walk()
 
@@ -303,7 +442,9 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if self.strict is True:
             from anthropic import transform_schema
 
-            return transform_schema(schema)
+            transformed_schema = transform_schema(schema)
+            self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
+            return transformed_schema
         else:
             return schema
 
@@ -330,6 +471,96 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if self.strict is True:
             _const_to_typed_enum(schema)
         return schema
+
+
+class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyright: ignore[reportUnusedClass]
+    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for plain `AsyncAnthropic` clients.
+
+    Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
+    points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
+    transformed as written.
+
+    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone,
+    proxies and the Pydantic AI Gateway included.
+    """
+
+    def walk(self) -> JsonSchema:
+        # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
+        # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
+        # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
+        # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
+        # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
+        # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
+        # What Anthropic accepts and rejects, here and below, is from live requests to `claude-haiku-4-5`:
+        # https://github.com/pydantic/pydantic-ai/pull/15392
+        definitions = self.schema.get('definitions')
+        outside = {key: value for key, value in self.schema.items() if key != 'definitions'}
+        defs = outside.get('$defs', {})
+        if (
+            self.strict is True
+            and is_str_dict(definitions)
+            and is_str_dict(defs)
+            and any(self._refs_into_definitions(outside, definitions))
+        ):
+            defs = dict(defs)
+            targets: dict[str, str] = {}
+            for name, definition in definitions.items():
+                target, suffix = name, 1
+                while target in defs or (target != name and target in definitions):
+                    target, suffix = f'{name}_{suffix}', suffix + 1
+                defs[target] = definition
+                targets[name] = target
+            moved: JsonSchema = deepcopy({**outside, '$defs': defs})
+            for node, name, rest in self._refs_into_definitions(moved, definitions):
+                escaped = targets[name].replace('~', '~0').replace('/', '~1')
+                node['$ref'] = f'#/$defs/{escaped}{rest}'
+            # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
+            # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
+            # arguments, the schema is transformed as written instead: `definitions` folds into the description and its
+            # `$ref`s dangle, which Anthropic accepts in a tool sent without `strict` and rejects with a 400 in a tool
+            # sent with it. The moved schema has no `definitions` left, so its own walk moves nothing. Its first walk is
+            # a trial, so that a moved schema that fails doesn't warn about the `dict` fields of a schema that isn't
+            # sent. A walk changes its transformer's definitions in place, so the second one has its own transformer.
+            with suppress(UserError, ValueError, TypeError):
+                trial, final = (
+                    type(self)(
+                        moved,
+                        strict=True,
+                        prefer_inlined_defs=self.prefer_inlined_defs,
+                        simplify_nullable_unions=self.simplify_nullable_unions,
+                    )
+                    for _ in range(2)
+                )
+                token = _COUNTING_STRICT_SCHEMAS.set(True)
+                try:
+                    trial.walk()
+                finally:
+                    _COUNTING_STRICT_SCHEMAS.reset(token)
+                transformed = final.walk()
+                self._lost_keywords = final._lost_keywords
+                return transformed
+
+        return super().walk()
+
+    @staticmethod
+    def _refs_into_definitions(
+        schema: Subschema, definitions: Mapping[str, object]
+    ) -> Iterator[tuple[dict[str, object], str, str]]:
+        """Each node under `schema` whose `$ref` points into an entry of root `definitions`.
+
+        Yields the node, the entry's name, and the rest of the `$ref`'s JSON pointer past the entry. A `$ref` in data
+        like `examples` is skipped, and so is one to a name `definitions` doesn't have, which would otherwise bind to a
+        `$defs` entry of that name.
+        """
+        pending: list[Subschema] = [schema]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                if isinstance(ref := node.get('$ref'), str) and ref.startswith('#/definitions/'):
+                    token, slash, rest = ref.removeprefix('#/definitions/').partition('/')
+                    if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
+                        yield node, name, f'{slash}{rest}'
+                pending.extend(iter_subschemas(node))
 
 
 def _const_to_typed_enum(schema: JsonSchema) -> None:

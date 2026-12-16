@@ -4,8 +4,11 @@ import os
 from datetime import timedelta
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS
 from pydantic_ai.profiles import merge_profile
@@ -25,6 +28,8 @@ from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile, openai_model_profile
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.profiles.zai import _glm_5_3_schema_profile  # pyright: ignore[reportPrivateUsage]
+
+from ._openrouter_input_modalities import OPENROUTER_INPUT_MODALITIES
 
 try:
     from openai import AsyncOpenAI
@@ -62,15 +67,16 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     openrouter_supports_dynamic_instruction_cache: bool
     """Whether instruction cache boundaries can exclude later dynamic instruction blocks."""
     openrouter_max_cache_points: int | None
-    """Maximum number of `cache_control` breakpoints the downstream provider allows per request.
+    """Maximum number of `cache_control` breakpoints to send per request.
 
-    Anthropic enforces a limit of 4. When set, excess breakpoints are silently removed
+    Anthropic rejects more than 4. OpenAI GPT-5.6 and GPT-6 keep only a request's last 4, which would drop the
+    instruction breakpoint first, so the cap is 4 there too. When set, excess breakpoints are silently removed
     from messages (newest kept first). `None` means no limit."""
     openrouter_system_messages_precede_generation: bool
-    """Whether the downstream provider keeps a mid-conversation `system` message only right before an assistant turn or at the end of the request.
+    """Whether a mid-conversation `system` message must go right before an assistant turn or at the end of the request, as on Anthropic's API.
 
-    OpenRouter turns one anywhere else into user text on Anthropic routes, so `OpenRouterModel` moves each one past
-    the user and tool messages that follow it, as `AnthropicModel` does. Only meaningful together with
+    On these routes `OpenRouterModel` moves each one past the user and tool messages that follow it, as
+    `AnthropicModel` does. Only meaningful together with
     `supports_inline_system_prompts`."""
     openrouter_lowest_reasoning_effort: Literal['minimal', 'low']
     """The lowest `reasoning.effort` the route accepts, which `thinking=False` sends when `thinking_always_enabled`.
@@ -208,18 +214,35 @@ Each Sonar Deep Research call runs a paid research job, so it wasn't probed, and
 effort values.
 """
 
+_FORCED_TOOL_CHOICE_REJECTED_WHILE_REASONING_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    'qwen': ('qwen3.8-flash',),
+}
+"""Model-name prefixes, per upstream provider, of the OpenRouter routes that reject forcing a tool while reasoning.
+
+Every route listed here must reason by default: `OpenRouterProvider.model_profile` sets `thinking_enabled_by_default`
+for them.
+
+Live probes (2026-10-31, 2026-11-17) got a 400 for a forced `tool_choice` while Qwen3.8 Flash reasons: "The
+tool_choice parameter does not support being set to required or object in thinking mode". Alibaba, its only host on
+OpenRouter, returns it. OpenRouter's model list advertises `tool_choice` for the route, so it can't be used to find
+these routes. A route also served by a host that accepts forcing while reasoning doesn't belong here, since OpenRouter
+may send the request there: Qwen3.8 2.4T is rejected on Alibaba but accepted on Venice, and Muse Spark 1.3 is rejected
+on Meta but accepted on Google Vertex.
+"""
+
 
 _MID_CONVERSATION_EFFORT_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
     'anthropic': ('claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'),
-    'openai': ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol'),
+    'openai': ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
 }
 """Model-name prefixes, per upstream provider, of the OpenRouter routes that accept a mid-conversation effort change.
 
 OpenRouter routes a request carrying a `configuration_update` only to endpoints that accept it, and rejects it with a
 400 ("Mid-conversation reasoning effort (configuration_update) is not supported") on every other model, so this lists
-the models live probes found accepting it (2026-10-26, and 2026-11-10 for Claude Fable 5.2): Claude Fable 5.1 and 5.2,
-Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna and GPT-6.1 Sol. Claude Fable 5 and Sonnet 5,
-GPT-6.1 Terra and GPT-5.6 are rejected, as is every `-pro` variant, which `OpenRouterProvider.model_profile` excludes.
+the models live probes found accepting it (2026-10-26, 2026-11-10 for Claude Fable 5.2, and 2026-11-17 for GPT-6.2):
+Claude Fable 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna, GPT-6.1 Sol, and
+GPT-6.2 Sol and Astra. Claude Fable 5 and Sonnet 5, GPT-6.1 Terra and GPT-5.6 are rejected, as is every `-pro` variant,
+which `OpenRouterProvider.model_profile` excludes.
 https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#changing-effort-mid-conversation
 """
 
@@ -235,8 +258,8 @@ the message and whether a withdrawal it carries is followed where the same text 
 
 - OpenAI routes keep it where it was sent, from GPT-4o through GPT-6.1, `-pro` variants and o3 included. One `gpt-oss`
   host dropped it from the prompt altogether.
-- Anthropic routes keep it as a native entry only where Anthropic's own API accepts one, right before an assistant turn
-  or at the end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
+- Anthropic routes take it as a native entry where Anthropic's own API does, right before an assistant turn or at the
+  end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
   serves the role on, which is the same list as `AnthropicProvider`'s. On Claude Sonnet 4.6, Opus 4.7 and Haiku 4.5,
   OpenRouter moves it into the top-level system prompt, which busts the cached prefix after it. Claude Sonnet 5 keeps
   it in place, but Anthropic documents that model as not acting on the entry. This held on every upstream OpenRouter
@@ -247,8 +270,31 @@ Mythos isn't routable on OpenRouter and is included on the strength of Anthropic
 """
 
 
+def _input_modalities_profile(model_name: str) -> ModelProfile | None:
+    """The file-input flags OpenRouter's model list gives the model, or `None` if the snapshot doesn't have it.
+
+    OpenRouter routes only to endpoints that take the request's kinds of file: an image sent to
+    `meta-llama/llama-3.1-8b-instruct` failed with a 404 "No endpoints found that support image input" (2026-11-12).
+    `file` isn't used: OpenRouter accepts a PDF on any model, and parses it to text for one that doesn't take files.
+    https://openrouter.ai/docs/guides/overview/multimodal/pdfs
+    """
+    input_modalities = OPENROUTER_INPUT_MODALITIES.get(model_name)
+    if input_modalities is None:
+        # A variant such as `:free` or `:batch` is in the snapshot only when it takes other kinds than its base model.
+        input_modalities = OPENROUTER_INPUT_MODALITIES.get(model_name.split(':', 1)[0])
+    if input_modalities is None:
+        return None
+    return ModelProfile(
+        supports_image_input='image' in input_modalities,
+        supports_audio_file_input='audio' in input_modalities,
+        supports_video_input='video' in input_modalities,
+    )
+
+
 class OpenRouterProvider(_OpenAISDKProvider):
     """Provider for OpenRouter API."""
+
+    credential_env_vars = ('OPENROUTER_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -294,6 +340,10 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 'See https://openrouter.ai/models for the available model names.'
             )
 
+        # Looked up by the full model ID, as OpenRouter lists it: aliases such as `~openai/gpt-sol-latest` and
+        # variants such as `:free` are listed under their own IDs.
+        input_modalities_profile = _input_modalities_profile(model_name)
+
         # OpenRouter exposes latest-model aliases as `~provider/model`; strip the
         # alias marker before using the provider prefix for profile selection.
         provider, model_name = model_name.removeprefix('~').split('/', 1)
@@ -306,6 +356,12 @@ class OpenRouterProvider(_OpenAISDKProvider):
             # Only GLM-5.3's schema fix, without Z.AI's native thinking settings.
             profile = _glm_5_3_schema_profile(model_name)
 
+        if provider == 'moonshotai' and model_name.lower().startswith('kimi-k3'):
+            # OpenRouter serves JSON Schema output for Kimi K3 and K3.1 Pro, and sends a `json_schema` response format
+            # only to the endpoints that support it. `moonshotai_model_profile` leaves it off, as the other hosts that
+            # share it haven't been probed: https://github.com/pydantic/pydantic-ai/issues/12078
+            profile = merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+
         if model_name.lower().startswith(_MANDATORY_REASONING_MODEL_PREFIXES.get(provider, ())):
             low_floor = model_name.lower().startswith(_LOW_REASONING_FLOOR_MODEL_PREFIXES.get(provider, ()))
             profile = merge_profile(
@@ -315,13 +371,24 @@ class OpenRouterProvider(_OpenAISDKProvider):
                     openrouter_lowest_reasoning_effort='low' if low_floor else 'minimal',
                 ),
             )
+        forcing_rejected_while_reasoning = model_name.lower().startswith(
+            _FORCED_TOOL_CHOICE_REJECTED_WHILE_REASONING_MODEL_PREFIXES.get(provider, ())
+        )
+        if forcing_rejected_while_reasoning:
+            # Every route in the table reasons unless told not to (`reasoning.default_enabled` in OpenRouter's model
+            # list), so a request without a thinking setting counts as reasoning. A route that rejects forcing while
+            # reasoning but doesn't reason by default needs its own handling, not this table.
+            profile = merge_profile(profile, ModelProfile(thinking_enabled_by_default=True))
         # OpenRouter rejects the change on every pro variant, such as `openai/gpt-6-astra-pro`.
         supports_mid_conversation_effort = model_name.lower().startswith(
             _MID_CONVERSATION_EFFORT_MODEL_PREFIXES.get(provider, ())
         ) and not model_name.lower().endswith('-pro')
 
         supports_inline_system_prompts = (
-            provider == 'openai' and not model_name.lower().startswith('gpt-oss-')
+            provider == 'openai'
+            and not model_name.lower().startswith('gpt-oss-')
+            # A model the OpenAI profile gives sealed `<system>` blocks, as GPT-6.1 Sol, doesn't get the role.
+            and not (profile is not None and profile.get('needs_sealed_system_blocks', False))
         ) or model_name.lower().startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES.get(provider, ()))
 
         # Cache capability flags are set on the gateway layer based on the downstream provider.
@@ -331,21 +398,43 @@ class OpenRouterProvider(_OpenAISDKProvider):
         # future non-Anthropic downstream can enable any of them independently without re-coupling them.
         supports_cache_control = provider in ('anthropic', 'google')
         supports_anthropic_cache = provider == 'anthropic'
+        # OpenRouter turns a text block's `cache_control` into an OpenAI `prompt_cache_breakpoint` on GPT-5.6 and
+        # newer, the models whose profile sets `openai_supports_prompt_cache_breakpoints`. Only the `cache_control`
+        # flag and the breakpoint cap are set for them: OpenRouter doesn't translate TTLs, and the unified `cache`
+        # setting stays off. OpenAI keeps only a request's last four breakpoints, which would drop the instruction
+        # breakpoint first, so the cap trims the oldest message breakpoints instead.
+        # https://openrouter.ai/docs/guides/best-practices/prompt-caching
+        supports_openai_breakpoint_cache_control = (
+            provider == 'openai'
+            and profile is not None
+            and profile.get('openai_supports_prompt_cache_breakpoints', False)
+        )
 
-        # Three-layer merge:
+        # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
-        #    (e.g. `_openrouter_google_model_profile` installs `_OpenRouterGoogleJsonSchemaTransformer`).
+        #    (e.g. `_openrouter_google_model_profile` installs `_OpenRouterGoogleJsonSchemaTransformer`), and video input
+        #    is off unless a later layer turns it on.
         # 2. Upstream profile — model-specific traits from the lab's profile function.
-        # 3. Gateway-specific overrides — wins on every key it sets, because the upstream profile can't know what
+        # 3. OpenRouter's model list: the image, audio and video input flags from the snapshot in
+        #    `_openrouter_input_modalities`, for a model it lists. OpenRouter routes only to endpoints that take the
+        #    request's kinds of file, so what it lists beats the upstream profile, which describes the lab's own API.
+        # 4. Gateway-specific overrides — wins on every key it sets, because the upstream profile can't know what
         #    the OpenRouter gateway adds (web plugin, file URLs, custom thinking field, cache capabilities). OpenRouter
         #    accepts `reasoning` universally, so the gate also forces `supports_thinking=True` so the unified `thinking`
         #    setting is always forwarded regardless of the upstream model's own thinking support. OpenRouter only
         #    accepts the older `max_tokens` field, so `openai_chat_supports_max_completion_tokens=False`.
-        #    It keeps mid-conversation system messages only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`)
-        #    and moves or rewrites them on the others, so those get the deliberate `<system>`-wrapped fallback.
+        #    Mid-conversation system messages stay native only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`),
+        #    and the others get the deliberate `<system>`-wrapped fallback.
         return merge_profile(
-            OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
+            OpenAIModelProfile(
+                json_schema_transformer=OpenAIJsonSchemaTransformer,
+                # OpenRouter answers 404 "No endpoints found that support input video" for a model without video
+                # input (checked live with Claude, GPT and DeepSeek routes, 2026-11-12), so video is off unless the
+                # upstream profile or the model list turns it on.
+                supports_video_input=False,
+            ),
             profile,
+            input_modalities_profile,
             OpenRouterModelProfile(
                 openai_chat_send_back_thinking_parts='field',
                 openai_chat_thinking_field='reasoning',
@@ -367,18 +456,22 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 supports_cache=supports_cache_control,
                 # Only Anthropic routes take a TTL; Gemini caches at its 5-minute default.
                 supported_cache_retentions=('5m', '1h') if supports_anthropic_cache else (),
-                openrouter_supports_cache_control=supports_cache_control,
+                openrouter_supports_cache_control=supports_cache_control or supports_openai_breakpoint_cache_control,
                 # On Gemini routes, a breakpoint at the end of the request doubles the billed prompt on OpenRouter's
                 # Google Vertex endpoint, so the message breakpoint goes on an earlier message.
                 openrouter_supports_trailing_cache_control=provider != 'google',
                 openrouter_supports_cache_ttl=supports_anthropic_cache,
                 openrouter_supports_tool_cache=supports_anthropic_cache,
                 openrouter_supports_dynamic_instruction_cache=supports_anthropic_cache,
-                openrouter_max_cache_points=4 if supports_anthropic_cache else None,
+                openrouter_max_cache_points=4
+                if supports_anthropic_cache or supports_openai_breakpoint_cache_control
+                else None,
                 # Anthropic errors on a forced `tool_choice` with thinking enabled; OpenRouter instead
                 # drops `reasoning` from the request and returns a response with no reasoning at all.
                 # https://platform.claude.com/docs/en/agents-and-tools/tool-use/implement-tool-use#forcing-tool-use
-                supports_forced_tool_choice_with_thinking=provider != 'anthropic',
+                # The routes in `_FORCED_TOOL_CHOICE_REJECTED_WHILE_REASONING_MODEL_PREFIXES` return a 400 instead.
+                supports_forced_tool_choice_with_thinking=provider != 'anthropic'
+                and not forcing_rejected_while_reasoning,
                 # OpenRouter documents cache TTLs for the providers whose cache control it passes through:
                 # Anthropic's 5-minute default (1-hour opt-in via `CachePoint`) and Gemini's 5-minute cache
                 # writes. Other routed caches have no OpenRouter-level retention commitment.
@@ -395,7 +488,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         app_url: str | None = None,
         app_title: str | None = None,
@@ -406,7 +499,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         app_url: str | None = None,
         app_title: str | None = None,
@@ -432,7 +525,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
             UserError: If no API key is available and no `openai_client` is
                 provided.
         """
-        api_key = api_key or os.getenv('OPENROUTER_API_KEY')
+        api_key = secret_value(api_key)
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `OPENROUTER_API_KEY` environment variable or pass it via `OpenRouterProvider(api_key=...)`'

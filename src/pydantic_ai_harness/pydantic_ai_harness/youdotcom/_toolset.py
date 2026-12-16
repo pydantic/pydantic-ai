@@ -17,8 +17,10 @@ from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._citations import is_web_citation
 from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._output import truncate_head
+from pydantic_ai_harness._version import HARNESS_DISTRIBUTION, harness_version
 from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._web_search import defer_to_native_web_search
 
@@ -72,7 +74,7 @@ class YouSource(TypedDict):
 
 def source_list(sources: Mapping[str, str | None]) -> list[YouSource]:
     """Convert a `url -> title` mapping into the metadata `sources` list."""
-    return [{'url': url, 'title': title} for url, title in sources.items()]
+    return [{'url': url, 'title': title} for url, title in sources.items() if is_web_citation(url)]
 
 
 def _is_valid_freshness_range(freshness: str) -> bool:
@@ -172,16 +174,6 @@ class YouClient(Protocol):
         ...  # pragma: no cover
 
 
-def _harness_version() -> str:
-    """Resolve the installed `pydantic-ai-harness` version for the attribution header."""
-    from importlib.metadata import version as _pkg_version
-
-    try:
-        return _pkg_version('pydantic-ai-harness')
-    except Exception:  # pragma: no cover
-        return 'unknown'
-
-
 def default_client(timeout_ms: int) -> YouClient:
     """Build a `youdotcom.You` client from the `YDC_API_KEY` environment variable.
 
@@ -196,8 +188,8 @@ def default_client(timeout_ms: int) -> YouClient:
     return You(
         api_key_auth=None,
         timeout_ms=timeout_ms,
-        app_name='pydantic-ai-harness',
-        app_version=_harness_version(),
+        app_name=HARNESS_DISTRIBUTION,
+        app_version=harness_version(),
         app_title='Pydantic AI Harness',
         app_url='https://github.com/pydantic/pydantic-ai',
     )

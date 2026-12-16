@@ -43,8 +43,8 @@ async def _render_deferred_capability_catalog(
     #
     # The cost of keeping the list stable is that a loaded capability still appears as
     # "loadable". That is intentional and cheap: the model rarely re-loads something whose
-    # instructions and tools it can already see, and if it does, the loader tool bounces the
-    # redundant call with an "already active" ModelRetry. One occasional wasted retry is
+    # instructions and tools it can already see, and if it does, the loader tool answers the
+    # redundant call with an "already active" no-op return. One occasional wasted call is
     # far cheaper than busting the prefix cache on every load.
     entries = '\n'.join(
         f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog
@@ -80,8 +80,11 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
 
-    async def _render_catalog(self, ctx: RunContext[AgentDepsT]) -> str:
-        return await _render_deferred_capability_catalog(ctx, await self.catalog(ctx))
+    async def _render_catalog(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # Empty while a per-step `DynamicCapability` has returned no on-demand capability yet, or no longer returns any.
+        if not (catalog := await self.catalog(ctx)):
+            return None
+        return await _render_deferred_capability_catalog(ctx, catalog)
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
@@ -102,7 +105,10 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
                 continue
             description = capability.get_description()
             if description is not None and not isinstance(description, str):
-                description = await SystemPromptRunner[AgentDepsT](description).run(ctx)
+                # The description function is the capability's code, held to its authority if it enqueues.
+                description = await SystemPromptRunner[AgentDepsT](description).run(
+                    ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+                )
             catalog.append(
                 DeferredCapabilityEntry(id=capability_id, description=description, active=capability_id in active)
             )

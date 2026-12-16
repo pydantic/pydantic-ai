@@ -21,7 +21,7 @@ from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 
 from ._activity_execution import execute_activity
-from ._run_context import TemporalRunContext, deserialize_run_context
+from ._run_context import TemporalRunContext, activity_run_context
 from ._toolset import (
     CallToolParams,
     GetToolsParams,
@@ -53,26 +53,26 @@ def temporalize_mcp_toolset(
 
     async def get_tools_activity(params: GetToolsParams, deps: AgentDepsT) -> dict[str, ToolDefinition]:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            return {name: tool.tool_def for name, tool in (await toolset.get_tools(ctx)).items()}
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                return {name: tool.tool_def for name, tool in (await toolset.get_tools(ctx)).items()}
 
     async def get_instructions_activity(
         params: GetToolsParams, deps: AgentDepsT
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            async with toolset:
-                return await toolset.get_instructions(ctx)
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                async with toolset:
+                    return await toolset.get_instructions(ctx)
 
     async def call_tool_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            assert isinstance(params.tool_def, ToolDefinition)
-            return await wrap_tool_call_result(
-                toolset.call_tool(
-                    params.name, params.tool_args, ctx, toolset.tool_for_tool_def(params.tool_def, ctx=ctx)
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                assert isinstance(params.tool_def, ToolDefinition)
+                return await wrap_tool_call_result(
+                    toolset.call_tool(
+                        params.name, params.tool_args, ctx, toolset.tool_for_tool_def(params.tool_def, ctx=ctx)
+                    )
                 )
-            )
 
     for activity_func in (get_tools_activity, get_instructions_activity, call_tool_activity):
         activity_func.__annotations__['deps'] = deps_type
@@ -88,10 +88,11 @@ def temporalize_mcp_toolset(
 
     def resolve_tool_config(tool: ToolsetTool[Any] | None, name: str) -> ToolConfig:
         config = resolve_tool_activity_config(tool, name, tool_activity_config)
-        # The constructor-dict path raises above, so tool metadata is the only route that reaches here.
+        # The constructor-dict path raises above, so only the tool's `'temporal'` metadata or `durable=False`
+        # reaches here.
         if config is False:  # pragma: no cover
             raise UserError(
-                f'Temporal activity config for MCP tool {name!r} has been explicitly set to `False` (activity disabled), '
+                f'Temporal activity config for MCP tool {name!r} has been explicitly set to `False` (activity disabled by `durable=False` or its Temporal metadata), '
                 'but MCP tools require the use of IO and so cannot be run outside of an activity.'
             )
         return config
