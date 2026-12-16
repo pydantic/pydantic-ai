@@ -647,33 +647,23 @@ if the head changes, capture the new SHA and restart the loop.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
      without a reply.
 
-   Thread mechanics — `gh` has no subcommand for either half, so both are GraphQL. Enumerate what
-   is still open, newest page last:
+   Thread mechanics — `gh` has no subcommand for either half, so use the tracked
+   [`review-threads`](review-threads) helper. List the unresolved threads, one JSON object per thread:
 
    ```bash
-   gh api graphql --paginate -f query='
-     query($owner:String!, $name:String!, $pr:Int!, $endCursor:String) {
-       repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
-         reviewThreads(first:100, after:$endCursor) {
-           pageInfo { hasNextPage endCursor }
-           nodes { id isResolved isOutdated path
-                   comments(first:100) { nodes { databaseId author { login } body url } } } } } } }
-     ' -F owner=pydantic -F name=pydantic-ai -F pr="$PR_NUMBER" \
-     --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)'
+   .agents/skills/pushing-commits-to-the-repo/review-threads list "$PR_NUMBER"
    ```
 
    Read the whole `comments` list of a thread before deciding — the first comment is the finding,
-   the rest may already settle it. Reply on a thread with
-   `gh api repos/pydantic/pydantic-ai/pulls/$PR_NUMBER/comments/<databaseId>/replies -F body=@<file>`
-   — `-F` reads the file, `-f` would post the literal string `@<file>`. Pass the text through a file
-   so contributor-quoted `$(...)` and backticks are never expanded by your shell.
-   Then resolve the thread by its node `id`:
+   the rest may already settle it. Write the reply to a file so contributor-quoted `$(...)` and
+   backticks are never expanded by your shell. Reply by the thread's `id`. Add `--resolve` to
+   resolve the thread in the same call, unless a person still owes a response:
 
    ```bash
-   gh api graphql -f query='
-     mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { isResolved } } }
-     ' -F id="$THREAD_ID"
+   .agents/skills/pushing-commits-to-the-repo/review-threads reply "$THREAD_ID" --body-file <file> --resolve
    ```
+
+   `review-threads resolve <id>...` resolves threads you answered earlier.
 
    Resolving is not the same as agreeing: resolve a thread you answered with evidence too. Leave
    one open only while a person still owes a response.

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""List, reply to and resolve the review threads of a pull request.
+
+Usage:
+    review-threads list [-R OWNER/REPO] [--all] <pr>
+    review-threads reply <thread-id> --body-file FILE [--resolve]
+    review-threads resolve <thread-id>...
+
+`list` prints one JSON object per thread, unresolved threads only unless `--all` is given:
+`id`, `path`, `line`, `is_outdated`, `is_resolved`, and `comments`, each with `database_id`,
+`author`, `body` and `url`. A thread's `id` is the `PRRT_` node id that `reply` and `resolve` take.
+
+`reply` posts the file's text unchanged and prints the reply's URL. It posts through the REST
+replies endpoint, which publishes at once; GraphQL's `addPullRequestReviewThreadReply` would add
+the reply to the caller's pending review, if one exists, where nobody else sees it.
+`--resolve` resolves the thread after the reply is posted. `resolve` prints each resolved thread's id.
+
+Exit codes: 0 done, 1 a GitHub call failed, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+THREAD_ID = re.compile(r'PRRT_[A-Za-z0-9_-]+')
+
+LIST_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line
+          comments(first: 100) {
+            pageInfo { hasNextPage }
+            nodes { databaseId author { login } body url }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+THREAD_QUERY = """
+query($thread: ID!) {
+  node(id: $thread) {
+    ... on PullRequestReviewThread {
+      pullRequest { number repository { nameWithOwner } }
+      comments(first: 1) { nodes { databaseId } }
+    }
+  }
+}
+"""
+
+RESOLVE = """
+mutation($thread: ID!) {
+  resolveReviewThread(input: {threadId: $thread}) { thread { id isResolved } }
+}
+"""
+
+
+class GhError(RuntimeError):
+    """A `gh` call failed or returned something unexpected."""
+
+
+def gh(*args: str) -> str:
+    result = subprocess.run(['gh', *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
+    if result.returncode:
+        raise GhError(f'gh {" ".join(args[:3])} failed: {result.stderr.strip()}')
+    return result.stdout
+
+
+def graphql(query: str, **variables: str | int | None) -> dict[str, Any]:
+    args = ['api', 'graphql', '-f', f'query={query}']
+    for key, value in variables.items():
+        if value is not None:
+            args += ['-F' if isinstance(value, int) else '-f', f'{key}={value}']
+    response = json.loads(gh(*args))
+    if response.get('errors'):
+        raise GhError(f'GraphQL error: {response["errors"]}')
+    return response['data']
+
+
+def list_threads(repo: str, number: int, include_resolved: bool) -> list[dict[str, Any]]:
+    owner, name = repo.split('/')
+    threads: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        pull = graphql(LIST_QUERY, owner=owner, name=name, number=number, after=after)['repository']['pullRequest']
+        if pull is None:
+            raise GhError(f'{repo}#{number} is not a pull request')
+        page = pull['reviewThreads']
+        for thread in page['nodes']:
+            if thread['comments']['pageInfo']['hasNextPage']:
+                raise GhError(f'thread {thread["id"]} has more than 100 comments; read it on GitHub')
+            if include_resolved or not thread['isResolved']:
+                threads.append(
+                    {
+                        'id': thread['id'],
+                        'path': thread['path'],
+                        'line': thread['line'],
+                        'is_outdated': thread['isOutdated'],
+                        'is_resolved': thread['isResolved'],
+                        'comments': [
+                            {
+                                'database_id': comment['databaseId'],
+                                'author': (comment['author'] or {}).get('login'),
+                                'body': comment['body'],
+                                'url': comment['url'],
+                            }
+                            for comment in thread['comments']['nodes']
+                        ],
+                    }
+                )
+        if not page['pageInfo']['hasNextPage']:
+            return threads
+        after = page['pageInfo']['endCursor']
+
+
+def reply(thread_id: str, body: str) -> str:
+    node = graphql(THREAD_QUERY, thread=thread_id)['node']
+    if not node or not node.get('comments', {}).get('nodes'):
+        raise GhError(f'{thread_id} is not a review thread with a comment')
+    repo = node['pullRequest']['repository']['nameWithOwner']
+    number = node['pullRequest']['number']
+    first = node['comments']['nodes'][0]['databaseId']
+    posted = json.loads(
+        gh('api', '--method', 'POST', f'repos/{repo}/pulls/{number}/comments/{first}/replies', '-f', f'body={body}')
+    )
+    return posted['html_url']
+
+
+def resolve(thread_id: str) -> str:
+    thread = graphql(RESOLVE, thread=thread_id)['resolveReviewThread']['thread']
+    if not thread['isResolved']:
+        raise GhError(f'{thread_id} is still unresolved')
+    return thread['id']
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    commands = parser.add_subparsers(dest='command', required=True)
+    listing = commands.add_parser('list', help='print the threads of a pull request as JSON lines')
+    listing.add_argument('-R', '--repo', default='pydantic/pydantic-ai')
+    listing.add_argument('--all', action='store_true', help='include resolved threads')
+    listing.add_argument('pr', type=int)
+    replying = commands.add_parser('reply', help='reply to a thread with the text of a file')
+    replying.add_argument('thread')
+    replying.add_argument('--body-file', type=Path, required=True)
+    replying.add_argument('--resolve', action='store_true', help='resolve the thread after replying')
+    resolving = commands.add_parser('resolve', help='resolve threads')
+    resolving.add_argument('threads', nargs='+')
+    args = parser.parse_args(argv)
+
+    thread_ids = args.threads if args.command == 'resolve' else [args.thread] if args.command == 'reply' else []
+    for thread_id in thread_ids:
+        if not THREAD_ID.fullmatch(thread_id):
+            parser.error(f'{thread_id} is not a review thread id (PRRT_...)')
+    if args.command == 'list' and not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo):
+        parser.error('--repo must be OWNER/REPO')
+    body = ''
+    if args.command == 'reply':
+        body = args.body_file.read_text()
+        if not body.strip():
+            parser.error(f'{args.body_file} is empty')
+
+    try:
+        if args.command == 'list':
+            for thread in list_threads(args.repo, args.pr, args.all):
+                print(json.dumps(thread))
+        elif args.command == 'reply':
+            print(reply(args.thread, body))
+            if args.resolve:
+                print(resolve(args.thread))
+        else:
+            for thread_id in thread_ids:
+                print(resolve(thread_id))
+    except GhError as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
