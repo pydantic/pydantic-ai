@@ -50,8 +50,6 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset, _mcp_bridge as mcp_bridge
 from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset, bridge_tool_name, fold_bridged_tools
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.code_mode import CodeMode
-from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -66,8 +64,10 @@ with try_import() as imports_successful:
     from pydantic_ai.capabilities import MCP
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai.native_tools import MCPServerTool
+    from pydantic_ai_harness.code_mode import CodeMode
+    from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp not installed')
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp or pydantic-ai-harness not installed')
 
 DOCS_ID = InstructionId(CapabilityInstructionSource('docs'))
 
