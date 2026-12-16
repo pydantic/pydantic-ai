@@ -21,23 +21,34 @@ async def _ask_working_directory(ctx: RunContext[AgentDepsT]) -> str | None:
         return None
 
 
-async def loaded_working_directory(ctx: RunContext[AgentDepsT]) -> str | None:
+@dataclass
+class LoadedWorkingDirectory:
     """What a deferred `FileSystem` or `Shell` says about the working directory in its own loaded instructions.
 
-    It's resolved when the capability loads, which is when the workspace starts. An active `AnnounceWorkingDirectory`
+    It's resolved when the capability loads, which is when the workspace starts, and once per run like
+    `AnnounceWorkingDirectory`'s line: the capability gives each run a fresh one. An active `AnnounceWorkingDirectory`
     (one of yours, or one an always-on `FileSystem` or `Shell` brought) already states the line, so there's none here.
     """
-    if any(
-        isinstance(capability, AnnounceWorkingDirectory) and capability_id in ctx.active_capability_ids
-        for capability_id, capability in ctx.capabilities.items()
-    ):
-        return None
-    try:
-        return await _ask_working_directory(ctx)
-    except WorkspaceError:
-        # A failed probe (a Docker command's output, say) is left out rather than raised from instructions, which
-        # stream to the client: the announcement is optional, and the first tool call reports what's wrong.
-        return None
+
+    _line: str | None = field(default=None, init=False, repr=False)
+    _asked: bool = field(default=False, init=False, repr=False)
+
+    async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        if any(
+            isinstance(capability, AnnounceWorkingDirectory) and capability_id in ctx.active_capability_ids
+            for capability_id, capability in ctx.capabilities.items()
+        ):
+            return None
+        # Asked once per run: a workspace that goes away partway through mustn't rewrite the block.
+        if not self._asked:
+            self._asked = True
+            try:
+                self._line = await _ask_working_directory(ctx)
+            except WorkspaceError:
+                # A failed probe (a Docker command's output, say) is left out rather than raised from instructions,
+                # which stream to the client: the announcement is optional, and the first tool call reports what's wrong.
+                self._line = None
+        return self._line
 
 
 @dataclass(kw_only=True)

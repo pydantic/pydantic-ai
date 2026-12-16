@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -41,9 +42,10 @@ _LINE = re.compile(r'The working directory is `[^`]+`\.')
 
 
 def _load_then_finish(stated: list[list[str]]) -> FunctionModel:
-    """A model that loads the `shell` capability on its first request, recording the working-directory lines it was sent.
+    """A model that loads the `shell` capability on a run's first request, recording the working-directory lines it was sent.
 
-    A request with a response in its history is one after the load, so a run that continues from it doesn't load again.
+    It answers once the load is answered, so every run takes two requests, a continued one too: its load finds the
+    capability already active.
 
     It takes inline system prompts, the voice a loaded capability's block reaches a model in.
     """
@@ -63,10 +65,10 @@ def _load_then_finish(stated: list[list[str]]) -> FunctionModel:
             if isinstance(part, SystemPromptPart)
         ]
         stated.append([line for text in texts for line in _LINE.findall(text)])
-        loaded = any(isinstance(message, ModelResponse) for message in messages)
-        if not loaded:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'shell'})])
-        return ModelResponse(parts=[TextPart('done')])
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'shell'})])
 
     return FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))
 
@@ -131,11 +133,12 @@ class TestAnnounceWorkingDirectory:
         ]
         assert delta.id == InstructionId(CapabilityInstructionSource('shell'))
 
-        # A later run with the load in its history carries the same block. The capability is active from the start, so the workspace is asked once, at the run's start.
+        # A later run with the load in its history carries the same block on each of its requests. The capability is
+        # active from the start, so the workspace is asked once, at the run's start, and not again for the next request.
         stated.clear()
         asked.clear()
         await agent.run('again', message_history=result.all_messages(), workspace=Counting(tmp_path))
-        assert stated == [[line]]
+        assert stated == [[line], [line]]
         assert asked == [0]
 
     @pytest.mark.parametrize('always_on', ['announcer', 'shell', 'file-system'])
