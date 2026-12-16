@@ -44,7 +44,7 @@ from pydantic_ai_pax.config.managed import (
     load_managed_settings,
     managed_settings_path,
 )
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
@@ -426,6 +426,15 @@ def test_the_context_adopts_a_project_file_with_the_managed_layers(tmp_path: Pat
     )
     shown.project_command(['approve', 'all'])
     assert (shown.settings.shell_lines, shown.settings.tool_retries) == (3, 5)
+
+
+def test_a_project_file_cannot_widen_a_managed_default_unapproved(
+    tmp_path: Path, store: SettingsStore, point_at: PointAt
+) -> None:
+    """With a managed `read-only` default and nothing saved, a project's `auto` waits for `/project approve`."""
+    point_at({'defaults': {'run.permissions': 'read-only'}})
+    project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', pending={'run.permissions': 'auto'})
+    assert with_current_approvals(project, store=store).pending == {'run.permissions': 'auto'}
 
 
 # Refusals

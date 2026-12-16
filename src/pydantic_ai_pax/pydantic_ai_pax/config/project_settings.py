@@ -17,7 +17,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookTable
-from pydantic_ai_pax.config.managed import load_managed_settings
+from pydantic_ai_pax.config.managed import layer_settings, load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 
 PROJECT_FILE = Path('.pax') / 'settings.json'
@@ -164,6 +164,8 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     """`project` with its keys split again by what `store` approves now; the file is not read again.
 
     Without a `store`, nothing is approved. Without a file, there is nothing to approve, so `project` stays as it is.
+    A key applies unapproved only if it doesn't widen what the user has now: the managed `defaults` with the saved
+    settings over them.
     """
     root = project.root
     if root is None:
@@ -171,7 +173,9 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     rows = {} if store is None else store.approved_project_settings(root)
     declared = {**project.overrides, **project.pending}
     approved = frozenset(key for key, value in declared.items() if rows.get(key) == setting_json(value))
-    saved = None if store is None else store.load()
+    saved = (
+        None if store is None else layer_settings(store=store.overrides(), project={}, managed=load_managed_settings())
+    )
     applied = {
         key: value
         for key, value in declared.items()
