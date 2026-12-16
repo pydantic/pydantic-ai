@@ -71,10 +71,10 @@ async def ask_new_key(
             await to_thread.run_sync(check, keys[choice.name].get_secret_value(), abandon_on_cancel=True)
         return choice
     await to_thread.run_sync(check, choice, abandon_on_cancel=True)
-    replace = name in keys
-    if replace and not await _replace(name, dialogs):
+    exists = name in keys
+    if exists and not await _replace(name, dialogs):
         return None
-    return TypedKey(name=name, value=SecretStr(choice), replace=replace)
+    return TypedKey(name=name, value=SecretStr(choice), replace=exists)
 
 
 async def pick_key(
