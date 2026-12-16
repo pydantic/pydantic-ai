@@ -6365,6 +6365,70 @@ class TestCodeModeOSAccess:
         assert wrapper.os_access is _unused_os_callback
         assert wrapper.mount is mount
 
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param("open('{sentinel}').read()", id='builtin-open-host-file'),
+            pytest.param("from pathlib import Path\nPath('{sentinel}').read_text()", id='pathlib-read-host-file'),
+            pytest.param("import os\nos.getenv('CODE_MODE_SECRET_16130')", id='os-getenv'),
+            pytest.param('import os\nos.environ', id='os-environ'),
+            pytest.param('import socket', id='import-socket'),
+            pytest.param('import subprocess', id='import-subprocess'),
+        ],
+    )
+    async def test_default_code_mode_denies_host_files_environment_network(
+        self, code: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A default `CodeMode()` denies host files, the environment, and network access.
+
+        `THREAT_MODEL.md` rules out the sandbox reaching host files, environment or network that no
+        mount or handler grants. Each probe must fail as a `ModelRetry` and must not leak the sentinel
+        file or environment value planted for it, so the leak assertion cannot pass vacuously.
+        The denial wording belongs to Monty and is not asserted.
+        """
+        sentinel_file = tmp_path / 'host-secret.txt'
+        sentinel_file.write_text('host-file-secret-16130')
+        monkeypatch.setenv('CODE_MODE_SECRET_16130', 'env-secret-16130')
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        control = await wrapper.call_tool('run_code', {'code': '1 + 1'}, ctx, tools['run_code'])
+        assert control.return_value == 2
+        with pytest.raises(ModelRetry) as raised:
+            await wrapper.call_tool('run_code', {'code': code.format(sentinel=sentinel_file)}, ctx, tools['run_code'])
+        assert 'host-file-secret-16130' not in str(raised.value)
+        assert 'env-secret-16130' not in str(raised.value)
+
+    @pytest.mark.parametrize('escape', ['/work/../secret.txt', '/work/link.txt'], ids=['parent-traversal', 'symlink'])
+    async def test_mount_dir_refuses_escape(self, escape: str, tmp_path: Path) -> None:
+        """A mounted directory read cannot leave the mount root through `..` or a symlink pointing outside.
+
+        An in-mount read succeeds first so the denial cannot pass because the mount itself is broken.
+        """
+        mount_root = tmp_path / 'mount'
+        mount_root.mkdir()
+        (mount_root / 'in-mount.txt').write_text('in-mount')
+        secret = tmp_path / 'secret.txt'
+        secret.write_text('sibling-secret-16130')
+        (mount_root / 'link.txt').symlink_to(secret)
+        wrapper = CodeMode[object](mount=MountDir(virtual_path='/work', host_path=str(mount_root))).get_wrapper_toolset(
+            _build_function_toolset(add)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        control = "from pathlib import Path\nPath('/work/in-mount.txt').read_text()"
+        result = await wrapper.call_tool('run_code', {'code': control}, ctx, tools['run_code'])
+        assert result.return_value == 'in-mount'
+
+        with pytest.raises(ModelRetry) as raised:
+            await wrapper.call_tool(
+                'run_code', {'code': f"from pathlib import Path\nPath('{escape}').read_text()"}, ctx, tools['run_code']
+            )
+        assert 'sibling-secret-16130' not in str(raised.value)
+
 
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
     """Create a ToolDefinition mimicking the search_tools tool from ToolSearchToolset.
