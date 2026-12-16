@@ -209,7 +209,7 @@ def _can_open_for_writing(path: Path) -> bool:
 
 
 def _can_create_in(folder: Path) -> bool:
-    """Create and remove one named file, not a `tempfile` one: on Windows, `tempfile` on Python 3.11 and 3.12 retries a denied create up to `os.TMP_MAX` times."""
+    """Create and remove one named file, not a `tempfile` one: on Windows, `tempfile` before Python 3.13.13 and 3.14.4 retries a denied create up to `os.TMP_MAX` times."""
     probe = folder / f'.pax-write-check-{uuid.uuid4().hex}'
     try:
         os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
