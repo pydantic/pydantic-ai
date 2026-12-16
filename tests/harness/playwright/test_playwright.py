@@ -1776,6 +1776,21 @@ class TestPrivateAddressBlocking:
             'subresource': None,
         }
 
+    @pytest.mark.parametrize(
+        ('url', 'policy'),
+        [
+            ('chrome://settings/', toolset_module.EgressPolicy(allowed_domains=['example.com'])),
+            ('chrome://settings/', toolset_module.EgressPolicy(blocked_domains=['settings'])),
+            ('ftp://127.0.0.1/file.txt', toolset_module.EgressPolicy()),
+        ],
+    )
+    def test_a_non_web_scheme_is_refused_before_the_address_and_domain_rules(
+        self, url: str, policy: toolset_module.EgressPolicy
+    ) -> None:
+        request = toolset_module.EgressRequest(url=url, kind='navigation')
+        assert policy.refuse(request) == 'URL scheme other than http or https'
+        assert not policy.needs_resolution(request)
+
     async def test_navigate_blocks_private_address_under_open_egress(self) -> None:
         page = _FakePage()
         toolset = _toolset(page)
