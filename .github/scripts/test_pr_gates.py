@@ -724,6 +724,7 @@ class ReviewGitHub:
     # The text of each file at each commit, by `(path, commit)`; a file missing from a commit doesn't exist there.
     texts: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
     on_base: set[str] = field(default_factory=lambda: {OLD_HEAD})
+    symlinks: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
     statuses: list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]] = field(
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
     )
@@ -805,6 +806,9 @@ class ReviewGitHub:
 
     def merge_base(self, base: str, head: str) -> str:
         return head if head in self.on_base else base
+
+    def is_symlink(self, path: str, ref: str) -> bool:
+        return (path, ref) in self.symlinks
 
     def changed_between(self, base: str, head: str) -> set[str] | None:
         return self.compared.get((base, head))
@@ -3309,6 +3313,39 @@ def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files
     other = cooldown_github(pyproject(), pyproject(a=False), path='docs/pyproject.toml.md', reviews=[])
     assert verdicts(other)['cooldown'].summary == ['No file adds or widens a dependency cooldown exemption.']
     assert not verdicts(other)['cooldown'].failures
+
+
+@pytest.mark.parametrize('commit', [OLD_HEAD, HEAD], ids=['base', 'head'])
+def test_a_symlinked_cooldown_file_fails_the_cooldown_gate(commit: str) -> None:
+    github = cooldown_github(pyproject(), pyproject(), reviews=[])
+    github.symlinks.add((PYPROJECT, commit))
+    with pytest.raises(GateError, match='is a symbolic link'):
+        verdicts(github)
+
+
+def test_gh_cli_is_symlink_reads_the_tree_mode_of_the_files_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    def entry(path: str, mode: str) -> dict[str, str]:
+        return {'path': path, 'mode': mode, 'type': 'blob', 'sha': 'c' * 40}
+
+    trees = {
+        'repos/o/r/git/trees/abc:pkg%20x': {
+            'tree': [entry('uv.toml', '120000'), entry('a', '100644')],
+            'truncated': False,
+        },
+        'repos/o/r/git/trees/abc': {'tree': [entry('uv.toml', '100644')], 'truncated': False},
+    }
+
+    def fake_api(self: review_gates.ReviewGhCli, *args: str, **_: object) -> str:
+        if args[-1] not in trees:
+            raise GateError('HTTP 404')
+        return json.dumps(trees[args[-1]])
+
+    monkeypatch.setattr(review_gates.ReviewGhCli, '_api', fake_api)
+    github = review_gates.ReviewGhCli('o/r', 1, 'status-token', None)
+    assert github.is_symlink('pkg x/uv.toml', 'abc')
+    assert not github.is_symlink('pkg x/a', 'abc')
+    assert not github.is_symlink('uv.toml', 'abc')
+    assert not github.is_symlink('gone/uv.toml', 'abc')
 
 
 def test_moving_a_file_away_removes_the_cutoffs_of_its_old_directory() -> None:

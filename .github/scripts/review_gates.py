@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, Protocol
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
@@ -306,6 +306,7 @@ class ReviewGitHub(Protocol):
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def file_text(self, path: str, ref: str) -> str | None: ...
+    def is_symlink(self, path: str, ref: str) -> bool: ...
     def permission(self, login: str) -> str: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
@@ -803,6 +804,16 @@ def cooldown_exemption(
     ]
     if len(files) > MAX_COOLDOWN_FILES:
         raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set a dependency cooldown.')
+    for file in files:
+        merge_base = github.merge_base(pull.base.sha, pull.head.sha)
+        for path, ref in (
+            (file.filename, pull.head.sha),
+            (file.previous_filename or file.filename, merge_base),
+        ):
+            if github.is_symlink(path, ref):
+                raise GateError(
+                    f'{path} is a symbolic link at {ref[:10]}, and uv reads its target, which this gate does not judge.'
+                )
     reads = _CachedReads(github)
     widened, sources = _widened_directories(reads, pull, files)
     if not widened:
@@ -1563,6 +1574,18 @@ class ReviewGhCli(GhCli):
         if repository.mergeQueue.entries.pageInfo.hasNextPage:
             raise GateError('The merge queue holds more entries than one page.')
         return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
+
+    def is_symlink(self, path: str, ref: str) -> bool:
+        """Whether `path` is a symbolic link at `ref`: the contents API follows one, the tree lists its mode."""
+        parent, _, name = path.rpartition('/')
+        try:
+            listing = f'{ref}:{quote(parent)}' if parent else ref
+            tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{listing}'))
+        except GateError as error:
+            if 'HTTP 404' in str(error):
+                return False
+            raise
+        return any(entry.path == name and entry.mode == '120000' for entry in tree.tree)
 
     def changed_between(self, base: str, head: str) -> set[str] | None:
         """The paths that differ between two commits, old names of renames included.

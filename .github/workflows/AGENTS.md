@@ -313,7 +313,8 @@ window. An exemption lets a release that is hours old into the lock, and from th
   `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened key and recording every account. The
   log must trace the branch back to its base, or the gate fails.
 - **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The
-  lockfile's per-index cutoffs, if it records any, are not read. The gate reads no inline metadata of a script
+  lockfile's per-index cutoffs, if it records any, are not read. A changed cooldown file that is a symbolic link at the
+  merge base or the head fails this gate only, and the job, because uv reads its target. The gate reads no inline metadata of a script
   (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer` guards it. The pusher walk compares
   each push's changed paths (one compare read, trusted only when the push's `before` is an ancestor of its `after`)
   and reads a cutoff file only when a push touched one, so a long branch costs a comparison per push. Each file is
