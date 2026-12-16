@@ -44,10 +44,6 @@ class HistoryMirroringMessages(list[ModelMessage]):
         super().__init__(messages)
         self._history = history
 
-    def mark_compacted(self, records: Iterable[str]) -> None:
-        """Keep restated state out of the queue of new statements to record after the hooks."""
-        self._history.state.compacted.update(records)
-
     def detach(self) -> None:
         self._history.messages = None
 

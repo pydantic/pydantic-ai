@@ -5192,8 +5192,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # request produced by the before-chain. The lifecycle also continues with this original
         # object, retaining read-only dispatch fields such as `streaming`.
         original_request_context.model = processed_context.model
-        # Compaction already recorded these statements separately for the model and history.
-        self._step_state_records |= request_state.compacted
         self._step_state_dropped = request_state.dropped(processed_context.messages)
         # A rewrite key's latest statement a hook left out takes the earlier ones it replaced with it, so pruning
         # history can't send the model a value that was withdrawn or replaced since.
