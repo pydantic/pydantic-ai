@@ -44,9 +44,11 @@ class FakeGh:
     def __init__(self, *responses: dict[str, Any]) -> None:
         self.responses = list(responses)
         self.calls: list[tuple[str, ...]] = []
+        self.stdins: list[str] = []
 
-    def __call__(self, *args: str) -> str:
+    def __call__(self, *args: str, stdin: str = '') -> str:
         self.calls.append(args)
+        self.stdins.append(stdin)
         return json.dumps(self.responses.pop(0))
 
 
@@ -94,7 +96,8 @@ def test_reply_posts_the_file_through_rest_and_resolves(
     assert capsys.readouterr().out.splitlines() == ['https://r/1', 'PRRT_1']
     rest = fake.calls[1]
     assert rest[:4] == ('api', '--method', 'POST', 'repos/octo/repo/pulls/7/comments/11/replies')
-    assert rest[4:] == ('-f', 'body=Fixed in abc: `$(rm -rf ~)` stays literal\n')
+    assert rest[4:] == ('--input', '-')
+    assert json.loads(fake.stdins[1]) == {'body': 'Fixed in abc: `$(rm -rf ~)` stays literal\n'}
 
 
 def test_reply_refuses_an_empty_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -152,3 +155,14 @@ def test_resolve_fails_when_the_thread_stays_open(
 def test_graphql_errors_fail(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     assert run(monkeypatch, FakeGh({'errors': [{'message': 'nope'}], 'data': None}), 'resolve', 'PRRT_1') == 1
     assert 'GraphQL error' in capsys.readouterr().err
+
+
+def test_gh_that_cannot_start_is_a_gh_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def missing(*args: Any, **kwargs: Any) -> None:
+        raise FileNotFoundError(2, 'No such file or directory', 'gh')
+
+    monkeypatch.setattr(review_threads.subprocess, 'run', missing)
+    assert review_threads.main(['resolve', 'PRRT_1']) == 1
+    assert 'could not run gh' in capsys.readouterr().err

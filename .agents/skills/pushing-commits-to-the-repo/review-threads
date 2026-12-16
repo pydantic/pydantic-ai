@@ -75,8 +75,11 @@ class GhError(RuntimeError):
     """A `gh` call failed or returned something unexpected."""
 
 
-def gh(*args: str) -> str:
-    result = subprocess.run(['gh', *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
+def gh(*args: str, stdin: str = '') -> str:
+    try:
+        result = subprocess.run(['gh', *args], capture_output=True, text=True, input=stdin, check=False)
+    except OSError as error:
+        raise GhError(f'could not run gh: {error}') from error
     if result.returncode:
         raise GhError(f'gh {" ".join(args[:3])} failed: {result.stderr.strip()}')
     return result.stdout
@@ -136,9 +139,9 @@ def reply(thread_id: str, body: str) -> str:
     repo = node['pullRequest']['repository']['nameWithOwner']
     number = node['pullRequest']['number']
     first = node['comments']['nodes'][0]['databaseId']
-    posted = json.loads(
-        gh('api', '--method', 'POST', f'repos/{repo}/pulls/{number}/comments/{first}/replies', '-f', f'body={body}')
-    )
+    # The body goes on stdin: one argument is capped at 128 KiB on Linux, below GitHub's comment limit.
+    path = f'repos/{repo}/pulls/{number}/comments/{first}/replies'
+    posted = json.loads(gh('api', '--method', 'POST', path, '--input', '-', stdin=json.dumps({'body': body})))
     return posted['html_url']
 
 
