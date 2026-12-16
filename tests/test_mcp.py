@@ -1410,6 +1410,60 @@ class TestMCPToolsetIntegration:
 
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
     @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_concurrent_sampling_stops_at_the_request_limit(self):
+        """Sampling requests a server makes at once are reserved, so only those left under `request_limit` are sent.
+
+        Not a VCR test: it pins the framework's own reservation bookkeeping, which is deterministic and
+        provider-independent, and needs requests held in flight at chosen points a recording can't order.
+        """
+        asked = 6
+        in_flight = asyncio.Event()
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_at_once(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+
+            async def ask() -> None:
+                try:
+                    await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+                except Exception:
+                    # A refused request is the signal that the ones the limit allowed are all in flight.
+                    in_flight.set()
+                    raise
+
+            results = await asyncio.gather(*(ask() for _ in range(asked)), return_exceptions=True)
+            return f'sampled {sum(result is None for result in results)}'
+
+        sampled: list[str] = []
+
+        async def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            if len(sampled) == asked:
+                # Nothing was refused, which is what a request limit that doesn't reserve looks like.
+                in_flight.set()
+            await in_flight.wait()
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_at_once', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        # The run's first request and the four sampling requests fill the limit, so its follow-up request is refused.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 5'):
+                await agent.run('Hello', usage_limits=UsageLimits(request_limit=5), usage=usage)
+        assert len(sampled) == 4
+        assert usage.requests == 5
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
     @pytest.mark.parametrize(
         'in_run_context,expected_usage',
         [

@@ -19,6 +19,7 @@ from pydantic_ai._run_context import (
     _PermissionLayers,  # pyright: ignore[reportPrivateUsage]
     permission_layers,
 )
+from pydantic_ai._usage_reservations import reserved_usage_limits
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
@@ -363,7 +364,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             'trace_include_content': ctx.trace_include_content,
             'instrumentation_version': ctx.instrumentation_version,
             'usage': ctx.usage,
-            'usage_limits': ctx.usage_limits,
+            'usage_limits': reserved_usage_limits(ctx.usage, ctx.usage_limits),
             'deadline': ctx.deadline,
             'loaded_capability_ids': ctx.loaded_capability_ids,
             'discovered_tool_names': ctx.discovered_tool_names,

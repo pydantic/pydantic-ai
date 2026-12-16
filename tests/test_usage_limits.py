@@ -5,6 +5,7 @@ import re
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -42,6 +43,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
+from pydantic_ai._usage_reservations import reserved_requests
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
@@ -50,6 +52,7 @@ from pydantic_ai.capabilities import (
     WrapModelRequestHandler,
 )
 from pydantic_ai.durable_exec import replay_scope
+from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -2387,3 +2390,142 @@ async def test_calling_usage_like_a_v1_method_warns_and_returns_the_usage():
     # A stream builds its usage on each access, so this compares values rather than identity.
     with pytest.warns(PydanticAIDeprecationWarning, match=re.escape('use `.usage` instead of `.usage()`')):
         assert stream.usage() == stream.usage  # pyright: ignore[reportDeprecated]
+
+
+def _request_delegating_agent(*, delegations: int, child_model: FunctionModel) -> Agent[object, str]:
+    """A parent that delegates `delegations` tasks in parallel to a child run sharing its usage and limits."""
+    child = Agent(child_model)
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate', tool_call_id=f'delegate_{i}') for i in range(delegations)]
+            )
+        return ModelResponse(parts=[TextPart('all delegated')])
+
+    parent = Agent(FunctionModel(parent_model))
+
+    @parent.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        result = await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return result.output
+
+    return parent
+
+
+async def _assert_no_requests_reserved(usage: RunUsage) -> None:
+    """A run sharing `usage` can still make the one request left under its limit, so no request is left reserved."""
+    await Agent(TestModel()).run('Go', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1))
+
+
+@pytest.mark.parametrize(
+    ('delegations', 'request_limit', 'expected_sent'),
+    [
+        pytest.param(2, 4, 2, id='within-the-limit'),
+        pytest.param(5, 3, 2, id='parallel-past-the-limit'),
+        pytest.param(2, 3, 2, id='one-past-the-limit'),
+    ],
+)
+async def test_request_limit_is_exact_across_runs_sharing_usage(
+    delegations: int, request_limit: int, expected_sent: int
+) -> None:
+    """Delegate runs sharing the parent's usage count each other's requests in flight, so the limit isn't passed.
+
+    A child's request is held in flight until every delegate has sent one, or one is refused, so the delegates overlap
+    however the event loop schedules them.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs requests held in flight at chosen points a recording can't order.
+    """
+    sent = 0
+    all_sent = asyncio.Event()
+
+    async def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal sent
+        sent += 1
+        if sent == delegations:
+            all_sent.set()
+        await all_sent.wait()
+        return ModelResponse(parts=[TextPart('worked')])
+
+    agent = _request_delegating_agent(delegations=delegations, child_model=FunctionModel(child_model))
+    usage = RunUsage()
+    if delegations <= request_limit - 2:
+        result = await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(request_limit=request_limit))
+        assert result.output == 'all delegated'
+        assert usage.requests == request_limit
+    else:
+        with pytest.raises(
+            UsageLimitExceeded, match=f'The next request would exceed the request_limit of {request_limit}'
+        ):
+            await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(request_limit=request_limit))
+    assert sent == expected_sent
+    await _assert_no_requests_reserved(usage)
+
+
+class _Suspend(BaseException):
+    """Stands in for the exception a durable engine raises to wait, which isn't an `Exception`."""
+
+
+@pytest.mark.parametrize(
+    'failure',
+    [
+        pytest.param(RuntimeError('boom'), id='error'),
+        pytest.param(asyncio.CancelledError(), id='cancel'),
+        pytest.param(_Suspend(), id='suspend'),
+    ],
+)
+async def test_failed_request_releases_its_reservation(failure: BaseException) -> None:
+    """A request that fails, is cancelled or suspends the run leaves nothing reserved, and isn't counted.
+
+    A suspended run must not keep its reservation across the suspension, or the run that resumes counts it twice.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping, which is deterministic and
+    provider-independent, and the failures can't be recorded from a provider.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise failure
+
+    usage = RunUsage()
+    with pytest.raises(type(failure)):
+        await Agent(FunctionModel(model)).run('Go', usage=usage, usage_limits=UsageLimits(request_limit=1))
+    assert usage.requests == 0
+    assert reserved_requests(usage) == 0
+    await _assert_no_requests_reserved(usage)
+
+
+async def test_in_flight_request_stays_out_of_usage_and_the_serialized_run_context() -> None:
+    """While a request is in flight it's reserved in the ledger only: `RunUsage` and the run context a durable unit gets don't carry it.
+
+    A durable unit's `RunContext` is rebuilt from `usage` and `usage_limits`, so the limits it's handed leave out the
+    reserved request instead, and the unit's copy of `usage` is the run's own.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping, which is deterministic and
+    provider-independent, and reads the run context in the middle of a request.
+    """
+    seen: list[tuple[RunUsage, RunUsage, UsageLimits | None, int]] = []
+
+    class Peek(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            serialized = DurableRunContext.serialize_run_context(ctx)
+            seen.append(
+                (
+                    deepcopy(ctx.usage),
+                    deepcopy(serialized['usage']),
+                    serialized['usage_limits'],
+                    reserved_requests(ctx.usage),
+                )
+            )
+            return await handler(request_context)
+
+    usage = RunUsage()
+    await Agent(TestModel(), capabilities=[Peek()]).run('Go', usage=usage, usage_limits=UsageLimits(request_limit=5))
+    [(usage_in_flight, serialized_usage, serialized_limits, reserved)] = seen
+    assert usage_in_flight == RunUsage()
+    assert reserved == 1
+    assert serialized_usage == RunUsage()
+    assert serialized_limits == UsageLimits(request_limit=4)
+    assert reserved_requests(usage) == 0

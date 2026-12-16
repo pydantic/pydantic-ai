@@ -22,7 +22,7 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
-from pydantic_ai._tool_call_reservations import reserved_tool_calls
+from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
@@ -2258,7 +2258,7 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         absolute_cost = (usage.cost or 0) + child.cost_limit
         cost = absolute_cost if cost is None else min(cost, absolute_cost)
     return UsageLimits(
-        request_limit=limit(parent.request_limit, child.request_limit, usage.requests),
+        request_limit=limit(parent.request_limit, child.request_limit, usage.requests + reserved_requests(usage)),
         tool_calls_limit=limit(
             parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)
         ),
