@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from functools import partial
 from typing import Annotated, Literal
 
 import anyio
@@ -416,7 +417,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         scores = await self._has_past_decisions(ctx) if self.past_decisions != () else False
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
             if not scores:
-                answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
+                answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', partial(self._ask, ctx, prompt))
                 review = ApprovalReview(
                     tool_name=call.tool_name,
                     tool_call_id=call.tool_call_id,
@@ -426,7 +427,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                     shadow=self.shadow,
                 )
             else:
-                deny, _ = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._score_deny(ctx, prompt))
+                deny, _ = await ask_claimed(ctx, span, 'approval_reviewer', partial(self._score_deny, ctx, prompt))
                 review = ApprovalReview(
                     tool_name=call.tool_name,
                     tool_call_id=call.tool_call_id,

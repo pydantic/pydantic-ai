@@ -41,8 +41,8 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
 
-AnswerT = TypeVar('AnswerT', JudgeAnswer, float)
-"""What a judge returns: a `JudgeAnswer`, or a score."""
+AnswerT = TypeVar('AnswerT', bound=str | float | None)
+"""What a judge returns: a `JudgeAnswer`, or a score, `None` when its deadline passed."""
 
 SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str, Any]
 """The `ToolSelector` forms an agent spec can express. A predicate is code-only."""
@@ -262,7 +262,7 @@ async def ask_claimed(
     ctx: RunContext[Any],
     span: Span,
     prefix: str,
-    ask: Callable[[], Awaitable[tuple[AnswerT | None, float | None]]],
+    ask: Callable[[], Awaitable[tuple[AnswerT, float | None]]],
 ) -> tuple[AnswerT | None, float | None]:
     """Await `ask` under a `claim_request` claim and record its outcome on `span`.
 
