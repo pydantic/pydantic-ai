@@ -65,6 +65,8 @@ mode. The mode decides what code inside a durable unit, such as a tool, gets:
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
+  Code the call starts that outlives it, such as a task the tool doesn't await, raises a
+  [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
   The value must be serializable by Pydantic. Two calls running at the same time that change the same state raise:
   see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
   `sequential`, unless each parallel call writes its own state.
@@ -392,9 +394,26 @@ durable execution drops its changes on one too.
 class _ToolCallScope:
     store: CapabilityStateValues
     copies: StateCopies
+    # Set once the call has finished and written its changes back, for code the call started that outlives it.
+    closed: bool = False
 
 
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
+
+
+@contextmanager
+def outside_tool_call_scope() -> Generator[None]:
+    """Run capability hooks a tool call fires, such as the `on_activate` of a `load_capability` call, on the run's values.
+
+    Hooks read and change the run's values, not a tool call's copies: a copy is written back even when the call
+    fails, so a failed load's `on_activate` would otherwise leave its `scope='activation'` value to the next load.
+    """
+    previous = _TOOL_CALL_SCOPE.get()
+    _TOOL_CALL_SCOPE.set(None)
+    try:
+        yield
+    finally:
+        _TOOL_CALL_SCOPE.set(previous)
 
 
 class CapabilityStateValues:
@@ -414,26 +433,28 @@ class CapabilityStateValues:
         self._live_copies: dict[int, dict[int, AbstractCapability[Any]]] = {}
         # The (capability, state) pairs a durable unit's change replaces without a conflict check: see `last_writer_wins`.
         self._last_writer_wins: set[tuple[int, int]] = set()
+        # Each retired copy, with the copy that took over its `scope='run'` values.
+        self._successors: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
         self._closed = False
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         """The value of `state` for `capability` in this run, created on first read."""
         self._check_open(state)
         if (copies := self._scope_copies(state)) is not None:
-            return copies.get(self._handle(capability), state)
-        return self._get(self._handle(capability), state)
+            return copies.get(self._owner(capability, state), state)
+        return self._get(self._owner(capability, state), state)
 
     def set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
         """Replace the value of `state` for `capability` in this run."""
         self._check_open(state)
         if (copies := self._scope_copies(state)) is not None:
-            copies.set(self._handle(capability), state, value)
+            copies.set(self._owner(capability, state), state, value)
         else:
-            self._set(self._handle(capability), state, value)
+            self._set(self._owner(capability, state), state, value)
 
     def snapshot(self) -> dict[str, Any]:
         """The serialized `tool_access='copy'` values by `state_key`, for a durable unit to start from."""
-        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+        if (scope := self._open_scope()) is not None:
             return scope.copies.view()
         return self._snapshot()
 
@@ -466,15 +487,18 @@ class CapabilityStateValues:
         # Restored with `set` rather than `reset`, as `recording_unit_side_effects` does: a Temporal workflow torn
         # down while the call is suspended closes it in another `Context`.
         previous = _TOOL_CALL_SCOPE.get()
-        _TOOL_CALL_SCOPE.set(_ToolCallScope(self, copies))
+        scope = _ToolCallScope(self, copies)
+        _TOOL_CALL_SCOPE.set(scope)
         try:
             yield
         except TOOL_CALL_OUTCOMES:
             _TOOL_CALL_SCOPE.set(previous)
+            scope.closed = True
             self._merge_copies(copies)
             raise
         finally:
             _TOOL_CALL_SCOPE.set(previous)
+            scope.closed = True
         self._merge_copies(copies)
 
     def alias(self, source: AbstractCapability[Any], resolved: AbstractCapability[Any]) -> None:
@@ -484,19 +508,15 @@ class CapabilityStateValues:
         handle = self._handle(resolved)
         previous = self._handles.get(id(source))
         live_copies = self._live_copies.setdefault(id(source), {})
-        owners = [source]
         if previous is not None and previous[1] is not handle and id(previous[1]) not in live_copies:
-            # A retired copy, such as one a per-step capability made on an earlier step: its values move to the new
-            # copy, as `scope='run'` state outlasts a deactivation, and a retired owner left behind would hold a
-            # second value under the same `state_key`.
-            owners.insert(0, previous[1])
+            # A copy retired on an earlier step, such as one a per-step capability dropped for a step.
+            self._succeed(previous[1], handle)
         self._handles[id(source)] = (source, handle)
         live_copies[id(handle)] = handle
         # State read in `for_run`, before the copy existed, moves to it.
-        for owner in owners:
-            if (moved := self._values.pop(id(owner), None)) is not None:
-                _, values = self._values.setdefault(id(handle), (handle, {}))
-                values.update(moved[1])
+        if (moved := self._values.pop(id(source), None)) is not None:
+            _, values = self._values.setdefault(id(handle), (handle, {}))
+            values.update(moved[1])
 
     def retire(self, capability: AbstractCapability[Any]) -> None:
         """Record that `capability` and what it wraps left the run's tree, such as when a per-step capability is replaced."""
@@ -506,8 +526,10 @@ class CapabilityStateValues:
         pending = [capability]
         while pending:
             node = pending.pop()
-            for copies in self._live_copies.values():
-                copies.pop(id(node), None)
+            for source_id, copies in self._live_copies.items():
+                if copies.pop(id(node), None) is not None and self._handles[source_id][1] is not node:
+                    # A per-step capability that copied its source again on this step, before retiring this copy.
+                    self._succeed(node, self._handles[source_id][1])
             if isinstance(node, CombinedCapability):
                 pending.extend(node.capabilities)
             elif isinstance(node, WrapperCapability):
@@ -515,16 +537,48 @@ class CapabilityStateValues:
 
     def drop(self, capability: AbstractCapability[Any], scope: CapabilityStateScope) -> None:
         """Drop `capability`'s values of `scope`, so the next read creates them again."""
-        if (entry := self._values.get(id(self._handle(capability)))) is not None:
+        handle = self._handle(capability)
+        if (entry := self._values.get(id(handle))) is not None:
             values = entry[1]
             for state in [state for state in values if state.scope == scope]:
                 del values[state]
+            if not values:
+                # A retired copy left holding nothing must not stay an owner of its `state_key`s.
+                del self._values[id(handle)]
 
     def close(self) -> None:
         """Drop every value at the end of the run, and refuse reads from then on."""
         self._closed = True
         self._values.clear()
         self._handles.clear()
+        self._successors.clear()
+
+    def _succeed(self, retired: AbstractCapability[Any], successor: AbstractCapability[Any]) -> None:
+        """Move `retired`'s `scope='run'` values to `successor`, the copy that replaced it, and read them there from now on.
+
+        `scope='run'` state outlasts a deactivation, and a retired owner left holding it would hold a second value under
+        the same `state_key`. Its `scope='activation'` values stay, for its own `on_deactivate` to release before `drop`
+        removes them, so the successor's activation starts fresh.
+        """
+        self._successors.pop(id(successor), None)
+        self._successors[id(retired)] = (retired, successor)
+        if (entry := self._values.get(id(retired))) is None:
+            return
+        values = entry[1]
+        moved = {state: values.pop(state) for state in [state for state in values if state.scope == 'run']}
+        if not values:
+            del self._values[id(retired)]
+        _, successor_values = self._values.setdefault(id(successor), (successor, {}))
+        successor_values.update(moved)
+
+    def _owner(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> AbstractCapability[Any]:
+        """The capability whose values hold `capability`'s value of `state`."""
+        owner = self._handle(capability)
+        if state.scope == 'run':
+            # A retired copy's hooks, such as its `on_deactivate`, read the run's value the copy after it carries on.
+            while (successor := self._successors.get(id(owner))) is not None:
+                owner = successor[1]
+        return owner
 
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         _, values = self._values.setdefault(id(capability), (capability, {}))
@@ -586,9 +640,25 @@ class CapabilityStateValues:
         return next(iter(matches.values()))
 
     def _scope_copies(self, state: CapabilityState[Any]) -> StateCopies | None:
-        if state.tool_access == 'copy' and (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+        if state.tool_access == 'copy' and (scope := self._open_scope()) is not None:
             return scope.copies
         return None
+
+    def _open_scope(self) -> _ToolCallScope | None:
+        """The scope of the tool call of this run that the current code runs in, if any.
+
+        Raises `UserError` once the call has finished, rather than letting code it started, such as a task it didn't
+        await, change copies the call has already written back.
+        """
+        if (scope := _TOOL_CALL_SCOPE.get()) is None or scope.store is not self:
+            return None
+        if scope.closed:
+            raise UserError(
+                "Capability state with `tool_access='copy'` was used by code that outlived the tool call it started "
+                'in, such as a task the tool started without awaiting it. The call has already written its changes '
+                'back, so a change made now would be lost: await the task before the tool returns.'
+            )
+        return scope
 
     def _check_open(self, state: CapabilityState[Any]) -> None:
         if self._closed:
