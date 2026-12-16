@@ -21,7 +21,7 @@ from typing_extensions import TypeIs
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
-from pydantic_ai.durable_exec._workspace import WorkspaceCall
+from pydantic_ai.durable_exec import WorkspaceCall
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CompactionPart,
