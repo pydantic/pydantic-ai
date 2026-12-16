@@ -637,6 +637,32 @@ def test_deferred_json_content_keeps_text_and_values_without_client_metadata():
     assert text.metadata == structured.metadata == {'source': 'app'}
 
 
+def test_deferred_json_content_drops_client_files_listed_in_a_structured_value():
+    """A file an answer lists inside a `StructuredContent`'s value is checked like the rest of a client's files."""
+    answer = {
+        'kind': 'tool-return',
+        'return_value': 'ok',
+        'content': [
+            {
+                'kind': 'structured-content',
+                'content': 'files',
+                'value': {'uploaded': _FILE_SHAPES['uploaded-file'], 'image': _FILE_SHAPES['image-url']},
+            }
+        ],
+        'file_positions': [['content', 0, 'value', 'uploaded'], ['content', 0, 'value', 'image']],
+    }
+
+    loaded = _RESULTS_ADAPTER.validate_json(json.dumps({'calls': {'c': answer}})).calls['c']
+
+    assert isinstance(loaded, ToolReturn)
+    assert loaded.content == [
+        StructuredContent(
+            value={'image': ImageUrl('https://example.com/a.png', media_type='image/png')},
+            content='files',
+        )
+    ]
+
+
 def test_deferred_results_round_trip_their_values():
     """Results built in Python round-trip through the adapter: plain values as equal data, files capped."""
     plain: JsonValue = [_FILE_SHAPES['document-url'], {'row': _FILE_SHAPES['binary']}]

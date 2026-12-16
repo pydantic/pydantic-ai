@@ -8732,8 +8732,8 @@ def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[A
 
     For a `ToolReturn` a deferred call was answered with in JSON form: whoever answers the call types its files,
     so only `http(s)` URLs are kept, with `force_download` reset, and uploaded files and provider file URLs are
-    dropped, in the return value, in `content` and in `attachments`. As for user prompts, text metadata
-    is removed from `content` and `attachments`.
+    dropped, in the return value, in `content`, in the value of a `StructuredContent` in it, and in `attachments`.
+    As for user prompts, text metadata is removed from `content` and `attachments`.
     """
     schemes = {'http', 'https'}
     keep, return_value = _sanitize_tool_return_content(
@@ -8742,7 +8742,18 @@ def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[A
     content = tool_return.content
     if content is not None and not isinstance(content, str):
         filtered = _filter_user_content(content, schemes, set(), False, set(), set(), set(), [])
-        content = _without_text_metadata(filtered, [])
+        sanitized: list[UserContent] = []
+        for item in _without_text_metadata(filtered, []):
+            if isinstance(item, StructuredContent):
+                # Its value loads files where the answer lists them, at any depth, which the filter above doesn't reach.
+                keeps_value, value = _sanitize_tool_return_content(
+                    item.value, schemes, set(), False, set(), set(), set(), [], []
+                )
+                if not keeps_value:
+                    continue
+                item = replace(item, value=value)
+            sanitized.append(item)
+        content = sanitized
     attachments = _sanitize_attachments(tool_return.attachments, schemes, set(), False, set(), set(), set(), [], [])
     return replace(tool_return, return_value=return_value if keep else None, content=content, attachments=attachments)
 
