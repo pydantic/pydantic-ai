@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRateLimitError,
     ModelTimeoutError,
+    UnexpectedModelBehavior,
     UnsupportedSettingWarning,
     UserError,
 )
@@ -110,12 +111,14 @@ def _groq_model(
 
 
 @requires_groq
-async def test_groq_transcription_url_passthrough_timestamps_and_translate(
-    env: TestEnv, monkeypatch: pytest.MonkeyPatch
-):
-    """Not a VCR test: pins `url=` passthrough, `verbose_json` billing, `x_groq.id`, and translations (live call is in `test_groq_whisper_vcr`)."""
+async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: pins `url=` passthrough, `verbose_json` billing, `x_groq.id`, profile flags, and errors (live call is in `test_groq_whisper_vcr`)."""
     env.set('GROQ_API_KEY', 'test-key')
-    assert GroqTranscriptionModel('whisper-large-v3-turbo', provider='groq').system == 'groq'
+    turbo_model = GroqTranscriptionModel('whisper-large-v3-turbo', provider='groq')
+    assert turbo_model.system == 'groq'
+    assert turbo_model.profile.get('supports_url_passthrough') is True
+    assert turbo_model.profile.get('supports_multiple_languages') is False
+    assert turbo_model.profile.get('supported_timestamp_granularities') == frozenset({'word', 'segment'})
     requests: list[httpx.Request] = []
     model = _groq_model(
         'whisper-large-v3',
@@ -168,18 +171,16 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
     assert seg_res.provider_details is not None and 'words' in seg_res.provider_details
     assert 'segments' not in seg_res.provider_details
 
-    # 3. `groq_task='translate'` routes to `/openai/v1/audio/translations` and `timestamps=False` omits timestamps
+    # 3. `timestamps=False` with `groq_response_format='verbose_json'` omits timestamps and preserves extras
     disabled_res = await model.transcribe(
         AUDIO,
-        settings=GroqTranscriptionSettings(
-            groq_task='translate', groq_response_format='verbose_json', timestamps=False
-        ),
+        settings=GroqTranscriptionSettings(groq_response_format='verbose_json', timestamps=False),
     )
     assert disabled_res.timestamps == []
     assert disabled_res.provider_details is not None
     assert 'segments' in disabled_res.provider_details
     assert 'words' in disabled_res.provider_details
-    assert requests[2].url.path == '/openai/v1/audio/translations'
+    assert requests[2].url.path == '/openai/v1/audio/transcriptions'
 
     # 3b. `profile={'supports_url_passthrough': False}` downloads and uploads bytes instead of forwarding `url`
     groq_no_pt_reqs: list[httpx.Request] = []
@@ -244,9 +245,14 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
     )
     assert (await zero_model.transcribe(AUDIO)).usage == RequestUsage()
 
-    # 6. Validation errors: turbo translate, UploadedFile, unsupported MIME
-    with pytest.raises(UserError, match='whisper-large-v3-turbo'):
-        await json_model.transcribe(AUDIO, settings=GroqTranscriptionSettings(groq_task='translate'))
+    # 6. Validation errors: malformed extras, UploadedFile, unsupported MIME
+    bad_extras_model = _groq_model(
+        'whisper-large-v3-turbo',
+        lambda req: httpx.Response(200, json={'text': 'bad', 'words': [{'word': 'missing_times'}]}),
+        [],
+    )
+    with pytest.raises(UnexpectedModelBehavior, match='Invalid response'):
+        await bad_extras_model.transcribe(AUDIO)
     with pytest.raises(UserError, match='UploadedFile'):
         await json_model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
     with pytest.raises(UserError, match='Groq transcription supports'):
@@ -274,6 +280,10 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
                     'transcription_id': 'tr_123',
                     'audio_duration_secs': 4.5,
                     'entities': [{'text': 'Marcelo', 'entity_type': 'person'}],
+                    'additional_formats': [
+                        {'requested_format': 'srt', 'content': '1\n00:00:00,000 --> 00:00:00,400\nHello\n'}
+                    ],
+                    'speaker_names': {'speaker_0': 'Alice'},
                     'words': [
                         {'text': 'Hello', 'start': 0.0, 'end': 0.4, 'type': 'word', 'speaker_id': 'speaker_0'},
                         {'text': ' ', 'start': 0.4, 'end': 0.45, 'type': 'spacing'},
@@ -294,6 +304,9 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
     model = ElevenLabsTranscriptionModel('scribe_v3', provider=provider)
     assert model.base_url == 'https://api.elevenlabs.io'
     assert model.system == 'elevenlabs'
+    assert model.profile.get('supports_multiple_languages') is True
+    assert model.profile.get('supports_keyterms') is True
+    assert model.profile.get('supported_timestamp_granularities') == frozenset({'word'})
 
     # 1. URL passthrough + secondary languages (v3) + diarize + keyterms + optional settings
     result = await Transcriber(model).transcribe(
@@ -340,6 +353,8 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
         'language_code': 'eng',
         'language_probability': 0.99,
         'entities': [{'text': 'Marcelo', 'entity_type': 'person'}],
+        'additional_formats': [{'requested_format': 'srt', 'content': '1\n00:00:00,000 --> 00:00:00,400\nHello\n'}],
+        'speaker_names': {'speaker_0': 'Alice'},
         'audio_events': [
             {'text': '(laughter)', 'start': 0.45, 'end': 0.9, 'type': 'audio_event', 'speaker_id': 'speaker_0'}
         ],
@@ -359,6 +374,8 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
 
     # 2. Binary upload + scribe_v2 multi-language warning + timestamps=False + explicit granularity + string entity_detection
     v2 = ElevenLabsTranscriptionModel('scribe_v2', provider=provider)
+    assert v2.profile.get('supports_multiple_languages') is False
+    assert v2.profile.get('supports_keyterms') is True
     with pytest.warns(UnsupportedSettingWarning):
         await v2.transcribe(
             AUDIO,
@@ -368,6 +385,10 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
                 elevenlabs_entity_detection='all',
             ),
         )
+    await model.transcribe(AUDIO, settings={'languages': ['en']})
+    assert b'name="secondary_language_codes"' not in requests[-1].content
+    with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
+        await v2.transcribe(AUDIO, settings={'timestamps': 'segment'})
     await v2.transcribe(
         AUDIO,
         settings=ElevenLabsTranscriptionSettings(languages=['en'], elevenlabs_timestamps_granularity='character'),
@@ -381,6 +402,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
             ),
         )
     v1 = ElevenLabsTranscriptionModel('scribe_v1', provider=provider)
+    assert v1.profile.get('supports_keyterms') is False
     with pytest.warns(UnsupportedSettingWarning, match='keyterms'):
         await v1.transcribe(AUDIO, settings=ElevenLabsTranscriptionSettings(keyterms=['Pydantic']))
     assert b'name="keyterms"' not in requests[-1].content
@@ -437,25 +459,21 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
     for reserved_key in ('model_id', 'file', 'cloud_storage_url'):
         with pytest.raises(UserError, match=reserved_key):
             await model.transcribe(AUDIO, settings={'extra_body': {reserved_key: 'hijacked'}})
+    with pytest.raises(UserError, match='`extra_body` must be a dict'):
+        await model.transcribe(AUDIO, settings={'extra_body': 'not-a-dict'})
 
-    err_provider = ElevenLabsProvider(
-        api_key='xi-test',
-        http_client=_httpx2_client(lambda req: httpx2.Response(401, json={'detail': 'invalid key'}), []),
-    )
-    with pytest.raises(ModelAuthenticationError):
-        await ElevenLabsTranscriptionModel('scribe_v2', provider=err_provider).transcribe(AUDIO)
-
-    bad_json_provider = ElevenLabsProvider(
-        api_key='xi-test', http_client=_httpx2_client(lambda req: httpx2.Response(200, text='not json'), [])
-    )
-    with pytest.raises(ModelAPIError, match='Invalid JSON'):
-        await ElevenLabsTranscriptionModel('scribe_v2', provider=bad_json_provider).transcribe(AUDIO)
-
-    non_dict_provider = ElevenLabsProvider(
-        api_key='xi-test', http_client=_httpx2_client(lambda req: httpx2.Response(200, json=[1, 2]), [])
-    )
-    with pytest.raises(ModelAPIError, match='Expected a JSON object'):
-        await ElevenLabsTranscriptionModel('scribe_v2', provider=non_dict_provider).transcribe(AUDIO)
+    el_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
+        (lambda req: httpx2.Response(401, json={'detail': 'invalid key'}), ModelAuthenticationError),
+        (lambda req: httpx2.Response(307, headers={'location': 'https://evil.example/'}), ModelHTTPError),
+        (lambda req: httpx2.Response(200, text='not json'), ModelAPIError),
+        (lambda req: httpx2.Response(200, json=[1, 2]), ModelAPIError),
+        (lambda req: httpx2.Response(200, json={}), UnexpectedModelBehavior),
+        (lambda req: httpx2.Response(200, json={'text': 'ok', 'audio_duration_secs': 'bad'}), UnexpectedModelBehavior),
+    ]
+    for factory, exc in el_error_cases:
+        await_provider = ElevenLabsProvider(api_key='xi-test', http_client=_httpx2_client(factory, []))
+        with pytest.raises(exc):
+            await ElevenLabsTranscriptionModel('scribe_v2', provider=await_provider).transcribe(AUDIO)
 
     def raise_status(req: httpx2.Request) -> httpx2.Response:
         raise httpx2.HTTPStatusError('429', request=req, response=httpx2.Response(429, request=req))
@@ -572,6 +590,10 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     sh_opt_in = DeepgramTranscriptionModel('nova-3', provider=sh_provider, profile={'supports_url_passthrough': True})
     await sh_opt_in.transcribe(AudioUrl('https://example.com/call.wav'))
     assert json.loads(sh_requests[0].content) == {'url': 'https://example.com/call.wav'}
+    eu_provider = DeepgramProvider(api_key='dg-test', base_url='https://api.eu.deepgram.com')
+    assert DeepgramTranscriptionModel('nova-3', provider=eu_provider).profile.get('supports_url_passthrough') is True
+    assert model.profile.get('supports_multiple_languages') is True
+    assert model.profile.get('supports_keyterms') is True
     assert res.text == 'Hello world.\nSecond channel.'
     assert res.language == 'en'
     assert res.provider_response_id == 'dg_req_1'
@@ -790,8 +812,10 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
 
     dg_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
         (lambda req: httpx2.Response(401, json={'err_msg': 'bad key'}), ModelAuthenticationError),
+        (lambda req: httpx2.Response(307, headers={'location': 'https://evil.example/'}), ModelHTTPError),
         (lambda req: httpx2.Response(200, text='bad json'), ModelAPIError),
         (lambda req: httpx2.Response(200, json=['not', 'dict']), ModelAPIError),
+        (lambda req: httpx2.Response(200, json={'metadata': {}}), UnexpectedModelBehavior),
     ]
     for resp_factory, exc in dg_error_cases:
         p = DeepgramProvider(api_key='k', http_client=_httpx2_client(resp_factory, []))
@@ -859,6 +883,9 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     )
     assert model.base_url == 'https://api.cohere.com'
     assert model.system == 'cohere'
+    assert model.profile.get('supports_timestamps') is True
+    assert model.profile.get('supported_timestamp_granularities') == frozenset({'word'})
+    assert model.profile.get('supports_multiple_languages') is False
 
     # 1. `cohere-transcribe-2.0` with word timestamps, `cohere_transcript_mode`, `cohere_temperature`, multi-language warning
     with pytest.warns(UnsupportedSettingWarning, match='single language'):
@@ -927,6 +954,8 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     v1_model = _cohere_model(
         'cohere-transcribe-03-2026', lambda req: httpx.Response(200, json={'text': 'Bonjour.'}), v1_requests
     )
+    assert v1_model.profile.get('supports_timestamps') is False
+    assert v1_model.profile.get('supported_timestamp_granularities') == frozenset()
     with pytest.raises(UserError, match='requires `languages`'):
         await v1_model.transcribe(AUDIO)
     with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
@@ -950,6 +979,7 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
         (lambda req: httpx.Response(307, headers={'location': 'https://evil.example/'}), ModelHTTPError),
         (lambda req: httpx.Response(200, text='not json'), ModelAPIError),
         (lambda req: httpx.Response(200, json=['not', 'dict']), ModelAPIError),
+        (lambda req: httpx.Response(200, json={}), UnexpectedModelBehavior),
     ]
     for factory, exc in cohere_error_cases:
         with pytest.raises(exc):

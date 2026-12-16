@@ -53,7 +53,7 @@ the provider (accepted by custom [`TranscriptionModel`][pydantic_ai.transcriptio
 the audio is encoded, so `BinaryContent` must carry an audio type, or a video type for containers like MP4 and WebM
 whose audio track is transcribed.
 
-Providers that fetch remote URLs directly (Groq, ElevenLabs, and Deepgram) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set.
+Providers that fetch remote URLs directly (Groq, ElevenLabs, and hosted Deepgram endpoints) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set.
 OpenAI and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
 file).
 
@@ -86,7 +86,7 @@ recognizes for autocompletion; any other name is passed through unchanged.
 | Provider | Prefix | Install Extra | Env Var | URL Passthrough | `UploadedFile` | Diarization | Timestamps | Keyterms | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [OpenAI](#openai) | `openai:`, `azure:`, `gateway/openai:` | `openai` | `OPENAI_API_KEY` | No | No | No | `whisper-1` (`word`, `segment`) | No | `gpt-transcribe` supports multi-language hints |
-| [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | No | `word`, `segment` | No | `whisper-large-v3` also supports `groq_task='translate'` |
+| [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | No | `word`, `segment` | No | `whisper-large-v3-turbo` and `whisper-large-v3` |
 | [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | No | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
 | [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | No | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
 | [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
@@ -150,8 +150,7 @@ from pydantic_ai import Transcriber
 transcriber = Transcriber('groq:whisper-large-v3-turbo')
 ```
 
-It supports remote URL passthrough, word and segment timestamps, `groq_prompt`, and `groq_task='translate'` on
-`whisper-large-v3`.
+It supports remote URL passthrough, word and segment timestamps, `groq_prompt`, and `groq_temperature`.
 
 ### ElevenLabs
 
@@ -263,25 +262,24 @@ transcriber = Transcriber(model)
 ### Provider-Specific Settings
 
 Each adapter exposes a `TranscriptionSettings` subclass with provider-prefixed fields — see the
-[transcription API reference](api/transcription.md). For example,
-[`OpenAITranscriptionSettings`][pydantic_ai.transcription.openai.OpenAITranscriptionSettings] adds `openai_prompt`,
-`openai_temperature`, and `openai_response_format` (note: OpenAI has deprecated `whisper-1` with a scheduled shutdown on
-2027-02-26; for timestamps on Whisper models after that date, use `groq:whisper-large-v3-turbo` or another provider
-above):
+[transcription API reference](api/transcription.md). Pass `timestamps='word'` and `diarize=True` on a
+provider such as [`DeepgramTranscriptionModel`][pydantic_ai.transcription.deepgram.DeepgramTranscriptionModel] to get
+speaker-attributed word timestamps:
 
-```python {title="openai_transcription_timestamps.py"}
+```python {title="deepgram_transcription_timestamps.py"}
 from pydantic_ai import BinaryContent, Transcriber
-from pydantic_ai.transcription.openai import OpenAITranscriptionSettings
+from pydantic_ai.transcription.deepgram import DeepgramTranscriptionSettings
 
-transcriber = Transcriber('openai:whisper-1')
+transcriber = Transcriber('deepgram:nova-3')
 
 
 async def print_subtitles(audio: BinaryContent) -> None:
     result = await transcriber.transcribe(
         audio,
-        settings=OpenAITranscriptionSettings(
-            openai_prompt='Pydantic, Logfire',
-            timestamps='segment',
+        settings=DeepgramTranscriptionSettings(
+            timestamps='word',
+            diarize=True,
+            deepgram_smart_format=True,
         ),
     )
     for ts in result.timestamps:

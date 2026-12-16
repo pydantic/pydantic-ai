@@ -1,24 +1,29 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Required, cast
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter, with_config
+from typing_extensions import TypedDict
 
-from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
+    AUDIO_FILE_EXTENSIONS,
+    build_timestamp,
     download_audio_bytes,
     merge_extra_query,
     merge_headers,
-    normalize_media_type,
-    warn_dropped_languages,
+    post_json,
+    resolve_audio_extension,
+    resolve_single_language,
+    serialize_form_value,
+    validate_extra_body,
     warn_unsupported_common_settings,
 )
 from .base import TranscriptionInput, TranscriptionModel
@@ -44,17 +49,36 @@ LatestCohereTranscriptionModelNames = Literal[
 CohereTranscriptionModelName = str | LatestCohereTranscriptionModelNames
 """Possible Cohere transcription model names."""
 
+# Cohere `/v2/audio/transcriptions` accepts flac, mp3, mpeg, mpga, ogg, and wav:
+# https://docs.cohere.com/reference/create-transcription
+_COHERE_SUPPORTED_EXTENSIONS = frozenset({'flac', 'mp3', 'mpeg', 'mpga', 'ogg', 'wav'})
 _FILE_EXTENSIONS: dict[str, str] = {
-    'audio/flac': 'flac',
-    'audio/x-flac': 'flac',
-    'audio/mpeg': 'mp3',
-    'audio/mp3': 'mp3',
-    'audio/mpga': 'mpga',
-    'audio/ogg': 'ogg',
-    'audio/wav': 'wav',
-    'audio/x-wav': 'wav',
-    'audio/wave': 'wav',
+    media_type: ext for media_type, ext in AUDIO_FILE_EXTENSIONS.items() if ext in _COHERE_SUPPORTED_EXTENSIONS
 }
+
+
+class _CohereWord(TypedDict, total=False):
+    word: str | None
+    text: str | None
+    start: float | None
+    end: float | None
+
+
+@with_config(ConfigDict(extra='allow'))
+class _CohereSegment(TypedDict, total=False):
+    text: str | None
+    words: list[_CohereWord] | None
+
+
+class _CohereResponse(TypedDict, total=False):
+    text: Required[str]
+    language: str | None
+    duration: float | None
+    words: list[_CohereWord] | None
+    segments: list[_CohereSegment] | None
+
+
+_COHERE_RESPONSE_ADAPTER = TypeAdapter(_CohereResponse)
 
 
 class CohereTranscriptionSettings(TranscriptionSettings, total=False):
@@ -105,6 +129,10 @@ class CohereTranscriptionModel(TranscriptionModel):
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
+        # `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano` support `verbose_json` word
+        # timestamps, whereas `cohere-transcribe-03-2026` returns text only; neither supports multi-language
+        # hints, URL passthrough, uploaded files, diarization, or keyterms:
+        # https://docs.cohere.com/reference/create-transcription
         supports_timestamps = self._model_name != 'cohere-transcribe-03-2026'
         return {
             'supports_multiple_languages': False,
@@ -159,65 +187,48 @@ class CohereTranscriptionModel(TranscriptionModel):
         headers: dict[str, str],
         params: tuple[tuple[str, str], ...] | None,
         timeout: float | None,
-    ) -> tuple[dict[str, Any], str | None]:
+    ) -> tuple[_CohereResponse, str | None]:
         http_client: httpx.AsyncClient = (
             self._provider.client._client_wrapper.httpx_client.httpx_client  # pyright: ignore[reportPrivateUsage]
         )
         url = f'{self.base_url}/v2/audio/transcriptions'
-        try:
-            if timeout is not None:
-                response = await http_client.post(
-                    url, headers=headers, params=params, files=multipart, timeout=timeout, follow_redirects=False
-                )
-            else:
-                response = await http_client.post(
-                    url, headers=headers, params=params, files=multipart, follow_redirects=False
-                )
-        except httpx.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx.TimeoutException)
-            ) from e
-
-        if response.status_code >= 300:
-            raise _model_errors.transport_status_error(self.model_name, response)
-
-        try:
-            payload = response.json()
-        except ValueError as e:
-            raise ModelAPIError(model_name=self.model_name, message=f'Invalid JSON response: {e}') from e
-        if not isinstance(payload, dict):
-            raise ModelAPIError(
-                model_name=self.model_name, message=f'Expected a JSON object response, got: {payload!r}'
-            )
-        request_id = response.headers.get('x-request-id') or response.headers.get('x-debug-trace-id')
-        return cast(dict[str, Any], payload), request_id
+        payload, response_headers = await post_json(
+            http_client,
+            url,
+            model_name=self.model_name,
+            response_adapter=_COHERE_RESPONSE_ADAPTER,
+            headers=headers,
+            params=params,
+            files=multipart,
+            timeout=timeout,
+        )
+        request_id = response_headers.get('x-request-id') or response_headers.get('x-debug-trace-id')
+        return payload, request_id
 
     def _map_response(
         self,
-        payload: dict[str, Any],
+        payload: _CohereResponse,
         settings: CohereTranscriptionSettings,
         *,
         request_id: str | None,
     ) -> TranscriptionResult:
         timestamps = _map_timestamps(payload, settings.get('timestamps'))
         duration = payload.get('duration')
-        if isinstance(duration, (int, float)):
-            usage = RequestUsage(audio_seconds=float(duration)) if duration > 0 else RequestUsage()
+        if duration is not None:
+            usage = RequestUsage(audio_seconds=duration) if duration > 0 else RequestUsage()
         else:
             usage = RequestUsage(unmeasured_requests=1)
 
         language = payload.get('language')
         provider_details: dict[str, Any] = {}
-        if isinstance(duration, (int, float)):
+        if duration is not None:
             provider_details['duration'] = duration
-        if isinstance(segments := payload.get('segments'), list) and segments:
+        if segments := payload.get('segments'):
             provider_details['segments'] = segments
 
         return TranscriptionResult(
-            str(payload.get('text') or ''),
-            language=language if isinstance(language, str) and language and language != 'auto' else None,
+            payload['text'],
+            language=language if language and language != 'auto' else None,
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,
@@ -235,14 +246,15 @@ async def _build_multipart(
     profile: TranscriptionModelProfile,
 ) -> list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]]:
     data, media_type = await download_audio_bytes(audio)
-    base_media_type = normalize_media_type(media_type)
-    extension = _FILE_EXTENSIONS.get(base_media_type)
-    if extension is None:
-        raise UserError(
-            f'Cohere transcription supports FLAC, MP3, MPEG, MPGA, Ogg, and WAV audio, got media type {media_type!r}'
-        )
+    extension, base_media_type = resolve_audio_extension(
+        media_type,
+        _FILE_EXTENSIONS,
+        error_message='Cohere transcription supports FLAC, MP3, MPEG, MPGA, Ogg, and WAV audio',
+    )
 
-    # Cohere's multipart parser requires all form fields to appear before the `file` part.
+    # Observed against `POST https://api.cohere.com/v2/audio/transcriptions`
+    # (https://docs.cohere.com/reference/create-transcription): Cohere's streaming multipart parser
+    # rejects form fields placed after `file`.
     multipart: list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]] = [
         ('model', (None, model_name)),
     ]
@@ -252,24 +264,13 @@ async def _build_multipart(
 
 
 def _resolve_language(model_name: str, settings: CohereTranscriptionSettings) -> str:
-    languages = settings.get('languages')
-    if languages:
-        if len(languages) > 1:
-            warn_dropped_languages(model_name, stacklevel=5)
-        return languages[0]
+    if (selected := resolve_single_language(model_name, settings.get('languages'), stacklevel=6)) is not None:
+        return selected
+    # `cohere-transcribe-2.0` models accept `language='auto'`, whereas `cohere-transcribe-03-2026`
+    # requires an explicit ISO-639-1 language: https://docs.cohere.com/docs/audio-transcription-quickstart
     if model_name == 'cohere-transcribe-03-2026':
         raise UserError("Cohere model 'cohere-transcribe-03-2026' requires `languages` (e.g. `['en']`).")
     return 'auto'
-
-
-def _extract_extra_body(settings: CohereTranscriptionSettings) -> dict[str, Any] | None:
-    extra_body = settings.get('extra_body')
-    if not isinstance(extra_body, dict):
-        return None
-    extra_dict = cast(dict[str, Any], extra_body)
-    if 'file' in extra_dict:
-        raise UserError('Cannot override `file` via `extra_body`; pass audio via the `audio` argument.')
-    return extra_dict
 
 
 def _append_fields(
@@ -279,7 +280,11 @@ def _append_fields(
     profile: TranscriptionModelProfile,
 ) -> None:
     multipart.append(('language', (None, _resolve_language(model_name, settings))))
-    extra_dict = _extract_extra_body(settings)
+    extra_dict = validate_extra_body(
+        settings.get('extra_body'),
+        forbidden={'file'},
+        forbidden_error='Cannot override `file` via `extra_body`; pass audio via the `audio` argument.',
+    )
 
     if profile.get('supports_timestamps') and (not extra_dict or 'response_format' not in extra_dict):
         multipart.append(('response_format', (None, 'verbose_json')))
@@ -292,33 +297,33 @@ def _append_fields(
 
     if extra_dict:
         for key, value in extra_dict.items():
-            multipart.append((key, (None, json.dumps(value) if isinstance(value, (dict, list)) else str(value))))
+            multipart.append((key, (None, serialize_form_value(value))))
 
 
 def _map_timestamps(
-    payload: dict[str, Any], timestamps_setting: bool | Literal['word', 'segment'] | None
+    payload: _CohereResponse, timestamps_setting: bool | Literal['word', 'segment'] | None
 ) -> list[SpeechTimestamp]:
     if timestamps_setting is False:
         return []
-    raw_words: list[dict[str, Any]] = []
-    if isinstance(top_words := payload.get('words'), list):
-        raw_words.extend(cast(list[dict[str, Any]], top_words))
-    elif isinstance(segments := payload.get('segments'), list):
-        for seg in cast(list[dict[str, Any]], segments):
-            if isinstance(seg_words := seg.get('words'), list):
-                raw_words.extend(cast(list[dict[str, Any]], seg_words))
+    raw_words: list[_CohereWord] = []
+    if (top_words := payload.get('words')) is not None:
+        raw_words.extend(top_words)
+    elif (segments := payload.get('segments')) is not None:
+        for seg in segments:
+            if seg_words := seg.get('words'):
+                raw_words.extend(seg_words)
 
     mapped: list[SpeechTimestamp] = []
     for item in raw_words:
         start = item.get('start')
         end = item.get('end')
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        if start is None or end is None:
             continue
         mapped.append(
-            SpeechTimestamp(
-                text=str(item.get('word') or item.get('text') or ''),
-                start_ms=round(float(start) * 1000),
-                duration_ms=max(0, round((float(end) - float(start)) * 1000)),
+            build_timestamp(
+                item.get('word') or item.get('text') or '',
+                start,
+                end,
                 granularity='word',
             )
         )

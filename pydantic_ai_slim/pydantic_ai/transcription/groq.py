@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Required, cast
 
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AudioUrl, SpeechTimestamp, SpeechTimestampGranularity, VideoUrl
+from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
+from typing_extensions import TypedDict
+
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.messages import AudioUrl, SpeechTimestampGranularity, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
+    AUDIO_FILE_EXTENSIONS,
+    TimedTextItem,
     download_audio_bytes,
-    normalize_media_type,
-    warn_dropped_languages,
+    map_verbose_timestamps,
+    resolve_audio_extension,
+    resolve_single_language,
     warn_unsupported_common_settings,
 )
 from .base import TranscriptionInput, TranscriptionModel
@@ -23,7 +29,7 @@ from .settings import TranscriptionSettings
 
 try:
     from groq import NOT_GIVEN, AsyncGroq, NotGiven
-    from groq.types.audio import Transcription as GroqTranscription, Translation as GroqTranslation
+    from groq.types.audio import Transcription as GroqTranscription
 
     from pydantic_ai.models.groq import _map_api_errors  # pyright: ignore[reportPrivateUsage]
 except ImportError as _import_error:
@@ -41,25 +47,33 @@ LatestGroqTranscriptionModelNames = Literal[
 GroqTranscriptionModelName = str | LatestGroqTranscriptionModelNames
 """Possible Groq transcription model names."""
 
-_FILE_EXTENSIONS: dict[str, str] = {
-    'audio/flac': 'flac',
-    'audio/x-flac': 'flac',
-    'audio/mpeg': 'mp3',
-    'audio/mp3': 'mp3',
-    'audio/mpga': 'mpga',
-    'audio/mp4': 'm4a',
-    'audio/m4a': 'm4a',
-    'audio/x-m4a': 'm4a',
-    'audio/mp4a-latm': 'm4a',
-    'audio/ogg': 'ogg',
-    'audio/wav': 'wav',
-    'audio/x-wav': 'wav',
-    'audio/wave': 'wav',
-    'audio/webm': 'webm',
-    'video/webm': 'webm',
-    'video/mp4': 'mp4',
-    'video/mpeg': 'mpeg',
-}
+
+class _GroqWord(TypedDict):
+    word: Required[str]
+    start: Required[float]
+    end: Required[float]
+
+
+@with_config(ConfigDict(extra='allow'))
+class _GroqSegment(TypedDict):
+    text: Required[str]
+    start: Required[float]
+    end: Required[float]
+
+
+class _XGroqMeta(TypedDict, total=False):
+    id: str | None
+
+
+class _GroqTranscriptionExtras(TypedDict, total=False):
+    duration: float | None
+    language: str | None
+    words: list[_GroqWord] | None
+    segments: list[_GroqSegment] | None
+    x_groq: _XGroqMeta | None
+
+
+_GROQ_EXTRAS_ADAPTER = TypeAdapter(_GroqTranscriptionExtras)
 
 
 class GroqTranscriptionSettings(TranscriptionSettings, total=False):
@@ -76,11 +90,6 @@ class GroqTranscriptionSettings(TranscriptionSettings, total=False):
     groq_response_format: Literal['json', 'verbose_json']
     """Response format to request. Defaults to `'verbose_json'` (zero extra latency for segments on Groq,
     and required so Groq returns `duration` for billing and `language`).
-    """
-
-    groq_task: Literal['transcribe', 'translate']
-    """`'transcribe'` (default) keeps the source language; `'translate'` translates audio to English
-    via `/openai/v1/audio/translations` (supported by `whisper-large-v3`, not `whisper-large-v3-turbo`).
     """
 
 
@@ -119,6 +128,10 @@ class GroqTranscriptionModel(TranscriptionModel):
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
+        # Verified against `groq.types.audio.transcription_create_params.TranscriptionCreateParams`
+        # (single `language` str, `url` field for remote audio, `word` and `segment`
+        # `timestamp_granularities` with `verbose_json`, no diarization/uploaded files/keyterms)
+        # and https://console.groq.com/docs/speech-to-text.
         return {
             'supports_multiple_languages': False,
             'supports_url_passthrough': True,
@@ -150,73 +163,66 @@ class GroqTranscriptionModel(TranscriptionModel):
     async def transcribe(
         self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
     ) -> TranscriptionResult:
-        """Transcribe (or translate) audio using Groq's Whisper API."""
+        """Transcribe audio using Groq's Whisper API."""
         check_allow_model_requests()
         settings = cast(GroqTranscriptionSettings, self.prepare_transcribe(audio, settings))
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, settings, profile)
 
-        task = settings.get('groq_task', 'transcribe')
-        if task == 'translate' and self.model_name == 'whisper-large-v3-turbo':
-            raise UserError(
-                "Groq model 'whisper-large-v3-turbo' does not support `groq_task='translate'`; use 'whisper-large-v3'."
-            )
-
         file, url = await _prepare_groq_audio(audio, profile)
         timestamps_setting = settings.get('timestamps')
         response_format = _resolve_response_format(settings, timestamps_setting)
+        language = resolve_single_language(self.model_name, settings.get('languages'), stacklevel=4)
         prompt = settings.get('groq_prompt')
         timeout = settings.get('timeout')
+        granularities: list[Literal['word', 'segment']] | NotGiven = (
+            [timestamps_setting]
+            if response_format == 'verbose_json' and isinstance(timestamps_setting, str)
+            else NOT_GIVEN
+        )
 
         with _map_api_errors(self.model_name), map_decode_errors(self.model_name):
-            response: GroqTranscription | GroqTranslation
-            if task == 'translate':
-                response = await self._client.audio.translations.create(
-                    model=self.model_name,
-                    file=file,
-                    url=url,
-                    prompt=prompt if prompt is not None else NOT_GIVEN,
-                    response_format=response_format,
-                    temperature=settings.get('groq_temperature', NOT_GIVEN),
-                    timeout=timeout if timeout is not None else NOT_GIVEN,
-                    extra_headers=settings.get('extra_headers'),
-                    extra_body=settings.get('extra_body'),
-                )
-            else:
-                language = _resolve_language(self.model_name, settings.get('languages'))
-                granularities: list[Literal['word', 'segment']] | NotGiven = (
-                    [timestamps_setting]
-                    if response_format == 'verbose_json' and isinstance(timestamps_setting, str)
-                    else NOT_GIVEN
-                )
-                response = await self._client.audio.transcriptions.create(
-                    model=self.model_name,
-                    file=file,
-                    url=url,
-                    language=language,
-                    prompt=prompt if prompt is not None else NOT_GIVEN,
-                    response_format=response_format,
-                    temperature=settings.get('groq_temperature', NOT_GIVEN),
-                    timestamp_granularities=granularities,
-                    timeout=timeout if timeout is not None else NOT_GIVEN,
-                    extra_headers=settings.get('extra_headers'),
-                    extra_body=settings.get('extra_body'),
-                )
+            response = await self._client.audio.transcriptions.create(
+                model=self.model_name,
+                file=file,
+                url=url,
+                language=language if language is not None else NOT_GIVEN,
+                prompt=prompt if prompt is not None else NOT_GIVEN,
+                response_format=response_format,
+                temperature=settings.get('groq_temperature', NOT_GIVEN),
+                timestamp_granularities=granularities,
+                timeout=timeout if timeout is not None else NOT_GIVEN,
+                extra_headers=settings.get('extra_headers'),
+                extra_body=settings.get('extra_body'),
+            )
 
         return self._map_response(check_json_response(self.model_name, response), timestamps_setting)
 
     def _map_response(
         self,
-        response: GroqTranscription | GroqTranslation,
+        response: GroqTranscription,
         timestamps_setting: bool | SpeechTimestampGranularity | None,
     ) -> TranscriptionResult:
-        extra: dict[str, Any] = dict(response.model_extra or {})
+        try:
+            extra = _GROQ_EXTRAS_ADAPTER.validate_python(response.model_extra or {})
+        except ValidationError as e:
+            raise UnexpectedModelBehavior(f'Invalid response from {self.model_name}: {e}') from e
+
         duration = extra.get('duration')
         language = extra.get('language')
         x_groq = extra.get('x_groq')
-        provider_response_id: Any = cast(dict[str, Any], x_groq).get('id') if isinstance(x_groq, dict) else None
+        provider_response_id = x_groq.get('id') if x_groq is not None else None
 
-        timestamps, extra_timestamps = _map_timestamps(extra, timestamps_setting)
+        raw_words = extra.get('words')
+        raw_segments = extra.get('segments')
+        words = [TimedTextItem(w['word'], w['start'], w['end'], dict(w)) for w in raw_words] if raw_words else None
+        segments = (
+            [TimedTextItem(s['text'], s['start'], s['end'], dict(s)) for s in raw_segments] if raw_segments else None
+        )
+        timestamps, extra_timestamps = map_verbose_timestamps(
+            words=words, segments=segments, timestamps_setting=timestamps_setting
+        )
+
         provider_details: dict[str, Any] = {}
         if language is not None:
             provider_details['language'] = language
@@ -224,20 +230,20 @@ class GroqTranscriptionModel(TranscriptionModel):
             provider_details['duration'] = duration
         provider_details.update(extra_timestamps)
 
-        if isinstance(duration, (int, float)):
-            usage = RequestUsage(audio_seconds=float(duration)) if duration > 0 else RequestUsage()
+        if duration is not None:
+            usage = RequestUsage(audio_seconds=duration) if duration > 0 else RequestUsage()
         else:
             usage = RequestUsage(unmeasured_requests=1)
 
         return TranscriptionResult(
             response.text,
-            language=language if isinstance(language, str) and language else None,
+            language=language or None,
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,
             provider_name=self.system,
             provider_url=self.base_url,
-            provider_response_id=provider_response_id if isinstance(provider_response_id, str) else None,
+            provider_response_id=provider_response_id,
             provider_details=provider_details or None,
         )
 
@@ -249,13 +255,12 @@ async def _prepare_groq_audio(
     if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download and profile.get('supports_url_passthrough'):
         return NOT_GIVEN, audio.url
     data, media_type = await download_audio_bytes(audio)
-    base_media_type = normalize_media_type(media_type)
-    extension = _FILE_EXTENSIONS.get(base_media_type)
-    if extension is None:
-        raise UserError(
-            'Groq transcription supports FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM audio, '
-            f'got media type {media_type!r}'
-        )
+    # Verified against `groq.types.audio.transcription_create_params.TranscriptionCreateParams` (`file` formats).
+    extension, base_media_type = resolve_audio_extension(
+        media_type,
+        AUDIO_FILE_EXTENSIONS,
+        error_message='Groq transcription supports FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM audio',
+    )
     return (f'audio.{extension}', data, base_media_type), NOT_GIVEN
 
 
@@ -267,65 +272,3 @@ def _resolve_response_format(
     if explicit is not None:
         return explicit
     return 'json' if timestamps_setting is False else 'verbose_json'
-
-
-def _resolve_language(model_name: str, languages: list[str] | None) -> str | NotGiven:
-    if not languages:
-        return NOT_GIVEN
-    if len(languages) > 1:
-        warn_dropped_languages(model_name, stacklevel=3)
-    return languages[0]
-
-
-def _map_groq_words(words: list[dict[str, Any]]) -> list[SpeechTimestamp]:
-    return [
-        SpeechTimestamp(
-            text=str(word['word']),
-            start_ms=round(float(word['start']) * 1000),
-            duration_ms=max(0, round((float(word['end']) - float(word['start'])) * 1000)),
-            granularity='word',
-        )
-        for word in words
-    ]
-
-
-def _map_groq_segments(segments: list[dict[str, Any]]) -> list[SpeechTimestamp]:
-    return [
-        SpeechTimestamp(
-            text=str(segment['text']),
-            start_ms=round(float(segment['start']) * 1000),
-            duration_ms=max(0, round((float(segment['end']) - float(segment['start'])) * 1000)),
-            granularity='segment',
-        )
-        for segment in segments
-    ]
-
-
-def _groq_extra_details(
-    *,
-    segments: list[dict[str, Any]] | None = None,
-    words: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    extra: dict[str, Any] = {}
-    if segments:
-        extra['segments'] = segments
-    if words:
-        extra['words'] = words
-    return extra
-
-
-def _map_timestamps(
-    extra: dict[str, Any],
-    timestamps_setting: bool | SpeechTimestampGranularity | None,
-) -> tuple[list[SpeechTimestamp], dict[str, Any]]:
-    raw_words = extra.get('words')
-    raw_segments = extra.get('segments')
-    words = cast(list[dict[str, Any]], raw_words) if isinstance(raw_words, list) else None
-    segments = cast(list[dict[str, Any]], raw_segments) if isinstance(raw_segments, list) else None
-    if timestamps_setting is False:
-        return [], _groq_extra_details(segments=segments, words=words)
-    if words and (timestamps_setting == 'word' or not segments):
-        return _map_groq_words(words), _groq_extra_details(segments=segments)
-    if segments:
-        return _map_groq_segments(segments), _groq_extra_details(words=words)
-    return [], {}

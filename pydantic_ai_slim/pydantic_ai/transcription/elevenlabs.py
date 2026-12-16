@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Required, cast
 
-import httpx2
+from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
+from typing_extensions import TypedDict
 
-from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import AudioUrl, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
@@ -15,11 +14,15 @@ from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
+    build_timestamp,
     download_audio_bytes,
     merge_extra_query,
     merge_headers,
     normalize_media_type,
-    warn_dropped_languages,
+    post_json,
+    resolve_single_language,
+    serialize_form_value,
+    validate_extra_body,
     warn_unsupported_common_settings,
 )
 from .base import TranscriptionInput, TranscriptionModel
@@ -37,6 +40,39 @@ LatestElevenLabsTranscriptionModelNames = Literal[
 
 ElevenLabsTranscriptionModelName = str | LatestElevenLabsTranscriptionModelNames
 """Possible ElevenLabs transcription model names."""
+
+
+@with_config(ConfigDict(extra='allow'))
+class _ElevenLabsWord(TypedDict, total=False):
+    text: Required[str]
+    start: float | None
+    end: float | None
+    type: str | None
+    speaker_id: str | None
+
+
+@with_config(ConfigDict(extra='allow'))
+class _ElevenLabsChannelTranscript(TypedDict, total=False):
+    text: Required[str]
+    language_code: str | None
+    language_probability: float | None
+    words: list[_ElevenLabsWord] | None
+
+
+class _ElevenLabsResponse(TypedDict, total=False):
+    text: str | None
+    language_code: str | None
+    language_probability: float | None
+    transcription_id: str | None
+    audio_duration_secs: float | None
+    words: list[_ElevenLabsWord] | None
+    transcripts: list[_ElevenLabsChannelTranscript] | None
+    entities: JsonValue | None
+    additional_formats: JsonValue | None
+    speaker_names: JsonValue | None
+
+
+_ELEVENLABS_RESPONSE_ADAPTER = TypeAdapter(_ElevenLabsResponse)
 
 
 class ElevenLabsTranscriptionSettings(TranscriptionSettings, total=False):
@@ -113,7 +149,13 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
+        # Scribe v3 adds `secondary_language_codes` for multi-language hints:
+        # https://elevenlabs.io/docs/overview/capabilities/speech-to-text
         is_v3 = self._model_name.startswith('scribe_v3')
+        # `keyterms` prompting is supported on Scribe v2 and later, not Scribe v1;
+        # batch `/v1/speech-to-text` supports `cloud_storage_url`, `diarize`, and
+        # `timestamps_granularity` (`none`, `word`, `character` — no `segment`):
+        # https://elevenlabs.io/docs/api-reference/speech-to-text/convert
         is_v2_plus = not self._model_name.startswith('scribe_v1')
         return {
             'supports_multiple_languages': is_v3,
@@ -152,49 +194,26 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         multipart = await _build_multipart(audio, form_fields, profile)
 
         headers = merge_headers({'xi-api-key': self._provider.api_key}, settings.get('extra_headers'))
-
         params = _build_query_params(settings)
-        timeout = settings.get('timeout')
         url = f'{self.base_url}/v1/speech-to-text'
-        try:
-            if timeout is not None:
-                response = await self._provider.client.post(
-                    url,
-                    headers=headers,
-                    params=params,
-                    files=multipart,
-                    timeout=timeout,
-                    follow_redirects=False,
-                )
-            else:
-                response = await self._provider.client.post(
-                    url, headers=headers, params=params, files=multipart, follow_redirects=False
-                )
-        except httpx2.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
+        payload, response_headers = await post_json(
+            self._provider.client,
+            url,
+            model_name=self.model_name,
+            response_adapter=_ELEVENLABS_RESPONSE_ADAPTER,
+            headers=headers,
+            params=params,
+            files=multipart,
+            timeout=settings.get('timeout'),
+        )
+        return self._map_response(payload, request_id=response_headers.get('request-id'))
 
-        if response.status_code >= 400:
-            raise _model_errors.transport_status_error(self.model_name, response)
-
-        try:
-            payload = response.json()
-        except ValueError as e:
-            raise ModelAPIError(model_name=self.model_name, message=f'Invalid JSON response: {e}') from e
-        if not isinstance(payload, dict):
-            raise ModelAPIError(
-                model_name=self.model_name, message=f'Expected a JSON object response, got: {payload!r}'
-            )
-
-        return self._map_response(cast(dict[str, Any], payload), request_id=response.headers.get('request-id'))
-
-    def _map_response(self, payload: dict[str, Any], *, request_id: str | None) -> TranscriptionResult:
+    def _map_response(self, payload: _ElevenLabsResponse, *, request_id: str | None) -> TranscriptionResult:
+        if 'text' not in payload and not payload.get('transcripts'):
+            raise UnexpectedModelBehavior(f'Invalid response from {self.model_name}: missing `text` and `transcripts`')
         text, raw_words, language_code, language_probability, transcripts = _extract_channel_payload(payload)
         timestamps, audio_events = _map_words(raw_words)
-        if isinstance(transcripts, list) and 'text' not in payload:
+        if transcripts is not None and 'text' not in payload:
             timestamps.sort(key=lambda ts: ts.start_ms)
         provider_details = _collect_provider_details(
             payload, language_code, language_probability, transcripts, audio_events
@@ -203,13 +222,13 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         response_id = payload.get('transcription_id') or request_id
         return TranscriptionResult(
             text,
-            language=language_code if isinstance(language_code, str) and language_code else None,
+            language=language_code or None,
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,
             provider_name=self.system,
             provider_url=self.base_url,
-            provider_response_id=response_id if isinstance(response_id, str) else None,
+            provider_response_id=response_id,
             provider_details=provider_details or None,
         )
 
@@ -245,28 +264,27 @@ def _build_query_params(settings: ElevenLabsTranscriptionSettings) -> tuple[tupl
 
 
 def _extract_channel_payload(
-    payload: dict[str, Any],
-) -> tuple[str, list[dict[str, Any]], Any, Any, list[dict[str, Any]] | None]:
+    payload: _ElevenLabsResponse,
+) -> tuple[str, list[_ElevenLabsWord], str | None, float | None, list[_ElevenLabsChannelTranscript] | None]:
     transcripts = payload.get('transcripts')
-    if isinstance(transcripts, list) and 'text' not in payload:
-        chunks = cast(list[dict[str, Any]], transcripts)
-        text = '\n'.join(str(chunk.get('text', '')) for chunk in chunks)
-        raw_words = [w for chunk in chunks for w in cast(list[dict[str, Any]], chunk.get('words') or [])]
-        language_code = chunks[0].get('language_code') if chunks else None
-        language_probability = chunks[0].get('language_probability') if chunks else None
-        return text, raw_words, language_code, language_probability, chunks
+    if transcripts is not None and 'text' not in payload:
+        text = '\n'.join(chunk['text'] for chunk in transcripts)
+        raw_words = [w for chunk in transcripts for w in (chunk.get('words') or [])]
+        language_code = transcripts[0].get('language_code') if transcripts else None
+        language_probability = transcripts[0].get('language_probability') if transcripts else None
+        return text, raw_words, language_code, language_probability, transcripts
     return (
-        str(payload.get('text', '')),
-        cast(list[dict[str, Any]], payload.get('words') or []),
+        payload.get('text') or '',
+        payload.get('words') or [],
         payload.get('language_code'),
         payload.get('language_probability'),
-        cast(list[dict[str, Any]], transcripts) if isinstance(transcripts, list) else None,
+        transcripts,
     )
 
 
-def _map_usage(duration: Any) -> RequestUsage:
-    if isinstance(duration, (int, float)):
-        return RequestUsage(audio_seconds=float(duration)) if duration > 0 else RequestUsage()
+def _map_usage(duration: float | None) -> RequestUsage:
+    if duration is not None:
+        return RequestUsage(audio_seconds=duration) if duration > 0 else RequestUsage()
     return RequestUsage(unmeasured_requests=1)
 
 
@@ -295,15 +313,13 @@ def _append_language_fields(
     languages: list[str] | None,
     profile: TranscriptionModelProfile,
 ) -> None:
-    if not languages:
+    if languages and profile.get('supports_multiple_languages'):
+        fields['language_code'] = languages[0]
+        if len(languages) > 1:
+            fields['secondary_language_codes'] = list(languages[1:])
         return
-    fields['language_code'] = languages[0]
-    if len(languages) <= 1:
-        return
-    if profile.get('supports_multiple_languages'):
-        fields['secondary_language_codes'] = list(languages[1:])
-    else:
-        warn_dropped_languages(model_name, stacklevel=4)
+    if (selected := resolve_single_language(model_name, languages, stacklevel=5)) is not None:
+        fields['language_code'] = selected
 
 
 def _resolve_granularity(settings: ElevenLabsTranscriptionSettings) -> str | None:
@@ -342,20 +358,17 @@ def _append_optional_fields(fields: dict[str, str | list[str]], settings: Eleven
 
 
 def _append_extra_body(fields: dict[str, str | list[str]], settings: ElevenLabsTranscriptionSettings) -> None:
-    if not isinstance(extra_body := settings.get('extra_body'), dict):
-        return
-    extra_dict = cast(dict[str, Any], extra_body)
-    if forbidden := {'model_id', 'file', 'cloud_storage_url'} & extra_dict.keys():
-        keys = ', '.join(f'`{k}`' for k in sorted(forbidden))
-        raise UserError(f'Cannot set {keys} via `extra_body`; pass `model` and `audio` directly.')
-    fields.update(
-        {key: json.dumps(value) if isinstance(value, (dict, list)) else str(value) for key, value in extra_dict.items()}
+    extra_dict = validate_extra_body(
+        settings.get('extra_body'),
+        forbidden={'model_id', 'file', 'cloud_storage_url'},
     )
+    if extra_dict is not None:
+        fields.update({key: serialize_form_value(value) for key, value in extra_dict.items()})
 
 
-def _map_words(raw_words: list[dict[str, Any]]) -> tuple[list[SpeechTimestamp], list[dict[str, Any]]]:
+def _map_words(raw_words: list[_ElevenLabsWord]) -> tuple[list[SpeechTimestamp], list[_ElevenLabsWord]]:
     timestamps: list[SpeechTimestamp] = []
-    audio_events: list[dict[str, Any]] = []
+    audio_events: list[_ElevenLabsWord] = []
     for item in raw_words:
         item_type = item.get('type')
         if item_type == 'spacing':
@@ -365,37 +378,39 @@ def _map_words(raw_words: list[dict[str, Any]]) -> tuple[list[SpeechTimestamp], 
             continue
         start = item.get('start')
         end = item.get('end')
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        if start is None or end is None:
             continue
-        speaker_id = item.get('speaker_id')
         timestamps.append(
-            SpeechTimestamp(
-                text=str(item.get('text', '')),
-                start_ms=round(float(start) * 1000),
-                duration_ms=max(0, round((float(end) - float(start)) * 1000)),
+            build_timestamp(
+                item['text'],
+                start,
+                end,
                 granularity='word',
-                speaker_id=speaker_id if isinstance(speaker_id, str) else None,
+                speaker_id=item.get('speaker_id'),
             )
         )
     return timestamps, audio_events
 
 
 def _collect_provider_details(
-    payload: dict[str, Any],
-    language_code: Any,
-    language_probability: Any,
-    transcripts: Any,
-    audio_events: list[dict[str, Any]],
+    payload: _ElevenLabsResponse,
+    language_code: str | None,
+    language_probability: float | None,
+    transcripts: list[_ElevenLabsChannelTranscript] | None,
+    audio_events: list[_ElevenLabsWord],
 ) -> dict[str, Any]:
     details: dict[str, Any] = {}
     if language_code is not None:
         details['language_code'] = language_code
     if language_probability is not None:
         details['language_probability'] = language_probability
-    for key in ('entities', 'additional_formats', 'speaker_names'):
-        if key in payload and payload[key] is not None:
-            details[key] = payload[key]
-    if isinstance(transcripts, list):
+    if (entities := payload.get('entities')) is not None:
+        details['entities'] = entities
+    if (additional_formats := payload.get('additional_formats')) is not None:
+        details['additional_formats'] = additional_formats
+    if (speaker_names := payload.get('speaker_names')) is not None:
+        details['speaker_names'] = speaker_names
+    if transcripts is not None:
         details['transcripts'] = transcripts
     if audio_events:
         details['audio_events'] = audio_events

@@ -828,6 +828,25 @@ async def test_openai_multiple_languages_uses_first_entry_on_single_language_mod
 
 
 @requires_openai
+def test_openai_profile_defaults():
+    """Pins `_default_profile()` capability flags for `gpt-transcribe`, `gpt-4o-transcribe`, and `whisper-1`."""
+    provider = OpenAIProvider(api_key='test-key')
+    gpt_transcribe = OpenAITranscriptionModel('gpt-transcribe', provider=provider)
+    assert gpt_transcribe.profile.get('supports_multiple_languages') is True
+    assert gpt_transcribe.profile.get('supports_timestamps') is False
+    assert gpt_transcribe.profile.get('supported_timestamp_granularities') == frozenset()
+
+    gpt_4o = OpenAITranscriptionModel('gpt-4o-transcribe', provider=provider)
+    assert gpt_4o.profile.get('supports_multiple_languages') is False
+    assert gpt_4o.profile.get('supports_timestamps') is False
+
+    whisper = OpenAITranscriptionModel('whisper-1', provider=provider)
+    assert whisper.profile.get('supports_multiple_languages') is False
+    assert whisper.profile.get('supports_timestamps') is True
+    assert whisper.profile.get('supported_timestamp_granularities') == frozenset({'word', 'segment'})
+
+
+@requires_openai
 async def test_openai_verbose_json_segments():
     """Pins multi-segment `start_ms`/`duration_ms` mapping from `verbose_json`.
 

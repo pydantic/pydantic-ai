@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Required, cast
 
 import httpx2
+from pydantic import ConfigDict, TypeAdapter, with_config
+from typing_extensions import TypedDict
 
-from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AudioUrl, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
@@ -14,11 +15,14 @@ from pydantic_ai.providers.deepgram import DeepgramProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
+    build_timestamp,
     download_audio_bytes,
     merge_extra_query,
     merge_headers,
     normalize_media_type,
-    warn_dropped_languages,
+    post_json,
+    resolve_single_language,
+    validate_extra_body,
     warn_unsupported_common_settings,
     warn_unsupported_setting,
 )
@@ -45,6 +49,53 @@ DeepgramTranscriptionModelName = str | LatestDeepgramTranscriptionModelNames
 
 _NUMBER_ONLY_REDACT_VALUES = frozenset({'numbers', 'aggressive_numbers'})
 _RESERVED_EXTRA_QUERY_KEYS = frozenset({'callback', 'callback_method'})
+
+
+class _DeepgramWord(TypedDict, total=False):
+    word: str
+    punctuated_word: str | None
+    start: Required[float]
+    end: Required[float]
+    speaker: int | str | None
+
+
+class _DeepgramAlternative(TypedDict, total=False):
+    transcript: Required[str]
+    languages: list[str] | None
+    words: list[_DeepgramWord] | None
+
+
+class _DeepgramChannel(TypedDict, total=False):
+    detected_language: str | None
+    language_confidence: float | None
+    alternatives: list[_DeepgramAlternative] | None
+
+
+@with_config(ConfigDict(extra='allow'))
+class _DeepgramUtterance(TypedDict, total=False):
+    transcript: Required[str]
+    start: Required[float]
+    end: Required[float]
+    speaker: int | str | None
+
+
+class _DeepgramResults(TypedDict, total=False):
+    channels: list[_DeepgramChannel] | None
+    utterances: list[_DeepgramUtterance] | None
+
+
+class _DeepgramMetadata(TypedDict, total=False):
+    request_id: str | None
+    duration: float | None
+    channels: int | None
+
+
+class _DeepgramResponse(TypedDict, total=False):
+    metadata: _DeepgramMetadata | None
+    results: Required[_DeepgramResults]
+
+
+_DEEPGRAM_RESPONSE_ADAPTER = TypeAdapter(_DeepgramResponse)
 
 
 class DeepgramTranscriptionSettings(TranscriptionSettings, total=False):
@@ -138,12 +189,21 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
+        # Nova-3 supports `language=multi` with `language_hint` code-switching biasing
+        # (https://developers.deepgram.com/docs/multilingual-codeswitching) and `keyterm` prompting
+        # (https://developers.deepgram.com/docs/keyterm; Nova-2 uses legacy `keywords`).
         is_nova3 = self._model_name.startswith('nova-3')
+        # Hosted and self-hosted Deepgram `/v1/listen` both accept `{"url": ...}`
+        # (https://developers.deepgram.com/docs/pre-recorded-audio). Default URL passthrough only on
+        # Deepgram's cloud hosts so self-hosted internal endpoints still use local SSRF-checked
+        # downloads unless opted in via `profile={'supports_url_passthrough': True}`.
         is_cloud = httpx2.URL(self.base_url).host in {'api.deepgram.com', 'api.eu.deepgram.com'}
         return {
             'supports_multiple_languages': is_nova3,
             'supports_url_passthrough': is_cloud,
             'supports_uploaded_files': False,
+            # `/v1/listen` provides `diarize=true`, default word timestamps, and `utterances=true`
+            # segment timestamps (https://developers.deepgram.com/docs/pre-recorded-audio).
             'supports_diarization': True,
             'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
@@ -185,59 +245,44 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         settings: DeepgramTranscriptionSettings,
         headers: dict[str, str],
         query_params: list[tuple[str, str]],
-    ) -> tuple[dict[str, Any], str | None]:
+    ) -> tuple[_DeepgramResponse, str | None]:
         url = f'{self.base_url}/v1/listen'
-        timeout = settings.get('timeout')
         params = tuple(query_params)
         final_url = self._provider.client.build_request('POST', url, params=params).url
         _validate_final_query_params(list(final_url.params.multi_items()))
         body, content, content_type = await self._prepare_payload(audio, settings)
         request_headers = merge_headers(headers, {'Content-Type': content_type}) if content_type else headers
-        try:
-            if timeout is not None:
-                response = await self._provider.client.post(
-                    url, headers=request_headers, params=params, json=body, content=content, timeout=timeout
-                )
-            else:
-                response = await self._provider.client.post(
-                    url, headers=request_headers, params=params, json=body, content=content
-                )
-        except httpx2.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
-
-        if response.status_code >= 400:
-            raise _model_errors.transport_status_error(self.model_name, response)
-
-        try:
-            payload = response.json()
-        except ValueError as e:
-            raise ModelAPIError(model_name=self.model_name, message=f'Invalid JSON response: {e}') from e
-        if not isinstance(payload, dict):
-            raise ModelAPIError(
-                model_name=self.model_name, message=f'Expected a JSON object response, got: {payload!r}'
-            )
-        return cast(dict[str, Any], payload), response.headers.get('dg-request-id')
+        payload, response_headers = await post_json(
+            self._provider.client,
+            url,
+            model_name=self.model_name,
+            response_adapter=_DEEPGRAM_RESPONSE_ADAPTER,
+            headers=request_headers,
+            params=params,
+            json_body=body,
+            content=content,
+            timeout=settings.get('timeout'),
+        )
+        return payload, response_headers.get('dg-request-id')
 
     async def _prepare_payload(
         self,
         audio: TranscriptionInput,
         settings: DeepgramTranscriptionSettings,
-    ) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
+    ) -> tuple[dict[str, object] | None, bytes | None, str | None]:
         if (
             isinstance(audio, (AudioUrl, VideoUrl))
             and not audio.force_download
             and self.profile.get('supports_url_passthrough')
         ):
-            body: dict[str, Any] = {'url': audio.url}
-            if isinstance(extra_body := settings.get('extra_body'), dict):
-                extra = cast(dict[str, Any], extra_body)
-                if 'url' in extra:
-                    raise UserError('Cannot override `url` via `extra_body`; pass audio via the `audio` argument.')
-                body.update(extra)
+            body: dict[str, object] = {'url': audio.url}
+            extra_dict = validate_extra_body(
+                settings.get('extra_body'),
+                forbidden={'url'},
+                forbidden_error='Cannot override `url` via `extra_body`; pass audio via the `audio` argument.',
+            )
+            if extra_dict is not None:
+                body.update(extra_dict)
             return body, None, None
         if settings.get('extra_body') is not None:
             warn_unsupported_setting(self.model_name, 'extra_body', stacklevel=5)
@@ -256,14 +301,14 @@ class DeepgramTranscriptionModel(TranscriptionModel):
 
     def _map_response(
         self,
-        payload: dict[str, Any],
+        payload: _DeepgramResponse,
         *,
         settings: DeepgramTranscriptionSettings,
         request_id: str | None,
     ) -> TranscriptionResult:
-        metadata = cast(dict[str, Any], payload.get('metadata') or {})
-        results = cast(dict[str, Any], payload.get('results') or {})
-        channels = cast(list[dict[str, Any]], results.get('channels') or [])
+        metadata: _DeepgramMetadata = payload.get('metadata') or {}
+        results: _DeepgramResults = payload['results']
+        channels: list[_DeepgramChannel] = results.get('channels') or []
 
         text = _extract_text(channels)
         language = _extract_language(channels)
@@ -280,7 +325,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
             model_name=self.model_name,
             provider_name=self.system,
             provider_url=self.base_url,
-            provider_response_id=response_id if isinstance(response_id, str) else None,
+            provider_response_id=response_id,
             provider_details=provider_details or None,
         )
 
@@ -332,11 +377,14 @@ def _is_english_tag(tag: str) -> bool:
 
 
 def _validate_final_query_params(params: list[tuple[str, str]]) -> None:
+    # Callback delivery omits the inline transcript (`https://developers.deepgram.com/docs/pre-recorded-audio`).
     if any(key.lower() in _RESERVED_EXTRA_QUERY_KEYS for key, _ in params):
         raise UserError(
             'Deepgram `callback` and `callback_method` query parameters are not supported by `transcribe()`, '
             'which expects an inline transcript response.'
         )
+    # Deepgram entity redaction supports English only; number redaction works across languages
+    # (https://developers.deepgram.com/docs/redaction).
     if not any(key.lower() == 'redact' and val.lower() not in _NUMBER_ONLY_REDACT_VALUES for key, val in params):
         return
     for key, val in params:
@@ -364,10 +412,8 @@ def _append_language_params(
         params.append(('language', 'multi'))
         params.extend(('language_hint', lang) for lang in languages)
         return
-    if languages:
-        if len(languages) > 1:
-            warn_dropped_languages(model_name, stacklevel=4)
-        params.append(('language', languages[0]))
+    if (selected := resolve_single_language(model_name, languages, stacklevel=5)) is not None:
+        params.append(('language', selected))
         return
 
     detect = settings.get('deepgram_detect_language')
@@ -400,73 +446,69 @@ def _append_provider_params(params: list[tuple[str, str]], settings: DeepgramTra
         params.extend(('keywords', kw) for kw in keywords)
 
 
-def _extract_text(channels: list[dict[str, Any]]) -> str:
+def _extract_text(channels: list[_DeepgramChannel]) -> str:
     texts: list[str] = []
     for channel in channels:
-        alts = cast(list[dict[str, Any]], channel.get('alternatives') or [])
+        alts = channel.get('alternatives') or []
         if alts:
-            texts.append(str(alts[0].get('transcript', '')))
+            texts.append(alts[0]['transcript'])
     return '\n'.join(texts)
 
 
-def _extract_language(channels: list[dict[str, Any]]) -> str | None:
+def _extract_language(channels: list[_DeepgramChannel]) -> str | None:
     if not channels:
         return None
     detected = channels[0].get('detected_language')
-    if isinstance(detected, str) and detected:
+    if detected:
         return detected
-    alts = cast(list[dict[str, Any]], channels[0].get('alternatives') or [])
+    alts = channels[0].get('alternatives') or []
     if alts:
         langs = alts[0].get('languages')
-        if isinstance(langs, list) and langs and isinstance(langs[0], str):
+        if langs:
             return langs[0]
     return None
 
 
 def _map_timestamps(
-    results: dict[str, Any],
-    channels: list[dict[str, Any]],
+    results: _DeepgramResults,
+    channels: list[_DeepgramChannel],
     settings: DeepgramTranscriptionSettings,
 ) -> list[SpeechTimestamp]:
     timestamps_setting = settings.get('timestamps')
     if timestamps_setting is False:
         return []
     utterances = results.get('utterances')
-    if (
-        isinstance(utterances, list)
-        and utterances
-        and (timestamps_setting == 'segment' or (settings.get('deepgram_utterances') and timestamps_setting != 'word'))
+    if utterances and (
+        timestamps_setting == 'segment' or (settings.get('deepgram_utterances') and timestamps_setting != 'word')
     ):
         return [
-            SpeechTimestamp(
-                text=str(utt.get('transcript', '')),
-                start_ms=round(float(utt.get('start', 0.0)) * 1000),
-                duration_ms=max(0, round((float(utt.get('end', 0.0)) - float(utt.get('start', 0.0))) * 1000)),
+            build_timestamp(
+                utt['transcript'],
+                utt['start'],
+                utt['end'],
                 granularity='segment',
-                speaker_id=str(utt['speaker']) if utt.get('speaker') is not None else None,
+                speaker_id=str(speaker) if (speaker := utt.get('speaker')) is not None else None,
             )
-            for utt in cast(list[dict[str, Any]], utterances)
+            for utt in utterances
         ]
 
     return _channel_word_timestamps(channels)
 
 
-def _channel_word_timestamps(channels: list[dict[str, Any]]) -> list[SpeechTimestamp]:
+def _channel_word_timestamps(channels: list[_DeepgramChannel]) -> list[SpeechTimestamp]:
     words: list[SpeechTimestamp] = []
     for channel in channels:
-        alts = cast(list[dict[str, Any]], channel.get('alternatives') or [])
+        alts = channel.get('alternatives') or []
         if not alts:
             continue
-        for w in cast(list[dict[str, Any]], alts[0].get('words') or []):
-            start = float(w.get('start', 0.0))
-            end = float(w.get('end', start))
-            text = str(w.get('punctuated_word') or w.get('word', ''))
+        for w in alts[0].get('words') or []:
+            text = w.get('punctuated_word') or w.get('word', '')
             speaker = w.get('speaker')
             words.append(
-                SpeechTimestamp(
-                    text=text,
-                    start_ms=round(start * 1000),
-                    duration_ms=max(0, round((end - start) * 1000)),
+                build_timestamp(
+                    text,
+                    w['start'],
+                    w['end'],
                     granularity='word',
                     speaker_id=str(speaker) if speaker is not None else None,
                 )
@@ -476,20 +518,20 @@ def _channel_word_timestamps(channels: list[dict[str, Any]]) -> list[SpeechTimes
     return words
 
 
-def _map_usage(metadata: dict[str, Any]) -> RequestUsage:
+def _map_usage(metadata: _DeepgramMetadata) -> RequestUsage:
     duration = metadata.get('duration')
-    if not isinstance(duration, (int, float)):
+    if duration is None:
         return RequestUsage(unmeasured_requests=1)
     channels = metadata.get('channels')
-    channel_count = channels if isinstance(channels, int) and channels > 0 else 1
-    billed_seconds = float(duration) * channel_count
+    channel_count = channels if channels is not None and channels > 0 else 1
+    billed_seconds = duration * channel_count
     return RequestUsage(audio_seconds=billed_seconds) if billed_seconds > 0 else RequestUsage()
 
 
 def _collect_provider_details(
-    metadata: dict[str, Any],
-    results: dict[str, Any],
-    channels: list[dict[str, Any]],
+    metadata: _DeepgramMetadata,
+    results: _DeepgramResults,
+    channels: list[_DeepgramChannel],
 ) -> dict[str, Any]:
     details: dict[str, Any] = {}
     if (duration := metadata.get('duration')) is not None:
@@ -498,6 +540,6 @@ def _collect_provider_details(
         details['channels'] = channel_count
     if channels and (lang_conf := channels[0].get('language_confidence')) is not None:
         details['language_confidence'] = lang_conf
-    if isinstance(utterances := results.get('utterances'), list) and utterances:
+    if utterances := results.get('utterances'):
         details['utterances'] = utterances
     return details

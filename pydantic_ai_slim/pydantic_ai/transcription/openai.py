@@ -9,7 +9,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
 from pydantic_ai._gateway_cost import gateway_reported_cost
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import SpeechTimestamp, SpeechTimestampGranularity
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
@@ -18,9 +18,12 @@ from pydantic_ai.usage import RequestUsage
 
 from . import OpenAITranscriptionCompatibleProvider
 from ._helpers import (
+    AUDIO_FILE_EXTENSIONS,
+    TimedTextItem,
     download_audio_bytes,
-    normalize_media_type,
-    warn_dropped_languages,
+    map_verbose_timestamps,
+    resolve_audio_extension,
+    resolve_single_language,
     warn_unsupported_common_settings,
 )
 from .base import TranscriptionInput, TranscriptionModel
@@ -32,9 +35,7 @@ try:
     from openai import NOT_GIVEN, APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, NotGiven, Omit
     from openai.types.audio import Transcription, TranscriptionVerbose
     from openai.types.audio.transcription import UsageDuration, UsageTokens
-    from openai.types.audio.transcription_segment import TranscriptionSegment
     from openai.types.audio.transcription_verbose import Usage as VerboseUsageDuration
-    from openai.types.audio.transcription_word import TranscriptionWord
 
     from pydantic_ai.models.openai import OMIT
 except ImportError as _import_error:
@@ -61,34 +62,11 @@ See the [OpenAI speech-to-text guide](https://developers.openai.com/api/docs/gui
 for available models.
 """
 
+# Verified against `openai.types.audio.transcription_create_params.TranscriptionCreateParamsBase`
+# (`languages`: "Supported by `gpt-transcribe`.") and
+# https://developers.openai.com/api/docs/guides/speech-to-text.
 _MULTI_LANGUAGE_MODEL_PREFIXES = ('gpt-transcribe',)
 """OpenAI transcription model name prefixes that accept the multi-language `languages` request parameter."""
-
-_FILE_EXTENSIONS: dict[str, str] = {
-    'audio/flac': 'flac',
-    'audio/x-flac': 'flac',
-    'audio/mpeg': 'mp3',
-    'audio/mp3': 'mp3',
-    'audio/mpga': 'mpga',
-    'audio/mp4': 'm4a',
-    'audio/m4a': 'm4a',
-    'audio/x-m4a': 'm4a',
-    'audio/mp4a-latm': 'm4a',
-    'audio/ogg': 'ogg',
-    'audio/wav': 'wav',
-    'audio/x-wav': 'wav',
-    'audio/wave': 'wav',
-    'audio/webm': 'webm',
-    'video/webm': 'webm',
-    'video/mp4': 'mp4',
-    'video/mpeg': 'mpeg',
-}
-"""Filename extension per media type the transcription endpoint accepts.
-
-The endpoint identifies the audio format by the uploaded file's extension, and accepts flac, mp3, mp4,
-mpeg, mpga, m4a, ogg, wav and webm. Several aliases are listed per format because `mimetypes` guesses
-differ across platforms and Python versions.
-"""
 
 
 class OpenAITranscriptionSettings(TranscriptionSettings, total=False):
@@ -190,6 +168,11 @@ class OpenAITranscriptionModel(TranscriptionModel):
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
+        # Verified against `openai.types.audio.transcription_create_params.TranscriptionCreateParamsBase`
+        # (`languages` is supported only by `gpt-transcribe`; `gpt-4o-transcribe` and
+        # `gpt-4o-mini-transcribe` only support `response_format='json'`, whereas `whisper-1`
+        # accepts `'verbose_json'` with `'word'` and `'segment'` `timestamp_granularities`)
+        # and https://developers.openai.com/api/docs/guides/speech-to-text.
         is_whisper = 'whisper' in self._model_name.lower()
         return {
             'supports_multiple_languages': self._model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES),
@@ -221,16 +204,12 @@ class OpenAITranscriptionModel(TranscriptionModel):
         check_allow_model_requests()
         settings = cast(OpenAITranscriptionSettings, self.prepare_transcribe(audio, settings))
         data, media_type = await download_audio_bytes(audio)
-
-        # Strip MIME parameters like `; codecs=opus` (common on browser MediaRecorder / voice-note uploads)
-        # and normalize case before resolving the extension.
-        base_media_type = normalize_media_type(media_type)
-        extension = _FILE_EXTENSIONS.get(base_media_type)
-        if extension is None:
-            raise UserError(
-                'OpenAI transcription supports FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM audio, '
-                f'got media type {media_type!r}'
-            )
+        # Verified against `openai.types.audio.transcription_create_params.TranscriptionCreateParamsBase` (`file` formats).
+        extension, base_media_type = resolve_audio_extension(
+            media_type,
+            AUDIO_FILE_EXTENSIONS,
+            error_message='OpenAI transcription supports FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM audio',
+        )
         file = f'audio.{extension}', data, base_media_type
 
         profile = self.profile
@@ -311,12 +290,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
         duration: float | None = None
         language: str | None = None
         if isinstance(response, TranscriptionVerbose):
-            timestamps, extra_details = _map_verbose_timestamps(response, timestamps_setting)
-            language = response.language or None
-            provider_details['language'] = response.language
-            provider_details['duration'] = response.duration
-            provider_details.update(extra_details)
-            duration = response.duration
+            timestamps, duration, language, provider_details = _map_verbose_response(response, timestamps_setting)
         elif response.languages is not None:
             codes = [lang.code for lang in response.languages]
             provider_details['languages'] = codes
@@ -334,54 +308,21 @@ class OpenAITranscriptionModel(TranscriptionModel):
         )
 
 
-def _map_verbose_segments(segments: list[TranscriptionSegment]) -> list[SpeechTimestamp]:
-    return [
-        SpeechTimestamp(
-            text=segment.text,
-            start_ms=round(segment.start * 1000),
-            duration_ms=max(0, round((segment.end - segment.start) * 1000)),
-            granularity='segment',
-        )
-        for segment in segments
-    ]
-
-
-def _map_verbose_words(words: list[TranscriptionWord]) -> list[SpeechTimestamp]:
-    return [
-        SpeechTimestamp(
-            text=word.word,
-            start_ms=round(word.start * 1000),
-            duration_ms=max(0, round((word.end - word.start) * 1000)),
-            granularity='word',
-        )
-        for word in words
-    ]
-
-
-def _dump_verbose_extras(
-    *,
-    segments: list[TranscriptionSegment] | None = None,
-    words: list[TranscriptionWord] | None = None,
-) -> dict[str, Any]:
-    extra: dict[str, Any] = {}
-    if segments:
-        extra['segments'] = [segment.model_dump() for segment in segments]
-    if words:
-        extra['words'] = [word.model_dump() for word in words]
-    return extra
-
-
-def _map_verbose_timestamps(
+def _map_verbose_response(
     response: TranscriptionVerbose,
-    timestamps_setting: bool | SpeechTimestampGranularity | None = None,
-) -> tuple[list[SpeechTimestamp], dict[str, Any]]:
-    if timestamps_setting is False:
-        return [], _dump_verbose_extras(segments=response.segments, words=response.words)
-    if response.words and (timestamps_setting == 'word' or not response.segments):
-        return _map_verbose_words(response.words), _dump_verbose_extras(segments=response.segments)
-    if response.segments:
-        return _map_verbose_segments(response.segments), _dump_verbose_extras(words=response.words)
-    return [], {}
+    timestamps_setting: bool | SpeechTimestampGranularity | None,
+) -> tuple[list[SpeechTimestamp], float, str | None, dict[str, Any]]:
+    words = [TimedTextItem(w.word, w.start, w.end, w.model_dump()) for w in response.words] if response.words else None
+    segments = (
+        [TimedTextItem(s.text, s.start, s.end, s.model_dump()) for s in response.segments]
+        if response.segments
+        else None
+    )
+    timestamps, extra_details = map_verbose_timestamps(
+        words=words, segments=segments, timestamps_setting=timestamps_setting
+    )
+    provider_details: dict[str, Any] = {'language': response.language, 'duration': response.duration, **extra_details}
+    return timestamps, response.duration, response.language or None, provider_details
 
 
 def _language_params(
@@ -391,13 +332,10 @@ def _language_params(
     supports_multiple: bool,
 ) -> tuple[str | Omit, list[str] | Omit]:
     """Map `languages` to OpenAI's `language` or `languages[]` parameter, warning when entries are dropped."""
-    if not languages:
-        return OMIT, OMIT
-    if supports_multiple:
+    if languages and supports_multiple:
         return OMIT, list(languages)
-    if len(languages) > 1:
-        warn_dropped_languages(model_name, stacklevel=3)
-    return languages[0], OMIT
+    selected = resolve_single_language(model_name, languages, stacklevel=4)
+    return (OMIT, OMIT) if selected is None else (selected, OMIT)
 
 
 def _resolve_format_and_granularities(
