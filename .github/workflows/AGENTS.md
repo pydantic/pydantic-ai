@@ -312,9 +312,10 @@ window. An exemption lets a release that is hours old into the lock, and from th
   log must trace the branch back to its base, or the gate fails.
 - **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The gate
   reads no inline metadata of a script (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer`
-  guards it. Each file is read once per commit, and the gate fails when it must read more than 200 files or 64 MiB of
-  them, or more than 50 changed files set a cutoff, so a pull request cannot spend the repository's API budget at
-  will. A retry of the evaluation reads again. In a merge group it is judged live, on the pull request's current base
+  guards it. The pusher walk compares each push's changed paths (one compare read) and reads a cutoff file only when a
+  push touched one, so a long branch costs a comparison per push. Each file is read once per commit, and the gate
+  fails when it must read more than 200 files or 64 MiB of them, or more than 50 changed files set a cutoff, so a
+  pull request cannot spend the repository's API budget at will. A retry of the evaluation reads again. In a merge group it is judged live, on the pull request's current base
   and head.
 - **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
   from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on

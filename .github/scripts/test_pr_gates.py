@@ -719,6 +719,7 @@ class ReviewGitHub:
     )
     # `None`: the author created the branch at the head.
     pushes: list[review_gates.Push] | None = None
+    compared: dict[tuple[str, str], set[str] | None] = field(default_factory=dict[tuple[str, str], set[str] | None])
     trees: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     # The text of each file at each commit, by `(path, commit)`; a file missing from a commit doesn't exist there.
     texts: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
@@ -804,6 +805,9 @@ class ReviewGitHub:
 
     def merge_base(self, base: str, head: str) -> str:
         return head if head in self.on_base else base
+
+    def changed_between(self, base: str, head: str) -> set[str] | None:
+        return self.compared.get((base, head))
 
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
@@ -3679,3 +3683,48 @@ def test_a_retarget_while_the_merge_group_reads_a_pull_request_rereads_its_chang
     github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['cooldown'] == 'failure'
+
+
+def test_gh_cli_changed_between_names_renames_and_gives_up_on_a_full_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = {
+        'few': {'files': [{'filename': 'a.toml', 'previous_filename': 'b.toml'}, {'filename': 'c.py'}]},
+        'full': {'files': [{'filename': f'f{n}.py'} for n in range(100)]},
+    }
+    answer = ['few']
+    calls: list[str] = []
+
+    def fake_api(self: review_gates.ReviewGhCli, *args: str, **_: object) -> str:
+        calls.append(args[-1])
+        return json.dumps(pages[answer[0]])
+
+    monkeypatch.setattr(review_gates.ReviewGhCli, '_api', fake_api)
+    github = review_gates.ReviewGhCli('o/r', 1, 'status-token', None)
+    assert github.changed_between('x', 'y') == {'a.toml', 'b.toml', 'c.py'}
+    assert calls == ['repos/o/r/compare/x...y?per_page=100']
+    answer[0] = 'full'
+    assert github.changed_between('x', 'y') is None
+
+
+def test_a_long_branch_is_walked_without_reading_the_pushes_that_leave_the_cooldown_files_alone() -> None:
+    """Only one push changes the key; the rest, more than the read caps allow, cost a comparison each."""
+    third = review_gates.ReviewUser(id=99, login='third', type='User')
+    shas = [f'{number:040x}' for number in range(1, review_gates.MAX_COOLDOWN_READS + 21)]
+    changing = 10
+
+    def judged(approver: review_gates.ReviewUser) -> review_gates.Verdict:
+        pushes: list[review_gates.Push] = []
+        after = HEAD
+        for number, sha in enumerate(shas):
+            pushes.append(push(sha, after, MAINTAINER if number == changing else WRITER))
+            after = sha
+        pushes.append(push(NO_COMMIT, after, WRITER))
+        github = cooldown_github(pyproject(), WIDENED, pushes=pushes, reviews=[review(user=approver)])
+        github.writers.add(third.login)
+        github.compared = {(sha, later): set() for sha, later in zip(shas, [HEAD, *shas], strict=False)}
+        github.compared[shas[changing], shas[changing - 1]] = {PYPROJECT}
+        github.texts[PYPROJECT, shas[0]] = WIDENED
+        github.texts[PYPROJECT, shas[changing]] = pyproject()
+        return verdicts(github)['cooldown']
+
+    assert not judged(third).failures
+    assert 'must not be @maintainer, @writer' in judged(MAINTAINER).failures[1]

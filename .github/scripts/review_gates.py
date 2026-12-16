@@ -314,6 +314,7 @@ class ReviewGitHub(Protocol):
     def verified_review_run(self, run_id: int, head: str) -> bool: ...
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
+    def changed_between(self, base: str, head: str) -> set[str] | None: ...
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
     def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
@@ -434,6 +435,7 @@ def head_pushers(
     paths: list[str],
     read: Callable[[str], dict[str, str]],
     counted: Callable[[str, ReviewUser | None], bool],
+    unchanged: Callable[[str, str], bool] | None = None,
 ) -> dict[str, dict[str, datetime]] | None:
     """Map each counted account to the `paths` it pushed a change to that the head still carries, with the time of its newest such push; `None` if untraceable.
 
@@ -443,7 +445,8 @@ def head_pushers(
     or to a commit on the base branch. A push counts for a path only when it changed the path's state and the head
     still differs from the state before that push. A merge of the base branch that changes only other paths, or a
     push a later push reverts, does not count; a merge that combines the base branch's change to a path with the pull
-    request's own change to it does. `counted` selects which accounts to record.
+    request's own change to it does. `counted` selects which accounts to record. `unchanged` says that two commits hold
+    the same state, so reading them can be skipped.
     """
     head = pull.head.sha
     states: dict[str, dict[str, str]] = {}
@@ -456,8 +459,11 @@ def head_pushers(
         login = push.actor.login if push.actor else 'ghost'
         if counted(login, push.actor):
             before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
-            for sha in {before, push.after, head} - states.keys():
-                states[sha] = read(sha)
+            if unchanged and before not in states and push.after in states and unchanged(before, push.after):
+                states[before] = states[push.after]
+            for sha in (head, push.after, before):
+                if sha not in states:
+                    states[sha] = read(sha)
             old, new, now = states[before], states[push.after], states[head]
             changed = pushed.setdefault(login, {})
             for path in paths:
@@ -783,12 +789,24 @@ def cooldown_exemption(
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
         return state
 
+    sources_read = {
+        str(PurePosixPath(directory, name))
+        for directory in {*widened, *(src for found in sources.values() for src in found)}
+        for name in ('uv.toml', COOLDOWN_PROJECT)
+    } | {directory for directory in widened if PurePosixPath(directory).name == COOLDOWN_LOCK}
+
+    def unchanged(before: str, after: str) -> bool:
+        """A push that touches none of the files the keys come from leaves every widened key as it was."""
+        changed = github.changed_between(before, after)
+        return changed is not None and not changed & sources_read
+
     pushed = head_pushers(
         github,
         pull,
         [f'{directory}:{name}' for directory, names in widened.items() for name in names],
         keys_at,
         lambda login, actor: True,
+        unchanged,
     )
     exempted = ', '.join(
         f'{directory if PurePosixPath(directory).name == COOLDOWN_LOCK else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
@@ -1299,6 +1317,15 @@ class _CommitComparison(BaseModel):
     status: str
 
 
+class _ComparedFile(BaseModel):
+    filename: str
+    previous_filename: str | None = None
+
+
+class _ComparedFiles(BaseModel):
+    files: list[_ComparedFile]
+
+
 class _Issue(BaseModel):
     created_at: datetime
 
@@ -1490,6 +1517,13 @@ class ReviewGhCli(GhCli):
         if repository.mergeQueue.entries.pageInfo.hasNextPage:
             raise GateError('The merge queue holds more entries than one page.')
         return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
+
+    def changed_between(self, base: str, head: str) -> set[str] | None:
+        """The paths that differ between two commits, old names of renames included; `None` when the list may be partial."""
+        compared = _ComparedFiles.model_validate_json(self._api(f'{self._repo}/compare/{base}...{head}?per_page=100'))
+        if len(compared.files) >= 100:
+            return None
+        return {path for file in compared.files for path in (file.filename, file.previous_filename) if path}
 
     def is_ancestor(self, commit: str, descendant: str) -> bool:
         """Whether `descendant` is `commit` or builds on it; a failed read raises."""
