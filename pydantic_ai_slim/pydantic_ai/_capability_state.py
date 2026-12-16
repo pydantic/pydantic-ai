@@ -31,10 +31,7 @@ CapabilityStateScope: TypeAlias = Literal['run', 'activation']
   [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns. Activating it again starts
   from a fresh value.
 
-A `'conversation'` scope, carried through message history so the value lasts the whole conversation, is planned as an
-addition to this type: see https://github.com/pydantic/pydantic-ai/issues/17858. It will keep values in the message
-history, so an application that trims or rewrites history itself will need to keep the latest state record of each
-capability.
+A `'conversation'` scope is planned: see https://github.com/pydantic/pydantic-ai/issues/17858.
 """
 
 CapabilityStateToolAccess: TypeAlias = Literal['refuse', 'copy']
