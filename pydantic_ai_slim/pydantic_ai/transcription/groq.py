@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Literal, Required, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import TypedDict
 
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UnsupportedSettingWarning
 from pydantic_ai.messages import AudioUrl, SpeechTimestampGranularity, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
@@ -174,7 +175,7 @@ class GroqTranscriptionModel(TranscriptionModel):
 
         file, url = await _prepare_groq_audio(audio, profile)
         timestamps_setting = settings.get('timestamps')
-        response_format = _resolve_response_format(settings, timestamps_setting)
+        response_format = _resolve_response_format(self.model_name, settings, profile, timestamps_setting)
         language = resolve_single_language(self.model_name, settings.get('languages'), stacklevel=4)
         prompt = settings.get('groq_prompt')
         timeout = settings.get('timeout')
@@ -268,10 +269,18 @@ async def _prepare_groq_audio(
 
 
 def _resolve_response_format(
+    model_name: str,
     settings: GroqTranscriptionSettings,
+    profile: TranscriptionModelProfile,
     timestamps_setting: bool | Literal['word', 'segment'] | None,
 ) -> Literal['json', 'verbose_json']:
     explicit = settings.get('groq_response_format')
     if explicit is not None:
+        if explicit == 'json' and timestamps_setting and profile.get('supported_timestamp_granularities'):
+            warnings.warn(
+                f"Model {model_name!r}: `timestamps` is ignored when `groq_response_format='json'`.",
+                UnsupportedSettingWarning,
+                stacklevel=3,
+            )
         return explicit
     return 'json' if timestamps_setting is False else 'verbose_json'

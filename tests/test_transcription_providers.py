@@ -252,6 +252,11 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
             AUDIO, settings=GroqTranscriptionSettings(groq_response_format='json', timestamps=False)
         )
     ).timestamps == []
+    with pytest.warns(UnsupportedSettingWarning, match="groq_response_format='json'"):
+        warned_json_res = await json_model.transcribe(
+            AUDIO, settings=GroqTranscriptionSettings(groq_response_format='json', timestamps='word')
+        )
+    assert warned_json_res.timestamps == []
 
     # 4b. `verbose_json` with segments only (no words) leaves `words` absent from `provider_details`
     seg_only_model = _groq_model(
