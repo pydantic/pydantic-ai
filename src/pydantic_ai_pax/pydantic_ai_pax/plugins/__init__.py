@@ -1756,6 +1756,17 @@ def _alias_choices(info: FieldInfo) -> list[str]:
     return [choice for choice in choices if isinstance(choice, str)]
 
 
+def _validate_credentials(cls: 'type[Plugin[BaseModel, DepsT]]') -> None:
+    """Refuse a `credentials` that is not a tuple or list of `KeySlot`s and sign-ins, as the plugin is defined."""
+    from pydantic_ai_pax.plugins.keys import KeySlot
+
+    listed: object = cls.credentials
+    if not isinstance(listed, tuple | list) or not all(
+        isinstance(item, KeySlot) or callable(getattr(item, 'sign_out', None)) for item in listed
+    ):
+        raise TypeError(f'{cls.__name__}.credentials must be a tuple of `KeySlot`s and sign-ins, not {listed!r}.')
+
+
 def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
     declared = declared_requirements(requires)
     known = {
@@ -1797,8 +1808,15 @@ class Plugin(Generic[SettingsT, DepsT]):
     session, with `host.live.current()` naming that session.
     """
 
+    credentials: ClassVar[Sequence['KeySlot | SignInMethod']] = ()
+    """The key choices and sign-ins the plugin keeps: `/plugins remove` forgets them, `/plugins disable` keeps them.
+
+    A credential that another enabled or loaded plugin also lists is kept. A drop-in file, a Git checkout, or a
+    project declaration that is not loaded is never imported, so removing it forgets nothing.
+    """
+
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Record the settings model named in `Plugin[SettingsModel, ...]`, and validate it, `scope`, and `requires`."""
+        """Record the settings model named in `Plugin[SettingsModel, ...]`, and validate it, `scope`, `requires`, `credentials`."""
         super().__init_subclass__(**kwargs)
         argument = _settings_argument(cls)
         settings = _as_model(argument)
@@ -1812,6 +1830,8 @@ class Plugin(Generic[SettingsT, DepsT]):
             raise ValueError(f"{cls.__name__}.scope must be 'session' or 'process', not {cls.scope!r}.")
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
+        if 'credentials' in vars(cls):
+            _validate_credentials(cls)
         # TODO(1.0): stop calling a subclass's `configure` override and drop this.
         if 'configure' in vars(cls):
             warnings.warn(
