@@ -25,7 +25,7 @@ import functools
 import hashlib
 import os
 import sys
-import tempfile
+import uuid
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -152,7 +152,7 @@ class LoadedManaged:
             )
 
     def span_attributes(self) -> dict[str, str]:
-        """What every span of a run records, so an admin can see the file applied on this machine."""
+        """What the session root and each run's span record, so an admin can see the file applied on this machine."""
         attributes = {
             'pax.managed.source': f'file:{self.path}',
             'pax.managed.fingerprint': self.fingerprint,
@@ -191,7 +191,8 @@ def _locked_down(path: Path) -> bool:
     return not (os.access(path, os.W_OK) or os.access(path.parent, os.W_OK))
 
 
-def _is_windows_admin() -> bool:  # pragma: no cover -- Windows only
+# Windows only.
+def _is_windows_admin() -> bool:  # pragma: no cover
     import ctypes
 
     return bool(getattr(ctypes, 'windll').shell32.IsUserAnAdmin())
@@ -207,11 +208,14 @@ def _can_open_for_writing(path: Path) -> bool:
 
 
 def _can_create_in(folder: Path) -> bool:
+    """Create and remove one named file, not a `tempfile` one: on Windows, `tempfile` retries a denied create for days."""
+    probe = folder / f'.pax-write-check-{uuid.uuid4().hex}'
     try:
-        with tempfile.TemporaryFile(dir=folder):
-            return True
+        os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except OSError:
         return False
+    probe.unlink(missing_ok=True)
+    return True
 
 
 def load_managed_settings(path: Path | None = None) -> LoadedManaged | None:

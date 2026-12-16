@@ -3033,7 +3033,7 @@ belongs in a [gateway](../../../docs/gateway.md).
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
 No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
-applies, but `pax config show` warns that it is not locked down. On Windows, Pax tries the write, since file permissions there are ACLs; an elevated administrator counts as locked down, as root does elsewhere.
+applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax opens the file for appending and creates and removes a file beside it, changing nothing; an elevated administrator counts as locked down, as root does elsewhere.
 
 ```json
 {
@@ -3075,7 +3075,7 @@ naming the file and the key. A `defaults` key Pax does not know, or a value it r
 the key and is dropped; the rest apply. The file's path is also protected like Pax's own settings, even when no file exists: outside `full`, a write to
 it or a command naming it asks.
 
-When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+When the file applies, the `Pax session` root span and each run's span (not its model and tool spans) carry `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
 (`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
 
 ### A decision model

@@ -917,8 +917,11 @@ async def test_a_run_span_carries_the_managed_attributes_and_no_baggage_leaves_t
         span
         for span in exporter.exported_spans
         if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
+        and (span.attributes or {}).get('logfire.span_type') != 'pending_span'
     ]
-    assert [dict(span.attributes or {}).items() >= attributes.items() for span in run_spans] == [False, True]
+    assert run_spans
+    for span in run_spans:
+        assert dict(span.attributes or {}).items() >= attributes.items()
 
 
 def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(
