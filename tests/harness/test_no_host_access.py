@@ -7,17 +7,18 @@ directory or at a workspace path, and on any process it starts, while a capabili
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -100,37 +101,35 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
 
 
 def _calling(*calls: tuple[str, dict[str, Any]], seen: list[list[ModelMessage]]) -> FunctionModel:
-    """Make `calls` in one step, then finish; record the messages of every step."""
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen.append(list(messages))
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[ToolCallPart(name, args, tool_call_id=f'call-{i}') for i, (name, args) in enumerate(calls)]
-            )
-        return ModelResponse(parts=[TextPart('done')])
+    """Make `calls` in the first step, then finish; record the messages of every step."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        response = respond(messages, info)
-        if calls := response.tool_calls:
+        seen.append(list(messages))
+        if len(seen) == 1 and calls:
             yield {
-                i: DeltaToolCall(name=call.tool_name, json_args=call.args_as_json_str(), tool_call_id=call.tool_call_id)
-                for i, call in enumerate(calls)
+                i: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=f'call-{i}')
+                for i, (name, args) in enumerate(calls)
             }
         else:
-            yield response.text or ''
+            yield 'done'
 
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(stream_function=stream)
+
+
+async def _ignore_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in events:
+        pass
 
 
 async def _run(
     host: _Tripwire, workspace: FakeWorkspace, capability: Any, *calls: tuple[str, dict[str, Any]]
 ) -> list[list[ModelMessage]]:
     seen: list[list[ModelMessage]] = []
-    agent: Agent[None, str] = Agent(_calling(*calls, seen=seen), capabilities=[capability])
+    agent: Agent[None, str] = Agent(_calling(*calls, seen=seen), deps_type=type(None), capabilities=[capability])
     host.armed = True
     try:
-        await agent.run('go', workspace=workspace)
+        # A handler streams every request, so one stream function serves capabilities that stream and ones that don't.
+        await agent.run('go', workspace=workspace, event_stream_handler=_ignore_events)
     finally:
         host.armed = False
     return seen
@@ -143,6 +142,24 @@ class TestNoHostAccess:
         host.armed = False
 
         assert host.trips == [('open', str(Path.cwd() / 'notes.txt'))]
+
+    async def test_the_fixture_trips_on_host_paths_and_process_starts_only_while_armed(self, host: _Tripwire) -> None:
+        # Called directly: coverage doesn't trace the audit hook when Python calls it.
+        _audit('open', ('notes.txt', 'r', 0))
+        host.armed = True
+        _audit('subprocess.Popen', ('true', ['true'], None, None))
+        _audit('os.listdir', ('skills',))
+        _audit('open', ('/workspace/notes.txt', 'r', 0))
+        _audit('open', ('/elsewhere/notes.txt', 'r', 0))
+        _audit('open', (3, 'r', 0))
+        _audit('import', ('json', None, sys.path, sys.meta_path, sys.path_hooks))
+        host.armed = False
+
+        assert host.trips == [
+            ('subprocess.Popen', "('true', ['true'])"),
+            ('os.listdir', str(Path.cwd() / 'skills')),
+            ('open', '/workspace/notes.txt'),
+        ]
 
     async def test_file_system_reads_lists_and_writes_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('files', dict(_WORKSPACE_FILES))
