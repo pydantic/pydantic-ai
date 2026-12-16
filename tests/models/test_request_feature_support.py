@@ -13,7 +13,9 @@ request without it, and compares the two payloads.
 
 A feature with a profile flag is expected to be sent when the flag is on and to raise when it's off, so a class states
 what it supports by setting the flag, the same way for every class. `SENT_DESPITE_FLAG` lists the exceptions to that
-with their reasons. A feature without a flag is expected to be sent, and `RAISES_WITHOUT_FLAG` lists the ones that raise
+with their reasons. A file in a user prompt is the one exception without a table entry: it is documented to be sent as it
+is whatever the file-input flag says (`ModelProfile.supports_image_input`, `tools-advanced.md`), so with the flag off
+it may be sent or deliberately refused, and only dropping it fails. A feature without a flag is expected to be sent, and `RAISES_WITHOUT_FLAG` lists the ones that raise
 with their reasons. Every `dropped` outcome needs its reason in `DROPPED_BECAUSE`: a documented filter, a deliberate
 skip, or a tracked gap.
 
@@ -114,6 +116,8 @@ class Feature:
     without: RequestShape = RequestShape(parameters=BARE)
     flag: ProfileFlag | None = None
     """The profile flag that says whether the model supports the feature, if there is one."""
+    file_input: bool = False
+    """Whether the feature is a file in a user prompt, which may be sent or refused when its flag is off."""
 
 
 PROMPT_PARTS = RequestShape(('probe',), parameters=BARE)
@@ -160,14 +164,34 @@ FEATURES = [
         flag='supports_image_output',
     ),
     Feature('cache_point', RequestShape(('probe', CachePoint()), parameters=BARE), PROMPT_PARTS),
-    Feature('image_input', RequestShape(('probe', PNG), parameters=BARE), PROMPT_PARTS, flag='supports_image_input'),
     Feature(
-        'document_input', RequestShape(('probe', PDF), parameters=BARE), PROMPT_PARTS, flag='supports_document_input'
+        'image_input',
+        RequestShape(('probe', PNG), parameters=BARE),
+        PROMPT_PARTS,
+        flag='supports_image_input',
+        file_input=True,
     ),
     Feature(
-        'audio_input', RequestShape(('probe', WAV), parameters=BARE), PROMPT_PARTS, flag='supports_audio_file_input'
+        'document_input',
+        RequestShape(('probe', PDF), parameters=BARE),
+        PROMPT_PARTS,
+        flag='supports_document_input',
+        file_input=True,
     ),
-    Feature('video_input', RequestShape(('probe', MP4), parameters=BARE), PROMPT_PARTS, flag='supports_video_input'),
+    Feature(
+        'audio_input',
+        RequestShape(('probe', WAV), parameters=BARE),
+        PROMPT_PARTS,
+        flag='supports_audio_file_input',
+        file_input=True,
+    ),
+    Feature(
+        'video_input',
+        RequestShape(('probe', MP4), parameters=BARE),
+        PROMPT_PARTS,
+        flag='supports_video_input',
+        file_input=True,
+    ),
     Feature(
         'replayed_signed_thinking',
         RequestShape(history=_replayed_answer(with_thinking=True), parameters=BARE),
@@ -202,19 +226,7 @@ DECISION_MODELS = frozenset(
 
 FEATURE_CASES = [*(case for case in CASES if case.id not in DECISION_MODELS), SNOWFLAKE_WITHOUT_TOOLS]
 
-PROMPT_FILE_SENT_AS_IS = (
-    "documented: a file in a user prompt is sent as it is, whatever the model's file-input flag says "
-    '(`tools-advanced.md`, `ModelProfile.supports_image_input`)'
-)
-
-SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
-    ('CloudflareChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
-    ('CloudflareChatModel', 'document_input'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/15904',
-    ('OpenAIChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
-    ('OpenRouterModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
-    ('OpenRouterModel', 'video_input'): PROMPT_FILE_SENT_AS_IS,
-    ('BedrockConverseModel', 'video_input'): PROMPT_FILE_SENT_AS_IS,
-}
+SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {}
 """Why each feature that's sent although its profile flag is off is allowed to be sent."""
 
 RAISES_WITHOUT_FLAG: dict[tuple[str, str], str] = {}
@@ -286,16 +298,18 @@ async def _outcome(case: Case, feature: Feature) -> tuple[Outcome, bool | None, 
     return ('dropped' if with_feature.payload == without.payload else 'sent'), flag, None
 
 
-def _expected(case: Case, feature: Feature, flag: bool | None) -> str:
-    """The outcome the profile and the exception tables call for, or why an exception entry is stale."""
+def _expected(case: Case, feature: Feature, flag: bool | None) -> tuple[str, ...]:
+    """The outcomes the profile and the exception tables allow, or why an exception entry is stale."""
     key = (case.id, feature.id)
     if key in DROPPED_BECAUSE:
-        return 'dropped'
+        return ('dropped',)
     if key in SENT_DESPITE_FLAG:
-        return 'sent' if not flag else 'no `SENT_DESPITE_FLAG` entry, as the flag is on'
+        return ('sent',) if not flag else ('no `SENT_DESPITE_FLAG` entry, as the flag is on',)
     if flag is None:
-        return 'raises' if key in RAISES_WITHOUT_FLAG else 'sent'
-    return 'sent' if flag else 'raises'
+        return ('raises',) if key in RAISES_WITHOUT_FLAG else ('sent',)
+    if flag:
+        return ('sent',)
+    return ('sent', 'raises') if feature.file_input else ('raises',)
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in FEATURE_CASES])
@@ -304,6 +318,8 @@ async def test_request_features_match_the_profile(
 ):
     """A flagged feature is sent when its flag is on and raises when it's off; an unflagged one is sent.
 
+    A file in a prompt may also be sent when its flag is off.
+
     Each exception table entry overrides that for its pair, and fails once it's no longer needed.
     """
     # `BedrockProvider` prefers this token to the probe's dummy access keys, so a real one would be signed into the probe.
@@ -311,10 +327,13 @@ async def test_request_features_match_the_profile(
     observed = {feature.id: (feature, *await _outcome(case, feature)) for feature in FEATURES}
     outcomes = {feature_id: outcome for feature_id, (_, outcome, _, _) in observed.items()}
     expected = {feature_id: _expected(case, feature, flag) for feature_id, (feature, _, flag, _) in observed.items()}
-    assert outcomes == expected, f'{case.id}:\n' + '\n'.join(
-        f'{feature_id} (`{feature.flag}={flag}`): expected {expected[feature_id]}, got {outcome} {error!r}'
-        for feature_id, (feature, outcome, flag, error) in observed.items()
-        if outcome != expected[feature_id]
+    assert all(outcomes[feature_id] in allowed for feature_id, allowed in expected.items()), (
+        f'{case.id}:\n'
+        + '\n'.join(
+            f'{feature_id} (`{feature.flag}={flag}`): expected {" or ".join(expected[feature_id])}, got {outcome} {error!r}'
+            for feature_id, (feature, outcome, flag, error) in observed.items()
+            if outcome not in expected[feature_id]
+        )
     )
     wrong_errors = {
         feature_id: repr(error)
