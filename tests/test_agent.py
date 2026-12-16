@@ -4312,8 +4312,9 @@ def test_structured_dict_validate_keeps_a_bounded_number_of_branch_problems(
         return map(record, required(*args))
 
     monkeypatch.setitem(validator_class.VALIDATORS, 'required', counting_required)
+    rows: list[dict[str, Any]] = [{}, {}]
     agent = Agent(
-        TestModel(custom_output_args={'rows': [{}] * 2}),
+        TestModel(custom_output_args={'rows': rows}),
         output_type=StructuredDict(schema, validate=True),
         retries=0,
     )
