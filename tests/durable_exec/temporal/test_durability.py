@@ -4141,10 +4141,11 @@ def test_durability_override_capabilities_must_keep_the_bound_durability():
     agent = Agent(_durability_fn_model, name='durability_override_keep', capabilities=[durability])
     message = snapshot(
         "`override(capabilities=...)` replaces the agent's capabilities, so the list must keep, unchanged, the "
-        'item of `agent.root_capability.capabilities` that holds the bound `TemporalDurability` the agent '
-        'registered its durable activities with. A `TemporalDurability` you construct, or the bound one inside '
-        'another capability, would be bound again. Build the list from `agent.root_capability.capabilities`, for '
-        'example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
+        'item of `agent.effective_root_capability.capabilities` that holds the bound `TemporalDurability` the '
+        'agent registered its durable activities with. A `TemporalDurability` you construct, or the bound one '
+        'inside another capability, would be bound again. Build the list from '
+        '`agent.effective_root_capability.capabilities`, for example '
+        '`agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.'
     )
 
     with pytest.raises(UserError) as dropped:

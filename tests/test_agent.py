@@ -18356,9 +18356,20 @@ def test_effective_root_capability_follows_nested_overrides():
     class Counted(AbstractCapability[object]):
         binds = 0
 
-        def for_agent(self, agent: AbstractAgent[Any, Any]) -> AbstractCapability[object]:
+        def for_agent(self, agent: AbstractAgent[object, Any]) -> AbstractCapability[object]:
             self.binds += 1
             return self
+
+    class Recorder(AbstractCapability[object]):
+        """Records the capabilities each run validates as added on top of the agent's own, as a durability capability would."""
+
+        def __init__(self) -> None:
+            self.validated: list[list[str]] = []
+
+        def _validate_runtime_capabilities(
+            self, ctx: RunContext[object], capabilities: Sequence[AbstractCapability[object]]
+        ) -> None:
+            self.validated.append(sorted(type(capability).__name__ for capability in capabilities))
 
     agent = Agent('test')
     wrapper = WrapperAgent(agent)
@@ -18366,11 +18377,11 @@ def test_effective_root_capability_follows_nested_overrides():
     assert agent.effective_root_capability is root
     assert wrapper.effective_root_capability is root
 
-    outer, inner, counted = Outer(), Inner(), Counted()
-    with agent.override(capabilities=[outer, counted]):
+    outer, inner, counted, recorder = Outer(), Inner(), Counted(), Recorder()
+    with agent.override(capabilities=[outer, counted, recorder]):
         outer_tree = agent.effective_root_capability
         assert outer in outer_tree.capabilities
-        outer_added = agent._override_added_capabilities()  # pyright: ignore[reportPrivateUsage]
+        agent.run_sync('Hello')
         assert agent.root_capability is root
         assert wrapper.effective_root_capability is outer_tree
 
@@ -18384,11 +18395,13 @@ def test_effective_root_capability_follows_nested_overrides():
 
         assert agent.effective_root_capability is outer_tree
 
-        # A list that adds nothing to the outer tree rebinds nothing and reports the same additions.
+        # A list that adds nothing to the outer tree rebinds nothing, and a run under it validates the same
+        # additions: the infrastructure capabilities the outer override injected aren't counted as the list's own.
         with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
-            assert agent._override_added_capabilities() == outer_added  # pyright: ignore[reportPrivateUsage]
+            agent.run_sync('Hello')
 
         assert counted.binds == 1
+        assert recorder.validated == snapshot([['Counted', 'Outer', 'Recorder'], ['Counted', 'Outer', 'Recorder']])
 
     assert agent.effective_root_capability is root
     assert wrapper.effective_root_capability is root
