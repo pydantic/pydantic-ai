@@ -5,16 +5,15 @@ from __future__ import annotations
 import importlib.util
 from collections.abc import Sequence
 from contextvars import ContextVar
-from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import anyio.to_thread
 from pydantic import BaseModel, ConfigDict, GetCoreSchemaHandler
 from pydantic_core import core_schema
 
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.output import OutputContext, ToolOutput
@@ -121,6 +120,22 @@ class _ModuleSourceSnapshot(BaseModel):
     source: str
 
 
+@dataclass
+class _RunOutput:
+    """The output model a run has active, and the models it has loaded for output validation."""
+
+    record: OutputModelRecord | None = None
+    """Active output model pinned to this run so concurrent runs over `directory` stay isolated."""
+
+    initialized: bool = False
+    """Whether this run has captured its starting active record from `manifest.json`."""
+
+    validated_models: dict[tuple[str, str, int, int], type[BaseModel]] = field(
+        default_factory=dict[tuple[str, str, int, int], type[BaseModel]]
+    )
+    """`(module_file, class_name, mtime_ns, size)` already checked and loaded for output validation."""
+
+
 def _ensure_dependencies() -> None:
     missing = [
         pkg
@@ -223,18 +238,11 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     """Stable identity for durable execution and duplicate-capability checks."""
 
     _toolset: DynamicOutputToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    """Shared toolset leaf so durable execution sees one registered toolset across per-run clones."""
+    """Toolset built once, so durable execution sees the toolset it registered."""
 
-    _run_record: OutputModelRecord | None = field(default=None, init=False, repr=False, compare=False)
-    """Active output model pinned to this run so concurrent runs over `directory` stay isolated."""
-
-    _run_initialized: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run has captured its starting active record from `manifest.json`."""
-
-    _validated_models: dict[tuple[str, str, int, int], type[BaseModel]] = field(
-        default_factory=dict[tuple[str, str, int, int], type[BaseModel]], init=False, repr=False, compare=False
-    )
-    """Per-run cache of `(module_file, class_name, mtime_ns, size)` already checked and loaded for output validation."""
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload. The loaded model classes couldn't cross one.
+    _run_output: ClassVar[CapabilityState[_RunOutput]] = CapabilityState(_RunOutput)
 
     def placeholder_output_type(self, *, name: str | None = None) -> ToolOutput[BaseModel]:
         """Return a `ToolOutput[BaseModel]` slot bound to this `DynamicOutput` instance.
@@ -264,15 +272,6 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> DynamicOutput[AgentDepsT]:
-        """Return a per-run clone so active-schema changes in one run cannot affect concurrent runs."""
-        self.get_toolset()
-        clone = copy(self)
-        clone._run_record = None
-        clone._run_initialized = False
-        clone._validated_models = {}
-        return clone
-
     @property
     def store(self) -> OutputModelStore:
         """The disk-backed store for authoring, listing, deactivating, and inspecting manifest records."""
@@ -289,17 +288,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         model_cls, _ = await anyio.to_thread.run_sync(load_record, self.store, record, abandon_on_cancel=True)
         return model_cls
 
-    async def _ensure_run_record(self) -> OutputModelRecord | None:
-        if not self._run_initialized:
-            self._run_record = await self._active_record()
-            self._run_initialized = True
-        return self._run_record
+    async def _ensure_run_record(self, ctx: RunContext[AgentDepsT]) -> OutputModelRecord | None:
+        run_output = self._run_output(ctx)
+        if not run_output.initialized:
+            run_output.record = await self._active_record()
+            run_output.initialized = True
+        return run_output.record
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Check optional dependencies, workspace trust boundary, and capture the starting active model."""
         _ensure_dependencies()
         await self._check_workspace(ctx.workspace)
-        await self._ensure_run_record()
+        await self._ensure_run_record(ctx)
 
     def _tool_kind(self, tool_def: ToolDefinition) -> str | None:
         if not tool_def.metadata:
@@ -325,17 +325,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             await self._check_workspace(ctx.workspace)
         return args
 
-    async def _handle_deactivate(self, name: str) -> str:
+    async def _handle_deactivate(self, ctx: RunContext[AgentDepsT], name: str) -> str:
         try:
             slug, _ = normalize_schema_name(name)
         except ValueError:
             return f'No active output schema named {name!r}.'
-        pinned = await self._ensure_run_record()
+        pinned = await self._ensure_run_record(ctx)
         if pinned is None or pinned.name != slug:
             return f'No active output schema named {name!r}.'
         await self._deactivate(slug, pinned.module_file)
-        self._run_record = None
-        self._run_initialized = True
+        run_output = self._run_output(ctx)
+        run_output.record = None
+        run_output.initialized = True
         return f'Output schema {name!r} deactivated; no authored output schema is currently active.'
 
     async def after_tool_execute(
@@ -352,7 +353,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if kind == 'deactivate':
             name = args['name']
             assert isinstance(name, str)
-            return await self._handle_deactivate(name)
+            return await self._handle_deactivate(ctx, name)
         if kind != 'author':
             return result
         raw_result: object = result
@@ -361,10 +362,10 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             if isinstance(raw_result, ToolReturn) and is_str_keyed_dict(raw_result.metadata)
             else None
         )
-        self._run_record = (
-            OutputModelRecord.model_validate(raw_record) if raw_record is not None else await self._active_record()
-        )
-        self._run_initialized = True
+        record = OutputModelRecord.model_validate(raw_record) if raw_record is not None else await self._active_record()
+        run_output = self._run_output(ctx)
+        run_output.record = record
+        run_output.initialized = True
         return result
 
     async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str) -> None:
@@ -421,7 +422,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if not any(_is_placeholder_tool(td, self.id) for td in tool_defs):
             return tool_defs
         await self._check_workspace(ctx.workspace)
-        record = await self._ensure_run_record()
+        record = await self._ensure_run_record(ctx)
         if record is None:
             return [td for td in tool_defs if not _is_placeholder_tool(td, self.id)]
         await self._check_module_path(ctx.workspace, record.module_file)
@@ -461,7 +462,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         target = _target_from_output_context(output_context, capability_id=self.id)
         if target is None:
             return await handler(output)
-        model_cls = self._validated_models.get(target)
+        validated_models = self._run_output(ctx).validated_models
+        model_cls = validated_models.get(target)
         if model_cls is None:
             await self._check_workspace(ctx.workspace)
             await self._check_module_path(ctx.workspace, target[0])
@@ -472,7 +474,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
                 class_name=target[1],
                 stamp=(snapshot.mtime_ns, snapshot.size),
             )
-            self._validated_models[target] = model_cls
+            validated_models[target] = model_cls
         token = _ACTIVE_OUTPUT_MODEL.set((model_cls, ctx.partial_output))
         try:
             return await handler(output)
