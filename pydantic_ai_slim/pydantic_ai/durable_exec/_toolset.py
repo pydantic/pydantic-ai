@@ -39,7 +39,7 @@ from pydantic_ai._enqueue import (
     recording_unit_side_effects,
     unit_state_copies,
 )
-from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
+from pydantic_ai._run_context import ToolNamePath, guarding_tool_call, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -1022,6 +1022,18 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
         )
         guarded.tool_manager = replace(tool_manager, ctx=unit_ctx)
     return guarded
+
+
+def is_tool_return(result: CallToolResult) -> bool:
+    """Whether a recorded tool call returned, which counts as a successful call."""
+    return isinstance(result, _ToolReturn | _ToolContentResult | _ToolReturnWithRawContent)
+
+
+@contextmanager
+def guarding_run_context(ctx: RunContext[Any], *, unit_noun: str, container_noun: str) -> Generator[None]:
+    """Guard `ctx`'s tool call as `guard_run_context` guards a copy, for a call run in a unit of its own."""
+    with guarding_tool_call(guard_run_context(ctx, unit_noun=unit_noun, container_noun=container_noun)):
+        yield
 
 
 def unwrap_recorded_tool_call_result(result: Any) -> Any:

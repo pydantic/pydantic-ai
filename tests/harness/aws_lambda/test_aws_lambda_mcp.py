@@ -102,7 +102,7 @@ class FakeMCPToolset(MCPToolset[object]):
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-    ) -> int:
+    ) -> int | str:
         await self._require_session()
         self.tool_calls.append((name, dict(tool_args)))
         return int(tool_args['a']) + int(tool_args['b'])
@@ -307,7 +307,7 @@ class ConnectFailsOnce(FakeMCPToolset):
         await super().__aenter__()
         return self
 
-    async def call_tool(  # pyright: ignore[reportIncompatibleMethodOverride]
+    async def call_tool(
         self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
     ) -> str:
         return 'Invoice paid.'
@@ -346,7 +346,9 @@ class TestDeferredCapabilityServer:
         agent = deferred_billing(loading, FunctionModel(load_then_invoice))
         result = run_durable(lambda: agent.run('Was my invoice paid?'), context=FakeDurableContext())
         assert result.output == 'Invoice paid.'
-        assert loading.enter_count > 0
+        # The load enters the server once, in the handler; each of the later steps that uses the server (listing its
+        # tools, its instructions twice, and the tool call) enters it again in its own step.
+        assert loading.enter_count == 5
 
     def test_a_connect_that_fails_at_the_load_fails_the_invocation_instead_of_the_load(self) -> None:
         """The handler's code runs again on a reinvocation, where the connect may succeed. A failed load the

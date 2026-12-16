@@ -37,11 +37,12 @@ class _ActivationGate(Generic[AgentDepsT]):
 class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     """Binds a contributed toolset to the capability that owns it.
 
-    For a deferred capability, the toolset waits for the capability to be active: until then it isn't prepared,
-    entered or listed, so a capability that's never loaded costs nothing, and one that can't be set up (an MCP
-    server that is down) can't fail a run that never loads it. The toolset is entered once, when the capability
-    first becomes active: inside the `load_capability` call, or at the step a load from code, or a load in the
-    run's history, makes it active. It stays entered, and exits with the run.
+    For a deferred capability, the toolset waits for the capability to be active: until then it isn't entered and its
+    tools aren't offered (a toolset that lists without entering, like a `FunctionToolset`, is still listed each step for
+    its tool kinds, see `_unloaded_tool_kinds`), so a capability that's never loaded costs nothing, and one that can't
+    be set up (an MCP server that is down) can't fail a run that never loads it. The toolset is entered once, when the
+    capability first becomes active: inside the `load_capability` call, or at the step a load from code, or a load in
+    the run's history, makes it active. It stays entered, and exits with the run.
     """
 
     capability: AbstractCapability[AgentDepsT]
