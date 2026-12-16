@@ -481,8 +481,8 @@ def _sse(event: Mapping[str, JsonValue]) -> bytes:
     return f'event: {event["type"]}\ndata: {json.dumps(event)}\n\n'.encode()
 
 
-def _stream_error(message: str) -> bytes:
-    return _sse({'type': 'error', 'error': {'type': 'api_error', 'message': message}})
+def _stream_error(message: str, error_type: str = 'api_error') -> bytes:
+    return _sse({'type': 'error', 'error': {'type': error_type, 'message': message}})
 
 
 def _error_response(
@@ -1098,6 +1098,7 @@ class _TurnStream(httpx2.AsyncByteStream):
         self._turn = _Turn()
         self._done = False
         self._ended = False
+        self._rate_limited = False
         self._structured = _StructuredOutput()
         self._events = ResponseEvents(
             own_prefix=_TOOL_PREFIX,
@@ -1142,13 +1143,17 @@ class _TurnStream(httpx2.AsyncByteStream):
             else:
                 # A message without its entry, or a subagent's (none come with Claude Code's tools off), leaves none.
                 self._turn.fork_point = None
+        elif isinstance(message, RateLimitEvent):
+            # An API request Claude Code makes after running its own tools can hit the plan's usage limit.
+            self._rate_limited |= message.rate_limit_info.status == 'rejected'
         elif results := self._session.external_result(message):
             for block in results:
                 yield from self._result(block)
         elif isinstance(message, ResultMessage):
             # The turn ended before the response did, as when the API request fails partway.
             self._ended = True
-            yield _stream_error(message.result or f'Claude Code ended with `{message.subtype}`.')
+            error_type = 'rate_limit_error' if self._rate_limited else 'api_error'
+            yield _stream_error(message.result or f'Claude Code ended with `{message.subtype}`.', error_type)
 
     def _event(self, event: dict[str, JsonValue]) -> Iterator[bytes]:
         # Calls are sorted by their full names before the prefix goes, so Claude Code's own `StructuredOutput` and a

@@ -13,7 +13,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, NativeToolCallPart, TextPart
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError
 from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
 
 from ..conftest import IsDatetime, try_import
@@ -67,6 +67,21 @@ def guide_call() -> FakeResponse:
         stop_reason='tool_use',
         usage={'input_tokens': 10, 'output_tokens': 5},
     )
+
+
+async def test_a_plan_limit_after_claude_codes_own_tool_call():
+    """The API request after Claude Code's own call is rejected mid-response: it fails as a rate limit, not retried."""
+    model, fake = claude_agent(
+        guide_call(),
+        FakeResponse(error='rate_limit', error_text="You've hit your limit", rate_limit_resets_at=4_000_000_000),
+    )
+    fake.external_results['guide'] = 'Docs are living documents.'
+
+    with pytest.raises(ModelRateLimitError, match="You've hit your limit") as exc_info:
+        await Agent(model).run('What does the guide cover?', model_settings={**ALL, 'max_retries': 2})
+
+    assert exc_info.value.status_code == 429
+    assert len(fake.sessions) == 1
 
 
 async def test_claude_codes_own_tool_calls_come_back_as_native_tool_parts():
