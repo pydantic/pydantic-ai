@@ -23,28 +23,41 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
     return merge_profile(
         anthropic_model_profile(model_name),
         AnthropicModelProfile(
+            # Claude Code places its own cache breakpoints, with its own TTL; it drops the client's `cache_control`.
             supports_cache=False,
             supports_auto_cache=False,
             supported_cache_retentions=(),
+            # Claude Code takes the system prompt once, as a file when the session starts (the SDK's `SystemPromptFile`).
             supports_inline_system_prompts=False,
             supports_request_scoped_system_prompts=False,
+            # Effort is an option Claude Code starts with, which a later request in the session can't change.
             supports_mid_conversation_effort=False,
+            # Claude Code has no `tool_choice` setting: it always lets the model choose.
             supports_forced_tool_choice=False,
             supports_forced_tool_choice_with_thinking=False,
             # Claude Code takes the schema as a flag when it starts, and whatever model it runs can follow it.
             supports_json_schema_output=True,
+            # Claude Code's automatic compaction is turned off, and it exposes no on-demand compaction to a client.
             supports_compaction_on_demand=False,
+            # Claude Code's own `WebSearch` tool serves web search; its other server-side tools aren't exposed.
             supported_native_tools=frozenset({WebSearchTool}),
+            # The tool list is fixed when the session starts, from the in-process MCP server's `tools/list`.
             tool_addition_mode=None,
             tool_deferral_mode=None,
+            # Claude Code sends one Messages request per turn itself: no batches, threads, inference geo or fast
+            # mode reach it from the client, nor file or container IDs.
             anthropic_supports_message_batches=False,
             anthropic_supports_message_threads=False,
             anthropic_supports_inference_geo=False,
             anthropic_supports_fast_speed=False,
-            anthropic_supports_task_budgets=True,
-            anthropic_binds_thinking_blocks=False,
             anthropic_accepts_file_and_container_ids=False,
+            # Claude Code starts with the task budget as an option (`test_claude_code_takes_the_anthropic_task_budget`).
+            anthropic_supports_task_budgets=True,
+            # The recovery this enables retries with `thinking.block_binding`, which Claude Code has no flag for.
+            anthropic_binds_thinking_blocks=False,
+            # Token counting isn't supported at all (`count_tokens` raises), so it never sends server tools.
             anthropic_count_tokens_accepts_server_tools=False,
+            # Claude Code turns thinking off with `--thinking disabled`, whatever the model's API takes for it.
             anthropic_disables_thinking_with_between_tools=False,
         ),
     )

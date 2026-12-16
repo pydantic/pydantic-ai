@@ -30,7 +30,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection,
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Literal, NotRequired, cast
+from typing import Annotated, Literal, NotRequired
 
 import anyio
 import httpx2
@@ -371,10 +371,7 @@ def _without_cache_control(block: dict[str, JsonValue]) -> dict[str, JsonValue]:
     block = {key: value for key, value in block.items() if key != 'cache_control'}
     content = block.get('content')
     if isinstance(content, list):
-        block['content'] = [
-            _without_cache_control(cast(dict[str, JsonValue], item)) if isinstance(item, dict) else item
-            for item in content
-        ]
+        block['content'] = [_without_cache_control(item) if isinstance(item, dict) else item for item in content]
     return block
 
 
