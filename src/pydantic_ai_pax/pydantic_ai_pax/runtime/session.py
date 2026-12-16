@@ -2448,12 +2448,17 @@ class Session(Generic[DepsT, OutputT]):
         # A blank text beside images is left out: some providers reject an empty text block.
         content: Sequence[UserContent] = [*([text] if text or not images else []), *images]
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
-        if self._run_context is None:
+        if self._last_context is None:
             self._pending_steering.append(request)
-        elif enqueue_id := self._run_context.enqueue(request, priority='asap'):
-            self._steering_ids.add(enqueue_id)
-        else:
+            return True
+        # The queue belongs to the run, not to an individual node's stream. Core closes it
+        # before after_run hooks, while the prompt can still be waiting for those hooks.
+        try:
+            enqueue_id = self._last_context.enqueue(request, priority='asap')
+        except UserError:
             return False
+        assert enqueue_id is not None
+        self._steering_ids.add(enqueue_id)
         return True
 
     async def run_in_monty(self, code: str) -> MontyCell:
@@ -2988,7 +2993,6 @@ class Session(Generic[DepsT, OutputT]):
         try:
             await self._stream_events(ctx, events)
         finally:
-            self._accepting_steering = False
             self._run_context = None
 
     async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -3025,7 +3029,6 @@ class Session(Generic[DepsT, OutputT]):
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
-        self._accepting_steering = False
         self._run_context = None
 
     def _report_new_response(

@@ -11,10 +11,10 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.peers import PeerMessagePart
@@ -86,6 +86,60 @@ async def test_checkpoint_refusal_survives_teardown_until_explicit_retry() -> No
                 release.set()
                 live.feed('escape')
         assert session.steering_status() == 'Delivered to history: 1'
+
+
+@pytest.mark.parametrize('retry', [False, True])
+async def test_checkpoint_between_tool_and_request(retry: bool) -> None:
+    preparing, release = anyio.Event(), anyio.Event()
+    calls = 0
+
+    async def pause(messages: list[ModelMessage]) -> list[ModelMessage]:
+        if calls == 1:
+            preparing.set()
+            await release.wait()
+        return messages
+
+    requests: list[list[ModelMessage]] = []
+
+    class RecordingModel(TestModel):
+        def _request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            requests.append(list(messages))
+            return super()._request(messages, model_settings, model_request_parameters)
+
+    agent = Agent(RecordingModel(), capabilities=[ProcessHistory(pause)])
+
+    @agent.tool_plain
+    async def work() -> str:
+        nonlocal calls
+        calls += 1
+        if retry and calls == 1:
+            raise ModelRetry('try again')
+        return 'done'
+
+    session = Session(agent, deps=None)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(session.prompt, 'start')
+            await preparing.wait()
+            assert len(requests) == 1
+            assert session.steer('correction')
+            assert session.steering_status() == 'Checkpoint queued: 1'
+            release.set()
+    assert calls == (2 if retry else 1)
+    assert [
+        sum(isinstance(p, UserPromptPart) and p.content == 'correction' for m in request for p in m.parts)
+        for request in requests
+    ] == ([0, 1, 1] if retry else [0, 1])
+    assert session.steering_status() == 'Delivered to history: 1'
+    assert session.unread_steering == []
+    assert [
+        part.content for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)
+    ] == ['start', 'correction']
 
 
 @pytest.mark.parametrize('supplied_handler', [False, True])
