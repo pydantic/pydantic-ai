@@ -8,6 +8,7 @@ from typing import ClassVar, NamedTuple
 
 import acp
 import pytest
+from acp import schema
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -410,10 +411,12 @@ async def acp_turns(
         async with wire_router_v1(router, RecordingClientBase()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('one')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='one')])
             if between is not None:
                 between()
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('two')])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='two')]
+                )
     return turns
 
 
