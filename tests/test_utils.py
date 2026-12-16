@@ -1516,7 +1516,8 @@ class _StepCountingPattern:
         return match
 
 
-def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('allow_partial', [False, True])
+def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch, allow_partial: bool):
     """Each doubling of the unclosed fences adds fewer than three times the regex steps the previous doubling added.
 
     The steps are counted rather than timed, so the result is the same on any runner.
@@ -1530,7 +1531,7 @@ def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.
     steps: list[int] = []
     for n in (32, 64, 128):
         text = 'x' + '```\n{' * n
-        assert strip_markdown_fences(text) == text
+        assert strip_markdown_fences(text, allow_partial=allow_partial) == text
         steps.append(sum(calls))
         calls.clear()
 
