@@ -1234,7 +1234,7 @@ class TestPlaywrightBrowserTools:
         self, monkeypatch: pytest.MonkeyPatch, url: str, block_private_addresses: bool
     ) -> None:
         # The authority of such a URL is not a web host, so neither the lookup nor the domain lists decide it.
-        looked_up = TestNameResolutionBlocking._pointing_at(monkeypatch, '93.184.216.34')
+        looked_up = TestNameResolutionBlocking._pointing_at(monkeypatch, '93.184.216.34')  # pyright: ignore[reportPrivateUsage]
         page = _FakePage()
         toolset = _toolset(page, block_private_addresses=block_private_addresses)
         result = await toolset.navigate(url)

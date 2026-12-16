@@ -364,8 +364,9 @@ class EgressPolicy:
         Asked before `refuse` so that `refuse` stays synchronous: an override needs
         no async machinery, and the lookup a name-based private address requires
         happens outside it. A host that is already an address needs none, and
-        neither does one the domain lists refuse, since `refuse` refuses it
-        whatever the host resolves to. That holds only for this
+        neither does a top-level navigation to a scheme other than `http` or `https`
+        or a host the domain lists refuse, since `refuse` refuses those whatever the
+        host resolves to. That holds only for this
         class's own `refuse`: an override may permit what the lists refuse, so its
         hosts are still resolved. An override that refuses some hosts by name should
         override this too, returning `False` for them, so they are not looked up.
