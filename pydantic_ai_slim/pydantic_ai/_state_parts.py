@@ -108,6 +108,7 @@ def _holds_binary(value: Any, seen: set[int]) -> bool:
     """Whether `value` is or holds a `BinaryContent`, in a dict, list, tuple, set, model or dataclass at any depth."""
     if isinstance(value, BinaryContent):
         return True
+    value_id = id(value)
     if isinstance(value, dict):
         items: Iterable[Any] = cast('dict[Any, Any]', value).values()
     elif isinstance(value, list | tuple | set | frozenset):
@@ -118,9 +119,9 @@ def _holds_binary(value: Any, seen: set[int]) -> bool:
         items = (getattr(value, f.name) for f in fields(value))
     else:
         return False
-    if id(value) in seen:
+    if value_id in seen:
         return False
-    seen.add(id(value))
+    seen.add(value_id)
     return any(_holds_binary(item, seen) for item in items)
 
 

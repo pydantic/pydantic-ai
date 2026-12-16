@@ -316,8 +316,8 @@ def _state_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[A
     authority, as what its hooks enqueue is: attributing the context to a capability inside never raises it.
     """
     owner = ctx._capability  # pyright: ignore[reportPrivateUsage]
-    authority = capability._effective_authority
-    if owner is not None and _lower_authority(owner._effective_authority, authority) != authority:
+    authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+    if owner is not None and _lower_authority(owner._effective_authority, authority) != authority:  # pyright: ignore[reportPrivateUsage]
         return ctx
     return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 

@@ -7644,20 +7644,19 @@ async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Lite
     assert patched == (strategy == 'sliding_window')
     assert re.findall(r'"name":"item3","qty":(\d+),', text)[-1] == ('1' if patched else '77')
     latest = StatePart.current(result.all_messages(), 'cart')
+    stated = StatePart.current(history, 'cart')
     # History records what the model was sent: a patch when it kept the baseline, the full value otherwise.
-    assert (
-        latest is not None
-        and (latest.change is not None) == patched
-        and latest.content == StatePart.current(history, 'cart').content
-    )  # pyright: ignore[reportOptionalMemberAccess]
+    assert latest is not None and stated is not None
+    assert (latest.change is not None) == patched
+    assert latest.content == stated.content
 
 
 @dataclass
-class _RedactDocument(AbstractCapability[None]):
+class _RedactDocument(AbstractCapability[object]):
     remove: bool = False
 
     async def before_model_request(
-        self, ctx: RunContext[None], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         messages = list(request_context.messages)
         for index, message in enumerate(messages):
@@ -7755,7 +7754,7 @@ async def test_main_model_request_never_gets_a_redacted_state_value_back(
         )
     )
     redactor = _RedactDocument(remove=remove)
-    compaction: list[AbstractCapability[None]] = [CompactPastMessages(4), compactor]
+    compaction: list[AbstractCapability[object]] = [CompactPastMessages(4), compactor]
     capabilities = [state, redactor, *compaction] if order == 'redactor_first' else [state, *compaction, redactor]
     result = await Agent(model, capabilities=capabilities).run('Final-marker', message_history=second.all_messages())
 
@@ -7789,7 +7788,7 @@ async def test_summarizer_input_respects_request_only_state_redaction(edit: Lite
         model=FunctionModel(summarize),
         keep_messages=2,
     )
-    capabilities: list[AbstractCapability[None]] = [state]
+    capabilities: list[AbstractCapability[object]] = [state]
     if edit != 'control':
         capabilities.append(_RedactDocument(remove=edit == 'remove'))
     capabilities.extend([CompactPastMessages(4), compactor])
