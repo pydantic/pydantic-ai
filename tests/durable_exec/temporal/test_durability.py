@@ -345,6 +345,7 @@ warnings.filterwarnings('ignore', message='`TemporalAgent` is deprecated', categ
 
 # No `xdist_group`: see `temporal_env` in `conftest.py`.
 pytestmark = [
+    # On full CI runs, the Python 3.12 `harness-temporal` jobs select this module with `-m temporal`.
     pytest.mark.temporal,
     pytest.mark.vcr,
     pytest.mark.filterwarnings(
