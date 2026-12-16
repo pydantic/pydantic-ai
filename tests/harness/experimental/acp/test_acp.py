@@ -1071,6 +1071,7 @@ class TestStopReason:
         )
 
         assert response.stop_reason == 'refusal'
+        assert response.usage is not None and response.usage.input_tokens > 0
         # The refused response, which the run's error carries, never reaches the client.
         assert not any('content_filter' in str(update) for update in client.updates)
         # The refused prompt is committed without the refusal, so the session carries on and the model
@@ -1155,8 +1156,8 @@ class TestStopReason:
     async def test_raised_refusal_on_a_response_with_content_ends_the_turn_with_refusal(self, response: str) -> None:
         """`RaiseContentFilterError` ends the turn with `refusal` for a response with text or tool calls too.
 
-        The turn is stored without the response: no orphan tool call, and the refused response and its body
-        never reach the client. Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        The turn is stored without the response, so there is no orphan tool call. The client sees the content
+        the response streamed before the raise, never its serialized body in an error. Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
         `FunctionModel` and a capability that marks the response `content_filter`.
         """
         follow_up_messages: list[ModelMessage] = []

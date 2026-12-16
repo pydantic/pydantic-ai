@@ -93,13 +93,11 @@ class _ToolCapability(AbstractCapability[None]):
 
 @dataclass
 class _RefuseWhenNoText(AbstractCapability[None]):
-    """Mark a response with no text and no tool calls as a refusal, so the run ends in `ContentFilterError`."""
+    """Mark every response a refusal, so a response with no text ends the run in `ContentFilterError`."""
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        if response.text or response.tool_calls:
-            return response
         return replace(response, finish_reason='content_filter')
 
 
@@ -415,6 +413,7 @@ class TestV2LifecycleAndStreaming:
         idle = await client.wait_for_idle()
         assert idle.stop_reason == 'refusal'
         assert idle.error is None
+        assert idle.usage is not None and idle.usage.input_tokens > 0
         assert not any('content_filter' in str(update) for update in client.updates)
         assert [type(message) for message in adapter.session_history(session_id) or []] == [ModelRequest]
 

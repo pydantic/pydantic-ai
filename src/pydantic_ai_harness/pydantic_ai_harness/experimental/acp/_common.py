@@ -192,14 +192,12 @@ def apply_interrupted_turn(
     refused response: the Anthropic and OpenAI Chat adapters already drop an empty or reasoning-only response
     when they replay history, so it is not kept rather than relying on every provider to accept one.
     """
-    if not isinstance(exc, ContentFilterError):
-        if captured:
-            add_interrupted_pass_usage(usage, captured, history)
-            history = committable_history(captured, ran_calls)
-        return history, usage_limit_stop_reason(exc)
+    stop_reason = 'refusal' if isinstance(exc, ContentFilterError) else usage_limit_stop_reason(exc)
     if not captured:
-        return history, 'refusal'
+        return history, stop_reason
     add_interrupted_pass_usage(usage, captured, history)
+    if not isinstance(exc, ContentFilterError):
+        return committable_history(captured, ran_calls), stop_reason
     # The tools that ran stay, so nothing is trimmed from the front. A raise before the request is built
     # leaves the prompt out of `captured`, so it is not committed, as for a usage limit at that point.
     # Only a refused response this pass produced is dropped: the graph appends it before raising, while
@@ -208,7 +206,7 @@ def apply_interrupted_turn(
     last = captured[-1]
     earlier_runs = {message.run_id for message in history}
     refused = isinstance(last, ModelResponse) and last.finish_reason == 'content_filter'
-    return (captured[:-1] if refused and last.run_id not in earlier_runs else captured), 'refusal'
+    return (captured[:-1] if refused and last.run_id not in earlier_runs else captured), stop_reason
 
 
 def session_not_found(session_id: str, *, reason: str | None = None) -> acp.RequestError:
