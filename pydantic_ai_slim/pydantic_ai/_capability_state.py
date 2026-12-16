@@ -31,10 +31,7 @@ CapabilityStateScope: TypeAlias = Literal['run', 'activation']
   [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns. Activating it again starts
   from a fresh value.
 
-A `'conversation'` scope, carried through message history so the value lasts the whole conversation, is planned as an
-addition to this type: see https://github.com/pydantic/pydantic-ai/issues/17858. It will keep values in the message
-history, so an application that trims or rewrites history itself will need to keep the latest state record of each
-capability.
+A `'conversation'` scope is planned: see https://github.com/pydantic/pydantic-ai/issues/17858.
 """
 
 CapabilityStateToolAccess: TypeAlias = Literal['refuse', 'copy']
@@ -55,9 +52,10 @@ mode. The mode decides what code inside a durable unit, such as a tool, gets:
   [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired],
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
-  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule. The value must be serializable by Pydantic. Two calls running at the same time that change the same
-  state raise: see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes
-  such state should be `sequential`, unless each parallel call writes its own state.
+  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
+  The value must be serializable by Pydantic. Two calls running at the same time that change the same state raise:
+  see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
+  `sequential`, unless each parallel call writes its own state.
 """
 
 
