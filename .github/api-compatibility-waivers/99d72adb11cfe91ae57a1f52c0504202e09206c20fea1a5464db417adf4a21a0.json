@@ -1,0 +1,5 @@
+{
+  "against": "v2.82.0",
+  "reason": "Pax's `input.busy_delivery` setting now defaults to `next-checkpoint`, so a prompt sent while a turn runs steers it at the next checkpoint instead of waiting for the turn to end (maintainer decision on #18328). A saved `after-turn` value is kept, and `/input` or `pax --set input.busy_delivery=after-turn` restores the old behavior.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18420"
+}
