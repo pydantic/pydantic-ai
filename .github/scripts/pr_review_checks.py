@@ -99,14 +99,15 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         title='UI adapters and local web UI',
         scope=(
             "the UI adapters' client/server trust boundary, Pax's local web control UI, its live-session socket "
-            'and its ACP server'
+            "and its ACP server, and the harness's ACP adapters"
         ),
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/ui/.*'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/.*'
             r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
-            r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
-            r'|docs/(ui/.*|input\.md|web\.md|harness/pax\.md)'
+            r'|WEB_UI\.md|scripts/check_web_assets\.py)'
+            r'|docs/(ui/.*|input\.md|web\.md|harness/(pax|acp)\.md)'
             r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
         ),
         # The core message types cross the adapter boundary, but most changes to them are not about it.
@@ -145,7 +146,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         security_rubric=False,
         paths=re.compile(
             r'tests/.*|(.*/)?(pyproject\.toml|uv\.lock|package-lock\.json)'
-            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json'
+            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json|\.github/workflows/actions\.lock'
         ),
     ),
 )

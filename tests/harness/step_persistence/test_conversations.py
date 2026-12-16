@@ -7,8 +7,9 @@ import subprocess
 import sys
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -27,7 +28,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.media import MediaStore
-from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, SqliteStepStore, StepEvent
+from pydantic_ai_harness.step_persistence import (
+    ContinuableSnapshot,
+    EventKind,
+    RunRecord,
+    SqliteStepStore,
+    StepEvent,
+    ToolEffectRecord,
+)
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
     SessionConflict,
@@ -335,6 +343,138 @@ async def test_delete_removes_run_data_but_not_other_conversations(tmp_path: Pat
         assert conn.execute('SELECT COUNT(*) FROM snapshot_message_instructions').fetchone()[0] == 0
 
 
+async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
+    """Delegated runs are saved under their task's ID, linked to the conversation only through `parent_run_id`.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    gone = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
+    kept = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
+    steps = SqliteStepStore(database=store.database)
+    for run_id, conversation_id, parent_run_id in (
+        ('top', gone.id, None),
+        ('child', 'task-1', 'top'),
+        ('grandchild', 'task-2', 'child'),
+        ('unnamed-child', None, 'top'),
+        ('other', kept.id, None),
+        ('other-child', 'task-3', 'other'),
+        ('kept-below-gone', kept.id, 'child'),
+    ):
+        await steps.register_run(RunRecord(run_id=run_id, conversation_id=conversation_id, parent_run_id=parent_run_id))
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0))
+    await store.delete(source=gone)
+    assert sorted(run.run_id for run in await steps.list_runs()) == ['kept-below-gone', 'other', 'other-child']
+    assert await steps.list_events(run_id='grandchild') == []
+    assert await steps.list_events(run_id='unnamed-child') == []
+
+
+async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path) -> None:
+    """Runs a head may recover from, or with a kept run below them, stay; offsets compare as instants, naive as UTC.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    assert await store.prune_runs(finished_before=datetime.now(UTC)) == 0
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(parts=[TextPart('hello')]),
+    ]
+    # A completed head's run is pruned; the head stays.
+    head = await store.save(
+        summary=ConversationSummary(workspace='/a', outcome='completed', run_id='old-done'), messages=messages
+    )
+    outcomes: tuple[Literal['running', 'failed', 'cancelled'], ...] = ('running', 'failed', 'cancelled')
+    for outcome in outcomes:
+        await store.save(
+            summary=ConversationSummary(workspace='/a', outcome=outcome, run_id=f'recover-{outcome}'), messages=[]
+        )
+    steps = SqliteStepStore(database=store.database)
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(days=30)
+    old = now - timedelta(days=40)
+    # Its local time reads later than the cutoff's UTC text, but it finished before it.
+    offset = (cutoff - timedelta(hours=6)).astimezone(timezone(timedelta(hours=14)))
+    ends: tuple[tuple[str, str | None, EventKind | None, datetime], ...] = (
+        ('old-done', None, 'run_completed', old),
+        ('old-failed', None, 'run_failed', old),
+        ('old-child', 'old-done', 'run_completed', old),
+        ('old-offset', None, 'run_completed', offset),
+        ('old-naive', None, 'run_completed', old.replace(tzinfo=None)),
+        ('old-running', None, None, old),
+        ('new-done', None, 'run_completed', now),
+        *((f'recover-{outcome}', None, 'run_failed', old) for outcome in outcomes),
+        ('old-grandparent', None, 'run_completed', old),
+        ('old-parent', 'old-grandparent', 'run_completed', old),
+        ('new-child', 'old-parent', 'run_completed', now),
+    )
+    for run_id, parent, end, at in ends:
+        await steps.register_run(RunRecord(run_id=run_id, conversation_id=head.id, parent_run_id=parent))
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, timestamp=at))
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(f'only in {run_id}')])]
+        await steps.save_snapshot(
+            ContinuableSnapshot(run_id=run_id, step_index=0, messages=history, idempotency_key='step-0')
+        )
+        await steps.record_tool_effect(
+            ToolEffectRecord(tool_call_id='call', tool_name='shell', run_id=run_id, status='completed')
+        )
+        if end is not None:
+            await steps.append_event(StepEvent(run_id=run_id, kind=end, step_index=1, timestamp=at))
+    # A naive cutoff, like a naive event time, is UTC.
+    assert await store.prune_runs(finished_before=cutoff.replace(tzinfo=None)) == 5
+    kept = [
+        'new-child',
+        'new-done',
+        'old-grandparent',
+        'old-parent',
+        'old-running',
+        'recover-cancelled',
+        'recover-failed',
+        'recover-running',
+    ]
+    with closing(sqlite3.connect(store.database)) as conn:
+        for table in ('tool_effects', 'snapshot_idempotency_keys'):
+            assert sorted(row[0] for row in conn.execute(f'SELECT run_id FROM {table}')) == kept
+    assert sorted(run.run_id for run in await steps.list_runs()) == kept
+    for outcome in outcomes:
+        assert await steps.latest_snapshot(run_id=f'recover-{outcome}') is not None
+        assert len(await steps.list_events(run_id=f'recover-{outcome}')) == 2
+    assert await steps.latest_snapshot(run_id='old-done') is None
+    assert await steps.list_events(run_id='old-failed') == []
+    with closing(sqlite3.connect(store.database)) as conn:
+        stored = [row[0] for row in conn.execute('SELECT message FROM snapshot_messages')]
+    assert not any('only in old-done' in message for message in stored)
+    assert (await store.get(conversation_id=head.id)).messages == messages
+    assert await store.prune_runs(finished_before=cutoff) == 0
+
+
+async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path) -> None:
+    """A chain deeper than the recursion limit prunes, every run after the runs below it.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = SqliteStepStore(database=store.database)
+    await steps.register_run(RunRecord(run_id='0'))
+    depth = sys.getrecursionlimit() + 10
+    old = (datetime.now(UTC) - timedelta(days=40)).isoformat()
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO runs (run_id, parent_run_id, metadata, started_at) VALUES (?, ?, '{}', ?)",
+            [(str(i), str(i - 1), old) for i in range(1, depth)],
+        )
+        conn.executemany(
+            "INSERT INTO events (run_id, kind, step_index, timestamp, metadata) VALUES (?, 'run_completed', 0, ?, '{}')",
+            [(str(i), old) for i in range(depth)],
+        )
+        conn.execute(
+            'CREATE TRIGGER parent_last BEFORE DELETE ON runs '
+            'WHEN EXISTS (SELECT 1 FROM runs WHERE parent_run_id = OLD.run_id) '
+            "BEGIN SELECT RAISE(ABORT, 'deleted a parent first'); END"
+        )
+    assert await store.prune_runs(finished_before=datetime.now(UTC)) == depth
+
+
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
@@ -391,7 +531,7 @@ async def test_delete_with_only_run_catalog(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     saved = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
     with closing(sqlite3.connect(store.database)) as conn:
-        conn.execute('CREATE TABLE runs (run_id TEXT, conversation_id TEXT)')
+        conn.execute('CREATE TABLE runs (run_id TEXT, conversation_id TEXT, parent_run_id TEXT)')
         conn.commit()
     await store.delete(source=saved)
     assert await store.listing() == []
