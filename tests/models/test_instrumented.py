@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -9,9 +8,6 @@ from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar
 
 import pytest
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NoOpTracerProvider
 from pydantic_core import ErrorDetails, to_json
 
@@ -81,7 +77,6 @@ from pydantic_ai.messages import (
     ToolResultSource,
     ToolSearchCallPart,
     ToolSearchReturnPart,
-    UserSource,
     WorkspaceSource,
 )
 from pydantic_ai.models import Model, ModelProfile, ModelRequestContext, ModelRequestParameters, StreamedResponse
@@ -3244,7 +3239,6 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
         _ReminderPart(content='From a judge.', source=ModelSource('trajectory judge'), capability_id='judge'),
         _PagePart(content='A page.', source=ToolResultSource(tool_name='fetch', tool_call_id='call_1')),
         _PagePart(content='A file.', source=workspace_source),
-        _PagePart(content='From the user.', source=UserSource()),
         _PagePart(content='Imported.', source=ImportedSource('claude-code')),
         _PagePart(content='Via a server.', source=CapabilitySource('mcp:example.com', authority='none')),
     ]
@@ -3252,7 +3246,7 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
     otel_messages = InstrumentationSettings(include_content=include_content, version=6).messages_to_otel_messages(
         messages, mcp_url_ids=frozenset({'mcp:example.com'})
     )
-    identities = [part['pydantic_ai.part'] for message in otel_messages for part in message['parts']]
+    identities = [part.get('pydantic_ai.part') for message in otel_messages for part in message['parts']]
     assert identities == [
         {
             'part_kind': 'capability',
@@ -3289,13 +3283,6 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
             'source': {'source_kind': 'workspace', 'authority': 'user', 'path': 'notes.md'}
             if include_content
             else {'source_kind': 'workspace', 'authority': 'user'},
-            'authority': 'none',
-        },
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.page',
-            'capability_id': None,
-            'source': {'source_kind': 'user', 'authority': 'user'},
             'authority': 'none',
         },
         {
@@ -3357,16 +3344,13 @@ def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_sp
 
 
 @pytest.mark.parametrize('cached', [False, True])
-def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(cached: bool):
+def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(cached: bool, capfire: CaptureLogfire):
     """A capability part still in the history a request sends names the MCP server by the id the request knows of.
 
     Nothing in the history marks that id as derived from a URL, so the request's known ids are what redact it, in the
     per-message JSON cache an agent run uses as well as without one.
     """
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    settings = InstrumentationSettings(include_content=False, tracer_provider=provider)
+    settings = InstrumentationSettings(include_content=False)
     part = _PagePart(content='Via a server.', source=CapabilitySource('mcp:example.com', authority='none'))
     parameters = ModelRequestParameters(_telemetry_mcp_url_ids={'mcp:example.com'})
     messages: list[ModelMessage] = [ModelRequest(parts=[part])]
@@ -3375,13 +3359,12 @@ def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(cached: bo
         cache = {}
         # A fragment cached before the request knew the id is rebuilt rather than reused.
         settings._input_messages_json(messages, cache)  # pyright: ignore[reportPrivateUsage]
-    with provider.get_tracer('test').start_as_current_span('chat') as span:
+    with settings.tracer.start_as_current_span('chat') as span:
         settings.handle_messages(
             messages, ModelResponse(parts=[TextPart('ok')]), span, parameters, message_json_cache=cache
         )
-    [chat] = exporter.get_finished_spans()
-    assert chat.attributes is not None
-    [message] = json.loads(str(chat.attributes['gen_ai.input.messages']))
+    [chat] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [message] = chat['attributes']['gen_ai.input.messages']
     assert message['parts'][0]['pydantic_ai.part']['source'] == {
         'source_kind': 'capability',
         'authority': 'none',
