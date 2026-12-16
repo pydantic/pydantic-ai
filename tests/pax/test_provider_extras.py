@@ -42,7 +42,7 @@ EXCLUDED: dict[str, str] = {
 """The `pydantic-ai-slim` extras Pax does not mirror, each with the reason."""
 
 OPT_IN: dict[str, str] = {
-    'claude-agent': 'Bundles a Claude Code binary of several hundred MB, for users with a Claude subscription.',
+    'claude-agent': 'Bundles a Claude Code binary of several hundred MB.',
 }
 """The mirrored extras `all` leaves out, each with the reason: install them by name."""
 
