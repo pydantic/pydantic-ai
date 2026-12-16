@@ -55,6 +55,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
         'prose output.',
     ),
+    'AgentControl': {'logfire_instance': 'A `Logfire` instance, which a spec has no form for.'},
     'Coder': {'workspace': "Deprecated and ignored: the working directory is the workspace capability's."},
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
     'E2BSandbox': {'client': _RUNTIME_ONLY, 'network': 'The deprecated name of `network_options`.'},

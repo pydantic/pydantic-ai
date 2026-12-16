@@ -103,7 +103,7 @@ if TYPE_CHECKING:
     from .label_cross_model_history import DEFAULT_CROSS_MODEL_NOTICE, LabelCrossModelHistory
     from .linear import Linear
     from .localstack import LocalStack
-    from .logfire import ManagedPrompt
+    from .logfire import AgentControl, ManagedPrompt
     from .logfire_mcp import LogfireMCP
     from .macroscope import Macroscope
     from .memory import Memory
@@ -179,6 +179,7 @@ __all__ = [
     'AbsurdDurability',
     'AdaptiveReasoning',
     'Advisor',
+    'AgentControl',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
@@ -368,6 +369,7 @@ _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
+    'AgentControl': 'logfire',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
