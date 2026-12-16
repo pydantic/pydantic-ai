@@ -310,7 +310,7 @@ class TestSkills:
         _write_skill(tmp_path / 'vendor', 'beta', description='Beta help.')
         model, requests, tools = _calling()
 
-        await Agent(model, capabilities=[Skills('vendor').with_authority(level)]).run(
+        result = await Agent(model, capabilities=[Skills('vendor').with_authority(level)]).run(
             'go', workspace=LocalWorkspaceBackend(tmp_path)
         )
 
@@ -318,6 +318,12 @@ class TestSkills:
         assert 'beta' not in (requests[0].instructions or '')
         assert 'Beta help.' not in (requests[0].instructions or '')
         assert 'beta: Beta help.' in repr(requests[0].parts)
+        assert [
+            part.authority
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and part.content == 'beta: Beta help.'
+        ] == [level]
 
     async def test_two_libraries_sharing_a_skill_name_collide(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'first', 'shared', description='First.')
