@@ -1385,8 +1385,8 @@ def deletes_server(deleted: list[str]) -> FastMCP:
     @server.tool
     def x_delete() -> str:
         """Delete the draft."""
-        deleted.append('x_delete')
-        return 'deleted the draft'
+        deleted.append('x_delete')  # pragma: no cover - runs once the `RenamedToolset` xfail below is fixed
+        return 'deleted the draft'  # pragma: no cover
 
     return server
 
