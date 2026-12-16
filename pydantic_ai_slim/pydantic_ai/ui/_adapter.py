@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 import warnings
 from abc import ABC, abstractmethod
@@ -100,6 +101,8 @@ from ._utils import (
 )
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from starlette.requests import Request
     from starlette.responses import Response, StreamingResponse
 
@@ -1773,11 +1776,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             metadata: Optional metadata to attach to this run. Accepts a dictionary or a callable taking
                 [`RunContext`][pydantic_ai.tools.RunContext]; merged with the agent's configured metadata.
             infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+                An override that calls `super()` is skipped, so the name comes from the override's caller.
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
             workspace: Optional [workspace](../../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
         """
+        self._infer_agent_name(infer_name, inspect.currentframe())
         if conversation_id is None:
             conversation_id = self.conversation_id
         self._check_conversation_store_run(message_history, conversation_id, usage)
@@ -1855,7 +1860,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 usage_limits=usage_limits,
                 usage=usage,
                 metadata=metadata,
-                infer_name=infer_name,
+                infer_name=False,
                 toolsets=toolsets,
                 capabilities=run_capabilities,
                 workspace=workspace,
@@ -1875,6 +1880,27 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         if self._client_holds_history:
             warn_client_held_history_with_hidden_tools(stacklevel=4)
         return [_DefaultUIVisibility(self.default_ui_visibility)]
+
+    def _infer_agent_name(self, infer_name: bool, entry_frame: FrameType | None) -> None:
+        """Infer the agent's name from the caller of this adapter, given the frame of the method inferring it.
+
+        The caller is the first frame outside the adapter: a method of this adapter, like a subclass's `run_stream`
+        that calls `super().run_stream()`, or a classmethod of its class, like `dispatch_request`, holds the agent
+        as its own local or parameter and would name it after that.
+        """
+        if not infer_name or self.agent.name is not None:
+            return
+        frame = entry_frame
+        while frame is not None and (caller := frame.f_back) is not None and caller.f_code.co_argcount:
+            receiver_name = caller.f_code.co_varnames[0]
+            receiver = caller.f_locals.get(receiver_name)
+            if receiver_name == 'self' and receiver is self:
+                frame = caller
+            elif receiver_name == 'cls' and isinstance(receiver, type) and isinstance(self, receiver):
+                frame = caller
+            else:
+                break
+        self.agent._infer_name(frame)  # pyright: ignore[reportPrivateUsage]
 
     def run_stream(
         self,
@@ -1926,6 +1952,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             metadata: Optional metadata to attach to this run. Accepts a dictionary or a callable taking
                 [`RunContext`][pydantic_ai.tools.RunContext]; merged with the agent's configured metadata.
             infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+                An override that calls `super()` is skipped, so the name comes from the override's caller.
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
@@ -2031,6 +2058,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             metadata: Optional metadata to attach to this run. Accepts a dictionary or a callable taking
                 [`RunContext`][pydantic_ai.tools.RunContext]; merged with the agent's configured metadata.
             infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+                An override that calls `super()` is skipped, so the name comes from the override's caller.
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
