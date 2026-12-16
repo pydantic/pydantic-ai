@@ -851,20 +851,25 @@ def test_a_request_side_part_round_trips_through_the_type_adapter():
 
 
 def test_prepared_messages_make_the_summary_data_from_the_summarizing_model():
-    """The history keeps the `CompactionPart`, as hooks and cache-health accounting read it; only the outgoing copy changes."""
+    """The history keeps the `CompactionPart`, as hooks and cache-health accounting read it; only the outgoing copy changes.
+
+    Not a VCR test: it inspects what `prepare_messages` hands an adapter, before any provider request exists to record.
+    """
     messages = _compacted_history()
 
     prepared = TestModel().prepare_messages(messages)
 
-    assert prepared != messages
     assert messages[1] == ModelRequest(parts=[CompactionPart(content=SUMMARY)])
-    body = next(
-        part
-        for message in prepared
-        for part in message.parts
-        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
-    )
+    # The standing prompt is kept as it was, and the summary's frame is followed by the note, which `TestModel` (no
+    # mid-conversation system role) receives in its `<system>` form.
+    standing, summary = prepared
+    assert standing == messages[0]
+    assert isinstance(summary, ModelRequest)
+    body, note = summary.parts
+    assert isinstance(body, UserPromptPart)
     assert body.content == [TextContent(text) for text in framed(SUMMARY)]
+    assert isinstance(note, UserPromptPart)
+    assert note.content == f'<system>{NOTE}</system>'
 
 
 def test_a_function_model_receives_the_summary_as_the_part_it_is():

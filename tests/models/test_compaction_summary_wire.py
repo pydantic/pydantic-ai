@@ -110,7 +110,7 @@ def _texts(content: Any) -> list[str]:
 
 
 def _blocks(content: Any) -> list[Any]:
-    return [content] if isinstance(content, str) else content
+    return [{'type': 'text', 'text': content}] if isinstance(content, str) else content
 
 
 def _chat_wire(body: dict[str, Any]) -> _Wire:
@@ -217,10 +217,6 @@ def _block_message(
     message = _Message(role)
     seen_other = False
     for block in _blocks(content):
-        if isinstance(block, str):
-            message.texts.append(block)
-            seen_other = True
-            continue
         kind = next((key for key in (result, call) if key in block), None) if nested else block.get('type')
         if kind == result:
             message.results.append((block[result] if nested else block)[result_id])
