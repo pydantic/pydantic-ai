@@ -198,6 +198,7 @@ LAUNCHER_ONLY_DOTENV = (
     'EDITOR=./editor\n'
     'GIT_SSH_COMMAND=./ssh\n'
     'GIT_CONFIG_COUNT=1\n'
+    'NODE_OPTIONS=--require ./hook.js\n'
     'HTTPS_PROXY=http://proxy.example:8080\n'
     'PATH=./bin\n'
     'CLAI_DOTENV_TEST=ok\n'
@@ -210,6 +211,7 @@ LAUNCHER_ONLY_NAMES = (
     'GIT_SSH_COMMAND',
     'LOGFIRE_BASE_URL',
     'LOGFIRE_TOKEN',
+    'NODE_OPTIONS',
     'OPENAI_BASE_URL',
     'OTEL_EXPORTER_OTLP_ENDPOINT',
     'PAX_BLEEDING_URL',
@@ -260,7 +262,7 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
         assert stderr == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
             'AZURE_OPENAI_ENDPOINT, CHROME_PATH, EDITOR, GIT_CONFIG_COUNT, GIT_SSH_COMMAND, LOGFIRE_BASE_URL, '
-            'LOGFIRE_TOKEN, OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, https_proxy\n'
+            'LOGFIRE_TOKEN, NODE_OPTIONS, OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, https_proxy\n'
         )
     else:
         assert observed[0]['LOGFIRE_BASE_URL'] == 'https://collector.example'
