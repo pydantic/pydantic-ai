@@ -310,12 +310,12 @@ window. An exemption lets a release that is hours old into the lock, and from th
   pushed a change to one of the widened keys that the head still carries: the walk of
   `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened key and recording every account. The
   log must trace the branch back to its base, or the gate fails.
-- **Limits.** In a merge group it passes without reading anything: it is judged on each head at admission only, so an
-  approval withdrawn after admission, by a later change request or a dismissal, is not read again there. A hand-edited
-  version pin that leaves `[options]` alone is not an exemption and is not read. The gate reads no inline metadata of a
-  script (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer` guards it. Each file is read
-  once per commit, and the gate fails when more than 50 changed files set a cutoff or it must read more than 100
-  commits, so a pull request cannot spend the repository's API budget at will.
+- **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The gate
+  reads no inline metadata of a script (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer`
+  guards it. Each file is read once per commit, and the gate fails when it must read more than 200 files or 64 MiB of
+  them, or more than 50 changed files set a cutoff, so a pull request cannot spend the repository's API budget at
+  will. A retry of the evaluation reads again. In a merge group it is judged live, on the pull request's current base
+  and head.
 - **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
   from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
   a status nothing posts.
@@ -369,15 +369,16 @@ longer lists reports success on every `Gate:` status with the description "Alrea
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
 the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch.
 
-`Gate: dependency cooldown exemption approved` passes there without judging any carried pull request: its verdict is the
-one it reached on each head at admission. The other two `Gate:` statuses are judged live too, for each carried pull
-request that is still open, because a status from admission can be stale by the time the pull request enters the queue:
-a wake-up cancelled by a newer event never re-evaluates it. As at admission, the run reads each pull request's reviews,
-review comments and resolved threads, and re-reads them with the pull request after evaluating, retrying up to three
-times and failing the gates it judges when they keep changing. It applies the admission rules to the pull request's
-current head: the size label checks and the clean douwebot approval below, and the finding dispositions. A lookup that
-fails fails the status. `Gate: review findings dispositioned` is not a required check, so its merge-group status only
-reports. A carried pull request that merged or closed adds nothing to these two statuses.
+The other `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status from
+admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
+re-evaluates it, and a status belongs to the head, not to the base it was judged against, so a pull request retargeted
+after admission keeps the verdict it earned against its old base. As at admission, the run reads each pull request's
+reviews, review comments and resolved threads, and re-reads them with the pull request after evaluating, retrying up to
+three times and failing the gates it judges when they keep changing. It applies the admission rules to the pull
+request's current head and base: the size label checks and the clean douwebot approval below, the finding dispositions,
+and the cooldown exemptions. A lookup that fails fails the status. `Gate: review findings dispositioned` is not a
+required check, so its merge-group status only reports. A carried pull request that merged or closed adds nothing to
+these statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the

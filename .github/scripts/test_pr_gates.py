@@ -1383,12 +1383,12 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
     github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=AHEAD_GROUP, entries=[]), ancestors=None)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    # Nothing was read, so no judged gate reports a pass; `cooldown` passes in a merge group by design.
+    # Nothing was read, so no judged gate reports a pass.
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
-        'cooldown': 'success',
+        'cooldown': 'failure',
     }
 
 
@@ -1536,7 +1536,7 @@ def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatc
         'douwebot': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
-        'cooldown': 'success',
+        'cooldown': 'failure',
     }
 
 
@@ -2230,7 +2230,7 @@ def test_merge_group_fails_closed(github: ReviewGitHub):
         'douwebot': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
-        'cooldown': 'success',
+        'cooldown': 'failure',
     }
 
 
@@ -3397,12 +3397,19 @@ def test_an_untraced_branch_fails_the_cooldown_gate() -> None:
     ]
 
 
-def test_a_merge_group_passes_the_cooldown_gate_without_judging_the_pull_requests() -> None:
-    """Each pull request was judged on its head before it was enqueued; the queue never waits on this gate."""
-    carried = queued_pull(current_reviews=[])
+def test_a_merge_group_judges_the_cooldown_gate_on_each_carried_pull_request() -> None:
+    """A status from admission was judged against the base the pull request had then; the queue's base decides now."""
+    carried = queued_pull(author=(WRITER.login, 'User'), current_reviews=[])
+    carried.writers = {MAINTAINER.login, WRITER.login}
     carried.files = [ChangedFile(filename=PYPROJECT)]
     carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): WIDENED}
-    assert verdicts(carried)['cooldown'].failures
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'failure'
+    carried.current_reviews = [review(user=MAINTAINER)]
     github = ReviewGitHub(
         queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
         queued={7: carried},
@@ -3635,15 +3642,15 @@ def test_a_pull_request_that_changes_too_many_cooldown_files_is_refused() -> Non
         verdicts(github)
 
 
-def test_a_branch_with_too_many_revisions_to_read_is_refused() -> None:
+def test_a_branch_with_too_many_files_to_read_is_refused() -> None:
     pushes: list[review_gates.Push] = []
     after = HEAD
-    for number in range(1, review_gates.MAX_COOLDOWN_REVISIONS + 2):
+    for number in range(1, review_gates.MAX_COOLDOWN_READS + 2):
         before = f'{number:040x}'
         pushes.append(push(before, after, WRITER))
         after = before
     pushes.append(push(NO_COMMIT, after, WRITER))
-    with pytest.raises(GateError, match='more than 100 commits'):
+    with pytest.raises(GateError, match='more than 200 files'):
         verdicts(cooldown_github(pyproject(), WIDENED, pushes=pushes))
 
 

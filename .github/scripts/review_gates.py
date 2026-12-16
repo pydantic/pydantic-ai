@@ -56,7 +56,8 @@ COOLDOWN_PROJECT = 'pyproject.toml'
 COOLDOWN_LOCK = 'uv.lock'
 # Each read is a request on the repository's shared API budget, and a pull request chooses how many it causes.
 MAX_COOLDOWN_FILES = 50
-MAX_COOLDOWN_REVISIONS = 100
+MAX_COOLDOWN_READS = 200
+MAX_COOLDOWN_BYTES = 64 * 1024 * 1024
 COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
@@ -615,18 +616,25 @@ class _CooldownReads(Protocol):
 
 @dataclass
 class _CachedReads:
-    """The reads of one evaluation, each made once: the same path at the same commit is probed from several places."""
+    """The reads of one evaluation, each made once: the same path at the same commit is probed from several places.
+
+    A pull request chooses how many files and commits the gate reads, and every read is a request on the repository's
+    shared API budget, so the reads and the text kept are capped.
+    """
 
     github: ReviewGitHub
     texts: dict[tuple[str, str], str | None] = field(default_factory=dict[tuple[str, str], str | None])
-    revisions: set[str] = field(default_factory=set[str])
+    size: int = 0
 
     def file_text(self, path: str, ref: str) -> str | None:
         if (path, ref) not in self.texts:
-            self.revisions.add(ref)
-            if len(self.revisions) > MAX_COOLDOWN_REVISIONS:
-                raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_REVISIONS} commits of this branch.')
-            self.texts[path, ref] = self.github.file_text(path, ref)
+            if len(self.texts) >= MAX_COOLDOWN_READS:
+                raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
+            text = self.github.file_text(path, ref)
+            self.size += len(text or '')
+            if self.size > MAX_COOLDOWN_BYTES:
+                raise GateError(f'The cooldown files of this branch exceed {MAX_COOLDOWN_BYTES // 2**20} MiB.')
+            self.texts[path, ref] = text
         return self.texts[path, ref]
 
     def merge_base(self, base: str, head: str) -> str:
@@ -731,7 +739,9 @@ def _cooldown_approvers(
     ]
 
 
-def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
+def cooldown_exemption(
+    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], changed: list[ChangedFile] | None = None
+) -> Verdict:
     """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
 
     The trigger compares, for each directory with a changed `pyproject.toml` or `uv.toml`, the cutoffs uv applies
@@ -741,7 +751,7 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
     """
     files = [
         file
-        for file in github.changed_files()
+        for file in (github.changed_files() if changed is None else changed)
         if PurePosixPath(file.filename).name in COOLDOWN_FILES
         or (file.previous_filename and PurePosixPath(file.previous_filename).name in COOLDOWN_FILES)
     ]
@@ -1042,10 +1052,12 @@ def _disposition_verdict(
         return Verdict(failures=[f'{type(error).__name__}: {error}']), True
 
 
-def _cooldown_verdict(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> tuple[Verdict, bool]:
+def _cooldown_verdict(
+    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], files: list[ChangedFile] | None = None
+) -> tuple[Verdict, bool]:
     """A file or lookup the cooldown gate cannot read fails only its own status and the job."""
     try:
-        return cooldown_exemption(github, pull, reviews), False
+        return cooldown_exemption(github, pull, reviews, files), False
     except (GateError, ValidationError, OSError) as error:
         return Verdict(failures=[f'{type(error).__name__}: {error}']), True
 
@@ -1136,9 +1148,9 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
 
 
 def _live_review_verdicts(
-    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
-) -> tuple[Verdict, Verdict, bool, ReviewPullRequest]:
-    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews.
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int, files: list[ChangedFile]
+) -> tuple[Verdict, Verdict, Verdict, bool, ReviewPullRequest]:
+    """The `douwebot`, `dispositions` and cooldown verdicts for a queued pull request, from one consistent read of its reviews.
 
     Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
     """
@@ -1146,6 +1158,7 @@ def _live_review_verdicts(
         reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
         approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
         dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+        cooldown, cooldown_failed = _cooldown_verdict(queued, pull, reviews, files)
         # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
         # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
         latest = queued.pull_request()
@@ -1155,7 +1168,7 @@ def _live_review_verdicts(
             and queued.review_comments() == comments
             and queued.resolved_comment_ids() == resolved
         ):
-            return approval, dispositioned, lookup_failed, pull
+            return approval, dispositioned, cooldown, lookup_failed or cooldown_failed, pull
         pull = latest
     raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
 
@@ -1165,11 +1178,13 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
 
     Each pull request is judged with the rules at admission: the `.github/` changes against the base branch the queue
     merges into, and, for a pull request still open, the clean douwebot approval and the finding dispositions on its
-    current head, read live because a status from admission can be stale by now.
+    current head, read live because a status from admission can be stale by now, and the cooldown exemptions against
+    the pull request's current base.
     """
     verdict = Verdict()
     douwebot = Verdict()
     dispositions = Verdict()
+    cooldown = Verdict()
     failed = False
     try:
         queue = github.merge_queue(QUEUE_BASE)
@@ -1197,15 +1212,18 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
-                approval, dispositioned, lookup_failed, pull = _live_review_verdicts(queued, pull, number)
+                files = queued.changed_files()
+                approval, dispositioned, cooldown_result, lookup_failed, pull = _live_review_verdicts(
+                    queued, pull, number, files
+                )
                 failed = failed or lookup_failed
                 for gate_verdict, result in (
                     (douwebot, approval),
                     (dispositions, dispositioned),
+                    (cooldown, cooldown_result),
                 ):
                     gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]
                     gate_verdict.failures += [f'#{number}: {line}' for line in result.failures]
-                files = queued.changed_files()
                 result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
@@ -1238,7 +1256,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                             )
     except (GateError, ValidationError, OSError) as error:
         failed = True
-        for gate_verdict in (verdict, douwebot, dispositions):
+        for gate_verdict in (verdict, douwebot, dispositions, cooldown):
             gate_verdict.failures.append(f'{type(error).__name__}: {error}')
     publish_verdicts(
         github,
@@ -1247,7 +1265,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             'github-dir': verdict,
             'douwebot': douwebot,
             'dispositions': dispositions,
-            'cooldown': Verdict(summary=["Judged on each pull request's head before it was enqueued."]),
+            'cooldown': cooldown,
         },
         env,
         url,
