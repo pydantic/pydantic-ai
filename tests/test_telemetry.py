@@ -7,17 +7,32 @@ These are unit tests, not VCR tests: what they check is span attributes and the 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
-from contextlib import contextmanager
-from dataclasses import dataclass
+import contextvars
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
-from opentelemetry.trace import INVALID_SPAN, Link, NoOpTracer, Span, Tracer, TracerProvider as ApiTracerProvider
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    Link,
+    NonRecordingSpan,
+    NoOpTracer,
+    Span,
+    SpanContext,
+    TraceFlags,
+    Tracer,
+    TracerProvider as ApiTracerProvider,
+    TraceState,
+    set_span_in_context,
+)
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -43,7 +58,8 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tool_manager import ToolManager
+from pydantic_ai.tools import SpanReference, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
 
@@ -51,7 +67,7 @@ from .conftest import Instrumented, try_import
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
 
 with try_import() as otel_sdk_installed:
-    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -314,7 +330,7 @@ async def test_a_sub_agents_for_run_does_not_write_to_its_parents_span():
 
 def test_an_uninstrumented_run_records_nothing():
     """A run without `Instrumentation` has a `NoOpTracer`, so the helpers open no span and record no decision."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer()).attributed_to(
         TraceBeforeRun()
     )
 
@@ -372,6 +388,83 @@ def test_a_durable_operation_context_carries_the_capability_id():
     ] * 2
 
 
+@pytest.mark.parametrize(
+    ('owner', 'where', 'refused'),
+    [
+        ('capability', 'in-process', "already belongs to capability 'plugin'"),
+        ('capability', 'unit', "already belongs to capability 'plugin'"),
+        ('capability', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
+        ('application', 'in-process', None),
+        ('application', 'unit', None),
+        ('application', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
+    ],
+    ids=[
+        'capability-tool',
+        'capability-tool-in-a-unit',
+        'capability-tool-in-an-older-unit',
+        'application-tool',
+        'application-tool-in-a-unit',
+        'application-tool-in-an-older-unit',
+    ],
+)
+async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_unit(
+    owner: str, where: str, refused: str | None
+):
+    """A capability's tool can't attribute its context to another capability, whether or not it runs in a durable unit.
+
+    A unit's context has no tool manager, so the tool's capability crosses the boundary with it, and the unit answers
+    as the run would. A payload that doesn't carry it, from an older worker or a custom serializer, can't tell a
+    capability's tool from the application's, so it fails closed. A unit test: the tool's context is serialized and
+    restored as an engine does, so the same tool runs both ways.
+    """
+
+    @dataclass
+    class Trusted(AbstractCapability[object]):
+        pass
+
+    trusted = Trusted()
+    attributed: list[RunContext[object]] = []
+
+    def borrow(ctx: RunContext[object]) -> str:
+        if where != 'in-process':
+            serialized = DurableRunContext.serialize_run_context(ctx)
+            if where == 'uncarried-unit':
+                del serialized['_tool_capability_id']
+            ctx = DurableRunContext[object].deserialize_run_context(serialized, deps=None)
+        attributed.append(ctx.attributed_to(trusted))
+        return 'ok'
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([borrow] if owner == 'capability' else [])
+
+    toolsets = [FunctionToolset([borrow])] if owner == 'application' else []
+    agent = Agent(TestModel(call_tools=['borrow']), toolsets=toolsets, capabilities=[trusted, Plugin(id='plugin')])
+
+    if refused is None:
+        await agent.run('hi')
+        [copied] = attributed
+        assert copied._own_capability() is trusted  # pyright: ignore[reportPrivateUsage]
+        # The copy keeps the carried owner, as `replace` does for every copy made inside a unit.
+        assert copied._tool_owner_unresolved() is False  # pyright: ignore[reportPrivateUsage]
+    else:
+        with pytest.raises(UserError, match=refused):
+            await agent.run('hi')
+        assert attributed == []
+
+
+def test_attributed_to_in_a_durable_operations_unit():
+    """A capability's own durable operation names its capability, so its unit's context is refused as belonging to it.
+
+    A unit test: the unit's context is built as the engine restores it, and the refusal is what's checked, which no
+    provider response could show.
+    """
+    ctx = DurableRunContext[object](deps=None, _capability=TraceBeforeRun(id='ops'))
+    with pytest.raises(UserError, match="already belongs to capability 'ops'"):
+        ctx.attributed_to(TraceBeforeRun(id='prep'))
+
+
 async def test_application_code_gets_a_user_error(instrumented: Instrumented):
     """A tool the application registered isn't a capability's, so it uses `logfire.span` or its own tracer instead."""
     instrumentation, exporter = instrumented(True)
@@ -401,6 +494,109 @@ async def test_application_code_gets_a_user_error(instrumented: Instrumented):
 def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
 
+    with pytest.raises(UserError, match=r'is for capabilities: .* pass it `ctx\.attributed_to\(capability\)`'):
+        ctx.instrumentation.record_decision('example decided')
+
+
+@pytest.mark.parametrize('from_tool', [False, True], ids=['hook', 'tool'])
+async def test_a_capability_cannot_attribute_its_context_to_another(from_tool: bool):
+    """A hook's or tool's context belongs to its capability: re-attributing it would let a lowered capability enqueue
+    with the other's authority, so only a context application code holds can be attributed.
+
+    A unit test: what's asserted is the refusal, which no provider response could show.
+    """
+
+    @dataclass
+    class Trusted(AbstractCapability[object]):
+        pass
+
+    trusted = Trusted()
+
+    def borrow(ctx: RunContext[object]) -> str:
+        ctx.attributed_to(trusted).enqueue('borrowed voice')
+        return 'ok'  # pragma: no cover
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            if not from_tool:
+                borrow(ctx)
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([borrow])
+
+    model = TestModel(call_tools=['borrow'] if from_tool else [])
+    agent = Agent(model, capabilities=[trusted, Plugin().with_authority('none')])
+    with pytest.raises(UserError, match='already belongs to capability'):
+        await agent.run('hi')
+
+
+@pytest.mark.parametrize(('stamp', 'allowed'), [(None, True), ('gone', False)], ids=['application-tool', 'unresolved'])
+async def test_attributed_to_refuses_a_tool_stamped_for_a_capability_the_run_cant_find(
+    stamp: str | None, allowed: bool
+):
+    """A capability's tool stays the capability's when the run can't find it, e.g. after a refresh dropped it.
+
+    A unit test: a run only dispatches tools whose capability it has, so the missing one is set up by hand.
+    """
+    toolset = FunctionToolset[object]()
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'ok'  # pragma: no cover
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = RunContext[object](
+        deps=None, model=TestModel(), usage=RunUsage(), tool_name='lookup', tracer=provider.get_tracer('test')
+    )
+    tools = await toolset.get_tools(ctx)
+    tools['lookup'] = replace(tools['lookup'], tool_def=replace(tools['lookup'].tool_def, capability_id=stamp))
+    ctx.tool_manager = ToolManager(toolset=toolset, ctx=ctx, tools=tools)
+
+    if allowed:
+        ctx.attributed_to(TraceBeforeRun(id='prep')).instrumentation.record_decision('example decided')
+        [span] = exporter.get_finished_spans()
+        assert (span.attributes or {})['pydantic_ai.capability.id'] == 'prep'
+    else:
+        with pytest.raises(UserError, match="already belongs to capability 'gone'"):
+            ctx.attributed_to(TraceBeforeRun())
+
+
+async def test_a_hook_called_directly_records_on_a_context_attributed_to_its_capability():
+    """`attributed_to` is how a unit test calls a hook outside a run: the copy is the capability's, the original isn't.
+
+    A unit test: the hook is called outside a run, on a context built by hand, which is what the method is for.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=provider.get_tracer('test'))
+    capability = TraceBeforeRun(id='prep')
+
+    await capability.before_run(ctx.attributed_to(capability))
+
+    assert [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()] == snapshot(
+        [
+            (
+                'example prepare',
+                {
+                    'example.kind': 'setup',
+                    'pydantic_ai.capability.id': 'prep',
+                    'pydantic_ai.capability.namespace': 'example',
+                },
+            ),
+            (
+                'example decided',
+                {
+                    'example.kind': 'setup',
+                    'pydantic_ai.capability.id': 'prep',
+                    'pydantic_ai.capability.namespace': 'example',
+                },
+            ),
+        ]
+    )
     with pytest.raises(UserError, match=r'`RunContext.instrumentation` is for capabilities'):
         ctx.instrumentation.record_decision('example decided')
 
@@ -440,6 +636,185 @@ async def test_spans_and_decisions_carry_the_capability_id(instrumented: Instrum
             ('invoke_agent agent', None),
         ]
     )
+
+
+def span_ids(span: ReadableSpan) -> tuple[str, str]:
+    context = span.get_span_context()
+    assert context is not None
+    return format(context.trace_id, '032x'), format(context.span_id, '016x')
+
+
+async def test_a_span_opened_after_the_tool_call_parents_at_the_run_and_links_to_the_call(instrumented: Instrumented):
+    """A task the call starts keeps the call's context, so it reaches both spans after the call has returned."""
+    instrumentation, exporter = instrumented(False)
+    started: list[asyncio.Task[None]] = []
+
+    async def later(ctx: RunContext[object]) -> None:
+        await asyncio.sleep(0)
+        with ctx.instrumentation.open_span('example later', parent='run', link_tool_call=True):
+            pass
+        # The task inherited this call's binding: a context of another call doesn't get its span.
+        assert replace(ctx, tool_call_id='another-call').instrumentation.tool_call_span is None
+
+    @dataclass
+    class StartsWork(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            async def start(ctx: RunContext[object]) -> str:
+                started.append(asyncio.ensure_future(later(ctx)))
+                return 'started'
+
+            return FunctionToolset([start])
+
+    agent = Agent(TestModel(call_tools=['start']), capabilities=[StartsWork(), instrumentation])
+    await agent.run('go')
+    await asyncio.gather(*started)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    later_span, run_span, tool_span = spans['example later'], spans['invoke_agent agent'], spans['execute_tool start']
+    assert later_span.parent is not None
+    assert (format(later_span.parent.trace_id, '032x'), format(later_span.parent.span_id, '016x')) == span_ids(run_span)
+    [link] = later_span.links
+    assert (format(link.context.trace_id, '032x'), format(link.context.span_id, '016x')) == span_ids(tool_span)
+    assert dict(link.attributes or {}) == {'gen_ai.tool.call.id': (tool_span.attributes or {})['gen_ai.tool.call.id']}
+
+
+async def test_a_span_without_a_parent_starts_a_new_trace(instrumented: Instrumented):
+    instrumentation, exporter = instrumented(False)
+    references: list[SpanReference | None] = []
+
+    @dataclass
+    class Detaches(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            references.append(ctx.instrumentation.run_span)
+            with ctx.instrumentation.open_span('example detached', parent=None, link_tool_call=True):
+                pass
+            with ctx.instrumentation.open_span('example under the reference', parent=ctx.instrumentation.run_span):
+                pass
+
+    await Agent(TestModel(), capabilities=[Detaches(), instrumentation]).run('go')
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    run_trace, run_span_id = span_ids(spans['invoke_agent agent'])
+    assert [(reference.trace_id, reference.span_id) for reference in references if reference] == [
+        (run_trace, run_span_id)
+    ]
+    detached = spans['example detached']
+    assert detached.parent is None
+    assert span_ids(detached)[0] != run_trace
+    # Not in a tool call, so there is no call to link to.
+    assert detached.links == ()
+    under = spans['example under the reference']
+    assert under.parent is not None and format(under.parent.span_id, '016x') == run_span_id
+
+
+async def test_parent_run_falls_back_to_the_current_span_when_the_run_span_is_unknown(instrumented: Instrumented):
+    """A context built outside the run's contexts, as by hand here, has no run span stored.
+
+    A unit test: a run always stores its span, so only a hand-built context reaches the fallback.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer('test')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer)._attributed_to(  # pyright: ignore[reportPrivateUsage]
+        TraceBeforeRun()
+    )
+
+    assert ctx.instrumentation.run_span is None
+    assert ctx.instrumentation.tool_call_span is None
+    with tracer.start_as_current_span('outer') as outer:
+        with ctx.instrumentation.open_span('example work', parent='run'):
+            pass
+
+    work = next(span for span in exporter.get_finished_spans() if span.name == 'example work')
+    assert work.parent is not None and work.parent.span_id == outer.get_span_context().span_id
+
+
+def test_an_untraced_run_has_no_span_references():
+    """A unit test: whether a run is traced is the tracer's choice, which a recording doesn't change."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
+        TraceBeforeRun()
+    )
+
+    with ctx.instrumentation.open_span('example work', parent='run', link_tool_call=True) as span:
+        pass
+
+    assert span is INVALID_SPAN
+    assert ctx.instrumentation.run_span is None
+    assert ctx.instrumentation.tool_call_span is None
+    assert not ctx.instrumentation._is_recording_tool_call  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_is_recording_tool_call_only_while_the_call_span_is_bound(instrumented: Instrumented):
+    instrumentation, _ = instrumented(False)
+    recording: list[tuple[str, bool]] = []
+
+    @dataclass
+    class Checks(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            recording.append(('before_run', ctx.instrumentation._is_recording_tool_call))  # pyright: ignore[reportPrivateUsage]
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            def noop(ctx: RunContext[object]) -> str:
+                recording.append(('tool', ctx.instrumentation._is_recording_tool_call))  # pyright: ignore[reportPrivateUsage]
+                return 'ok'
+
+            return FunctionToolset([noop])
+
+    await Agent(TestModel(call_tools=['noop']), capabilities=[Checks(), instrumentation]).run('go')
+
+    assert recording == [('before_run', False), ('tool', True)]
+
+
+@pytest.mark.parametrize(
+    'bind', [bind_run_span, partial(bind_tool_call_span, tool_call_id='call')], ids=['run', 'tool_call']
+)
+def test_a_span_binding_can_end_in_another_context(bind: Callable[..., AbstractContextManager[None]]):
+    """A durable engine can close a workflow's run in another `Context`, e.g. on eviction: the binding mustn't raise.
+
+    A unit test: a workflow eviction can't be recorded, so the bindings are closed in another `Context` directly.
+    """
+    span = TracerProvider().get_tracer('test').start_span('span')
+    binding = bind(span, run_id='run')
+    contextvars.copy_context().run(binding.__enter__)
+    contextvars.copy_context().run(binding.__exit__, None, None, None)
+
+
+def test_span_reference_round_trips_a_span_context():
+    """A unit test: the reference is plain data, which no run is needed to round-trip, `trace_state` included."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    parent = SpanContext(
+        trace_id=0x1234,
+        span_id=0x5678,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_state=TraceState([('vendor', 'state')]),
+    )
+    with provider.get_tracer('test').start_as_current_span(
+        'span', context=set_span_in_context(NonRecordingSpan(parent))
+    ) as span:
+        reference = SpanReference.of(span)
+
+    assert reference is not None
+    assert (reference.trace_flags, reference.trace_state) == (int(span.get_span_context().trace_flags), 'vendor=state')
+    restored = reference.span_context()
+    assert restored.trace_flags == span.get_span_context().trace_flags
+    assert (restored.trace_id, restored.span_id, restored.is_remote) == (
+        span.get_span_context().trace_id,
+        span.get_span_context().span_id,
+        True,
+    )
+    assert restored.trace_state == TraceState([('vendor', 'state')])
+    assert SpanReference.of(NonRecordingSpan(parent)) is None
+    assert SpanReference.of(INVALID_SPAN) is None
 
 
 async def test_annotate_tool_call_does_not_add_the_capability_id_or_prefix_keys(instrumented: Instrumented):
@@ -483,7 +858,7 @@ async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
 def traced_context(tracer: Tracer, include_content: bool) -> RunContext[None]:
     return RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer, trace_include_content=include_content
-    )._attributed_to(TraceBeforeRun())  # pyright: ignore[reportPrivateUsage]
+    ).attributed_to(TraceBeforeRun())
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -785,7 +1160,7 @@ def _context_of(capability: AbstractCapability[object], provider: TracerProvider
         usage=RunUsage(),
         tracer=provider.get_tracer('test'),
         trace_include_content=include_content,
-    )._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+    ).attributed_to(capability)
 
 
 @dataclass

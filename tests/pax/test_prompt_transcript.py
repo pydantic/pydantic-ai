@@ -2,6 +2,7 @@
 
 import gc
 import io
+import re
 import weakref
 from collections import deque
 from collections.abc import Iterable
@@ -13,8 +14,12 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Span, Text
 from termflow.ansi.utils import visible_length
+from termflow.live import ScreenBuffer
+from termflow.live.buffer import WIDE_TAIL
 from termflow.themes import PALETTES
 
+from pydantic_ai.messages import TextPart
+from pydantic_ai_pax.ui.prompt import prompt_transcript
 from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     DROP,
     PREVIEW,
@@ -22,6 +27,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     TranscriptBuffer,
     TranscriptDecoder,
     render_ansi,
+    replay_osc,
     style_prefix,
 )
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
@@ -101,6 +107,9 @@ def test_hyperlinks_survive_wrapping_and_replay(*, terminator: str, split: bool)
 
 @pytest.mark.parametrize('payload', ['52;c;Y2xpcGJvYXJk', '0;title', '8;malformed', '8;;https://bad\x01url'])
 def test_replay_drops_other_or_malformed_osc(*, payload: str) -> None:
+    match = re.fullmatch(r'\x1b\]([^\x07\x1b]*)\x1b\\', f'\x1b]{payload}\x1b\\')
+    assert match is not None
+    assert replay_osc(match) == ''
     buffer = TranscriptBuffer()
     buffer.write(f'before\x1b]{payload}\x1b\\after')
     snapshot = buffer.frame(width=80, height=10)
@@ -149,6 +158,26 @@ def test_wide_character_in_one_column_cannot_scroll_the_replayed_screen() -> Non
     buffer.write('界x')
     assert all(visible_length(row) <= 1 for row in buffer.frame(width=1, height=10).rows)
     assert plain(buffer) == ['界x']
+
+
+def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
+    """Not a VCR test: transcript row folding is local rendering with no model request."""
+    family = '\U0001f468\u200d\U0001f469\u200d\U0001f467'
+    buffer = TranscriptBuffer()
+    buffer.write(f'ab{family}c')
+    rows = buffer.frame(width=3, height=10).rows
+    assert [Text.from_ansi(row).plain for row in rows] == ['ab', f'{family}c']
+    frame = ScreenBuffer(3, 1)
+    assert frame.region().ansi(0, 0, rows[1]) == 3
+    assert frame.chars == [family, WIDE_TAIL, 'c']
+
+
+def test_rows_fit_by_termflow_width_even_where_rich_measures_wider() -> None:
+    """Not a VCR test: transcript row folding is local rendering with no model request."""
+    buffer = TranscriptBuffer()
+    text = '\u0938\u094d\u0924\u094d\u0930\u0940X'
+    buffer.write(text)
+    assert ''.join(plain(buffer, width=3)) == text
 
 
 def test_partial_truncation_never_splits_ansi_tokens() -> None:
@@ -643,6 +672,25 @@ def test_branding_keeps_its_colours_when_the_theme_changes() -> None:
         ]
 
 
+def test_transcript_drops_tmux_passthrough_and_title_stack_controls() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('hello \x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\\x1b[22;0t\x1b]0;Tab\x07\x1b[23;0tworld\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['hello world', '']
+
+
+def test_transcript_split_tmux_passthrough_preserves_following_text() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('before \x1bPtmux;\x1b\x1b]9;Task finished.\x07')
+    buffer.write('\x1b\\after\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['before after', '']
+
+    block = _block(buffer)
+    block.write('part \x1bPtmux;\x1b\x1b]9;4;3\x07')
+    block.write('\x1b\\done\n')
+    block.freeze()
+    assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=80)] == ['part done']
+
+
 def _cached_rows(buffer: TranscriptBuffer) -> int:
     return buffer._cached_rows  # pyright: ignore[reportPrivateUsage]
 
@@ -909,6 +957,17 @@ def test_transcript_eviction_releases_an_evicted_blocks_cache() -> None:
     assert evicted_ref() is None
 
 
+def test_part_ignores_an_id_the_buffer_no_longer_holds() -> None:
+    buffer = TranscriptBuffer(max_lines=2, max_chars=10_000)
+    for name in ('old', 'middle', 'newest'):
+        block = _block(buffer)
+        block.part = TextPart(content=name)
+        block.write(f'{name}\n')
+    assert buffer.ids().start > 0, 'the oldest answer was evicted'
+    assert buffer.part(0) is None, 'an evicted id must not index a newer answer'
+    assert buffer.part(buffer.end) is None
+
+
 def test_rebind_restores_row_cache_budget_enforcement() -> None:
     rebind_buf = TranscriptBuffer(max_lines=4, max_chars=10_000)
     rebind_calls: list[int] = []
@@ -923,3 +982,98 @@ def test_rebind_restores_row_cache_budget_enforcement() -> None:
     for index in range(3):
         rebind_buf.rows(index, width=40)
     assert _cached_rows(rebind_buf) <= rebind_buf.max_lines
+
+
+@pytest.mark.parametrize('budget', ['rows', 'items', 'paint'])
+def test_every_eviction_releases_what_the_renderer_cached(budget: str) -> None:
+    buffer = TranscriptBuffer(max_lines=5, max_chars=10_000)
+    released: list[MarkdownBlock] = []
+    first, second = _block(buffer, streaming=True), _block(buffer, streaming=True)
+    first.write('a' * 10 + '\n')
+    second.write('b\n')
+    first.released = lambda: released.append(first)
+    assert len(buffer.rows(0, width=2)) == 5
+    if budget == 'rows':
+        buffer.rows(1, width=2)
+    elif budget == 'items':
+        buffer.write('c\n' * 4)
+    else:
+        with buffer.painting():
+            buffer.rows(1, width=2)
+    assert released == [first]
+
+
+def _echo(*, source: str, width: int) -> str:
+    del width
+    return source
+
+
+def test_invalidate_never_evicts_the_block_it_charges() -> None:
+    buffer = TranscriptBuffer(max_chars=100)
+    buffer.write('old\n')
+    block = buffer.markdown(render=_echo, width=80)
+    block.extend('x' * 50)
+    block.invalidate(extra_chars=99)
+    assert block.chars <= buffer.max_chars
+    assert 'x' * 50 in plain(buffer, width=60)
+
+
+def test_rebind_recounts_retained_chars() -> None:
+    buffer = TranscriptBuffer(max_chars=10)
+    buffer.write('aaaa\nbbbb\n')
+    buffer._chars = 0  # pyright: ignore[reportPrivateUsage]
+    TranscriptBuffer.rebind(buffer)
+    buffer.write('cccc\n')
+    assert plain(buffer) == ['bbbb', 'cccc', '']
+
+
+def test_markdown_stream_prune_keeps_escapes_whole() -> None:
+    block = TranscriptBuffer(max_chars=4).markdown(render=_echo, width=80, streaming=True)
+    block.write('abcdefgh\x1b[31mX')
+    (row,) = block.rows(width=80)
+    assert Text.from_ansi(row).plain == 'X'
+    assert '\x1b[31m' in row
+
+
+def test_line_rows_share_the_row_cache_budget() -> None:
+    buffer = TranscriptBuffer(max_lines=10)
+    buffer.write(('x' * 100 + '\n') * 10)
+    for item in buffer.ids()[:-1]:
+        assert len(buffer.rows(item, width=10)) == 10
+    assert _cached_rows(buffer) == 10
+
+
+def test_colon_sgr_keeps_the_streaming_line_visible() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('\x1b[4:3mcurly \x1b[38:2::255:0:0mred')
+    assert plain(buffer) == ['curly red']
+
+
+def test_ending_a_block_drops_its_lines_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    wrapped: list[str] = []
+    real = prompt_transcript.wrap
+
+    def counting(line: Text, *, width: int) -> tuple[str, ...]:
+        wrapped.append(line.plain)
+        return real(line, width=width)
+
+    monkeypatch.setattr(prompt_transcript, 'wrap', counting)
+    block = TranscriptBuffer().markdown(render=_echo, width=80, streaming=True)
+    block.write('a\nb\n')
+    block.rows(width=80)
+    assert wrapped == ['a', 'b']
+    block.drop_rows()
+    block.rows(width=80)
+    assert wrapped == ['a', 'b']
+    block.end()
+    block.rows(width=80)
+    assert wrapped == ['a', 'b', 'a', 'b']
+
+
+def test_recolor_translates_the_base_style() -> None:
+    """Not a VCR test: `recolor` is local style translation with no model request."""
+    text = Text('muted', style=Style(color=TOKYO_MUTED, bold=True))
+    with theme.use(lambda: 'default', background='#000000'):
+        style = recolor(text, source='tokyo_night', target='default').style
+    assert isinstance(style, Style) and style.bold and style.color is not None
+    assert style.color.name == theme.GREY.lower()
