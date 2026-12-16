@@ -66,7 +66,7 @@ async def run_posix_search(
     enumeration = (
         'if [ -f .ignore ]; then extra=--exclude-from=.ignore; else extra=; fi; '
         'if command -v git >/dev/null 2>&1; then '
-        # Older git ignores safe.bareRepository, and prints `false` (exit 0) in a bare repository.
+        # Older git ignores safe.bareRepository; in a bare repository rev-parse prints `false` and exits 0.
         f'if [ "$({_GIT} rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then '
         f'{_GIT} ls-files -co --exclude-standard $extra -z -- ' + pathspec + '; else tmp=$(mktemp -d) || exit 2; '
         f'{_GIT} init --bare -q "$tmp" || exit 2; '
