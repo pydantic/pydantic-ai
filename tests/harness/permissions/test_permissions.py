@@ -545,6 +545,19 @@ _SHELL_TOOL_REQUIRING_APPROVAL = Tool(
     metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'},
 )
 
+_STRING_PROPERTIES = {
+    'value': True,
+    'ref': {'$ref': '#/$defs/Ref'},
+    'either': {'type': ['string', 'null']},
+    'choice': {'oneOf': [{'type': 'integer'}, {'type': 'string'}]},
+}
+"""Hand-written parameter schemas that may take a string."""
+_NON_STRING_PROPERTIES = {
+    'count': {'type': ['integer', 'null']},
+    'size': {'oneOf': [{'type': 'integer'}, {'type': 'number'}]},
+}
+"""Hand-written parameter schemas that never take a string."""
+
 _RULES = [
     PermissionRule('allow', command='git status'),
     PermissionRule('allow', command='ls'),
@@ -937,9 +950,19 @@ class TestPermissionRules:
                 'applies to (`refund`, `lookup`) takes all of them as strings, so the rule would match no call.',
             ),
             (
+                PermissionRule('deny', tools=['raw'], args={'count': '1*'}),
+                'A permission rule that denies calls globs the argument `count`, but none of the tools it applies to '
+                '(`raw`) takes it as a string, so the rule would match no call.',
+            ),
+            (
+                PermissionRule('deny', tools=['raw'], args={'size': '1*'}),
+                'A permission rule that denies calls globs the argument `size`, but none of the tools it applies to '
+                '(`raw`) takes it as a string, so the rule would match no call.',
+            ),
+            (
                 PermissionRule('deny', args={'nope': '*'}),
                 'A permission rule that denies calls globs the argument `nope`, but none of the tools it applies to '
-                '(`run_command`, `refund`, `lookup`) takes it as a string, so the rule would match no call.',
+                '(`run_command`, `refund`, `lookup`, `raw`) takes it as a string, so the rule would match no call.',
             ),
         ],
     )
@@ -957,7 +980,12 @@ class TestPermissionRules:
         agent = Agent[None, str](
             _calls(),
             deps_type=type(None),
-            tools=[_SHELL_TOOL, Tool(refund), Tool(lookup)],
+            tools=[
+                _SHELL_TOOL,
+                Tool(refund),
+                Tool(lookup),
+                Tool.from_schema(lookup, 'raw', None, {'type': 'object', 'properties': _NON_STRING_PROPERTIES}),
+            ],
             capabilities=[Permissions(managed_rules=[rule]) if managed else Permissions(rules=[rule])],
         )
 
@@ -975,6 +1003,8 @@ class TestPermissionRules:
             PermissionRule('deny', tools=['raw'], args={'ref': 'x*'}),
             PermissionRule('deny', tools=['tag'], args={'label': 'x*'}),
             PermissionRule('deny', tools=['raw'], args={'value': 'x*'}),
+            PermissionRule('deny', tools=['raw'], args={'either': 'x*'}),
+            PermissionRule('deny', tools=['raw'], args={'choice': 'x*'}),
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
             PermissionRule('deny', args={'reason': 'x*'}),
         ],
@@ -1000,9 +1030,7 @@ class TestPermissionRules:
                 _SHELL_TOOL,
                 Tool(refund),
                 Tool(tag),
-                Tool.from_schema(
-                    tag, 'raw', None, {'type': 'object', 'properties': {'value': True, 'ref': {'$ref': '#/$defs/Ref'}}}
-                ),
+                Tool.from_schema(tag, 'raw', None, {'type': 'object', 'properties': _STRING_PROPERTIES}),
             ],
             capabilities=[Permissions(rules=[rule])],
         )
@@ -3496,6 +3524,28 @@ class TestInheritedBySubAgents:
         # `'read-only'` holds `touch` for the person, which this run has no handler for; under `'full'` it would run.
         with pytest.raises(UserError, match='A deferred tool call was present'):
             await parent.run('go')
+
+    async def test_a_managed_args_rule_isnt_checked_against_a_delegates_tools(self) -> None:
+        """The parent checks its managed rules against its own tools, so a delegate without those tools still runs."""
+
+        def lookup(path: str) -> str:
+            raise NotImplementedError
+
+        def ping() -> str:
+            raise NotImplementedError
+
+        child = Agent[None, str](TestModel(call_tools=[], custom_output_text='child'), name='child', tools=[ping])
+        parent = Agent[None, str](
+            _calls(('delegate_task', {'agent_name': 'child', 'task': 'go'})),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[
+                SubAgents[None](agents=[SubAgent(child, name='child')], agent_folders=None),
+                Permissions[None](managed_rules=[PermissionRule('deny', args={'path': 'secrets/*'})]),
+            ],
+        )
+
+        assert (await parent.run('go')).output == 'child'
 
     async def test_every_permissions_managed_layer_reaches_a_delegate(self, tmp_path: Path) -> None:
         """One `Permissions` denies `touch` and another `rm`, so the delegate runs neither."""
