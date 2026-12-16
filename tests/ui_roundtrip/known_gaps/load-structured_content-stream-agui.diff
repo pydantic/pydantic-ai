@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -104,17 +103,0 @@
+@@ -103,17 +102,0 @@
 -    },
 -    {
 -     "kind": "user-prompt",
@@ -18,7 +18,7 @@
 -      },
 -      "The background job finished."
 -     ]
-@@ -248,17 +230,0 @@
+@@ -245,17 +227,0 @@
 -    },
 -    {
 -     "kind": "user-prompt",

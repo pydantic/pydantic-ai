@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -37,24 +36,0 @@
+@@ -36,24 +35,0 @@
 -    },
 -    {
 -     "kind": "user-prompt",
@@ -25,7 +25,7 @@
 -    {
 -     "kind": "user-prompt",
 -     "content": "Synthetic follow-up"
-@@ -155,24 +130,0 @@
+@@ -152,24 +127,0 @@
 -    },
 -    {
 -     "kind": "user-prompt",
