@@ -608,8 +608,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], unit: _Unit, original_size: int, reduction: _Reduction
     ) -> None:
         """Say on the call's `execute_tool` span how a unit was reduced, in the unit its band was measured in."""
+        # Measuring the replacement can mean running a tokenizer. Private until core makes this public:
+        # https://github.com/pydantic/pydantic-ai/issues/17357
         if not ctx.instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
-            # Measuring the replacement can mean running a tokenizer.
             return
         prefix = unit.attribute_prefix
         attributes: dict[str, str | int] = {

@@ -480,17 +480,13 @@ its own: the tool call is already spanned, and the reduction happens inside it.
 | `pydantic_ai.tool_output_limits.fallback_from` | the band's own action, `spill`, `summarize`, or `truncate`, when it could not run; absent otherwise |
 
 A `ToolReturn`'s text `content` is reduced on its own, so its reduction is recorded under
-`pydantic_ai.tool_output_limits.content.*` with the same names. Nothing is recorded for a return no band applies
-to (below every `over`), one a `Passthrough()` band keeps, or one a `Truncate` keeps because the
-text already fits its `max_chars`. A `then` that produces a result is recorded even when it cuts
-nothing (then both sizes are equal). When the default `Spill(then=Truncate())` can't write to its
-store, a text return gets `action` `truncate` and `fallback_from` `spill`, which is how a failing
-store shows up in a trace; the store's error is in the log. A binary return gets only
-`fallback_from`, with no `action` or sizes, since `Truncate` can't take binary. The same holds for
-any action that can't run and has no `then`, or whose fallbacks all fail or end in `Passthrough()`:
-the return is unchanged and only `fallback_from` is recorded. When a `then` also fails and its own
-`then` produces the result, `fallback_from` still names the band's own action, the one the band was
-configured to run; the later failure is in the log.
+`pydantic_ai.tool_output_limits.content.*` with the same names. Nothing is recorded when no band
+applies, a `Passthrough()` band keeps the return, or a `Truncate` finds the text already fits.
+When the band's action can't run and its `then` produces the result, both are recorded, even if
+the fallback cut nothing: a failing store under the default `Spill(then=Truncate())` shows up as
+`action` `truncate` with `fallback_from` `spill`, and the store's error is in the log. When no
+fallback produces a result, for example for a binary return, which `Truncate` can't take, the
+return is unchanged and only `fallback_from` is recorded.
 
 ## Edge cases
 

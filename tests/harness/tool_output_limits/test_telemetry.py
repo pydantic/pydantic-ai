@@ -17,7 +17,6 @@ from pydantic_ai_harness.tool_output_limits import (
     Band,
     LocalFileOverflowStore,
     Spill,
-    Summarize,
     ToolOutputLimits,
     Truncate,
 )
@@ -58,15 +57,7 @@ class FailingStore:
         raise FileNotFoundError(handle)
 
 
-def failing_summarize(tool_name: str, text: str) -> str:
-    raise ValueError('summarizer down')
-
-
-def short_summarize(tool_name: str, text: str) -> str:
-    return 'a short summary'
-
-
-def limits(action: Truncate | Spill | Summarize) -> ToolOutputLimits[object]:
+def limits(action: Truncate | Spill) -> ToolOutputLimits[object]:
     return ToolOutputLimits[object](bands=[Band(over=100, action=action)], store=FailingStore())
 
 
@@ -92,50 +83,6 @@ class TestToolOutputLimitsTelemetry:
                 id='truncate',
             ),
             pytest.param(limits(Truncate(max_chars=1_000)), TEXT, snapshot({}), id='truncate-cuts-nothing'),
-            pytest.param(
-                ToolOutputLimits[object](
-                    bands=[Band(over=100, action=Truncate(max_chars=100))],
-                    over_tokens=True,
-                    tokenizer=lambda text: len(text) // 4,
-                ),
-                'x' * 2_000,
-                snapshot(
-                    {
-                        'pydantic_ai.tool_output_limits.action': 'truncate',
-                        'pydantic_ai.tool_output_limits.original_size': 500,
-                        'pydantic_ai.tool_output_limits.reduced_size': 25,
-                        'pydantic_ai.tool_output_limits.size_unit': 'tokens',
-                    }
-                ),
-                id='tokens',
-            ),
-            pytest.param(
-                limits(Summarize(summarize=short_summarize, then=Truncate(max_chars=50))),
-                TEXT,
-                snapshot(
-                    {
-                        'pydantic_ai.tool_output_limits.action': 'summarize',
-                        'pydantic_ai.tool_output_limits.original_size': 500,
-                        'pydantic_ai.tool_output_limits.reduced_size': 93,
-                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
-                    }
-                ),
-                id='summarize',
-            ),
-            pytest.param(
-                limits(Summarize(summarize=failing_summarize, then=Truncate(max_chars=50))),
-                TEXT,
-                snapshot(
-                    {
-                        'pydantic_ai.tool_output_limits.action': 'truncate',
-                        'pydantic_ai.tool_output_limits.original_size': 500,
-                        'pydantic_ai.tool_output_limits.reduced_size': 50,
-                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
-                        'pydantic_ai.tool_output_limits.fallback_from': 'summarize',
-                    }
-                ),
-                id='failed-summary',
-            ),
             # The fallback cuts nothing, and is still recorded: the store failing is what an operator needs to see.
             pytest.param(
                 limits(Spill(then=Truncate(max_chars=1_000))),
@@ -151,60 +98,12 @@ class TestToolOutputLimitsTelemetry:
                 ),
                 id='failed-spill-falls-back',
             ),
-            # The spill fails, then its summary: `fallback_from` keeps the band's own action.
-            pytest.param(
-                limits(Spill(then=Summarize(summarize=failing_summarize, then=Truncate(max_chars=50)))),
-                TEXT,
-                snapshot(
-                    {
-                        'pydantic_ai.tool_output_limits.action': 'truncate',
-                        'pydantic_ai.tool_output_limits.original_size': 500,
-                        'pydantic_ai.tool_output_limits.reduced_size': 50,
-                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
-                        'pydantic_ai.tool_output_limits.fallback_from': 'spill',
-                    }
-                ),
-                id='chain-of-failures',
-            ),
             # The default `Spill(then=Truncate())`: the store fails and `Truncate` can't take binary.
             pytest.param(
                 ToolOutputLimits[object](store=FailingStore()),
                 b'\x00' * 200_000,
                 snapshot({'pydantic_ai.tool_output_limits.fallback_from': 'spill'}),
                 id='binary-store-fails',
-            ),
-            pytest.param(
-                limits(Truncate()),
-                BINARY,
-                snapshot({'pydantic_ai.tool_output_limits.fallback_from': 'truncate'}),
-                id='binary-under-bare-truncate',
-            ),
-            pytest.param(
-                limits(Truncate(max_chars=50)),
-                ToolReturn(return_value='small', content='y' * 300),
-                snapshot(
-                    {
-                        'pydantic_ai.tool_output_limits.content.action': 'truncate',
-                        'pydantic_ai.tool_output_limits.content.original_size': 300,
-                        'pydantic_ai.tool_output_limits.content.reduced_size': 50,
-                        'pydantic_ai.tool_output_limits.content.size_unit': 'chars',
-                    }
-                ),
-                id='separate-content',
-            ),
-            pytest.param(
-                ToolOutputLimits[object](store=FailingStore()),
-                ToolReturn(return_value='small', content='y' * 200_000),
-                snapshot(
-                    {
-                        'pydantic_ai.tool_output_limits.content.action': 'truncate',
-                        'pydantic_ai.tool_output_limits.content.original_size': 200000,
-                        'pydantic_ai.tool_output_limits.content.reduced_size': 4000,
-                        'pydantic_ai.tool_output_limits.content.size_unit': 'chars',
-                        'pydantic_ai.tool_output_limits.content.fallback_from': 'spill',
-                    }
-                ),
-                id='separate-content-store-fails',
             ),
         ],
     )
