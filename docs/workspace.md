@@ -139,8 +139,9 @@ workspace as well fails at its start. A capability you write follows the
 <span id="third-party-workspaces"></span>Other packages implement the same interface:
 [`pydantic-ai-backend`](https://github.com/vstorm-co/pydantic-ai-backend), a community package by
 [Vstorm](https://vstorm.co/), provides workspaces backed by Kubernetes pods, Docker, Daytona, a `sandboxd` service that holds the
-Docker socket for you, and in-memory documents you keep in your own database. To list a package here,
-open a pull request.
+Docker socket for you, and in-memory documents you keep in your own database.
+[`sandcovery`](https://pypi.org/project/sandcovery/) by [Sandcovery](https://www.sandcovery.com/) provides
+workspaces in Linux cloud sandboxes you can reuse across runs. To list a package here, open a pull request.
 
 <span id="writing-a-backend"></span><span id="resolving-symlinks"></span><span id="checking-a-backend"></span>For anything else, [write a backend](workspace-custom.md#writing-a-backend): one class that runs a
 command, plus a test suite that checks it behaves like the others.
