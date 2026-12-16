@@ -209,6 +209,8 @@ class TestCoder:
             # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
             # unless the run was recorded before `Coder` bundled it.
             *[('coder__capability__workspace.call', 'stat')] * (0 if recorded_before_skills else 2),
+            # `RepoContext` asks whether nested files take their own authority, once, before its workspace calls.
+            ('patch', 'pydantic_ai_harness:repo_context_nested_file_authority'),
             # `RepoContext` checks where the working directory leads before trusting nested instruction files.
             ('coder__capability__workspace.call', 'realpath'),
             ('coder__capability__workspace.call', 'exists'),
