@@ -239,7 +239,8 @@ Gotchas:
   is called again on the original's own text: a redaction from it is written there and a `block`
   blocks the run. A run resumed without a new prompt screens the most recent prompt in the history
   again.
-- Redaction spans carry `guardrail.replacement` under `trace_include_content`, never the original value.
+- Redaction spans carry `pydantic_ai.guardrail.replacement` under `trace_include_content`, never the original value.
+- Block, retry and approval spans name the deciding guard as `pydantic_ai.guardrail.guard`, and in an input, output or stream guardrail chain its index as `pydantic_ai.guardrail.position`.
 - `email` also matches `git@github.com`; on code agents use `personal_data(only=['us_ssn', 'credit_card', 'iban'])`.
 - AWS *secret* keys are not in the defaults; add via `extra=`. Regex detectors do not catch prompt injection.
 - `OutputGuardrail` sees only the final output: under `run_stream()`, chunks are already sent, and
@@ -486,7 +487,12 @@ before `rules`, and every deny (managed or not) before any ask, so a managed den
 managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
 never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
 only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
-`ApprovalReviewer` records its own as an agent's. A sub-agent is held to them only when the `Permissions` reaches it through `SubAgents(shared_capabilities=[...])`.
+`ApprovalReviewer` records its own as an agent's.
+`SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`, and
+carries it into durable child workflows, tasks and activities with each tool call, only when a layer applies. It refuses a
+delegation to a remote sub-agent while the layer applies, and a durable delegation under a rule whose `tools` is a
+predicate, which can't be carried. The person's `mode` and `rules` reach a delegate only through
+`shared_capabilities`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -946,8 +952,9 @@ except LoopDetectedError as error:
   on the whole response. A custom `LoopDetector` runs in workflow code too, so keep it deterministic
   and free of I/O. Subclass `LoopDetector` (`async detect(ctx, sample: StreamSample) ->
   Repetition | None`) for your own methodology.
-- Emits a `loop detected` span (`detect_loops.pattern`, `.action`, `.count`, `.window`,
-  `.tool_names`; `.fingerprints` and `.passage` only with `trace_include_content`); no
+- Emits a `loop detected` span (`pydantic_ai.detect_loops.pattern`, `.action`, `.count`, `.window`,
+  `.tool_names` (only the tools the run offers unless `trace_include_content` is set);
+  `.fingerprints` and `.passage` only with `trace_include_content`); no
   arguments or results otherwise. A failed judge emits `loop judge failed`
   (`error.type`). A `model=` judge isn't instrumented; its usage is added to the run's.
 

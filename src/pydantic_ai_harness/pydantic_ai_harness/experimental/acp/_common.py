@@ -13,6 +13,7 @@ from acp import schema
 
 from pydantic_ai import DeferredToolRequests, ToolDenied, UsageLimitExceeded
 from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import FinishReason, ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT
@@ -178,18 +179,33 @@ def add_interrupted_pass_usage(
             usage.incr(message.usage)
 
 
-def apply_usage_limit(
-    exc: UsageLimitExceeded,
+def apply_interrupted_turn(
+    exc: UsageLimitExceeded | ContentFilterError,
     usage: RunUsage,
     captured: list[ModelMessage],
     history: list[ModelMessage],
     ran_calls: set[str],
 ) -> tuple[list[ModelMessage], schema.StopReason]:
-    """Fold an interrupted pass's usage and committable history into the turn and map its stop reason."""
-    if captured:
-        add_interrupted_pass_usage(usage, captured, history)
-        history = committable_history(captured, ran_calls)
-    return history, usage_limit_stop_reason(exc)
+    """Fold an interrupted pass's usage and committable history into the turn and map its stop reason.
+
+    A `ContentFilterError` answers `refusal` and commits what a usage limit at the same point commits, without
+    the refused response: the tools that ran stay, and a prompt or tool call the turn never got past is rolled
+    back, so the refused content is not resent on the next turn.
+    """
+    stop_reason = 'refusal' if isinstance(exc, ContentFilterError) else usage_limit_stop_reason(exc)
+    if not captured:
+        return history, stop_reason
+    add_interrupted_pass_usage(usage, captured, history)
+    if not isinstance(exc, ContentFilterError):
+        return committable_history(captured, ran_calls), stop_reason
+    # Only a refused response this pass produced is dropped: the graph appends it before raising, while
+    # `RaiseContentFilterError` and a raise before the request is built leave `captured` ending in a
+    # request or in an earlier turn's response.
+    last = captured[-1]
+    earlier_runs = {message.run_id for message in history}
+    refused = isinstance(last, ModelResponse) and last.finish_reason == 'content_filter'
+    trimmed = captured[:-1] if refused and last.run_id not in earlier_runs else captured
+    return committable_history(trimmed, ran_calls), stop_reason
 
 
 def session_not_found(session_id: str, *, reason: str | None = None) -> acp.RequestError:

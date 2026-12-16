@@ -268,6 +268,44 @@ async def test_receipt_does_not_count_as_the_first_user_turn(legacy: bool) -> No
     assert note.content != _RECEIPT_TEXT
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_receipt_merged_into_the_first_request_is_dropped_on_the_next_compaction(legacy: bool) -> None:
+    """Core merges a receipt's request into the user's first one; the next compaction keeps the prompt, not the receipt."""
+    stored = (
+        _legacy_receipt().parts[0]
+        if legacy
+        else CompactionReceiptPart(content=_RECEIPT_TEXT, source=OperatorSource(), scope='conversation')
+    )
+    recorder = _Recorder()
+    agent = Agent(
+        recorder.model,
+        capabilities=[CompactionThreshold(tokens=1), SlidingWindowCompaction(keep_messages=2, receipts=True)],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[stored, UserPromptPart('a')]),
+        _assistant('b'),
+        _user('c'),
+        _assistant('d'),
+    ]
+
+    first = await agent.run('one', message_history=history)
+    second = await agent.run('two', message_history=first.all_messages())
+
+    for result in (first, second):
+        assert _receipts(result.all_messages()) == []
+        assert not any(
+            isinstance(item, TextContent) and item.metadata == _LEGACY_METADATA
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+            for item in part.content
+        )
+    for sent in recorder.sent:
+        # The new receipt is the compaction note's text; the stored one no longer rides on the first request.
+        assert len(_notes(sent)) == 1
+        assert 'a' in _user_texts(sent)
+
+
 async def test_user_prompt_with_the_receipt_text_is_not_a_receipt() -> None:
     """The receipt's wording typed by the user, as a string or a `TextContent`, stays the user's turn."""
     typed = ModelRequest(parts=[UserPromptPart(_RECEIPT_TEXT)])
