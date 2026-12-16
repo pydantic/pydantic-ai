@@ -239,10 +239,10 @@ def build_tool_search_replay_block(
 
     Reads the cross-provider
     [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent] off
-    `content`, and a failed return's error off its `content`. History recorded before failed
-    searches became failed returns keeps the error in the `provider_details` of a successful
-    `NativeToolSearchReturnPart`. Returns `None` for a failed return without an error code,
-    whose call is then dropped as unpaired.
+    `content`, and a failed return's error off its `content`. A legacy
+    `NativeToolSearchReturnPart` can instead carry the error in `provider_details`.
+    Returns `None` for a failed return without an error code, whose call is then dropped
+    as unpaired.
 
     `declared_tool_names` filters references against the tools currently in
     `function_tools` on the wire — Anthropic rejects `tool_reference` entries for
@@ -521,7 +521,7 @@ def finalize_streamed_tool_search_call_part(part: NativeToolSearchCallPart) -> N
 def map_tool_search_tool_result_block(
     item: BetaToolSearchToolResultBlock, provider_name: str
 ) -> NativeToolSearchReturnPart | NativeToolReturnPart:
-    """Map a tool-search result block into a typed [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart].
+    """Map a tool-search result block into a [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart].
 
     A search error becomes a failed [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that keeps
     the tool-search kind, with the error fields in `content`, which replay reads.
