@@ -9,7 +9,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
 
 import pytest
 from genai_prices import Usage as GenaiPricesUsage, calc_price
@@ -2496,33 +2495,29 @@ async def test_failed_request_releases_its_reservation(failure: BaseException) -
     await _assert_no_requests_reserved(usage)
 
 
-@dataclass
-class _NestedRunFromHook(AbstractCapability[object]):
-    """Runs a nested agent on the shared usage and limits from a model-request hook."""
-
-    hook: Literal['before_model_request', 'wrap_model_request']
-
-    async def _nested(self, ctx: RunContext[object]) -> None:
-        await Agent(TestModel()).run('nested', usage=ctx.usage, usage_limits=ctx.usage_limits)
+class _NestedRunBeforeRequest(AbstractCapability[object]):
+    """Runs a nested agent on the shared usage and limits from `before_model_request`."""
 
     async def before_model_request(
         self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if self.hook == 'before_model_request':
-            await self._nested(ctx)
-        return request_context
+        await Agent(TestModel()).run('nested', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return request_context  # pragma: no cover - the nested run is refused first
+
+
+class _NestedRunWrappingRequest(AbstractCapability[object]):
+    """Runs a nested agent on the shared usage and limits from `wrap_model_request`."""
 
     async def wrap_model_request(
         self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
-        if self.hook == 'wrap_model_request':
-            await self._nested(ctx)
-        return await handler(request_context)  # pragma: no cover - the nested run is refused before the handler
+        await Agent(TestModel()).run('nested', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return await handler(request_context)  # pragma: no cover - the nested run is refused first
 
 
-@pytest.mark.parametrize('hook', ['before_model_request', 'wrap_model_request'])
+@pytest.mark.parametrize('capability', [_NestedRunBeforeRequest(), _NestedRunWrappingRequest()])
 async def test_nested_run_from_a_model_request_hook_counts_the_parents_in_flight_request(
-    hook: Literal['before_model_request', 'wrap_model_request'],
+    capability: AbstractCapability[object],
 ) -> None:
     """A run started from a model-request hook on the shared usage sees the parent's reserved request.
 
@@ -2534,7 +2529,7 @@ async def test_nested_run_from_a_model_request_hook_counts_the_parents_in_flight
     """
     usage = RunUsage()
     with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 1'):
-        await Agent(TestModel(), capabilities=[_NestedRunFromHook(hook)]).run(
+        await Agent(TestModel(), capabilities=[capability]).run(
             'Go', usage=usage, usage_limits=UsageLimits(request_limit=1)
         )
     assert usage.requests == 0
