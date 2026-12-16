@@ -663,7 +663,7 @@ Pass ahead=True for a command that queued prompts should run after, as /compact
 and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
-For named validated fields, reuse FieldSource, FieldMenu and run_flow in
+For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
 inject Runners with scripted widget results (tests/menu_script.py). These are

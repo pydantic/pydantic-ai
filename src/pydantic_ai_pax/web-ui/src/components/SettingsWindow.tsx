@@ -17,7 +17,7 @@ interface Section {
 /** The Settings window's sections, in the order its navigation lists them; each is `#settings/ID` in the address.
 
 `commands` are the bare commands whose declared menu opens the section, rather than a dialog of its own. */
-export const SECTIONS = [
+const SECTIONS = [
   {
     id: 'general',
     label: 'General',

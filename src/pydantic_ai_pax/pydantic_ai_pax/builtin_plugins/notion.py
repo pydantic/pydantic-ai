@@ -25,7 +25,6 @@ from pydantic_ai_harness.notion import Notion
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
@@ -70,18 +69,10 @@ class NotionSettings(BaseModel):
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
 
 
-def selected_key() -> KeyReference | None:
-    """The key chosen in the settings menu, or `None`. Only the name is stored."""
-    return _KEY_SLOT.load()
-
-
-def select_key(reference: KeyReference) -> None:
-    """Remember `reference` as Notion's key, under the `/keys` lock so it cannot race a rename."""
-    _KEY_SLOT.save(reference)
-
-
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
+
+    credentials = (_KEY_SLOT, SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
@@ -120,7 +111,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
             await warn_if_signed_out(SIGN_IN, self.host.console)
             return
         try:
-            reference = await anyio.to_thread.run_sync(selected_key, abandon_on_cancel=True)
+            reference = await anyio.to_thread.run_sync(_KEY_SLOT.load, abandon_on_cancel=True)
         except UserError:
             return  # Each run reports the invalid selection.
         if reference is None:
@@ -144,7 +135,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
 
     async def _status(self) -> str:
         if self.settings.auth == 'key':
-            reference = await anyio.to_thread.run_sync(selected_key, abandon_on_cancel=True)
+            reference = await anyio.to_thread.run_sync(_KEY_SLOT.load, abandon_on_cancel=True)
             if reference is None:
                 return f'No Notion key is selected. {SETUP}'
             return f'Notion connects with {reference.name} from /keys.'

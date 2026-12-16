@@ -26,7 +26,7 @@ from pydantic_ai_pax import slack_app
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
+from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import browser_sign_in
@@ -39,6 +39,8 @@ SETUP = 'Run /plugins configure slack to choose its user token from /keys.'
 
 _ACCOUNT = 'slack'
 _KEY_SLOT = builtin_key_slot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
+_SIGN_IN = slack_app.session('any', read_only=True)
+"""The browser sign-in to forget: every app's tokens are kept under the one `slack_app.ACCOUNT`."""
 
 
 class SlackSettings(BaseModel):
@@ -60,19 +62,14 @@ class SlackSettings(BaseModel):
     include_instructions: bool = Field(default=True, description="Forward the Slack server's instructions.")
 
 
-class SlackConnection(BaseModel):
-    """What the menu saves in the credential store: the name of a `/keys` entry, never its value."""
-
-    model_config = ConfigDict(extra='forbid', frozen=True)
-    token: KeyReference
-
-
 class _NotSetUpError(UserError):
     """Slack was never set up: no key chosen, or no app for browser sign-in. Turns skip Slack without a warning."""
 
 
 class SlackPlugin(Plugin[SlackSettings, DepsT]):
     """`Slack` with a token resolved for each run; a run without one gets no Slack tools."""
+
+    credentials = (_KEY_SLOT, _SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self._for_run,)
@@ -184,26 +181,15 @@ def status(settings: SlackSettings) -> str:
             return 'Slack uses the browser sign-in.'
         return 'Not signed in to Slack. Run /plugins configure slack to sign in.'
     try:
-        connection = saved_connection()
+        reference = _KEY_SLOT.load()
     except UserError as exc:
         return str(exc)
-    if connection is None:
+    if reference is None:
         return f'Slack has no user token. {SETUP}'
-    name = connection.token.name
+    name = reference.name
     if name in load_keys():
         return f'Slack uses {name} from /keys.'
     return f'Slack uses {name}, which is missing from /keys. {SETUP}'
-
-
-def saved_connection() -> SlackConnection | None:
-    """The saved key reference, or `None` when no key was chosen."""
-    reference = _KEY_SLOT.load()
-    return None if reference is None else SlackConnection(token=reference)
-
-
-def save_connection(reference: KeyReference) -> None:
-    """Persist the key's name; `save_key_connection` checks it still exists under the `/keys` lock."""
-    _KEY_SLOT.save(reference)
 
 
 def user_token_only(value: str) -> None:
