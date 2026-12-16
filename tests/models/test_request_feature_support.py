@@ -13,11 +13,11 @@ request without it, and compares the two payloads.
 
 A feature with a profile flag is expected to be sent when the flag is on and to raise when it's off, so a class states
 what it supports by setting the flag, the same way for every class. `SENT_DESPITE_FLAG` lists the exceptions to that
-with their reasons. A file in a user prompt is the one exception without a table entry: it is documented to be sent as it
-is whatever the file-input flag says (`ModelProfile.supports_image_input`, `tools-advanced.md`), so with the flag off
-it may be sent or deliberately refused, and only dropping it fails. A feature without a flag is expected to be sent, and `RAISES_WITHOUT_FLAG` lists the ones that raise
-with their reasons. Every `dropped` outcome needs its reason in `DROPPED_BECAUSE`: a documented filter, a deliberate
-skip, or a tracked gap.
+with their reasons. A file in a user prompt is the one exception without a table entry: it is documented to be sent
+as it is whatever the file-input flag says (`ModelProfile.supports_image_input`, `tools-advanced.md`), so with the flag
+off it may be sent or deliberately refused, and only dropping it fails. A feature without a flag is expected to be
+sent, and `RAISES_WITHOUT_FLAG` lists the ones that raise with their reasons. Every `dropped` outcome needs its reason
+in `DROPPED_BECAUSE`: a documented filter, a deliberate skip, or a tracked gap.
 
 `ToolDefinition.strict` is left out: a provider that drops it is handled by retrying on the invalid arguments, so it
 stays best-effort.
@@ -359,8 +359,9 @@ def _is_refusal(feature_id: str, error: BaseException | None) -> bool:
 def test_exceptions_name_known_cases_and_features():
     case_ids = {case.id for case in FEATURE_CASES}
     flagged = {feature.id for feature in FEATURES if feature.flag is not None}
+    file_inputs = {feature.id for feature in FEATURES if feature.file_input}
     for table in (DROPPED_BECAUSE, SENT_DESPITE_FLAG, RAISES_WITHOUT_FLAG):
         assert {case for case, _ in table} <= case_ids
         assert {feature for _, feature in table} <= FEATURE_IDS
-    assert {feature for _, feature in SENT_DESPITE_FLAG} <= flagged
+    assert {feature for _, feature in SENT_DESPITE_FLAG} <= flagged - file_inputs
     assert not {feature for _, feature in RAISES_WITHOUT_FLAG} & flagged
