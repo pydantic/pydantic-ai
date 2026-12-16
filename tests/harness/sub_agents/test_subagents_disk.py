@@ -952,8 +952,19 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             if isinstance(message, ModelRequest)
             and any(isinstance(part, UserPromptPart) and part.content == 'Look up X.' for part in message.parts)
         ]
-        kinds = [type(part) for part in request.parts]
-        assert kinds.index(SubAgentDefinitionPart) < kinds.index(UserPromptPart)
+        # The model gets the definition as its own part, or already framed into a user part when the run renders it.
+        definition = next(
+            index
+            for index, part in enumerate(request.parts)
+            if isinstance(part, SubAgentDefinitionPart)
+            or any('<agent_definition>' in text for text in _framed([ModelRequest(parts=[part])]))
+        )
+        task = next(
+            index
+            for index, part in enumerate(request.parts)
+            if isinstance(part, UserPromptPart) and part.content == 'Look up X.'
+        )
+        assert definition < task
 
     async def test_each_definition_takes_its_own_tier(self, tmp_path: Path) -> None:
         folder = tmp_path / '.agents' / 'agents'
