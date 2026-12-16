@@ -2443,6 +2443,47 @@ async def test_a_discarded_compaction_leaves_the_steps_instruction_window():
     assert baselines(history) == [(0, ['STATUS=v1'])]
 
 
+async def add_redaction(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+    """Add a part to the instruction parts the request is sent."""
+    parameters = request_context.model_request_parameters
+    request_context.model_request_parameters = replace(
+        parameters, instruction_parts=[*(parameters.instruction_parts or []), InstructionPart(content='Redacted.')]
+    )
+    return request_context
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="a hook's instruction parts keep the compacting request in the old window, which opens on the next request"
+)
+@pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+async def test_a_compacting_request_a_hook_changed_the_instructions_of_stays_in_its_window(hook: str):
+    """A compacting request whose instruction parts a hook changed is sent the hook's parts, in the step's window.
+
+    The window the compaction starts opens on the next request instead, so history holds what each request was sent:
+    a `before_model_request` hook's parts are recorded as the hook left them, which can't be recorded again for another
+    window, and a `prepare_model_request` hook's are made from the step's window, for this attempt only.
+    """
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    hooks = (
+        Hooks[None](before_model_request=add_redaction)
+        if hook == 'before_model_request'
+        else Hooks[None](prepare_model_request=add_redaction)
+    )
+    history = await run_status_turns(FunctionModel(respond, model_name='primary'), hooks)
+
+    # Request 3 is the compacted one: it's sent request 2's prefix, with the hook's part, and request 4 the new window.
+    assert instructions[2] == instructions[1]
+    assert all((text or '').endswith('Redacted.') for text in instructions)
+    assert ['STATUS=v1' in (text or '') for text in instructions] == [True, True, True, False]
+    assert isinstance(history[0].parts[0], CompactionPart)
+    assert baselines(history) == snapshot([(2, ['STATUS=v2'])])
+
+
 @dataclass
 class KeepFromLastLoad(AbstractCapability[None]):
     """Summarizes everything before the latest `load_capability` call, keeping the load and what follows it."""

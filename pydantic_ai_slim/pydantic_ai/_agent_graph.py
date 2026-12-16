@@ -1203,16 +1203,19 @@ class _AttemptCompaction:
     def _record_instructions(self, request_context: ModelRequestContext) -> None:
         """Open the instruction window the compaction starts on the request it's sent, rather than the next one."""
         recording = self.recording
-        # Instruction parts a `before_model_request` hook changed stay as it recorded them (see `record_compacted`).
-        if recording is not None and recording.parameters is not None:
-            recorded = recording.sent
+        parameters = request_context.model_request_parameters
+        # Instruction parts a `before_model_request` hook changed stay as it recorded them (see `record_compacted`), and
+        # ones a `prepare_model_request` hook changed for this attempt are sent as it left them. Either way the request
+        # stays in the window it was recorded in, so history holds what it was sent.
+        if (
+            recording is not None
+            and recording.parameters is not None
+            and parameters.instruction_parts == recording.sent
+        ):
             recording.record_compacted(self.sent)
-            parameters = request_context.model_request_parameters
-            # Instruction parts a `prepare_model_request` hook changed for this attempt are sent as it left them.
-            if parameters.instruction_parts == recorded:
-                request_context.model_request_parameters = replace(
-                    parameters, instruction_parts=_copy_container(recording.sent)
-                )
+            request_context.model_request_parameters = replace(
+                parameters, instruction_parts=_copy_container(recording.sent)
+            )
 
     def raise_error(self) -> None:
         """Fail the attempt with the error compacting failed with, if it did."""
