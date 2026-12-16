@@ -399,8 +399,6 @@ class Scenario:
     prompts: tuple[str, ...] = ('Question 1', 'Question 2')
     canonical_system: str | None = None
     """The `canonical_system` the script's streamed responses carry, as a provider model's do."""
-    server_held_warnings: tuple[str, ...] = ()
-    """`filterwarnings` specs for warnings a server-held run of the scenario emits, each with its reason beside it."""
     gaps: dict[GapKey, str] = field(default_factory=dict[GapKey, str])
     """Known round-trip losses, as `(property, path, protocol)` -> a reason naming the issue or PR.
 
@@ -935,9 +933,6 @@ SCENARIOS = [
         script=_skipped_calls_script,
         setup=_get_weather,
         agent_kwargs={'output_type': ToolOutput(str), 'end_strategy': 'early'},
-        # The stored history ends with the output tool's returns, which the client sends back too, and the
-        # server-held turn warns that it dropped them, though the provider requests match: #14738.
-        server_held_warnings=('ignore:3 client-submitted tool result:UserWarning',),
     ),
     Scenario(
         id='output_validation_feedback',
@@ -1334,12 +1329,7 @@ def _params(prop: Property) -> list[Any]:
                         gap = scenario.gaps.get((prop, path, protocol, provider), gap)
                     key = '-'.join([scenario.id, path, protocol, *([provider] if provider else [])])
                     values = (scenario, path, protocol) if provider is None else (scenario, path, protocol, provider)
-                    marks = (
-                        [pytest.mark.filterwarnings(spec) for spec in scenario.server_held_warnings]
-                        if prop == 'server_wire'
-                        else []
-                    )
-                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key, marks=marks))
+                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key))
     return params
 
 
@@ -1890,7 +1880,8 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
     The AI SDK keeps the `providerMetadata` of the `tool-input-error` chunk that closes the call as the part's
     `resultProviderMetadata`, so the request has to accept it and loading has to read the outcome claim from it. A
     unit test of the stream: no model in the test suite streams a tool call with an `id`, so the events are built by
-    hand, as the base class sends them for an output tool call the cancellation cut off before its call event.
+    hand, as the base class sends them for an output tool call the cancellation cut off before its call event. The
+    adapter's sanitizing drops the call's provider `id` before the model is sent the history.
     """
     call = ToolCallPart('final_result', {'response': 'done'}, tool_call_id='out_1', id='fc_1', provider_name='openai')
 
@@ -1918,7 +1909,6 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
                     tool_name='final_result',
                     args={'response': 'done'},
                     tool_call_id='out_1',
-                    id='fc_1',
                     provider_name='openai',
                 ),
                 ToolReturnPart(

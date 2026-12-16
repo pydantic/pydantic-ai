@@ -17,7 +17,9 @@ from pydantic import SecretStr, TypeAdapter
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.models import openrouter
+from pydantic_ai_pax.config.credential_store import load_credentials
+from pydantic_ai_pax.models import connections, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth, authorization_code
 from tests.pax.menu_script import QUIET, make_context
 
@@ -162,10 +164,10 @@ async def test_connect_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(OpenRouterAuth, 'login', login)
     monkeypatch.setattr(openrouter, 'discover', discover)
 
-    def choose(names: list[str]) -> str:
+    def choose(names: list[str], *, label: str) -> str:
         return names[0]
 
-    monkeypatch.setattr(openrouter, 'choose', choose)
+    monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     output = StringIO()
     assert await openrouter.connect(context, [], console=Console(file=output)) == 'Saved model. Applied.'
     assert openrouter.model('openrouter:my/model').model_name == 'my/model'
@@ -202,8 +204,12 @@ async def test_browser_failure_preserves_connection(
 ) -> None:
     context, _ = make_context(tmp_path)
     original = openrouter.Connection(token=SecretStr('original'))
-    openrouter.save_connection(original)
-    monkeypatch.setattr(openrouter, 'connection_action', lambda: 'configure')
+    save_token_connection(original, account='openrouter')
+
+    def configure(provider: str) -> str:
+        return 'configure'
+
+    monkeypatch.setattr(connections, 'connection_action', configure)
     monkeypatch.setattr(openrouter, 'menu_key', lambda: 'enter')
 
     async def login(self: OpenRouterAuth) -> SecretStr:
@@ -214,18 +220,18 @@ async def test_browser_failure_preserves_connection(
     async def discover(connection: openrouter.Connection) -> list[str]:
         return ['my/model']
 
-    def choose(names: list[str]) -> None:
+    def choose(names: list[str], *, label: str) -> None:
         return None
 
     monkeypatch.setattr(OpenRouterAuth, 'login', login)
     monkeypatch.setattr(openrouter, 'discover', discover)
-    monkeypatch.setattr(openrouter, 'choose', choose)
+    monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     if cancel_model:
         assert await openrouter.connect(context, [], console=QUIET) == 'Connection cancelled.'
     else:
         with pytest.raises(UserError, match='Login failed'):
             await openrouter.connect(context, [], console=QUIET)
-    raw = openrouter.load_codex_credentials(account='openrouter')
+    raw = load_credentials(account='openrouter')
     assert raw is not None
     assert openrouter.Connection.model_validate_json(raw) == original
     assert context.settings.model != 'openrouter:my/model'

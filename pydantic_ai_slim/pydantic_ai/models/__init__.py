@@ -10,6 +10,7 @@ import base64
 import hashlib
 import inspect
 import json
+import re
 import reprlib
 import time
 import uuid
@@ -127,11 +128,13 @@ from .._special_tokens import (
 from .._ssrf import (
     DEFAULT_MAX_DOWNLOAD_BYTES as _MAX_FILE_URL_DOWNLOAD_BYTES,
     DownloadTooLargeError as _DownloadTooLargeError,
+    OutgoingRequest as OutgoingRequest,
+    PerRequestHeadersFunc as PerRequestHeadersFunc,
     safe_download as safe_download,
 )
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
-    DEPRECATED_MODEL_WARNING_SUPPRESSED,
+    PREPARE_WARNINGS_SUPPRESSED,
     SUPPRESSED_WARNINGS,
     warn_unsupported_settings,
 )
@@ -767,6 +770,13 @@ class ModelRequestContext:
     _serving_wrapper: tuple[Model, Model] | None = field(default=None, repr=False, compare=False)
     """The model a capability's `get_wrapper_model` returned to serve the request, which is entered around it, and
     the model it wraps, whose lifecycle its owner manages."""
+    _stream_reattemptable: bool = field(default=False, repr=False, compare=False)
+    """Whether another attempt's stream can follow the streamed response `after_model_request` judges.
+
+    That's when the consumer read the response to its end without cancelling it, and consumes the step's stream in a
+    way that takes another attempt, which `run_stream()` doesn't. Only then can a
+    [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] follow the response with another attempt's stream.
+    """
     _hooked_messages: list[ModelMessage] | None = field(default=None, repr=False, compare=False)
     """The messages once the request hooks have run, before `prepare_messages` renders them for the model.
 
@@ -2179,7 +2189,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _warn_if_deprecated(self) -> None:
         """Warn when the profile has a `deprecation`, unless framework code prepares the request without sending it."""
         deprecation = self.profile.get('deprecation')
-        if deprecation is None or DEPRECATED_MODEL_WARNING_SUPPRESSED.get():
+        if deprecation is None or PREPARE_WARNINGS_SUPPRESSED.get():
             return
         retirement_date, rerouted_to = deprecation.retirement_date, deprecation.rerouted_to
         retirement = f', with a retirement date of {retirement_date}' if retirement_date else ''
@@ -2338,9 +2348,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `TextPart`s that any model can consume, replaces each file a tool returned that the profile's file-input flags
         say the model can't read with a note naming it, and puts the tool results in each request in the order of the
         calls they answer, so the request bytes (and the provider's prompt cache) don't depend on the order a history
-        happened to store them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
-        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful tool return of
-        a string goes out as a `{"tool_output": ...}` JSON string field.
+        happened to store them in. When the profile sets `tool_call_id_length` or `restricts_tool_call_id_characters`,
+        tool call IDs that don't fit it are replaced with stable hashes that do. When it sets
+        `needs_json_string_tool_returns`, a successful tool return of a string goes out as a `{"tool_output": ...}`
+        JSON string field.
 
         Subclasses normally don't need to override this; the framework calls it on the
         agent's behalf in `_agent_graph._make_request` so per-adapter message-prep code
@@ -2409,11 +2420,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         messages = break_special_tokens_in_messages(messages, self.profile, self.accepts_stateless_artifacts)
         authored, messages = _tool_results_first(authored, messages)
         # The passes above replace or reorder parts one for one, so `authored` still lines up with `messages`.
-        tool_call_id_length = self.profile.get('tool_call_id_length')
-        if tool_call_id_length is not None:
-            # Fitted ahead of the notes too, one part for one, so a tool result's note names the call by the ID the
-            # wire carries. The pass below fits the parts rendered after this.
-            messages = _fit_tool_call_ids(messages, tool_call_id_length)
+        # Fitted ahead of the notes too, one part for one, so a tool result's note names the call by the ID the
+        # wire carries. The pass below fits the parts rendered after this.
+        messages = _fit_tool_call_ids(messages, self.profile)
         framing_announcement = self._framing_announcement(model_request_parameters)
         file_texts = partial(
             self._file_texts, named_tool_files=self._named_tool_files(authored, model_request_parameters)
@@ -2532,8 +2541,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # After the reorder above, so the returns land where an agent run's repair after this method puts them.
         messages = self._repair_dangling_translated_tool_search_calls(messages, untranslated)
 
-        if tool_call_id_length is not None:
-            messages = _fit_tool_call_ids(messages, tool_call_id_length)
+        messages = _fit_tool_call_ids(messages, self.profile)
 
         return messages
 
@@ -3167,7 +3175,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """The model profile.
 
         Resolution order (later layers override earlier ones):
-          1. `DEFAULT_PROFILE` — base values for every key in `ModelProfile` but the image, audio and video media-type sets.
+          1. `DEFAULT_PROFILE` — base values for every key in `ModelProfile` but the image, audio and video media-type sets
+             and `restricts_tool_call_id_characters`, which stay unset unless a later layer sets them.
           2. The provider's `model_profile(model_name)` result — provider-specific defaults
              for this model — or what `_provider_model_profile()` returns in its place.
           3. A best-effort `context_window` value from
@@ -6414,10 +6423,37 @@ def _order_tool_results_by_call(messages: list[ModelMessage]) -> list[ModelMessa
     return new_messages if changed else messages
 
 
-def _fit_tool_call_ids(messages: list[ModelMessage], length: int) -> list[ModelMessage]:
-    """Replace the function tool call IDs that aren't exactly `length` ASCII alphanumerics with ones that are.
+_RESTRICTED_TOOL_CALL_ID = re.compile(r'[a-zA-Z0-9_-]+')
+"""A tool call ID that fits the profile's `restricts_tool_call_id_characters`.
 
-    Implements the profile's `tool_call_id_length`. An ID that already fits is kept, and any other is
+The empty ID doesn't fit: it's replaced with the same stable hash on its call and its result, where an adapter
+would generate a different one for each.
+"""
+
+
+def _tool_call_id_fits(tool_call_id: str, length: int | None) -> bool:
+    """Whether `_fit_tool_call_ids` keeps `tool_call_id` for the profile's `tool_call_id_length`, `length`."""
+    if length is None:
+        return _RESTRICTED_TOOL_CALL_ID.fullmatch(tool_call_id) is not None
+    return len(tool_call_id) == length and tool_call_id.isascii() and tool_call_id.isalnum()
+
+
+def _tool_call_id_hash_length(length: int | None) -> int:
+    """The length of the hashes `_fit_tool_call_ids` replaces IDs with, for the profile's `tool_call_id_length`."""
+    if length is None:
+        # 24 base62 digits: about 143 bits, so a rehash stays a theoretical case.
+        return 24
+    if length < 1:
+        raise UserError(f'`tool_call_id_length` must be at least 1, got {length}.')
+    return length
+
+
+def _fit_tool_call_ids(messages: list[ModelMessage], profile: ModelProfile) -> list[ModelMessage]:
+    """Replace the function tool call IDs that don't fit `profile` with ones that do.
+
+    With the profile's `tool_call_id_length`, an ID fits when it's exactly that many ASCII alphanumerics.
+    Without it, with `restricts_tool_call_id_characters`, an ID fits when it's made of `a-z`, `A-Z`,
+    `0-9`, `_` and `-`. With neither, every ID is kept. An ID that already fits is kept, and any other is
     replaced with `hashed_tool_call_id` of it, so the same history always renders the same bytes and the
     provider's prompt cache keeps hitting. Every part that names a call is rewritten with the same mapping,
     so a call, its result (a retried one included), and the `<pyai:tool_result>` tags rendered from the result's ID keep
@@ -6431,26 +6467,29 @@ def _fit_tool_call_ids(messages: list[ModelMessage], length: int) -> list[ModelM
     original list when nothing changed, so the identity check in `_make_request` can skip the redundant
     `_clean_message_history` pass.
     """
-    if length < 1:
-        raise UserError(f'`tool_call_id_length` must be at least 1, got {length}.')
+    length = profile.get('tool_call_id_length')
+    if length is None and not profile.get('restricts_tool_call_id_characters', False):
+        return messages
+    hash_length = _tool_call_id_hash_length(length)
     replacements: dict[str, str] = {}
     taken: set[str] = set()
 
     def fit(tool_call_id: str) -> str:
         if (replacement := replacements.get(tool_call_id)) is not None:
             return replacement
-        # Without a free value left, rehashing below would never end.
-        if len(taken) >= 62**length:
+        # Without a free value left, rehashing below would never end. Only a `tool_call_id_length` can run
+        # out: without one, the 24-digit hashes hold far more IDs than any history.
+        if len(taken) >= 62**hash_length:
             raise UserError(
                 f'The message history has more distinct tool call IDs than fit in {length} alphanumeric characters '
                 "(the profile's `tool_call_id_length`)."
             )
-        fits = len(tool_call_id) == length and tool_call_id.isascii() and tool_call_id.isalnum()
-        replacement = tool_call_id if fits else hashed_tool_call_id(tool_call_id, length)
+        fits = _tool_call_id_fits(tool_call_id, length)
+        replacement = tool_call_id if fits else hashed_tool_call_id(tool_call_id, hash_length)
         attempt = 0
         while replacement in taken:
             attempt += 1
-            replacement = hashed_tool_call_id(f'{tool_call_id}#{attempt}', length)
+            replacement = hashed_tool_call_id(f'{tool_call_id}#{attempt}', hash_length)
         replacements[tool_call_id] = replacement
         taken.add(replacement)
         return replacement

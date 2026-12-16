@@ -60,6 +60,7 @@ from .._tool_execution import (
     build_tool_return_part,
     cancelled_sub_agent_return,
     tool_bound_retry_part,
+    tool_user_parts,
 )
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
 from ..capabilities._dynamic import (
@@ -488,8 +489,11 @@ _TranslatableEvent: TypeAlias = (
     | PartEndEvent
     | RealtimeSessionErrorEvent
 )
-_SettledToolResult: TypeAlias = tuple[ToolReturnPart, str | Sequence[UserContent] | None, list[str]]
-"""A settled call's history part, the content it follows its result with, and the tools it revealed (`ToolReturn.tools`)."""
+_SettledToolResult: TypeAlias = tuple[
+    ToolReturnPart, str | Sequence[UserContent] | None, list[ModelRequestPart], list[str]
+]
+"""A settled call's history part, the content it follows its result with, that content as history parts held to its
+capability's authority, and the tools it revealed (`ToolReturn.tools`)."""
 
 
 def _tool_kinds(tools: Sequence[ToolDefinition]) -> dict[str, ToolPartKind]:
@@ -512,8 +516,14 @@ def _build_session_tool_return(
         call=call_part,
         tool_kind=tool_def.tool_kind if tool_def else None,
     )
+    user_parts: list[ModelRequestPart] = []
+    if user_content:
+        user_parts = tool_user_parts(tool_manager, call_part, user_content)
+        if not any(isinstance(part, CapabilityPart) for part in user_parts):
+            # No capability lowered it: history keeps the content as the tool returned it.
+            user_parts = [UserPromptPart(content=user_content)]
     if not tools_added:
-        return result_part, user_content, []
+        return result_part, user_content, user_parts, []
     # As in the graph (`_tool_execution._call_tool`): `load_capability` reveals its own capability's tools, a name
     # another capability owns is refused until that capability loads, and any other name (a typo, a tool the model
     # can already call) changes nothing.
@@ -522,7 +532,26 @@ def _build_session_tool_return(
         tool_manager,
         activating_capability_id=call_part.capability_id if isinstance(call_part, LoadCapabilityCallPart) else None,
     )
-    return result_part, user_content, list(dict.fromkeys(tools_added))
+    return result_part, user_content, user_parts, list(dict.fromkeys(tools_added))
+
+
+def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserContent]:
+    """The user content a tool's result is sent with: `user_parts` rendered for the live channel.
+
+    A capability's content keeps its frame, and the note naming the capability goes ahead of it, `<system>`-tagged as
+    in `_pending_message_text`.
+    """
+    content: list[UserContent] = []
+    for message in render_capability_parts_for_live_channel(
+        [ModelRequest(parts=list(user_parts))] if user_parts else []
+    ):
+        for part in message.parts:
+            if isinstance(part, UserPromptPart):
+                content.extend([part.content] if isinstance(part.content, str) else part.content)
+            else:
+                assert isinstance(part, SystemPromptPart)
+                content.append(frame(SYSTEM_TAG, part.content))
+    return content
 
 
 def _check_image_retention(retain_images_every_n: int, retain_images_max: int | None) -> None:
@@ -2700,6 +2729,7 @@ class RealtimeSession:
         call_part: ToolCallPart,
         result_part: ToolReturnPart,
         content: str | Sequence[UserContent] | None = None,
+        user_parts: Sequence[ModelRequestPart] = (),
         tools_added: Sequence[str] = (),
     ) -> list[RealtimeEvent]:
         request_parts: list[ModelRequestPart] = [result_part]
@@ -2708,8 +2738,7 @@ class RealtimeSession:
             request_parts.append(
                 ToolAvailabilityDeltaPart(tools_added=list(tools_added), tool_call_id=call_part.tool_call_id)
             )
-        if content:
-            request_parts.append(UserPromptPart(content=content))
+        request_parts.extend(user_parts)
         if self._unrecorded_unloads:
             request_parts.append(CapabilityLoadDeltaPart(unloaded=sorted(self._unrecorded_unloads)))
             self._unrecorded_unloads.clear()
@@ -2960,6 +2989,7 @@ class RealtimeSession:
         except ToolRetryError as e:
             result_part = tool_bound_retry_part(e)
             user_content = None
+            user_parts = []
             tools_added = []
         except ToolFailedError as e:
             # A tool that raised `ToolFailed` yields a `failed` result rather than a retry. Send it
@@ -2968,13 +2998,17 @@ class RealtimeSession:
             # providers have no native failed-tool flag.
             result_part = e.tool_failed
             user_content = None
+            user_parts = []
             tools_added = []
         except (ApprovalRequired, CallDeferred, RunCancelled) as e:
             result_part = _unsettled_call_return(call_part, e)
             user_content = None
+            user_parts = []
             tools_added = []
         else:
-            result_part, user_content, tools_added = _build_session_tool_return(tool_result, call_part, tool_manager)
+            result_part, user_content, user_parts, tools_added = _build_session_tool_return(
+                tool_result, call_part, tool_manager
+            )
         finally:
             # The call has settled: on success `handle_call` has already recorded it on
             # `usage.tool_calls` in this same event-loop segment (so no limit check can observe the
@@ -2986,15 +3020,12 @@ class RealtimeSession:
 
         result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
-        if isinstance(user_content, str):
-            wire_content.append(user_content)
-        elif user_content:
-            wire_content.extend(user_content)
+        wire_content.extend(_wire_user_content(user_parts))
         if self._closed:
             # The session closed while the tool ran: it hung up with `close()` and then swallowed the
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
-            return result_part, user_content, []
+            return result_part, user_content, user_parts, []
         if not response_usage_follows:
             # A message the tool enqueued goes out ahead of its result. A response that went on past the call isn't
             # waited for: the result ends it.
@@ -3004,13 +3035,13 @@ class RealtimeSession:
         await self._refresh_instructions()
         if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
             await self._send_tool_result(call_part, output, wire_content, failed=failed)
-            return result_part, user_content, []
+            return result_part, user_content, user_parts, []
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
         # yet.
         async with self._reveal_lock:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
             await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
-        return result_part, user_content, recorded
+        return result_part, user_content, user_parts, recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
         """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""
@@ -3271,7 +3302,7 @@ class RealtimeSession:
     ) -> None:
         """Run a tool and feed its completion (or failure) back through the queue."""
         try:
-            result_part, content, tools_added = await self._execute_tool(
+            result_part, content, user_parts, tools_added = await self._execute_tool(
                 call_part,
                 validation_done=validation_done,
                 execution_prerequisites=execution_prerequisites,
@@ -3306,7 +3337,7 @@ class RealtimeSession:
             # in history. Reached by a tool that hung up with `close()` and then swallowed the
             # `CancelledError`: recording its result too would leave two returns for one call.
             return
-        events = self._complete_tool_call(call_part, result_part, content, tools_added)
+        events = self._complete_tool_call(call_part, result_part, content, user_parts, tools_added)
         if ordered_events:
             # Held until nothing is still running, then released in call order — the graph waits for a
             # whole segment (`ALL_COMPLETED`) and replays it by index for the same reason. The release

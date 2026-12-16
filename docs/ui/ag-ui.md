@@ -635,7 +635,7 @@ A reasoning message is announced the same way. From `ag-ui-protocol` 0.1.11, a r
 
 ### Rejected responses
 
-When a streamed response is [rejected](../agent.md#rejected-responses) and another takes its place, such as when an output validator asks the model again, a `CUSTOM` event named `pydantic_ai_model_response_rejected` follows the rejected response's events, and the response replacing it streams as a new assistant message. The event's `value` holds the `message_id` of the assistant message that streamed the rejected response, left out when it streamed none, such as an empty response; the `run_step` and `attempt` that produced it, and its `outcome`: `'retried'` when the model was asked again, with the retry's `cause`, or `'replaced'` when a capability answered instead. The feedback the model is asked again with isn't included, as it's addressed to the model. A message the rejected response left open, because a capability cut it short, is ended first. Use the event to set that message apart from the answer that follows.
+When a streamed response is [rejected](../agent.md#rejected-responses) and another takes its place, such as when an output validator asks the model again, a `CUSTOM` event named `pydantic_ai_model_response_rejected` follows the rejected response's events, and the response replacing it streams as a new assistant message. The event's `value` holds the `message_id` of the assistant message that streamed the rejected response, left out when it streamed none, such as an empty response; the `run_step` and `attempt` that produced it, and its `outcome`: `'retried'` when the model was asked again, with the retry's `cause`, or `'replaced'` when a capability or another attempt at the request answered instead. The feedback the model is asked again with isn't included, as it's addressed to the model. A message the rejected response left open, because a capability cut it short, is ended first. Use the event to set that message apart from the answer that follows.
 
 ### Message ids across round-trips
 
@@ -670,7 +670,7 @@ A [`StructuredContent`][pydantic_ai.StructuredContent] item in a user prompt is 
 
 Pydantic AI supports two ways to provide guidance to the model: [`system_prompt`](../agent.md#system-prompts) (stored in the message history as [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s) and [`instructions`](../agent.md#instructions) (injected fresh on every request, never persisted). When you control the server side, `instructions` is the recommended default.
 
-The rest of this section only matters if you use `system_prompt`. If you only use `instructions`, there's nothing to configure — they're always applied regardless of the AG-UI message history.
+The `manage_system_prompt` setting below only matters if you use `system_prompt`. If you only use `instructions`, it doesn't affect you, since they're always applied regardless of the AG-UI message history.
 
 For `system_prompt`, you choose who owns it with the `manage_system_prompt` parameter on [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter]:
 
@@ -696,6 +696,8 @@ async def run_agent(request: Request) -> Response:
         request, agent=agent, manage_system_prompt='client'
     )
 ```
+
+On a model without a mid-conversation system role, set [`framing_announcement='always'`](../message-history.md#when-the-announcement-is-sent) if your app sends mid-conversation system prompts or uses [append-on-change instructions](../agent.md#appending-instruction-changes): AG-UI frontends don't send those back, so with the default `'when_needed'` the announcement can drop out of the system prompt and change the cached prefix on later turns.
 
 ## Channels
 

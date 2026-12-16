@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -46,6 +45,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, SubAgentToolset
+from tests.harness.sub_agents._sent import sent_texts
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
@@ -245,21 +245,21 @@ class TestToolset:
         assert isinstance(toolset, SubAgentToolset)
         assert 'run_agent' in toolset.tools
 
-    def test_tool_retries_default_is_resilient(self) -> None:
+    def test_max_retries_default_is_resilient(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)]).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries == 2
 
-    def test_tool_retries_none_inherits_agent_default(self) -> None:
+    def test_max_retries_none_inherits_agent_default(self) -> None:
         agent = Agent(TestModel(), name='x')
-        toolset = SubAgents(agents=[SubAgent(agent)], tool_retries=None).get_toolset()
+        toolset = SubAgents(agents=[SubAgent(agent)], max_retries=None).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries is None
 
-    def test_tool_retries_configures_delegate_tool(self) -> None:
+    def test_max_retries_configures_delegate_tool(self) -> None:
         agent = Agent(TestModel(), name='x')
-        toolset = SubAgents(agents=[SubAgent(agent)], tool_retries=3).get_toolset()
+        toolset = SubAgents(agents=[SubAgent(agent)], max_retries=3).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries == 3
 
@@ -827,7 +827,7 @@ class TestRunControls:
         worker = Agent(FunctionModel(slow_fn), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.01)])],
         )
         result = await parent.run('go')
         assert result.output == 'all done'
@@ -886,7 +886,7 @@ class TestRunControls:
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -946,7 +946,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -967,7 +967,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -984,7 +984,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         worker = Agent(FunctionModel(slow_fn), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.01, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -1109,7 +1109,7 @@ steer: decide\
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=30)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=30)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == ['W']
@@ -1293,9 +1293,7 @@ class TestNameValidation:
 
 def _prompt(messages: list[ModelMessage]) -> str:
     """The prompt the current run started from, which tells a shared model function which run it is serving."""
-    part = messages[0].parts[-1]
-    assert isinstance(part, UserPromptPart)
-    return str(part.content)
+    return sent_texts(messages[:1])[-1]
 
 
 def _delegate_to_self(task: str) -> ModelResponse:

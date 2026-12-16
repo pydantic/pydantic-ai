@@ -650,6 +650,19 @@ class ModelProfile(TypedDict, total=False):
     Only the outgoing copy changes: stored message history keeps the original IDs.
     """
 
+    restricts_tool_call_id_characters: bool
+    """Whether the model only accepts tool call IDs made of `a-z`, `A-Z`, `0-9`, `_` and `-`. Default: `False`.
+
+    Such a model rejects a history whose IDs came from a provider that puts other characters in them, like the
+    Gemini IDs an OpenAI-compatible gateway returns with a base64 thought signature (`+`, `/`, `=`) in them. When set,
+    `Model.prepare_messages` replaces every function tool call ID with another character in it with a hash of it
+    made of those characters, and leaves the other IDs unchanged. The calls and their results keep pairing up, the
+    same history is sent as the same bytes on every request, and stored message history keeps the original IDs, as
+    with [`tool_call_id_length`][pydantic_ai.profiles.ModelProfile.tool_call_id_length], which takes precedence when
+    both are set. Set by [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the plain
+    `AsyncAnthropic` client. See [Tool call IDs](../models/anthropic.md#tool-call-ids).
+    """
+
     tool_call_ids_are_response_scoped: bool
     """Whether the model's tool call IDs are only unique within one response. Default: `False`.
 
@@ -820,8 +833,10 @@ DEFAULT_PROFILE: ModelProfile = {
     'tool_deferral_mode': None,
     'tool_addition_mode': None,
 }
-"""Default `ModelProfile`, with a value for every key except the image, audio and video media-type sets, which are
-unset unless a profile knows them. Used as the base layer when resolving a model's effective profile."""
+"""Default `ModelProfile`, used as the base layer when resolving a model's effective profile.
+
+A key it leaves out, such as the image, audio and video media-type sets, stays unset unless a later layer sets it.
+"""
 
 
 ModelProfileSpec: TypeAlias = ModelProfile | Callable[['ModelProfile'], 'ModelProfile']
