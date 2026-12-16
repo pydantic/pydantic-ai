@@ -13,6 +13,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, Protocol
@@ -53,6 +54,9 @@ GLOBAL_CUTOFF = 'global exclude-newer'
 COOLDOWN_PROJECT = 'pyproject.toml'
 # uv installs from the lock when it is frozen, so the cutoffs it records in `[options]` apply without the other files.
 COOLDOWN_LOCK = 'uv.lock'
+# Each read is a request on the repository's shared API budget, and a pull request chooses how many it causes.
+MAX_COOLDOWN_FILES = 50
+MAX_COOLDOWN_REVISIONS = 100
 COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
@@ -604,7 +608,32 @@ def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
     return names
 
 
-def _cooldown_text(github: ReviewGitHub, path: str, ref: str) -> str | None:
+class _CooldownReads(Protocol):
+    def file_text(self, path: str, ref: str) -> str | None: ...
+    def merge_base(self, base: str, head: str) -> str: ...
+
+
+@dataclass
+class _CachedReads:
+    """The reads of one evaluation, each made once: the same path at the same commit is probed from several places."""
+
+    github: ReviewGitHub
+    texts: dict[tuple[str, str], str | None] = field(default_factory=dict[tuple[str, str], str | None])
+    revisions: set[str] = field(default_factory=set[str])
+
+    def file_text(self, path: str, ref: str) -> str | None:
+        if (path, ref) not in self.texts:
+            self.revisions.add(ref)
+            if len(self.revisions) > MAX_COOLDOWN_REVISIONS:
+                raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_REVISIONS} commits of this branch.')
+            self.texts[path, ref] = self.github.file_text(path, ref)
+        return self.texts[path, ref]
+
+    def merge_base(self, base: str, head: str) -> str:
+        return self.github.merge_base(base, head)
+
+
+def _cooldown_text(github: _CooldownReads, path: str, ref: str) -> str | None:
     """A cooldown file's text; a file that is not UTF-8 is unreadable, and its raw bytes tell it from another."""
     try:
         return github.file_text(path, ref)
@@ -615,7 +644,7 @@ def _cooldown_text(github: ReviewGitHub, path: str, ref: str) -> str | None:
         ) from error
 
 
-def _cooldown_file(github: ReviewGitHub, directory: str, ref: str) -> tuple[str, str] | None:
+def _cooldown_file(github: _CooldownReads, directory: str, ref: str) -> tuple[str, str] | None:
     """The file uv reads in `directory` at `ref`, as its path and text: `uv.toml` when it exists, else `pyproject.toml`.
 
     A lockfile is its own source: its path stands for `directory`.
@@ -629,7 +658,7 @@ def _cooldown_file(github: ReviewGitHub, directory: str, ref: str) -> tuple[str,
     return None
 
 
-def _effective_cooldown(github: ReviewGitHub, directory: str, ref: str) -> _Uv | None:
+def _effective_cooldown(github: _CooldownReads, directory: str, ref: str) -> _Uv | None:
     """The cutoffs uv applies in `directory` at `ref`. `None`: neither file exists."""
     found = _cooldown_file(github, directory, ref)
     return None if found is None else _uv_config(*found)
@@ -641,7 +670,7 @@ def _cooldown_source(path: str) -> str:
 
 
 def _widened_directories(
-    github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile]
+    github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """The widened keys of each directory a changed file is in or left, and the source directories of each move."""
     merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
@@ -716,7 +745,10 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
         if PurePosixPath(file.filename).name in COOLDOWN_FILES
         or (file.previous_filename and PurePosixPath(file.previous_filename).name in COOLDOWN_FILES)
     ]
-    widened, sources = _widened_directories(github, pull, files)
+    if len(files) > MAX_COOLDOWN_FILES:
+        raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set a dependency cooldown.')
+    reads = _CachedReads(github)
+    widened, sources = _widened_directories(reads, pull, files)
     if not widened:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
 
@@ -726,9 +758,9 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
         for directory, names in widened.items():
             try:
                 config = (
-                    _effective_cooldown(github, directory, sha)
+                    _effective_cooldown(reads, directory, sha)
                     or next(
-                        filter(None, (_effective_cooldown(github, src, sha) for src in sources.get(directory, []))),
+                        filter(None, (_effective_cooldown(reads, src, sha) for src in sources.get(directory, []))),
                         None,
                     )
                     or _Uv()

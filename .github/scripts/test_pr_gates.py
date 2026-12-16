@@ -3626,3 +3626,31 @@ def test_a_lockfile_options_exemption_needs_approval_from_a_second_maintainer() 
     assert verdicts(cooldown_github(lockfile(), head, path=LOCKFILE))['cooldown'].summary == [
         f'Adds or widens a cooldown exemption ({LOCKFILE}: `termflow-md`); approved by @maintainer.'
     ]
+
+
+def test_a_pull_request_that_changes_too_many_cooldown_files_is_refused() -> None:
+    github = cooldown_github(pyproject(), pyproject())
+    github.files = [ChangedFile(filename=f'm{n}/pyproject.toml') for n in range(review_gates.MAX_COOLDOWN_FILES + 1)]
+    with pytest.raises(GateError, match='More than 50 changed files'):
+        verdicts(github)
+
+
+def test_a_branch_with_too_many_revisions_to_read_is_refused() -> None:
+    pushes: list[review_gates.Push] = []
+    after = HEAD
+    for number in range(1, review_gates.MAX_COOLDOWN_REVISIONS + 2):
+        before = f'{number:040x}'
+        pushes.append(push(before, after, WRITER))
+        after = before
+    pushes.append(push(NO_COMMIT, after, WRITER))
+    with pytest.raises(GateError, match='more than 100 commits'):
+        verdicts(cooldown_github(pyproject(), WIDENED, pushes=pushes))
+
+
+def test_the_cooldown_gate_reads_each_file_at_each_commit_once() -> None:
+    github = cooldown_github(pyproject(), WIDENED)
+    reads: list[tuple[str, str]] = []
+    original = github.file_text
+    github.file_text = lambda path, ref: (reads.append((path, ref)), original(path, ref))[1]
+    verdicts(github)
+    assert len(reads) == len(set(reads))
