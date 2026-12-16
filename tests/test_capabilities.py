@@ -5246,7 +5246,11 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
 
 
 async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running() -> None:
-    """A capability's hooks and tools see their own run id, also for a capability the run named; other code sees `None`."""
+    """A capability's hooks and tools see their own run id, also for a capability the run named; other code sees `None`.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
     seen: dict[str, str | None] = {}
     toolset = FunctionToolset[None]()
 
@@ -5299,7 +5303,11 @@ async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_
 
 
 async def test_attributed_capability_id_in_instructions_and_for_run() -> None:
-    """Instructions see the capability's run id, and `for_run` its own `id` or `None`."""
+    """Instructions see the capability's run id, and `for_run` its own `id` or `None`.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
     seen: dict[str, str | None] = {}
 
     @dataclass
