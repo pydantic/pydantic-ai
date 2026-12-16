@@ -24,7 +24,13 @@ from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler, select_workspace
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    WrapRunHandler,
+    select_workspace,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -498,7 +504,8 @@ class RejectWorkspaceInContainer(AbstractCapability[AgentDepsT]):
 
     _telemetry_internal = True
 
-    _safe_at_runtime = True
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     def __init__(self, *, spec: DurabilityEngineSpec, capability: str) -> None:
         self._spec = spec

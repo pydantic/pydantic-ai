@@ -4154,9 +4154,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
-        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`.
-        extra_capabilities = _combine_layer_duplicates(extra_capabilities)
         root = self._effective_root_capability()
+        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`;
+        # settled against the agent's here, once, so every later composition sees the same run layer.
+        extra_capabilities = _without_bundled_defaults(root, _combine_layer_duplicates(extra_capabilities))
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
         # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
@@ -4412,6 +4413,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # durable-exec integrations rely on this for deterministic replay). Composing from the resolved
         # pieces yields the same structure as resolving a pre-composed tree, since the same
         # flatten-and-sort runs on the same resolved children either way.
+        await _ask_replay_patches(ctx, run_layers)
         resolved_layers, retained = await self._resolve_capability_layers(ctx, base_capability, run_layers)
         # The extras are the tail of `run_layers` (instrumentation, if added, is at the front). Slicing
         # from the front avoids the `[-0:]` full-list pitfall when there are no extras.
@@ -5784,10 +5786,31 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 setup_user.close()
                 try:
-                    yield agent_run
+                    async with _stopping_unfinished_work(graph_deps.in_flight, lambda: agent_run.result is not None):
+                        yield agent_run
                 finally:
                     if agent_run.result is not None:
                         self.resolve_metadata(agent_run.ctx)
+
+
+@asynccontextmanager
+async def _stopping_unfinished_work(
+    in_flight: InFlightRegistry, has_result: Callable[[], bool]
+) -> AsyncGenerator[None]:
+    """Cancel the run's in-flight work as a run that didn't finish leaves this block.
+
+    That's a run that fails, is cancelled or times out, and one abandoned without a result, as by a `break` out of
+    iterating it. Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work
+    the run won't finish mustn't take another step while an outer wrapper releases what it uses. A run that ended with
+    a result already drained its work.
+    """
+    try:
+        yield
+    except BaseException:
+        await in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+        raise
+    if not has_result():
+        await in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
 
 
 @contextmanager
@@ -6124,6 +6147,33 @@ def _combine_layer_duplicates(
     if len(ids) == len(set(ids)):
         return layer
     return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
+
+
+async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
+    patch_ids = [patch_id for leaf in leaves for patch_id in leaf.durable_traits().replay_patches]
+    if not patch_ids:
+        return
+    # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
+    from ..durable_exec._patches import replay_patched
+
+    for patch_id in dict.fromkeys(patch_ids):
+        await replay_patched(ctx, patch_id)
+
+
+def _without_bundled_defaults(
+    agent_layer: AbstractCapability[AgentDepsT], run_layer: Sequence[AbstractCapability[AgentDepsT]]
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`run_layer` without its bundled defaults that an agent-level namesake overrides, before `for_run` builds them."""
+    ids = {leaf.id for leaf in leaf_capabilities(agent_layer) if leaf.id is not None and not leaf.is_bundled_default()}
+    if not ids:
+        return list(run_layer)
+
+    def keep(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        return None if capability.id in ids and capability.is_bundled_default() else capability
+
+    return [kept for capability in run_layer if (kept := capability.visit_and_replace(keep)) is not None]
 
 
 def _compose_run_capabilities(

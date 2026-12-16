@@ -18,6 +18,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
     CapabilityInstructionSource,
@@ -516,6 +517,47 @@ async def test_streamed_compaction_failure_falls_back():
         assert await result.get_output() == 'hello'
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['fallback']
     assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
+
+
+async def test_compaction_committed_at_handover_stays_when_the_streamed_response_is_rejected():
+    """The compaction a streamed attempt committed when it was handed over stays when its response is rejected.
+
+    The consumer acts on what it streams, so the history is committed at handover, and the compaction request is
+    settled with it. The next attempt is sent the step's messages as `before_model_request` left them, without
+    compacting again, and the run's history keeps the compaction.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield 'hello'
+
+    def is_nope(response: ModelResponse) -> bool:
+        return response.text == 'nope'
+
+    summarize = Summarize()
+    events = RecordEvents()
+    agent = Agent(
+        FunctionModel(stream_function=nope_stream, model_name='primary'),
+        capabilities=[
+            RequestOnce(),
+            summarize,
+            events,
+            ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'), fallback_on=is_nope),
+        ],
+    )
+    async with agent.run_stream_events('hi') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    result = run_result.result
+    assert result.output == 'hello'
+    assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary']
+    assert [type(event).__name__ for event in events.events] == ['CompactionStartEvent', 'CompactionEndEvent']
+    assert not any(isinstance(part, CompactionPart) for message in seen[0] for part in message.parts)
+    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
 
 
 async def test_streamed_request_is_compacted():
@@ -1268,6 +1310,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
@@ -1323,6 +1366,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
@@ -1587,6 +1631,8 @@ async def test_context_overflow_after_the_retry_falls_back_as_before():
     # The primary's compaction was discarded with its attempt, and the fallback was sent the history as it was.
     assert result.compactions == []
     assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+    # Nor does it leave its size record on the request it would have ended with, which the estimate would read.
+    assert not any('compacted_size' in str(message.metadata) for message in result.all_messages())
 
 
 async def test_context_overflow_of_a_compacted_attempt_compacts_again():

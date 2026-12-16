@@ -515,6 +515,7 @@ def test_durability_engine_spec_declares_how_workflow_code_runs():
     """
     spec = TemporalDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
@@ -8602,6 +8603,97 @@ async def test_durability_tool_reveals_survive_workflow_and_activity(allow_model
     }
     assert returns['durability_refund'] == 'refund available: True, opener available: True'
     assert returns['durability_opener'] == 'opened'
+
+
+def _deferred_billing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing` and calls its tool only when asked about an invoice, then answers with what the tool said."""
+    prompt = ''.join(
+        str(part.content)
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, UserPromptPart)
+    )
+    returns = {
+        part.tool_name: part.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'billing_invoice' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['billing_invoice']))])
+    if any(tool.name == 'billing_invoice' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('billing_invoice', {})])
+    if 'invoice' in prompt and 'load_capability' not in returns:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+    return ModelResponse(parts=[TextPart('Nothing to bill.')])
+
+
+def _deferred_billing_tools(ctx: RunContext[None]) -> FunctionToolset[None]:
+    toolset = FunctionToolset[None](id='deferred_billing_inner')
+
+    @toolset.tool_plain
+    def billing_invoice() -> str:
+        return 'Invoice paid.'
+
+    return toolset
+
+
+# A dynamic toolset, which `main` listed in a discovery activity on every step even while its capability was unloaded.
+_deferred_billing_agent = Agent(
+    FunctionModel(_deferred_billing_model),
+    name='deferred_billing_agent',
+    deps_type=type(None),
+    capabilities=[
+        Capability[None](
+            id='billing',
+            description='Billing tools.',
+            toolsets=[DynamicToolset(_deferred_billing_tools, id='invoice_lookup')],
+            defer_loading=True,
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DeferredBillingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _deferred_billing_agent.run(prompt)).output
+
+
+async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
+    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays.
+
+    Not a VCR test: it pins the activity history and replay of a `FunctionModel` workflow, which a provider cassette
+    can't show.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DeferredBillingWorkflow],
+        plugins=[AgentPlugin(_deferred_billing_agent)],
+    ):
+        quiet = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Hello'], id='quiet-deferred', task_queue=TASK_QUEUE
+        )
+        assert await quiet.result() == 'Nothing to bill.'
+        quiet_history = await quiet.fetch_history()
+        loading = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Was my invoice paid?'], id='loading-deferred', task_queue=TASK_QUEUE
+        )
+        assert await loading.result() == 'Invoice paid.'
+        loading_history = await loading.fetch_history()
+
+    assert [name for name in scheduled_activity_types(quiet_history) if 'invoice_lookup' in name] == []
+    assert [name for name in scheduled_activity_types(loading_history) if 'invoice_lookup' in name]
+    for history in (quiet_history, loading_history):
+        replay = await Replayer(workflows=[DeferredBillingWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(
+            history
+        )
+        assert replay.replay_failure is None
 
 
 # A fallback model cannot exercise Temporal's re-preparation seam: `FallbackModel.request()`

@@ -1,6 +1,7 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from genai_prices.data_snapshot import get_snapshot
 from genai_prices.types import Provider
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
+from rich.text import Text
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
@@ -203,7 +205,7 @@ def test_settings_shortcut_does_not_consume_search(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', shortcut])
+    keys = iter(['/', 's', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
@@ -234,6 +236,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
+    assert marker is not None
     # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
@@ -500,7 +503,7 @@ async def test_delete_model_through_picker_keys(
     context.store.set('model', original)
     context.store.add_model(name='unused:model')
     context.store.save_model_settings('unused:model', {'max_tokens': 5})
-    pressed = iter([*'unused:', delete_key, 'down', 'enter', 'escape'])
+    pressed = iter(['/', *'unused:', delete_key, 'down', 'enter', 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
 
     assert await model_command(context, [], console=QUIET) == 'Deleted unused:model.'
@@ -510,15 +513,6 @@ async def test_delete_model_through_picker_keys(
     assert context.store.model_settings('unused:model') == {}
     assert model_completions(context, ['settings', '']) == [original]
     assert 'Deleted unused:model.' in capsys.readouterr().out
-
-
-def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.add_model(name='unused:model')
-    pressed = iter([*'unused:', 'enter'])
-    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
-    result = build_model_picker(context).run()
-    assert result.item is not None and result.item.value == 'unused:model'
 
 
 @pytest.mark.parametrize('delete_key', ['ctrl-d', 'delete'])
@@ -615,7 +609,7 @@ async def test_delete_confirmation_keeps_model_by_default(
 ) -> None:
     context, applied = make_context(tmp_path)
     context.store.add_model(name='unused:model')
-    pressed = iter([*'unused:', 'ctrl-d', *keys, 'escape'])
+    pressed = iter(['/', *'unused:', 'ctrl-d', *keys, 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     assert 'unused:model' in context.store.models() and applied == []
@@ -860,3 +854,86 @@ def test_settings_picker_previews_saved_models_only(
     summary.assert_called_with(
         store=context.store, model='openai:gpt-5', settings_as=context.settings_model('openai:gpt-5')
     )
+
+
+def test_a_provider_without_models_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not a VCR test: this local menu flow makes no model request."""
+    context, _ = make_context(tmp_path)
+    keys = iter([Key.TAB, 'ctrl-s', Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    assert ModelMenu(context).for_provider('openrouter').build().run().cancelled
+    assert 'No models for this provider.' in capsys.readouterr().out
+
+
+def _picked(result: MenuResult) -> object:
+    return None if result.cancelled or result.item is None else result.item.value
+
+
+def _provider(context: CommandContext) -> object:
+    return _picked(ModelMenu(context).build_providers().run())
+
+
+def _model_to_configure(context: CommandContext) -> object:
+    return _picked(build_model_settings_picker(context=context, current=None).run())
+
+
+def _picker_model(context: CommandContext) -> object:
+    return _picked(build_model_picker(context).run())
+
+
+@pytest.mark.parametrize(
+    ('module', 'choose', 'query', 'expected'),
+    [
+        ('model_menu', _provider, 'anthropic', 'anthropic'),
+        ('model_menu', _model_to_configure, 'gpt-5', 'openai:gpt-5'),
+        ('model_picker', _picker_model, 'gpt-5', 'openai:gpt-5'),
+    ],
+)
+def test_model_menus_search_after_slash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: str,
+    choose: Callable[[CommandContext], object],
+    query: str,
+    expected: str,
+) -> None:
+    """Plain letters do not filter and `/` starts the search; in the picker, which has hotkeys, the first Enter keeps the matches.
+
+    Not a VCR test: these menus are driven with scripted keys and make no model request.
+    """
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:gpt-5')
+    enters = ['enter', 'enter'] if module == 'model_picker' else ['enter']
+    pressed = iter([*'zz', '/', *query, *enters])
+    monkeypatch.setattr(f'pydantic_ai_pax.ui.menus.{module}.menu_key', lambda: next(pressed))
+    assert choose(context) == expected
+    with pytest.raises(StopIteration):
+        next(pressed)
+    shown = capsys.readouterr().out
+    assert '/ search - Enter' in shown and 'type to filter -' not in shown
+
+
+@pytest.mark.parametrize('columns', [80, 120])
+def test_model_picker_preview_wraps_to_its_pane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], columns: int
+) -> None:
+    """Termflow cuts preview lines at the pane, so the preview wraps to the pane's width, long names included.
+
+    Not a VCR test: rendering the picker makes no model request.
+    """
+    context, _ = make_context(tmp_path)
+    name = 'openrouter:anthropic/claude-sonnet-with-a-name-longer-than-the-pane'
+    context.store.add_model(name=name)
+    monkeypatch.setenv('COLUMNS', str(columns))
+    monkeypatch.setenv('LINES', '60')
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: Key.ESCAPE)
+    assert build_model_picker(context, focus=name).run().cancelled
+    frame = Text.from_ansi(capsys.readouterr().out.replace('\r\n', '\n')).plain.splitlines()
+    pane = [line.partition(' \u2502 ')[2] for line in frame if ' \u2502 ' in line]
+    assert name in ''.join(pane)
+    assert ' '.join(' '.join(pane).split()).endswith('removes this model and its settings after confirmation.')
+    if columns == 120:
+        assert any('Ctrl+D or Delete removes this model and its' in line for line in pane)

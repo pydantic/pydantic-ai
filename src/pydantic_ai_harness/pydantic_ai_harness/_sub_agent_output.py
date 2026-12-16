@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from types import UnionType
-from typing import Any, ClassVar, Union, cast, get_args, get_origin
+from typing import Any, Union, cast, get_args, get_origin
 
 from pydantic_ai import DeferredToolRequests, ModelResponse, PendingModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.output import OutputSpec
 
@@ -65,7 +65,8 @@ class ServingModelRecorder(AbstractCapability[Any]):
     _telemetry_internal = True
 
     # It only observes the request, so it can be added to a sub-agent run under durable execution too.
-    _safe_at_runtime: ClassVar[bool] = True
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     def __init__(self) -> None:
         self.model: Model | None = None
