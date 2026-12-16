@@ -513,6 +513,25 @@ async def test_a_shell_line_runs_where_the_agents_workspace_is(
     assert remote.conversation_ids == [shell.session.summary.id]
 
 
+class RemoteWorkspaceBackend(FakeWorkspace):
+    """Named as a real backend is: `SSHWorkspaceBackend` is the backend of the `SSHWorkspace` an agent registers."""
+
+
+async def test_a_shell_line_names_the_workspace_without_its_backend_suffix(folder: Path, tmp_path: Path) -> None:
+    """The line says where it ran by the workspace's public name, not its backend class's."""
+    remote = Remote()
+    remote.backend = RemoteWorkspaceBackend('remote', ref=WorkspaceRef(provider='remote', id='box'))
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[remote])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert remote.backend.commands == ['touch ran']
+    assert 'Runs in RemoteWorkspace; command and output saved for the next prompt' in output.getvalue()
+
+
 async def test_a_shell_line_makes_no_environment_that_no_run_records(folder: Path, tmp_path: Path) -> None:
     """Before the first prompt there's no sandbox to run in, and a line must not make one the run would not continue
     in; once a run made it, lines run there."""
