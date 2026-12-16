@@ -3,16 +3,16 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any
 
-from pydantic_ai import exceptions
 from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
+    SPEC_FALLBACK_ERRORS,
     TRANSIENT_MODEL_ERRORS,
     FallbackChain,
     FallbackOn,
     FallbackPredicates,
-    SpecModelError,
+    SpecFallbackError,
     jittered_backoff,
     spec_exception_types,
     spec_list,
@@ -26,7 +26,6 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     OutputTokenLimitExceeded,
     RetryModelRequest,
-    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
@@ -45,13 +44,12 @@ if TYPE_CHECKING:
 
 __all__ = ('ModelFallback',)
 
-_SpecFallbackError = Literal[SpecModelError, 'UnsupportedSettingWarning']
-"""The exceptions an agent spec can name in `ModelFallback`'s `fallback_on`: those `RetryOnModelErrors` takes, and
-`UnsupportedSettingWarning`."""
+_STREAMED_JUDGING_PATCH = 'pydantic_ai:model_fallback_judges_streamed_responses'
+"""Patch ID marking durable histories in which `ModelFallback`'s response handlers judge a streamed response.
 
-_SPEC_FALLBACK_ERRORS: dict[
-    str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded | UnsupportedSettingWarning]
-] = {name: getattr(exceptions, name) for name in get_args(_SpecFallbackError)}
+A streamed response they reject is followed by another attempt in a durable unit that a history recorded while
+`ModelFallback` accepted streamed responses as is doesn't have, so a run recorded before replays without it.
+"""
 
 
 def _is_transient(error: BaseException) -> bool:
@@ -203,12 +201,13 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 If the first parameter is hinted as `ModelResponse`, it's a response handler.
                 Otherwise (including untyped handlers and lambdas), it's an exception handler.
 
-                Response handlers only apply to non-streamed requests: a streamed response has
-                already reached the consumer by the time it could be judged, so it's accepted as
-                is, with a `UserWarning`. A stream that fails to open, or whose provider reports
-                an error before its first event, still falls back. A streamed refusal or cut-off response is
-                accepted too, as is an empty `finish_reason='error'` one, without a warning: a stream's finish
-                reason is only known once it was streamed.
+                Response handlers judge a streamed response once the consumer has read it to the end, and
+                the next model's response streams after the rejected one. A stream the consumer stopped
+                reading or cancelled before it ended, or that [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream]
+                is streaming, is accepted as is, with a `UserWarning`. A stream that fails to open, or whose provider
+                reports an error before its first event, still falls back. A streamed refusal or cut-off
+                response is accepted, as is an empty `finish_reason='error'` one: only response handlers judge a
+                streamed response.
             sticky: Whether a conversation that fell back keeps using the candidate that answered,
                 instead of starting each request step from the model selected for it. The agent records
                 the model that answered as the response's `model_id`, and the attempts that failed before
@@ -310,7 +309,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         # `SelectModel`'s, outranks it rather than being overridden by it.
         return True
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ModelFallback[AgentDepsT]:
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return a fresh copy so each run tracks its own chain position."""
         # The agent's model as the run sees it: since this capability was attached, the agent may have inferred it
         # from a name, or it may have been reassigned.
@@ -410,13 +409,23 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if request_context.streaming:
-            # A streamed response has already reached the consumer, so it's accepted without consulting
-            # the response handlers, with a warning when there are any, as `FallbackModel` does.
+        if request_context.streaming and not request_context._stream_reattemptable:  # pyright: ignore[reportPrivateUsage]
+            # The consumer stopped reading the stream, cancelled it before it ended, or reads it with `run_stream()`,
+            # so no other attempt can be streamed to it.
             self._chain.warn_if_streamed_responses_unjudged()
-        if request_context.streaming or not await self._chain.falls_back(response):
+            return response
+        # A streamed response is judged once the consumer has read it, and the next model's response streams after it.
+        if not await self._chain.falls_back(response, streamed=request_context.streaming):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
+            return response
+        # Imported when asked: the module loads `durable_exec`, which the benchmark classifier doesn't track.
+        from pydantic_ai.durable_exec._patches import replay_patched
+
+        if request_context.streaming and not await replay_patched(ctx, _STREAMED_JUDGING_PATCH):
+            # A durable run recorded while streamed responses were accepted as is replays that way.
+            self._chain.rejected_responses.pop()
+            self._chain.warn_if_streamed_responses_unjudged()
             return response
         # The core records a rejected response's tokens and cost before the next attempt, so a
         # rejected generation is still paid for in `RunUsage` even though it never enters history,
@@ -534,7 +543,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         cls,
         models: KnownModelName | str | Sequence[KnownModelName | str],
         *,
-        fallback_on: _SpecFallbackError | Sequence[_SpecFallbackError] = (
+        fallback_on: SpecFallbackError | Sequence[SpecFallbackError] = (
             'ModelAPIError',
             'ModelEmptyResponseError',
             'ContentFilterError',
@@ -573,7 +582,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             invalid = [model for model in given_models if not isinstance(model, str)]
             raise UserError(f'`ModelFallback` in an agent spec takes model names, got {invalid!r}.')
         error_types = spec_exception_types(
-            fallback_on, _SPEC_FALLBACK_ERRORS, owner='ModelFallback', param='fallback_on'
+            fallback_on, SPEC_FALLBACK_ERRORS, owner='ModelFallback', param='fallback_on'
         )
         return cls(
             *model_names,

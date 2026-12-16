@@ -141,9 +141,15 @@ These tools stay regular tool calls:
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model
   never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is
   a whole module). Their other tools, such as `read_file`, are folded in.
+- Tools whose metadata sets `NATIVE_IN_CODE_MODE` to `True`, such as `Shell`'s `check_command` and
+  `stop_command`, so a background command is started, checked, and stopped the same way.
+- Every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as
+  `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native
+  without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they
+  match only its own class.
 
-To fold a code-execution tool anyway, set `FOLD_INTO_CODE_MODE` (from `pydantic_ai_harness.code_mode`)
-to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
+To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
+(from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
 instrumentation and other capabilities still treat it as code.
 
 ### Tool Search
@@ -279,6 +285,9 @@ Other limits:
   count. Once it's exhausted, host interactions fail and `run_code` lists the calls already started.
   Restarting discards REPL state, and calling those tools again repeats their side effects, so check
   partial results first; nothing restarts or replays automatically.
+- **Recursion**: `max_recursion_depth` (default 1,000) caps the sandbox call stack; deeper calls
+  raise `RecursionError`. Values passed to or from tools nested deeper than it arrive truncated to
+  `'<deeply nested>'`.
 - **Nested tool calls**: `max_tool_calls` (default 100) caps nested calls per `run_code` call. A
   call past it fails at its call site in the sandbox, and the model retry lists the calls already
   started and whether each finished (a tool can apply a change before it stops).
@@ -298,7 +307,7 @@ CodeMode(
 ```
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
-it removes the time, sleep, and memory caps, but Monty's default suspension budget stays.
+it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
 `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
 warning.
 
@@ -308,7 +317,7 @@ or pgtask workflow, or a workflow of a
 declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
 override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
 Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
-as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply,
+as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
 `request_timeout`. Put time-bounded work behind a durable step or activity.
 
@@ -367,8 +376,10 @@ mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-
   tool calls, which nested calls don't emit.
 - `'sequential'` runs them one at a time, in the order the code started them.
 
-A `sequential=True` tool renders as a plain `def` and runs alone in every mode, after the calls
-started before it finish.
+A `sequential=True` tool renders as `async def` and is awaited like every other tool. It runs alone in
+every mode: when the code calls it, after the calls started before it finish and before any later
+call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so
+each sequential call uses two entries from `max_suspensions`.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook
 such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a
@@ -729,6 +740,10 @@ Errors the model can act on are returned as model retries:
 After a reset, the model must re-run imports and recreate state. The retry lists nested calls
 already started, so the model can avoid repeating side effects; Code Mode doesn't replay them.
 
+Only remote host-side error details are withheld. Sandbox diagnostics and nested tool results reach
+the model as they are, so a secret in what a snippet prints or raises, or in what a nested tool
+returns, reaches the model and its provider too.
+
 ## Temporal durability
 
 Install both integrations:
@@ -881,7 +896,8 @@ Three things to know about what Azure keeps and allows here:
   deduplicate retries.
 - **Turn count.** Each pause for the host, such as a tool call or a `time.sleep(0)`, ends a turn, so
   a snippet that loops on one schedules a `monty_turn` activity per iteration, and each adds to the
-  orchestration's history and replay work. `max_suspensions` caps that per REPL session, but
+  orchestration's history and replay work. A `sequential=True` tool takes two turns per call: it settles
+  at its call and again at the `await` that receives its result. `max_suspensions` caps that per REPL session, but
   `run_code(restart=True)` starts a new session with a fresh budget, and nothing caps turns across a
   whole agent run. A run's turns are at most its `run_code` calls times `max_suspensions`, so keep
   `max_suspensions` low enough for your history size and bound the `run_code` calls with

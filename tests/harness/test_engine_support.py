@@ -1,14 +1,14 @@
 """The engines' support tables: every engine runs `DurableEngineSuite` or is pending, and every cell names a real one.
 
-Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass
-checks them: `TestDBOS` in `tests/harness/test_durable_tool_io.py`, `TestTemporal` in
-`tests/harness/test_durable_temporal_replay.py`. `scripts/durable_exec_support.py` renders them into the docs.
+Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass,
+which `SUITES` names, checks them. `scripts/durable_exec_support.py` renders them into the docs.
 """
 
 from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -18,20 +18,25 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.conformance import CALLS as CORE_CALLS, SCENARIO_RUNS
+from pydantic_ai.durable_exec._support import ran_in_foreground
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
 
+from .. import capability_cases as core
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
     DURABLE_DBOS,
+    DURABLE_PREFECT,
     DURABLE_TEMPORAL,
     ENGINE_CAPABILITIES,
     ENGINE_SUPPORT_MODULES,
     ENGINES,
     PENDING_ENGINES,
-    SCENARIO_RUNS,
     SCENARIOS,
+    TEST_SCENARIO_RUNS,
     UNTESTED_ISSUE,
     Contract,
     Engine,
@@ -39,9 +44,9 @@ from ..capability_cases import (
     engine_table,
 )
 from ._contracts import CASES, PUBLIC
-from ._durable_cases import BuiltInEngineSuite, build_case
+from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
 from ._recording_durability import RecordingDurability
-from .capability_cases import HARNESS_CAPABILITY_PACKAGES
+from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 REPO_ROOT = Path(__file__).parents[2]
 
@@ -66,6 +71,7 @@ DURABILITY_PACKAGES = ('pydantic_ai.durable_exec', *HARNESS_CAPABILITY_PACKAGES)
 SUITES: Mapping[Engine, tuple[str, str]] = {
     'dbos': ('tests/harness/test_durable_tool_io.py', 'TestDBOS'),
     'temporal': ('tests/harness/test_durable_temporal_replay.py', 'TestTemporal'),
+    'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -143,9 +149,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(
-        ('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
-    )
+    assert PENDING_ENGINES == snapshot(('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -173,9 +177,9 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 63,
-            'temporal': 63,
-            'prefect': 1,
+            'dbos': 68,
+            'temporal': 68,
+            'prefect': 68,
             'aws_lambda': 1,
             'absurd': 1,
             'pgtask': 1,
@@ -197,15 +201,19 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     listed = {
         engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
     }
+    every = [
+        'BackgroundTools.runs_in_background',
+        'BackgroundTools.survives_approval_wait',
+        'FunctionToolset.returns_file_shaped_data',
+    ]
     assert listed == snapshot(
         {
-            'prefect': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'aws_lambda': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'absurd': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'pgtask': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'azure_durable_task': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'render': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'hatchet': [],
+            'aws_lambda': every,
+            'absurd': every,
+            'pgtask': every,
+            'azure_durable_task': every,
+            'render': every,
+            'hatchet': ['FunctionToolset.returns_file_shaped_data'],
         }
     )
 
@@ -267,13 +275,16 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL}
+    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL, 'prefect': DURABLE_PREFECT}
     for engine, contract in contracts.items():
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
     assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
+    assert DURABLE_PREFECT.exempt['ModelFallback'].reason.endswith(
+        'https://github.com/pydantic/pydantic-ai/issues/15912'
+    )
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731
@@ -302,26 +313,102 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
         make()
 
 
+@pytest.mark.parametrize('engine', ENGINES)
+def test_foreground_under_agrees_with_the_tables(engine: Engine) -> None:
+    """`BackgroundTools`' `foreground_under` names an engine exactly when it runs the suite and its table runs
+    `BackgroundTools.runs_in_background` in the foreground: `limited`, checked by `ran_in_foreground`.
+
+    The case can't read the tables itself, as importing one imports its engine's SDK, so a pending engine that joins
+    the suite fails here until the case says how it runs the calls. A pending engine runs no case, so it's never named.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    declared = engine in HARNESS_CASES['BackgroundTools'].foreground_under
+    if engine in PENDING_ENGINES:
+        assert not declared, f'{engine} runs no case yet, so `foreground_under` names it for nothing'
+        return
+    cell = _table(engine).support.get('BackgroundTools.runs_in_background', Support('supported'))
+    foreground = cell.level == 'limited' and cell.check is ran_in_foreground
+    assert declared == foreground, (
+        f'{engine} runs `BackgroundTools` in the {"foreground" if foreground else "background"} by its table, '
+        f'so its case {"must" if foreground else "must not"} list it in `foreground_under`'
+    )
+
+
 def test_every_scenario_names_its_owner() -> None:
     """A scenario is `<owner>.<scenario>`, and it is no case: D1's exemptions and `calls` never see it.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`.
-    owners_besides_capabilities = ('RunContext',)
+    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`, and a function tool's result.
+    owners_besides_capabilities = ('RunContext', 'FunctionToolset')
     for scenario in SCENARIOS:
         owner, _, name = scenario.partition('.')
         assert (owner in PUBLIC or owner in owners_besides_capabilities) and name, scenario
         assert scenario not in CASES, scenario
 
 
-def test_the_suites_run_every_run_context_scenario() -> None:
-    """No capability's tests run a `RunContext` scenario, so the engine suites must, through `SCENARIO_RUNS`.
+def test_the_suites_run_every_scenario_no_capability_owns() -> None:
+    """No capability's tests run a `RunContext` or `FunctionToolset` scenario, so the engine suites must, through
+    `SCENARIO_RUNS` and `TEST_SCENARIO_RUNS`.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    run_context = {scenario for scenario in SCENARIOS if scenario.startswith('RunContext.')}
-    assert run_context == set(SCENARIO_RUNS)
+    scripted = {*SCENARIO_RUNS, *TEST_SCENARIO_RUNS}
+    unowned = {scenario for scenario in SCENARIOS if scenario.partition('.')[0] not in PUBLIC}
+    assert unowned == {scenario for scenario in scripted if scenario.partition('.')[0] not in PUBLIC}
+    assert scripted <= set(SCENARIOS)
+    assert not any(scenario.startswith('BackgroundTools.') for scenario in SCENARIO_RUNS), sorted(SCENARIO_RUNS)
+
+
+def test_the_cases_refer_to_the_public_calls() -> None:
+    """A public `Calls` is defined once, in its package's `conformance` module, and its case refers to it.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for public, cases in ((CORE_CALLS, core.CASES), (HARNESS_CALLS, HARNESS_CASES)):
+        for name, calls in public.items():
+            case = cases[name].calls
+            assert name in PUBLIC and case is not None, f'{name} has public calls but no case that refers to them'
+            assert case is calls, f'{name} defines its calls again instead of referring to `CALLS[{name!r}]`'
+
+
+def test_test_only_cases_only_shrink() -> None:
+    """The cases whose calls need a stand-in from the tests, which only the built-in engines run.
+
+    A third-party engine's `HarnessDurableEngineSuite` runs every other case the built-in ones do. A case leaves
+    this list when its stand-in goes public and its calls move to `CALLS`; none joins it.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    built_in = suite_cases(DURABLE_DBOS, 'dbos')
+    assert set(HarnessDurableEngineSuite.cases) <= set(built_in)
+    assert sorted(set(built_in) - set(HarnessDurableEngineSuite.cases)) == snapshot(
+        [
+            'Advisor',
+            'BrowserUse',
+            'ComputerUse',
+            'DayAI',
+            'ExaAgent',
+            'ExaSearch',
+            'FirecrawlSearch',
+            'GitHub',
+            'Grain',
+            'KeenableSearch',
+            'Linear',
+            'LocalStack',
+            'LogfireMCP',
+            'Notion',
+            'Ordinal',
+            'PostHog',
+            'Pylon',
+            'Slack',
+            'SmartSearch',
+            'StackOne',
+            'YouResearch',
+            'YouSearch',
+        ]
+    )
 
 
 def test_the_compatibility_page_is_current(capsys: pytest.CaptureFixture[str]) -> None:
@@ -332,3 +419,55 @@ def test_the_compatibility_page_is_current(capsys: pytest.CaptureFixture[str]) -
     for engine in ENGINES:
         _table(engine)
     assert durable_exec_support.main([]) == 0, capsys.readouterr().err
+
+
+def _harness_modules_needing(extra: str) -> set[str]:
+    """The imported Harness modules that import `extra`, directly or through another Harness module."""
+    harness = {name: module for name, module in sys.modules.items() if name.split('.')[0] == 'pydantic_ai_harness'}
+
+    def references(module: ModuleType) -> set[str]:
+        names = (
+            value.__name__ if isinstance(value, ModuleType) else getattr(value, '__module__', None)
+            for value in vars(module).values()
+        )
+        return {name for name in names if isinstance(name, str)}
+
+    needing = {
+        name for name, module in harness.items() if any(ref.split('.')[0] == extra for ref in references(module))
+    }
+    while added := {name for name, module in harness.items() if name not in needing and references(module) & needing}:
+        needing |= added
+    return needing
+
+
+@pytest.mark.parametrize(
+    'extra', ['pydantic_monty', 'yaml', 'json_repair', 'PIL', 'jupyter_client', 'stackone_defender']
+)
+def test_the_harness_conformance_module_imports_without_an_extra(extra: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing extra skips only the cases that need it, so `pydantic_ai_harness.conformance` imports without it.
+
+    The module is imported again with the extra unavailable, and every Harness module that needs it forgotten, so a
+    top-level import of one of them fails here. Nothing else is imported again, which would register its event types
+    twice. It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for name in {'pydantic_ai_harness.conformance', *_harness_modules_needing(extra)}:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    # `None` in `sys.modules` makes importing the module raise `ModuleNotFoundError`, as when it isn't installed.
+    monkeypatch.setitem(sys.modules, extra, None)
+    importlib.import_module('pydantic_ai_harness.conformance')
+
+
+def test_the_docs_name_every_extra_a_public_harness_case_needs() -> None:
+    """The extras table in "Checking an engine" names each extra a public Harness case's builder imports from.
+
+    Each such import names its extra in a trailing comment, as `[coder]`. A third-party engine's CI job that sets
+    `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` installs what the table lists, so a case the table misses fails there.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    builders = (REPO_ROOT / 'src/pydantic_ai_harness/pydantic_ai_harness/conformance.py').read_text()
+    docs = (REPO_ROOT / 'docs/durable_execution/backends.md').read_text()
+    table = docs[docs.index('The cases that need one are:') :].split('\n\n')[1]
+    assert set(re.findall(r'`pydantic-ai-harness\[([a-z-]+)\]`', table)) == set(
+        re.findall(r'# `\[([a-z-]+)\]`', builders)
+    )
