@@ -24,9 +24,11 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_pax import slack_app
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
-from pydantic_ai_pax.config.api_keys import KeyReference
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.pkce import PKCESignIn
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart, TurnStart
+from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import browser_sign_in
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.ui.browser import open_browser
@@ -37,6 +39,8 @@ SETUP = 'Run /plugins configure slack to choose its user token from /keys.'
 
 _ACCOUNT = 'slack'
 _KEY_SLOT = builtin_key_slot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
+_SIGN_IN = slack_app.session('any', read_only=True)
+"""The browser sign-in to forget: every app's tokens are kept under the one `slack_app.ACCOUNT`."""
 
 
 class SlackSettings(BaseModel):
@@ -58,60 +62,65 @@ class SlackSettings(BaseModel):
     include_instructions: bool = Field(default=True, description="Forward the Slack server's instructions.")
 
 
-class SlackConnection(BaseModel):
-    """What the menu saves in the credential store: the name of a `/keys` entry, never its value."""
-
-    model_config = ConfigDict(extra='forbid', frozen=True)
-    token: KeyReference
-
-
 class _NotSetUpError(UserError):
     """Slack was never set up: no key chosen, or no app for browser sign-in. Turns skip Slack without a warning."""
 
 
 class SlackPlugin(Plugin[SlackSettings, DepsT]):
-    """`Slack` with a token resolved from `/keys` before each turn; without one, the turn has no Slack tools."""
+    """`Slack` with a token resolved for each run; a run without one gets no Slack tools."""
 
-    def __init__(self, host: PluginHost[DepsT], settings: SlackSettings) -> None:
-        super().__init__(host, settings)
-        self.token: str | None = None
+    credentials = (_KEY_SLOT, _SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        return (self._for_run,)
+
+    def get_commands(self) -> Sequence[Command]:
         return (
-            Slack[DepsT](
-                defer_loading=True,
-                auth=self._current_token,
-                read_only=self.settings.read_only,
-                include_instructions=self.settings.include_instructions,
+            Command.subcommands(
+                'slack',
+                'Show how Slack connects (/slack status); settings: /plugins configure slack.',
+                {'status': self._status},
+                default='status',
+                during_turn=True,
             ),
         )
+
+    async def _status(self) -> str:
+        return await to_thread.run_sync(status, self.current_settings(), abandon_on_cancel=True)
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        await self._token(self.settings)  # Says now why Slack's tools are off, not only at the first run.
+
+    async def _for_run(self, ctx: RunContext[DepsT]) -> Slack[DepsT] | None:
+        settings = self.current_settings()
+        token = await self._token(settings)
+        if token is None:
+            return None
+        return Slack[DepsT](
+            defer_loading=True,
+            auth=token,
+            read_only=settings.read_only,
+            include_instructions=settings.include_instructions,
+        )
+
+    async def _token(self, settings: SlackSettings) -> str | None:
+        """The token runs connect with now, or `None`, with a warning when Slack is set up but cannot connect."""
+        try:
+            if settings.auth == 'browser':
+                return await signed_in_token(settings)
+            # `/keys` takes a cross-process lock that can wait up to 20 seconds; keep it off the event loop.
+            return await to_thread.run_sync(connected_token)
+        except _NotSetUpError:
+            return None  # Not set up yet: `/plugins` and the settings menu say so, so runs stay quiet.
+        except UserError as exc:
+            self.host.warn(f'Slack tools are off. {exc}')
+            return None
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(
             source=SlackSource(self.host),
-            actions={'token': self._pick_token, 'client_id': self._set_up_app, 'account': self._sign_in},
+            actions={'token': _pick_token, 'client_id': self._set_up_app, 'account': self._sign_in},
         )
-
-    async def on_session_start(self, event: SessionStart) -> None:
-        await self._refresh()
-
-    async def on_turn_start(self, event: TurnStart) -> None:
-        await self._refresh()
-
-    def _current_token(self, ctx: RunContext[DepsT]) -> str | None:
-        return self.token
-
-    async def _pick_token(self, dialogs: Dialogs) -> list[str]:
-        """The User token row: pick a saved key, or save a new user token in `/keys`; Slack keeps only its name."""
-        label = f'Slack user token (xoxp-); a new one is saved in /keys as {TOKEN_NAME}'
-        try:
-            reference = await _KEY_SLOT.choose(dialogs, label=label, check=user_token_only)
-            if reference is None:
-                return []
-        except (ValueError, UserError) as exc:
-            return [str(exc)]
-        await self._refresh()  # A token change needs no reload, so nothing else picks it up before the next turn.
-        return [f'Slack uses the saved key {reference.name}. Manage it in /keys.']
 
     async def _set_up_app(self, dialogs: Dialogs) -> list[str]:
         """The Slack app row: open Slack's create-app page when there is no app yet, take its Client ID, then sign in."""
@@ -143,21 +152,7 @@ class SlackPlugin(Plugin[SlackSettings, DepsT]):
                 return ['Slack sign-in cancelled.']
         except UserError as exc:
             return [str(exc)]
-        await self._refresh()  # Signing in again saves no settings, so no reload picks up the new token.
         return ['Signed in to Slack. Tokens are kept in the OS credential store and renew themselves.']
-
-    async def _refresh(self) -> None:
-        try:
-            if self.settings.auth == 'browser':
-                self.token = await signed_in_token(self.settings)
-            else:
-                # `/keys` takes a cross-process lock that can wait up to 20 seconds; keep it off the event loop.
-                self.token = await to_thread.run_sync(connected_token)
-        except _NotSetUpError:
-            self.token = None  # Not set up yet: `/plugins` and the settings menu say so, so turns stay quiet.
-        except UserError as exc:
-            self.token = None
-            self.host.warn(f'Slack tools are off. {exc}')
 
 
 async def signed_in_token(settings: SlackSettings) -> str:
@@ -177,15 +172,24 @@ def connected_token() -> str:
     return token
 
 
-def saved_connection() -> SlackConnection | None:
-    """The saved key reference, or `None` when no key was chosen."""
-    reference = _KEY_SLOT.load()
-    return None if reference is None else SlackConnection(token=reference)
-
-
-def save_connection(reference: KeyReference) -> None:
-    """Persist the key's name; `save_key_connection` checks it still exists under the `/keys` lock."""
-    _KEY_SLOT.save(reference)
+def status(settings: SlackSettings) -> str:
+    """How the next run connects, as one line; reads the credential store, so call it off the loop."""
+    if settings.auth == 'browser':
+        if settings.client_id is None:
+            return 'Slack has no app for browser sign-in yet. Run /plugins configure slack.'
+        if slack_app.session(settings.client_id, read_only=settings.read_only).signed_in():
+            return 'Slack uses the browser sign-in.'
+        return 'Not signed in to Slack. Run /plugins configure slack to sign in.'
+    try:
+        reference = _KEY_SLOT.load()
+    except UserError as exc:
+        return str(exc)
+    if reference is None:
+        return f'Slack has no user token. {SETUP}'
+    name = reference.name
+    if name in load_keys():
+        return f'Slack uses {name} from /keys.'
+    return f'Slack uses {name}, which is missing from /keys. {SETUP}'
 
 
 def user_token_only(value: str) -> None:
@@ -193,6 +197,13 @@ def user_token_only(value: str) -> None:
     if value.startswith('xoxb-'):
         raise ValueError("That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-).")
 
+
+_pick_token = _KEY_SLOT.pick_action(
+    label=f'Slack user token (xoxp-); a new one is saved in /keys as {TOKEN_NAME}',
+    chosen=lambda key: f'Slack uses the saved key {key.name}. Manage it in /keys.',
+    check=user_token_only,
+)
+"""The User token row: pick a saved key, or save a new user token in `/keys`; Slack keeps only its name."""
 
 _AUTH = FieldRow(
     key='auth',
@@ -233,24 +244,8 @@ _TOKEN = FieldRow(
     default='(not chosen)',
 )
 _ROWS = (
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only keeps only the tools Slack marks read-only, so the agent cannot post or edit as you.',
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
-    ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the Slack server's own instructions reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
+    read_only_row('Read-only keeps only the tools Slack marks read-only, so the agent cannot post or edit as you.'),
+    server_instructions_row("Whether the Slack server's own instructions reach the agent."),
 )
 
 
@@ -284,11 +279,7 @@ class SlackSource(ModelFieldSource[SlackSettings], Generic[DepsT]):
             session = self.session()
             return 'signed in' if session is not None and session.signed_in() else row.default
         if row.key == 'token':
-            try:
-                connection = saved_connection()
-            except UserError:
-                return '(invalid)'
-            return connection.token.name if connection else row.default
+            return _KEY_SLOT.display(unset=row.default, invalid='(invalid)')
         return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
