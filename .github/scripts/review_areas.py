@@ -3,9 +3,11 @@
 A pull request carries `area-review:<id>` for every area whose owner should sign off on it. The labeler adds the
 labels, and nothing removes them. The path floor below is the part of the claim that needs no model.
 
-One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
+One rule shapes every path floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
 subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed. Where an
 area's tests sit flat in `tests/` (MCP, UI adapters, Temporal helpers), the floor names those files.
+`security-boundary` has no path floor: whether a change widens a boundary depends on what it does, not which
+file it touches.
 """
 
 from __future__ import annotations
