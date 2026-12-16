@@ -40,6 +40,7 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     PrepareTools,
     ProcessEventStream,
+    durable_operation,
 )
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
@@ -1033,6 +1034,158 @@ async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_recover
 
     assert first == ['activate at step 1', 'deactivate at step 2']
     assert recovered == first
+
+
+class _SuspendingReplayingJournalDurability(ReplayingJournalDurability):
+    engine_spec = replace(ReplayingJournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+
+class _Lock(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so the journal shows where they fire."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.id = 'lock'
+        self.log = log
+
+    @durable_operation('acquire')
+    async def acquire(self, ctx: RunContext[None]) -> str:
+        self.log.append('acquire')
+        return 'held'
+
+    @durable_operation('release')
+    async def release(self, ctx: RunContext[None]) -> str:
+        self.log.append('release')
+        return 'released'
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        self.log.append('activate')
+        await self.acquire(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.log.append('deactivate')
+        await self.release(ctx)
+
+
+async def test_a_run_the_engine_suspends_deactivates_its_capabilities_at_the_end_of_the_resumed_run() -> None:
+    """A suspension isn't the run's end, so `on_deactivate` doesn't record its durable work past the suspension point.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, and the resumed run takes its model requests
+    from a journal of the run's durable units, which no recorded provider exchange can reproduce.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    suspend = [True]
+
+    @dataclass
+    class SleepsBeforeTheSecondRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 2 and suspend[0]:
+                suspend[0] = False
+                raise _Suspended('sleeping until the timer fires')
+            return request_context
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('step', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def run(log: list[str]) -> str:
+        agent = Agent(
+            FunctionModel(respond),
+            name='suspends',
+            capabilities=[_Lock(log), SleepsBeforeTheSecondRequest(), _SuspendingReplayingJournalDurability(journal)],
+            deps_type=type(None),
+        )
+
+        @agent.tool_plain
+        def step() -> str:
+            return 'stepped'
+
+        return (await agent.run('go')).output
+
+    suspended: list[str] = []
+    with pytest.raises(_Suspended):
+        await run(suspended)
+    recorded_at_suspension = list(journal)
+    resumed: list[str] = []
+    assert await run(resumed) == 'done'
+
+    # Nothing was recorded after the suspension point, so the resumed run replays the journal as it was recorded.
+    assert suspended == ['activate', 'acquire']
+    assert [name for name, _ in recorded_at_suspension] == snapshot(
+        [
+            'suspends__capability__lock.acquire',
+            'suspends__model.request',
+            'suspends__function_toolset__<agent>.call_tool:step',
+        ]
+    )
+    # The resumed run deactivates once, at its real end, after its own model request.
+    assert resumed == ['activate', 'deactivate', 'release']
+    assert [name for name, _ in journal][len(recorded_at_suspension) :] == snapshot(
+        ['suspends__model.request', 'suspends__capability__lock.release']
+    )
+
+
+async def test_activations_a_suspension_interrupts_are_not_rolled_back() -> None:
+    """An engine's suspension during activation keeps what activated, at the run's start and in a load.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, which no recorded provider exchange can
+    produce.
+    """
+    log: list[str] = []
+
+    @dataclass
+    class Recorder(AbstractCapability[None]):
+        suspend_on_activate: bool = False
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            if self.suspend_on_activate:
+                raise _Suspended(f'{self.id} waits')
+            log.append(f'{self.id}: activate')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            log.append(f'{self.id}: deactivate')  # pragma: no cover
+
+    # At the run's start, `bar` suspends the run after `foo` activated: `foo` isn't rolled back.
+    at_start = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='suspends_at_start',
+        capabilities=[Recorder(id='foo'), Recorder(id='bar', suspend_on_activate=True), SleepingJournalDurability()],
+        deps_type=type(None),
+    )
+    with pytest.raises(_Suspended, match='bar waits'):
+        await at_start.run('go')
+    assert log == ['foo: activate']
+
+    # In a load, listing the loaded capability's tools suspends the run after it activated: it isn't rolled back.
+    class SuspendsRelisting(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            if 'billing: activate' in log:
+                raise _Suspended('listing waits')
+            return await super().get_tools(ctx)
+
+    toolset = SuspendsRelisting(id='billing_tools')
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'looked up'  # pragma: no cover
+
+    @dataclass
+    class Billing(Recorder):
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+    log.clear()
+    loads = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])),
+        name='suspends_in_load',
+        capabilities=[Billing(id='billing', description='Bills.', defer_loading=True), SleepingJournalDurability()],
+        deps_type=type(None),
+    )
+    with pytest.raises(_Suspended, match='listing waits'):
+        await loads.run('go')
+    assert log == ['billing: activate']
 
 
 async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
