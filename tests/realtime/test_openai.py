@@ -144,7 +144,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
-    from pydantic_ai.realtime import openai as rt_openai
+    from pydantic_ai.realtime import _websocket, openai as rt_openai
     from pydantic_ai.realtime.openai import (
         KnownOpenAIRealtimeVoiceName,
         OpenAIRealtimeConnection,
@@ -1030,7 +1030,7 @@ async def test_connect_handshake_and_session_config(monkeypatch: pytest.MonkeyPa
     transcript = json.dumps({'type': 'response.audio_transcript.done', 'transcript': 'hi'})
     ws = FakeWebSocket([_created(), _updated(), transcript])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = OpenAIRealtimeModel(
         'gpt-realtime',
@@ -1068,7 +1068,7 @@ async def test_connect_webrtc_sideband_handshake_and_seed(monkeypatch: pytest.Mo
     updated = json.dumps({'type': 'session.updated', 'session': {}})
     ws = FakeWebSocket([updated])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
     model = OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(api_key='k'))
     history = [
         ModelRequest(parts=[UserPromptPart(content='My favorite color is teal.')]),
@@ -1102,7 +1102,7 @@ async def test_connect_injects_trace_context_into_handshake(monkeypatch: pytest.
 
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(api_key='k'))
     tracer = TracerProvider().get_tracer('test')
@@ -1134,7 +1134,7 @@ async def test_connect_resolves_async_api_key_provider(monkeypatch: pytest.Monke
 
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(openai_client=client))
     async with _connect(model, 'hi') as conn:
@@ -1166,7 +1166,7 @@ async def test_connect_resolves_workload_identity_token(monkeypatch: pytest.Monk
 
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(openai_client=client))
     async with _connect(model, 'hi') as conn:
@@ -1387,7 +1387,7 @@ async def test_forced_tool_choice_fails_before_dialing() -> None:
         provider=OpenAIProvider(api_key='test-key'),
         settings=rt_openai.OpenAIRealtimeModelSettings(tool_choice='auto'),
     )
-    with patch.object(rt_openai.websockets, 'connect', side_effect=AssertionError('dialed')):
+    with patch.object(_websocket, 'RealtimeConnect', side_effect=AssertionError('dialed')):
         with pytest.raises(UserError, match="A realtime session can't force a tool call"):
             async with agent.realtime(
                 model, model_settings=rt_openai.OpenAIRealtimeModelSettings(tool_choice='required')
@@ -1416,7 +1416,7 @@ def test_session_config_tool_choice_none_advertises_no_tools() -> None:
 async def test_connect_skips_unrelated_events_during_handshake(monkeypatch: pytest.MonkeyPatch) -> None:
     rate_limits = json.dumps({'type': 'rate_limits.updated'})
     ws = FakeWebSocket([rate_limits, _created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     async with _connect(model, 'x') as conn:
         assert await collect_codec_events(conn) == []
@@ -1430,7 +1430,7 @@ async def test_connect_surfaces_handshake_error(monkeypatch: pytest.MonkeyPatch)
         {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': "Invalid value: 'Puck'."}}
     )
     ws = FakeWebSocket([_created(), error])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     with pytest.raises(ModelAPIError, match=re.escape("Invalid value: 'Puck'.")) as exc_info:
         async with _connect(model, 'x'):
@@ -1456,7 +1456,7 @@ async def test_connect_surfaces_http_upgrade_error(monkeypatch: pytest.MonkeyPat
         async def __aexit__(self, *exc: object) -> bool:  # pragma: no cover
             return False
 
-    monkeypatch.setattr(rt_openai.websockets, 'connect', _RejectingConnect())
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RejectingConnect())
     model = OpenAIRealtimeModel('gpt-realtime')
     with pytest.raises(ModelHTTPError) as exc_info:
         async with _connect(model, 'x'):
@@ -1478,7 +1478,7 @@ async def test_connect_surfaces_handshake_connection_close(monkeypatch: pytest.M
             raise ConnectionClosedError(Close(1008, 'unknown model'), None)
 
     ws = _ClosingWebSocket([])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     with pytest.raises(ModelAPIError, match='WebSocket error during realtime handshake') as exc_info:
         async with _connect(model, 'x'):
@@ -1501,7 +1501,7 @@ async def test_connect_surfaces_malformed_handshake_frame(
     # A frame we can't read during the handshake is a protocol failure, not a Python-level bug in the
     # caller's code: it surfaces as `ModelAPIError` rather than a bare `TypeError`/`ValueError`.
     ws = FakeWebSocket([frame])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     with pytest.raises(ModelAPIError, match=re.escape(expected)) as exc_info:
         async with _connect(model, 'x'):
@@ -1518,7 +1518,7 @@ class HangingWebSocket(FakeWebSocket):
 
 async def test_connect_handshake_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = HangingWebSocket([])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime', settings=rt_openai.OpenAIRealtimeModelSettings(handshake_timeout=0.02))
     with pytest.raises(ModelAPIError, match=re.escape("timed out waiting for a 'session.created' event")):
         async with _connect(model, 'x'):
@@ -1537,7 +1537,7 @@ async def test_connect_open_failure_propagates_without_teardown(monkeypatch: pyt
         async def __aexit__(self, *exc: object) -> bool:  # pragma: no cover
             return False
 
-    monkeypatch.setattr(rt_openai.websockets, 'connect', _FailingConnect())
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _FailingConnect())
     model = OpenAIRealtimeModel('gpt-realtime')
     with pytest.raises(ModelAPIError, match='Could not reach the realtime API: refused'):
         async with _connect(model, 'x'):
@@ -1547,7 +1547,7 @@ async def test_connect_open_failure_propagates_without_teardown(monkeypatch: pyt
 async def test_connection_iter_skips_non_string_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     audio = json.dumps({'type': 'response.output_audio.delta', 'delta': base64.b64encode(b'\x09').decode('ascii')})
     ws = FakeWebSocket([_created(), _updated(), b'\x00binary', audio])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     async with _connect(model, 'x') as conn:
         events = await collect_codec_events(conn)
@@ -1639,7 +1639,7 @@ async def test_connection_iter_recovers_from_malformed_frame(monkeypatch: pytest
     for malformed in (*malformed_nested_frames, *malformed_transcription_frames):
         frames.extend((malformed, good))
     ws = FakeWebSocket([_created(), _updated(), *frames])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     async with _connect(model, 'x') as conn:
         events = await collect_codec_events(conn)
@@ -1662,7 +1662,7 @@ async def test_connection_iter_recovers_from_malformed_frame(monkeypatch: pytest
 
 async def test_connect_without_tools_omits_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     async with _connect(model, 'x'):
         pass
@@ -1691,7 +1691,7 @@ async def test_mid_session_system_prompt_channel_follows_the_profile(
 ) -> None:
     """A system prompt goes out as a `system` message where the profile says the model heeds one, else as tagged text."""
     ws = _OpenWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(api_key='k'), profile=profile)
     assert model.profile.get('supports_system_messages') is (profile is None)
 
@@ -1706,7 +1706,7 @@ async def test_mid_session_system_prompt_channel_follows_the_profile(
 async def test_connect_sends_seeded_system_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
     """The standing system prompt opens the session instructions; a later one is seeded in place as `<system>` text."""
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(parts=[SystemPromptPart(content='Standing prompt.'), UserPromptPart(content='hi')]),
         ModelResponse(parts=[TextPart(content='hello')]),
@@ -1791,7 +1791,7 @@ async def test_connect_seeds_message_history(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(
             parts=[
@@ -1997,7 +1997,7 @@ async def test_connect_seeds_multimodal_user_prompt_as_native_image(monkeypatch:
 
     monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(parts=[UserPromptPart(content=[ImageUrl(url='https://example.com/a.png'), 'describe this'])])
     ]
@@ -2013,7 +2013,7 @@ async def test_connect_seeds_multimodal_user_prompt_as_native_image(monkeypatch:
 
 async def test_connect_seeds_multimodal_tool_return(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelResponse(parts=[ToolCallPart(tool_name='inspect', args={}, tool_call_id='call-image')]),
         ModelRequest(
@@ -2231,7 +2231,7 @@ async def test_seed_call_ids_remain_unique_when_short_id_matches_long_id_hash() 
 async def test_connect_remaps_long_tool_call_id_and_keeps_pending_call(monkeypatch: pytest.MonkeyPatch) -> None:
     long_id = 'pyd_ai_0123456789abcdef0123456789abcdef'
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelResponse(
             parts=[
@@ -2271,7 +2271,7 @@ async def test_connect_remaps_long_tool_call_id_and_keeps_pending_call(monkeypat
 
 async def test_connect_rejects_orphan_tool_return(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [ModelRequest(parts=[ToolReturnPart(tool_name='weather', content='sunny', tool_call_id='missing')])]
 
     with pytest.raises(UserError) as exc_info:
@@ -2284,7 +2284,7 @@ async def test_connect_rejects_orphan_tool_return(monkeypatch: pytest.MonkeyPatc
 
 async def test_connect_seeds_retained_user_audio(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(
             parts=[
@@ -2333,7 +2333,7 @@ async def test_connect_rejects_retained_audio_incompatible_with_input_format(
     message: str,
 ) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [ModelRequest(parts=[SpeechPart(speaker='user', audio=audio)])]
 
     with pytest.raises(UserError) as exc_info:
@@ -2350,7 +2350,7 @@ async def test_connect_rejects_non_mono_retained_wav(monkeypatch: pytest.MonkeyP
         wav.setframerate(24000)
         wav.writeframes(b'\x00' * 8)
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(
             parts=[SpeechPart(speaker='user', audio=BinaryContent(data=buffer.getvalue(), media_type='audio/wav'))]
@@ -2411,7 +2411,7 @@ async def test_connect_rejects_unseedable_user_content(
         'uploaded': UploadedFile(file_id='file-1', provider_name='openai', media_type='application/pdf'),
     }[content_kind]
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [ModelRequest(parts=[UserPromptPart(content=[content])])]
 
     with pytest.raises(UserError) as exc_info:
@@ -2426,7 +2426,7 @@ async def test_connect_rejects_image_url_returning_non_image(monkeypatch: pytest
 
     monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_document)
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [ModelRequest(parts=[UserPromptPart(content=[ImageUrl(url='https://example.com/a.png')])])]
 
     with pytest.raises(UserError) as exc_info:
@@ -2477,7 +2477,7 @@ async def test_connect_rejects_unseedable_speech_and_response_parts(monkeypatch:
         ),
     ]
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(
         OpenAIRealtimeModel('gpt-realtime'),
         'x',
@@ -2491,7 +2491,7 @@ async def test_connect_rejects_unseedable_speech_and_response_parts(monkeypatch:
 
     for history, message in histories:
         ws = FakeWebSocket([_created(), _updated()])
-        monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+        monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
         with pytest.raises(UserError) as exc_info:
             async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
                 pass  # pragma: no cover
@@ -2503,7 +2503,7 @@ async def test_connect_captures_server_reported_model(monkeypatch: pytest.Monkey
     # the session can stamp it on `ModelResponse.model_name` (it can differ from the requested id).
     created = json.dumps({'type': 'session.created', 'session': {'model': 'gpt-realtime-2025-06-03'}})
     ws = FakeWebSocket([created, _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x') as conn:
         assert conn.model_name == 'gpt-realtime-2025-06-03'
 
@@ -2519,7 +2519,7 @@ async def test_connect_accepts_session_values_the_sdk_does_not_know(monkeypatch:
         'audio': {'input': {'turn_detection': {'type': 'neural_vad'}}},
     }
     ws = FakeWebSocket([json.dumps({'type': 'session.created', 'session': session}), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x') as conn:
         assert conn.model_name == 'gpt-realtime-2025-06-03'
 
@@ -2528,7 +2528,7 @@ async def test_connect_without_server_model(monkeypatch: pytest.MonkeyPatch) -> 
     # A handshake that doesn't report a model (like these bare test frames) leaves `model_name` unset,
     # so the session falls back to the configured id.
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x') as conn:
         assert conn.model_name is None
 
@@ -2537,7 +2537,7 @@ async def test_connect_seed_skips_compaction_parts(monkeypatch: pytest.MonkeyPat
     # Provider-session-bound compaction state can't round-trip into another session; like the classic
     # model adapters crossing APIs, seeding skips it silently rather than erroring.
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [ModelResponse(parts=[CompactionPart(content='summary'), TextPart(content='the answer')])]
     async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
         pass
@@ -2670,7 +2670,7 @@ async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.Monkey
     """
     first, second, third = serve_images(monkeypatch)
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     # Each turn stays under the total on its own; only a total shared by the whole seed is exceeded.
     history = [
         ModelRequest(parts=[UserPromptPart(content=[first, second, 'describe these'])]),
@@ -3349,7 +3349,7 @@ async def test_audio_is_dropped_only_while_a_reconnect_can_still_come(monkeypatc
     """
     ws = _DroppableAfterHandshake()
     connect = _FailingRedial(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),
@@ -3528,7 +3528,7 @@ async def test_connect_reconnect_closes_previous_connection(monkeypatch: pytest.
     dropped = _DropAfterHandshake([_created(), _updated()])
     good = FakeWebSocket([_created(), _updated(), transcript])
     connect = _RecordingConnect([dropped, good])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
 
     model = OpenAIRealtimeModel('gpt-realtime', settings={'reconnect': {'base_delay': 0.0, 'max_attempts': 1}})
     async with _connect(model, 'x') as conn:
@@ -3546,7 +3546,7 @@ async def test_tool_update_is_kept_for_a_reconnect(monkeypatch: pytest.MonkeyPat
     dropped = _DroppableAfterHandshake()
     redialed = FakeWebSocket([_created(), _updated()])
     connect = _RecordingConnect([dropped, redialed])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     loader = ToolDefinition(name='load_capability', description='Load a capability.')
     forecast = ToolDefinition(name='get_forecast', description='Look up the forecast.')
 
@@ -3591,7 +3591,7 @@ async def test_connect_webrtc_reconnect_closes_previous_connection(monkeypatch: 
     dropped = _DropAfterHandshake([updated])
     good = FakeWebSocket([updated, transcript])
     connect = _RecordingConnect([dropped, good])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),
@@ -3620,11 +3620,11 @@ async def test_reconnect_policy_follows_model_settings_layering(monkeypatch: pyt
     session_policy: rt_openai.ReconnectPolicy = {'max_attempts': 2}
     model = OpenAIRealtimeModel('gpt-realtime', settings={'reconnect': default_policy})
 
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(FakeWebSocket([_created(), _updated()])))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(FakeWebSocket([_created(), _updated()])))
     async with _connect(model, 'x') as conn:
         assert conn._reconnect is default_policy  # pyright: ignore[reportPrivateUsage]
 
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(FakeWebSocket([_created(), _updated()])))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(FakeWebSocket([_created(), _updated()])))
     async with _connect(model, 'x', model_settings={'reconnect': session_policy}) as conn:
         assert conn._reconnect is session_policy  # pyright: ignore[reportPrivateUsage]
 
@@ -3634,7 +3634,7 @@ async def test_reconnect_updates_server_reported_model(monkeypatch: pytest.Monke
     reconnected_created = json.dumps({'type': 'session.created', 'session': {'model': 'replacement-model'}})
     dropped = _DropAfterHandshake([initial_created, _updated()])
     good = FakeWebSocket([reconnected_created, _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', _RecordingConnect([dropped, good]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([dropped, good]))
     model = OpenAIRealtimeModel('requested-model', settings={'reconnect': {'base_delay': 0.0, 'max_attempts': 1}})
 
     async with _connect(model, 'x') as conn:
@@ -3662,7 +3662,7 @@ async def test_reconnect_refreshes_async_api_key(monkeypatch: pytest.MonkeyPatch
     dropped = _DropAfterHandshake([_created(), _updated()])
     good = FakeWebSocket([_created(), _updated()])
     connect = _RecordingConnect([dropped, good])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(openai_client=AsyncOpenAI(api_key=provide_key)),
@@ -4165,7 +4165,7 @@ async def test_truncate_resets_generated_audio_between_responses() -> None:
 async def test_truncate_clamps_at_the_profile_output_sample_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     # 3200 bytes of mono PCM16 is 100 ms at 16 kHz (and would be ~67 ms at the 24 kHz default).
     ws = FakeWebSocket([_created(), _updated(), _audio_delta('item_7', audio_bytes=3200)])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime', profile=RealtimeModelProfile(audio_output_sample_rate=16000))
     async with _connect(model, 'x') as conn:
         _ = [e async for e in conn]
@@ -4599,7 +4599,7 @@ async def drain(conn: OpenAIRealtimeConnection) -> None:
 
 async def test_connect_tool_without_description(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     tools = [ToolDefinition(name='ping', parameters_json_schema={'type': 'object'})]
     async with _connect(model, 'x', tools=tools):
@@ -4610,7 +4610,7 @@ async def test_connect_tool_without_description(monkeypatch: pytest.MonkeyPatch)
 
 async def test_connect_without_transcription_model_omits_transcription(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel(
         'gpt-realtime', settings=rt_openai.OpenAIRealtimeModelSettings(input_transcription_model=None)
     )
@@ -4623,7 +4623,7 @@ async def test_connect_without_transcription_model_omits_transcription(monkeypat
 
 async def test_connect_transcription_model_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     # An explicit id is used verbatim, overriding the `'auto'` default; the connection reports transcription on.
     model = OpenAIRealtimeModel(
         'gpt-realtime',
@@ -4636,7 +4636,7 @@ async def test_connect_transcription_model_explicit_override(monkeypatch: pytest
 
 async def test_connect_applies_max_tokens_without_temperature(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     async with _connect(model, 'x', model_settings=RealtimeModelSettings(max_tokens=256)):
         pass
@@ -4649,7 +4649,7 @@ async def test_connection_iter_skips_unmapped_events(monkeypatch: pytest.MonkeyP
     unmapped = json.dumps({'type': 'response.created'})
     done = json.dumps({'type': 'response.done', 'response': {'status': 'completed', 'output': []}})
     ws = FakeWebSocket([_created(), _updated(), unmapped, done])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = OpenAIRealtimeModel('gpt-realtime')
     async with _connect(model, 'x') as conn:
         events = await collect_codec_events(conn)
@@ -4667,7 +4667,7 @@ async def test_agent_realtime_session_advertises_only_visible_tools(monkeypatch:
     # either, so the wire carries exactly the tools the agent declared — pinning that
     # `_open_realtime_session` narrows `function_tools` to `declared_function_tools` before dialing.
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
 
     agent: Agent[None, str] = Agent()
 
@@ -4743,7 +4743,7 @@ def test_provider_instance_is_reused() -> None:
 async def test_custom_provider_base_url_derives_websocket_url(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_openai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime', provider=OpenAIProvider(base_url='https://proxy.example/v1', api_key='k')
     )
@@ -4946,7 +4946,7 @@ async def test_reconnect_replays_the_conversation(monkeypatch: pytest.MonkeyPatc
     transcript = json.dumps({'type': 'response.audio_transcript.done', 'transcript': 'still here'})
     dropped = _ExpiredWebSocket([_created(), _updated()])
     fresh = FakeWebSocket([_created(), _updated(), transcript])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', _ConnectSequence([dropped, fresh]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _ConnectSequence([dropped, fresh]))
 
     model = OpenAIRealtimeModel(
         'gpt-realtime',
@@ -5034,7 +5034,7 @@ async def test_reconnect_without_a_session_does_not_replay(monkeypatch: pytest.M
     """Nothing to replay when no session offered the conversation, so state is honestly not restored."""
     fresh = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(
-        rt_openai.websockets, 'connect', _ConnectSequence([_ExpiredWebSocket([_created(), _updated()]), fresh])
+        _websocket, 'RealtimeConnect', _ConnectSequence([_ExpiredWebSocket([_created(), _updated()]), fresh])
     )
 
     model = OpenAIRealtimeModel(
@@ -5114,7 +5114,7 @@ async def test_a_response_request_lost_to_a_drop_is_not_asked_for_again(monkeypa
     """
     first, second = _DroppableWebSocket(), _DroppableWebSocket()
     connect = _GatedConnectSequence([first, second])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),
@@ -5150,7 +5150,7 @@ async def test_a_tool_batch_response_request_lost_to_a_drop_is_not_asked_for_aga
 
     first, second = _DropsOnCreate(), _DroppableWebSocket()
     connect = _GatedConnectSequence([first, second])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),
@@ -5196,7 +5196,7 @@ async def test_a_deferred_response_request_the_receive_loop_fails_to_send_is_rep
     first, second = _DroppableWebSocket(), _DroppableWebSocket()
     connect = _GatedConnectSequence([first, second])
     connect.release.set()
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),
@@ -5239,7 +5239,7 @@ async def test_a_stale_response_request_failing_after_the_redial_keeps_the_repla
     first, second = _SlowCreate(), _DroppableWebSocket()
     connect = _GatedConnectSequence([first, second])
     connect.release.set()
-    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),
@@ -5797,7 +5797,7 @@ async def test_reconnect_replays_a_reply_held_back_behind_a_missing_transcript(
     ]
     dropped = _DropAfterFrames([_created(), _updated(), *map(json.dumps, frames)])
     fresh = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_openai.websockets, 'connect', _ConnectSequence([dropped, fresh]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _ConnectSequence([dropped, fresh]))
     model = OpenAIRealtimeModel(
         'gpt-realtime',
         provider=OpenAIProvider(api_key='k'),

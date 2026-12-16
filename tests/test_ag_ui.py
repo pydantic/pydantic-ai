@@ -14,10 +14,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
+from unittest.mock import MagicMock
 
 import pytest
 from dirty_equals import IsJson, IsPartialDict
-from pydantic import BaseModel, Field, Json, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, Json, JsonValue, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
+from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     AgentRunResultEvent,
@@ -79,6 +82,7 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.computer_use import COMPUTER_KIND, ComputerCallPart
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -116,6 +120,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -199,9 +204,50 @@ with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
+with try_import() as google_imports_successful:
+    from google.genai.types import Candidate, Content, FunctionCall as GeminiFunctionCall, GenerateContentResponse, Part
+
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as google_native_imports_successful:
+    from google.genai.types import CodeExecutionResult, ExecutableCode, Language, Outcome
+
+    from pydantic_ai.capabilities import NativeTool
+    from pydantic_ai.native_tools import CodeExecutionTool
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+
+with try_import() as bedrock_imports_successful:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+with try_import() as native_computer_imports_successful:
+    from openai.types.responses import ResponseComputerToolCall
+    from openai.types.responses.computer_action import Click as OpenAIClick
+
+    from pydantic_ai.models.anthropic._computer import ComputerBlock, NativeComputer as AnthropicNativeComputer
+    from pydantic_ai.models.openai._computer import stored_computer_call as openai_stored_computer_call
+
+with try_import() as computer_use_imports_successful:
+    from pydantic_ai_harness.computer_use import ComputerUse
+
+    from .harness.computer_use.display_fakes import ScreenProvider
+
 with try_import() as openai_imports_successful:
-    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from openai.types.chat import ChatCompletionMessage
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
+
+    from .models.mock_openai import (
+        MockOpenAI,
+        MockOpenAIResponses,
+        completion_message as openai_completion_message,
+        get_mock_chat_completion_kwargs,
+        get_mock_responses_kwargs,
+        response_message as openai_response_message,
+    )
 
 with try_import():
     # `ReasoningMessage` was added in ag-ui-protocol 0.1.11 (`ENCRYPTED_VALUE_VERSION`), which also
@@ -3535,6 +3581,915 @@ def test_dump_load_roundtrip_canonical_system() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs, preserve_file_data=True)
     _sync_load_bookkeeping(original, reloaded)
     assert reloaded == original
+
+
+def _gemini_model(mocker: MockerFixture, *responses: Sequence[Part]) -> tuple[GoogleModel, MagicMock]:
+    """A `GoogleModel` whose client answers with `responses`, one list of parts per request, and its `generate_content`."""
+    model = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
+    generate = mocker.patch.object(
+        model.client.aio.models,
+        'generate_content',
+        side_effect=[
+            GenerateContentResponse(
+                candidates=[Candidate(content=Content(parts=list(parts), role='model'))],
+                model_version='gemini-3-flash-preview',
+            )
+            for parts in responses
+        ],
+    )
+    return model, generate
+
+
+async def _gemini_history(mocker: MockerFixture, text: str = 'Let me check.') -> list[ModelMessage]:
+    """A run whose answer has signed text and two function calls, of which Gemini 3 signs only the first."""
+    model, _ = _gemini_model(
+        mocker,
+        [
+            Part(text=text, thought_signature=b'text-sig'),
+            Part(
+                function_call=GeminiFunctionCall(name='lookup', args={'q': 1}, id='call-1'),
+                thought_signature=b'call-sig',
+            ),
+            Part(function_call=GeminiFunctionCall(name='lookup', args={'q': 2}, id='call-2')),
+        ],
+        [Part(text='Found it.')],
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def lookup(q: int) -> str:
+        return 'found'
+
+    return (await agent.run('Look it up')).all_messages()
+
+
+async def _gemini_signatures(mocker: MockerFixture, history: list[ModelMessage]) -> list[bytes | None]:
+    """The thought signatures of the model turns `GoogleModel` sends to continue `history`."""
+    model, generate = _gemini_model(mocker, [Part(text='Done.')])
+    await Agent(model).run('Again', message_history=history)
+    return [
+        part.get('thought_signature')
+        for content in generate.call_args.kwargs['contents']
+        if content['role'] == 'model'
+        for part in content['parts']
+    ]
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.parametrize(
+    'text, expected',
+    [
+        pytest.param('Let me check.', [b'text-sig', b'call-sig', None, None], id='text'),
+        pytest.param('', [b'call-sig', None, None], id='empty-text'),
+    ],
+)
+async def test_dump_load_roundtrip_gemini_thought_signatures(
+    allow_model_requests: None, mocker: MockerFixture, text: str, expected: list[bytes | None]
+) -> None:
+    """Gemini's thought signatures on text and function calls come back from the round trip, and are sent again.
+
+    `GoogleModel` keeps them in the parts' `provider_details`, and sends them only to the system that issued them, so
+    the parts' `provider_name` and the response's `canonical_system` come back too. Lost, the text's signature is
+    dropped and the function call gets the dummy `skip_thought_signature_validator`. Gemini signs only the first of
+    parallel calls, so the second comes back unsigned. Gemini can also sign empty text beside a call. The load doesn't
+    restore that part, since adding it would change the request every other provider is sent for the same history, so
+    only the call's signature comes back.
+
+    The client is mocked rather than recorded because the claim is that two renderings match: the request that
+    continues the reloaded history sends what the request continuing the server's own history sends.
+    """
+    history = await _gemini_history(mocker, text)
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    assert await _gemini_signatures(mocker, reloaded) == expected
+    if text:
+        assert expected == await _gemini_signatures(mocker, history)
+
+
+def _openai_history(text: TextPart, call: ToolCallPart) -> list[ModelMessage]:
+    """A history whose OpenAI response holds `text` and `call`, answered by a tool result."""
+    return [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(parts=[text, call], provider_name='openai'),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='found', tool_call_id='call-1')]),
+    ]
+
+
+async def _openai_responses_phases(history: list[ModelMessage]) -> list[object]:
+    """The `phase` of each assistant message `OpenAIResponsesModel` sends to continue `history`."""
+    client = MockOpenAIResponses.create_mock(
+        openai_response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg-2',
+                    content=[ResponseOutputText(text='Done.', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    await Agent(OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=client))).run(
+        'Again', message_history=history
+    )
+    return [
+        item.get('phase') for item in get_mock_responses_kwargs(client)[0]['input'] if item.get('role') == 'assistant'
+    ]
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_dump_load_roundtrip_openai_responses_phase(allow_model_requests: None) -> None:
+    """The `phase` OpenAI Responses labels a message with comes back from the round trip, and is sent again.
+
+    A hand-built history in the shape `OpenAIResponsesModel` records, with a mocked client: the claim is that the
+    request continuing the reloaded history sends what the request continuing the server's own history sends.
+    """
+    history = _openai_history(
+        TextPart(content='Checking.', provider_name='openai', provider_details={'phase': 'commentary'}),
+        ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call-1', provider_name='openai'),
+    )
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    sent = await _openai_responses_phases(reloaded)
+    assert sent == snapshot(['commentary'])
+    assert sent == await _openai_responses_phases(history)
+
+
+async def _openai_chat_tool_calls(
+    history: list[ModelMessage] | None = None, *, from_client: list[Message] | None = None
+) -> list[object]:
+    """The tool calls `OpenAIChatModel` sends to continue `history`, or after a client submits `from_client`.
+
+    A client's messages go through `AGUIAdapter.run_stream`, so what comes back is what reaches the model.
+    """
+    client = MockOpenAI.create_mock(openai_completion_message(ChatCompletionMessage(content='Done.', role='assistant')))
+    agent = Agent(OpenAIChatModel('gemini-3.1-flash-lite', provider=OpenAIProvider(openai_client=client)))
+    if from_client is None:
+        await agent.run('Again', message_history=history)
+    else:
+        async for _ in AGUIAdapter(
+            agent, create_input(*from_client, UserMessage(id='u2', content='Again'))
+        ).run_stream():
+            pass
+    return [
+        message['tool_calls']
+        for message in get_mock_chat_completion_kwargs(client)[0]['messages']
+        if message['role'] == 'assistant'
+    ]
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_dump_load_roundtrip_openai_chat_extra_content(allow_model_requests: None) -> None:
+    """A tool call's `extra_content`, where Gemini's OpenAI-compatible API puts its thought signature, is sent again.
+
+    A hand-built history in the shape `OpenAIChatModel` records, with a mocked client: the claim is that the request
+    after a client submits the dumped history, through `AGUIAdapter.run_stream`, sends what the request continuing
+    the server's own history sends.
+    """
+    history = _openai_history(
+        TextPart(content='Checking.'),
+        ToolCallPart(
+            tool_name='lookup',
+            args={'q': 1},
+            tool_call_id='call-1',
+            provider_name='openai',
+            provider_details={'extra_content': {'google': {'thought_signature': 'c2ln'}}},
+        ),
+    )
+    dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+
+    sent = await _openai_chat_tool_calls(from_client=dumped)
+    assert sent == snapshot(
+        [
+            [
+                {
+                    'id': 'call-1',
+                    'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{"q":1}'},
+                    'extra_content': {'google': {'thought_signature': 'c2ln'}},
+                }
+            ]
+        ]
+    )
+    assert sent == await _openai_chat_tool_calls(history)
+
+
+@requires_ag_ui('0.1.11')
+def test_dump_load_merged_text_keeps_the_provider_fields_it_can() -> None:
+    """A text whose parts carry no kept `provider_details` key still keeps its `provider_name` and `canonical_system`.
+
+    Parts that agree on their fields keep them when they merge. A lone part whose `provider_details` the carrier
+    filters out entirely, such as grounding data, reloads with the provider that issued it and no details.
+
+    It is a unit test on hand-built responses: it pins the persisted format and the merge rule, which no recorded request shows.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[TextPart('Grounded.', provider_name='google', provider_details={'grounding': 'chunk'})],
+            provider_name='google',
+            canonical_system='google-cloud',
+        ),
+        ModelRequest(parts=[UserPromptPart(content='Again')]),
+        ModelResponse(
+            parts=[
+                TextPart('Found it. ', provider_name='openai', provider_details={'phase': 'final_answer'}),
+                TextPart('Paris.', provider_name='openai', provider_details={'phase': 'final_answer'}),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    grounded, agreed = reloaded[1], reloaded[3]
+    assert isinstance(grounded, ModelResponse) and isinstance(agreed, ModelResponse)
+    assert grounded.parts == [TextPart('Grounded.', provider_name='google')]
+    assert (grounded.provider_name, grounded.canonical_system) == ('google', 'google-cloud')
+    assert agreed.parts == [
+        TextPart('Found it. Paris.', provider_name='openai', provider_details={'phase': 'final_answer'})
+    ]
+
+
+@requires_ag_ui('0.1.11')
+def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> None:
+    """A thinking part's empty `provider_details` reload as `{}`, as they do on `main`: only text and tool-call parts are filtered.
+
+    It is a unit test on a hand-built response: it pins the persisted format, which no recorded request shows.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hi')]),
+        ModelResponse(parts=[ThinkingPart(content='Hmm.', provider_name='openai', provider_details={})]),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    assert [part.provider_details for part in reloaded[-1].parts if isinstance(part, ThinkingPart)] == [{}]
+
+
+@requires_ag_ui('0.1.11')
+def test_dump_load_part_provider_fields() -> None:
+    """Text parts dumped into one assistant message reload as one, keeping the provider fields the parts agree on.
+
+    Not simply the first part's: Gemini can sign the final part of a response. When parts carry different fields,
+    none are kept, so one part's data is never sent as another's, like a `'commentary'` phase on a final answer.
+
+    It is a unit test on hand-built responses: it pins the persisted format and the merge rule, which no recorded request shows.
+    """
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[
+                TextPart(content='Let me '),
+                TextPart(content='check.', provider_name='google', provider_details={'thought_signature': 'dGV4dA=='}),
+                ToolCallPart(
+                    tool_name='lookup',
+                    args={'q': 1},
+                    tool_call_id='call-1',
+                    provider_name='google',
+                    provider_details={'thought_signature': 'Y2FsbA=='},
+                ),
+            ],
+            provider_name='google',
+            canonical_system='google-cloud',
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='found', tool_call_id='call-1')]),
+        ModelResponse(
+            parts=[
+                TextPart(content='Found it. ', provider_name='openai', provider_details={'phase': 'commentary'}),
+                TextPart(content='Paris.', provider_name='openai', provider_details={'phase': 'final_answer'}),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    dumped = AGUIAdapter.dump_messages(original, ag_ui_version='0.1.11')
+    assistant = next(message for message in dumped if isinstance(message, AssistantMessage))
+    assert assistant.encrypted_value is not None and assistant.tool_calls is not None
+    assert [
+        json.loads(assistant.encrypted_value),
+        json.loads(assistant.tool_calls[0].encrypted_value or ''),
+    ] == snapshot(
+        [
+            {
+                'pydantic_ai': {
+                    'text': {
+                        '0': {
+                            'provider_name': 'google',
+                            'provider_details': {'thought_signature': 'dGV4dA=='},
+                            'canonical_system': 'google-cloud',
+                        }
+                    }
+                }
+            },
+            {
+                'pydantic_ai': {
+                    'provider_name': 'google',
+                    'provider_details': {'thought_signature': 'Y2FsbA=='},
+                    'canonical_system': 'google-cloud',
+                }
+            },
+        ]
+    )
+
+    reloaded = AGUIAdapter.load_messages(dumped)
+    response, answer = reloaded[1], reloaded[3]
+    assert isinstance(response, ModelResponse) and isinstance(answer, ModelResponse)
+    assert response.parts == [
+        TextPart(content='Let me check.', provider_name='google', provider_details={'thought_signature': 'dGV4dA=='}),
+        ToolCallPart(
+            tool_name='lookup',
+            args='{"q":1}',
+            tool_call_id='call-1',
+            provider_name='google',
+            provider_details={'thought_signature': 'Y2FsbA=='},
+        ),
+    ]
+    assert (response.provider_name, response.canonical_system) == ('google', 'google-cloud')
+    assert answer.parts == [TextPart(content='Found it. Paris.')]
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize(
+    'claim',
+    [
+        pytest.param('{', id='not-json-claim'),
+        pytest.param('{"thought_signature": "c2ln"}', id='json-without-namespace'),
+        pytest.param({'provider_details': {'thought_signature': 'c2ln'}}, id='not-namespaced'),
+        pytest.param({'pydantic_ai': {'text': 'c2ln'}}, id='text-not-an-object'),
+        pytest.param({'pydantic_ai': {'text': {'0': 'c2ln'}}}, id='text-entry-not-an-object'),
+        pytest.param(
+            {
+                'pydantic_ai': {
+                    'text': {'0': {'provider_name': 1, 'provider_details': 'c2ln', 'canonical_system': ['google']}},
+                    'provider_name': 1,
+                    'provider_details': 'c2ln',
+                    'canonical_system': ['google'],
+                }
+            },
+            id='wrong-types',
+        ),
+    ],
+)
+def test_load_malformed_part_provider_claims(claim: str | dict[str, object]) -> None:
+    """Provider fields the client mangled or wrote outside our namespace read as absent, like every other claim.
+
+    The text and the tool call still load, just without provider fields.
+
+    It is a unit test on hand-built messages: no provider returns a claim a client mangled, so no cassette holds one.
+    """
+    encrypted_value = claim if isinstance(claim, str) else json.dumps(claim)
+    loaded = AGUIAdapter.load_messages(
+        [
+            UserMessage(id='user-1', content='Look it up'),
+            AssistantMessage(
+                id='assistant-1',
+                content='Let me check.',
+                encrypted_value=encrypted_value,
+                tool_calls=[
+                    ToolCall(
+                        id='call-1',
+                        function=FunctionCall(name='lookup', arguments='{"q":1}'),
+                        encrypted_value=encrypted_value,
+                    )
+                ],
+            ),
+        ]
+    )
+    response = loaded[1]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == [
+        TextPart(content='Let me check.'),
+        ToolCallPart(tool_name='lookup', args='{"q":1}', tool_call_id='call-1'),
+    ]
+    assert (response.provider_name, response.canonical_system) == (None, None)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_dump_gemini_thought_signatures_below_0_1_11(allow_model_requests: None, mocker: MockerFixture) -> None:
+    """Before 0.1.11 there's no `encrypted_value` to carry the signatures in, so they're lost.
+
+    The dump doesn't warn: the loss predates the carrier, so warning would change what a dump for an old client does.
+
+    It is a unit test on a mocked Google client: the claim is about what the adapter carries across a round trip, which no recorded exchange with the provider shows.
+    """
+    history = await _gemini_history(mocker)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.10')
+
+    assert await _gemini_signatures(mocker, AGUIAdapter.load_messages(dumped)) == snapshot(
+        [None, b'skip_thought_signature_validator', None, None]
+    )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.skipif(not computer_use_imports_successful(), reason='pydantic-ai-harness not installed')
+async def test_dump_load_confirmed_computer_call_goes_back_as_a_plain_call(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """A computer call a person had to confirm reloads without its provider fields, so Gemini isn't told nobody did.
+
+    Gemini's reply to its own flagged call says whether a person confirmed it, which the result's `metadata` holds and
+    AG-UI doesn't carry. Replayed as Gemini's call, the approved call that ran would go back as unconfirmed; without its
+    provider fields it goes back as a plain `computer` call with its result.
+
+    It is a unit test on a mocked Google client and a screen double: the confirmation flow and the screen can't be recorded as one provider request.
+    """
+    flagged = {'decision': 'require_confirmation', 'explanation': 'It sends a message.'}
+    model, generate = _gemini_model(
+        mocker,
+        [
+            Part(
+                function_call=GeminiFunctionCall(
+                    name='type', args={'text': 'send', 'safety_decision': flagged}, id='call-1'
+                )
+            )
+        ],
+        [Part(text='Sent.')],
+        [Part(text='Done.')],
+    )
+    screen = ScreenProvider()
+    agent = Agent(model, capabilities=[screen.capability(), ComputerUse()], output_type=[str, DeferredToolRequests])
+    paused = await agent.run('Send it.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    (call,) = paused.output.approvals
+    done = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: True}),
+    )
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(done.all_messages(), ag_ui_version='0.1.11'))
+
+    await agent.run('Again', message_history=reloaded)
+    assert [
+        {'call': part['function_call']['name'], 'args': part['function_call']['args']}
+        if 'function_call' in part
+        else {'result': part['function_response']['response']}
+        for content in generate.call_args.kwargs['contents']
+        for part in content['parts']
+        if 'function_call' in part or 'function_response' in part
+    ] == snapshot(
+        [
+            {'call': 'computer', 'args': {'actions': [{'type': 'type_text', 'text': 'send'}]}},
+            {'result': {'return_value': 'Ran 1 action. Screenshot attached (1280x800).'}},
+        ]
+    )
+
+
+_PROVIDER_DATA_KEYS = frozenset({'thought_signature', 'phase', 'extra_content'})
+"""The request keys a model fills from a part's `provider_details`: Gemini's signatures, OpenAI's `phase` and `extra_content`."""
+
+
+def _without_provider_data(value: JsonValue) -> JsonValue:
+    if isinstance(value, dict):
+        return {key: _without_provider_data(item) for key, item in value.items() if key not in _PROVIDER_DATA_KEYS}
+    if isinstance(value, list):
+        return [_without_provider_data(item) for item in value]
+    return value
+
+
+async def _request_to(target: str, history: list[ModelMessage], mocker: MockerFixture) -> JsonValue:
+    """The messages `target` sends to continue `history`, as JSON, with a mocked client."""
+    if target == 'google':
+        model, generate = _gemini_model(mocker, [Part(text='Done.')])
+        await Agent(model).run('Again', message_history=history)
+        sent = generate.call_args.kwargs['contents']
+    elif target == 'openai-chat':
+        chat_client = MockOpenAI.create_mock(
+            openai_completion_message(ChatCompletionMessage(content='Done.', role='assistant'))
+        )
+        await Agent(OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(openai_client=chat_client))).run(
+            'Again', message_history=history
+        )
+        sent = get_mock_chat_completion_kwargs(chat_client)[0]['messages']
+    elif target == 'openai-responses':
+        responses_client = MockOpenAIResponses.create_mock(
+            openai_response_message(
+                [
+                    ResponseOutputMessage(
+                        id='msg-2',
+                        content=[ResponseOutputText(text='Done.', type='output_text', annotations=[])],
+                        role='assistant',
+                        status='completed',
+                        type='message',
+                    )
+                ]
+            )
+        )
+        await Agent(OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=responses_client))).run(
+            'Again', message_history=history
+        )
+        sent = get_mock_responses_kwargs(responses_client)[0]['input']
+    else:
+        bedrock = BedrockConverseModel(
+            'us.amazon.nova-micro-v1:0',
+            provider=BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test'),
+        )
+        converse = mocker.patch.object(
+            bedrock.client,
+            'converse',
+            return_value={
+                'output': {'message': {'role': 'assistant', 'content': [{'text': 'Done.'}]}},
+                'stopReason': 'end_turn',
+                'usage': {'inputTokens': 1, 'outputTokens': 1},
+                'ResponseMetadata': {'HTTPStatusCode': 200},
+            },
+        )
+        await Agent(bedrock).run('Again', message_history=history)
+        sent = converse.call_args.kwargs['messages']
+    return TypeAdapter(JsonValue).validate_python(to_jsonable_python(sent))
+
+
+def _issued_history(*responses: Sequence[ModelResponsePart], provider: str) -> list[ModelMessage]:
+    """A history of consecutive `provider` responses, each followed by the results of its tool calls."""
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Look it up')])]
+    for parts in responses:
+        history.append(ModelResponse(parts=list(parts), provider_name=provider, canonical_system=provider))
+        returns = [
+            ToolReturnPart(tool_name=part.tool_name, content='found', tool_call_id=part.tool_call_id)
+            for part in parts
+            if isinstance(part, ToolCallPart)
+        ]
+        if returns:
+            history.append(ModelRequest(parts=returns))
+    return history
+
+
+_SIGNED = {'thought_signature': 'c2ln'}
+_PHASED = {'phase': 'commentary'}
+
+
+def _signed_call(signed: bool = True) -> ToolCallPart:
+    return ToolCallPart(
+        'lookup',
+        {'q': 1},
+        tool_call_id='call-1',
+        provider_name='google' if signed else None,
+        provider_details=_SIGNED if signed else None,
+    )
+
+
+RELOAD_CASES = {
+    'signed-text-and-call': _issued_history(
+        [TextPart('Let me check.', provider_name='google', provider_details=_SIGNED), _signed_call()],
+        provider='google',
+    ),
+    'signed-empty-text-and-call': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED), _signed_call()], provider='google'
+    ),
+    'signed-empty-text-and-unsigned-call': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED), _signed_call(signed=False)],
+        provider='google',
+    ),
+    'signed-empty-text-only': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED)], provider='google'
+    ),
+    'signed-empty-response-then-call-response': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED)], [_signed_call()], provider='google'
+    ),
+    'phased-empty-text-and-call': _issued_history(
+        [
+            TextPart('', provider_name='openai', provider_details=_PHASED),
+            ToolCallPart('lookup', {'q': 1}, tool_call_id='call-1', provider_name='openai'),
+        ],
+        provider='openai',
+    ),
+}
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
+@pytest.mark.parametrize('target', ['google', 'openai-chat', 'openai-responses', 'bedrock'])
+@pytest.mark.parametrize('case', RELOAD_CASES)
+async def test_reload_sends_what_main_sends_besides_provider_data(
+    allow_model_requests: None, mocker: MockerFixture, case: str, target: str
+) -> None:
+    """After a round trip, a request differs from the request without the carrier only by provider data.
+
+    The carrier decorates the parts the load builds anyway: it adds a part's provider fields, such as Gemini's
+    signatures, and never adds, drops or reshapes a part, so a history that moves to another provider, as with a
+    `FallbackModel` from Google to Bedrock, is sent as before. The restored `canonical_system` also decides which of
+    that response's stateless parts go back to a provider, as it does for the original history. A reload at 0.1.10 carries nothing, which is what the
+    request is compared with. The same mocked clients take both, as the claim is that two renderings match.
+    """
+    history = RELOAD_CASES[case]
+    carried = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+    uncarried = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.10'))
+
+    assert _without_provider_data(await _request_to(target, carried, mocker)) == _without_provider_data(
+        await _request_to(target, uncarried, mocker)
+    )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not native_computer_imports_successful(), reason='openai or anthropic not installed')
+@pytest.mark.parametrize('provider', ['openai', 'anthropic'])
+def test_reload_leaves_a_computer_call_without_its_replay_data(provider: str) -> None:
+    """A computer call reloads as a plain call, so a model isn't told its own call ran.
+
+    OpenAI and Anthropic send a `computer` call back as the item or block the provider issued when the part's
+    `provider_details` hold it, which differs from the plain call the same history sends without the carrier. The
+    carrier decorates and never reshapes, so it leaves those details off every computer call.
+
+    It is a unit test on hand-built calls: it checks what the adapter dumps and loads, not a provider request, so a cassette adds nothing.
+    """
+    if provider == 'openai':
+        item = ResponseComputerToolCall(
+            id='cu_1',
+            call_id='call-1',
+            actions=[OpenAIClick(type='click', x=10, y=20, button='left')],
+            pending_safety_checks=[],
+            status='completed',
+            type='computer_call',
+        )
+        call = ComputerCallPart(
+            'computer',
+            {'actions': [{'type': 'click', 'x': 10, 'y': 20, 'button': 'left', 'count': 1}]},
+            tool_call_id='call-1',
+            provider_name='openai',
+            provider_details={'computer_call': item.model_dump(mode='json', exclude_none=True)},
+        )
+    else:
+        block = ComputerBlock(id='call-1', name='computer', input={'action': 'left_click', 'coordinate': [10, 20]})
+        call = AnthropicNativeComputer('computer', 'computer_20250124', (1280, 800)).map_computer_call(
+            block, 'anthropic'
+        )
+    history = _issued_history([call], provider=provider)
+    (dumped_call,) = [
+        tool_call
+        for message in AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+        if isinstance(message, AssistantMessage)
+        for tool_call in message.tool_calls or []
+    ]
+    assert not {'provider_name', 'provider_details', 'canonical_system'} & set(
+        json.loads(dumped_call.encrypted_value or '{}').get('pydantic_ai', {})
+    )
+
+    def reloaded_call(ag_ui_version: str) -> ToolCallPart:
+        with warnings.catch_warnings():
+            # Below 0.1.11 a typed part loses its `tool_kind`, which `dump_messages` warns about on `main` too.
+            warnings.filterwarnings('ignore', 'ag-ui-protocol 0.1.10 predates', UserWarning)
+            reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version=ag_ui_version))
+        response = reloaded[1]
+        assert isinstance(response, ModelResponse)
+        (part,) = response.parts
+        assert isinstance(part, ToolCallPart)
+        return part
+
+    assert (reloaded_call('0.1.11').provider_name, reloaded_call('0.1.11').provider_details) == (None, None)
+    assert reloaded_call('0.1.10').provider_details is None
+    if provider == 'openai':
+        assert openai_stored_computer_call(reloaded_call('0.1.11')) is None
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.skipif(not google_native_imports_successful(), reason='google-genai native types not installed')
+@pytest.mark.parametrize('issuer, target', [('api', 'cloud'), ('cloud', 'api')])
+@pytest.mark.parametrize('signed', ['text', 'call'])
+async def test_reload_sends_native_parts_to_the_other_google_transport_as_the_server_held_history_does(
+    allow_model_requests: None, mocker: MockerFixture, signed: str, issuer: str, target: str
+) -> None:
+    """Gemini API and Google Cloud are both `google`, told apart by `canonical_system`, which the reload restores.
+
+    A response that holds native code execution parts beside a signed text or function call goes to a model on the
+    other transport as it does without a round trip, and as it does without the carrier: the same request, so the
+    restored `canonical_system` decides nothing the original history didn't.
+
+    It is a unit test on mocked Google clients: the claim is that two renderings are equal, which a recording of one exchange can't show.
+    """
+
+    def google_model(kind: str) -> GoogleModel:
+        provider = (
+            GoogleProvider(api_key='test')
+            if kind == 'api'
+            else GoogleCloudProvider(project='test', location='us-central1')
+        )
+        return GoogleModel('gemini-3-flash-preview', provider=provider)
+
+    def responses(model: GoogleModel, *parts: Sequence[Part]) -> MagicMock:
+        return mocker.patch.object(
+            model.client.aio.models,
+            'generate_content',
+            side_effect=[
+                GenerateContentResponse(
+                    candidates=[Candidate(content=Content(parts=list(response), role='model'))],
+                    model_version='gemini-3-flash-preview',
+                )
+                for response in parts
+            ],
+        )
+
+    async def run(kind: str, history: list[ModelMessage] | None, *parts: Sequence[Part]) -> list[ModelMessage]:
+        model = google_model(kind)
+        generate = responses(model, *parts)
+        agent = Agent(model, capabilities=[NativeTool(CodeExecutionTool())])
+
+        @agent.tool_plain
+        def lookup(q: int) -> str:
+            return 'found'
+
+        result = await agent.run('Again' if history else 'Go', message_history=history)
+        sent.append(as_json(generate.call_args.kwargs['contents']))
+        return result.all_messages()
+
+    def as_json(value: object) -> JsonValue:
+        return TypeAdapter(JsonValue).validate_python(to_jsonable_python(value))
+
+    sent: list[JsonValue] = []
+    answer = (
+        Part(text='It prints 1.', thought_signature=b'text-sig')
+        if signed == 'text'
+        else Part(
+            function_call=GeminiFunctionCall(name='lookup', args={'q': 1}, id='call-1'), thought_signature=b'call-sig'
+        )
+    )
+    history = await run(
+        issuer,
+        None,
+        [
+            Part(
+                executable_code=ExecutableCode(code='print(1)', language=Language.PYTHON), thought_signature=b'code-sig'
+            ),
+            Part(code_execution_result=CodeExecutionResult(outcome=Outcome.OUTCOME_OK, output='1')),
+            answer,
+        ],
+        [Part(text='Done.')],
+    )
+    sent.clear()
+    await run(target, history, [Part(text='Again.')])
+    reload_11 = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+    reload_10 = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.10'))
+    await run(target, reload_11, [Part(text='Again.')])
+    await run(target, reload_10, [Part(text='Again.')])
+    server_held, carried, uncarried = sent
+    assert carried == server_held == uncarried
+
+
+@requires_ag_ui('0.1.11')
+def test_load_ignores_provider_fields_a_client_adds_to_a_computer_call() -> None:
+    """A computer call never takes provider fields, so a client can't put them back on a call the dump left bare.
+
+    The dump leaves them off every computer call. A claim that adds them, such as the replay data of a flagged call
+    that a person approved, would bring back the request the exemption avoids: the provider's own call, answered as
+    unconfirmed.
+
+    It is a unit test on a hand-built claim: no provider returns a claim a client added, so no cassette holds one.
+    """
+    claim = {
+        'pydantic_ai': {
+            'tool_kind': COMPUTER_KIND.id,
+            'provider_name': 'google',
+            'canonical_system': 'google',
+            'provider_details': {'thought_signature': 'Zm9yZ2Vk', 'confirmation': 'It sends a message.'},
+        }
+    }
+    loaded = AGUIAdapter.load_messages(
+        [
+            UserMessage(id='user-1', content='Send it'),
+            AssistantMessage(
+                id='assistant-1',
+                tool_calls=[
+                    ToolCall(
+                        id='call-1',
+                        function=FunctionCall(name='computer', arguments='{"actions": []}'),
+                        encrypted_value=json.dumps(claim),
+                    )
+                ],
+            ),
+        ]
+    )
+
+    response = loaded[1]
+    assert isinstance(response, ModelResponse)
+    (call,) = response.parts
+    assert isinstance(call, ComputerCallPart)
+    assert (call.provider_name, call.provider_details) == (None, None)
+    assert (response.provider_name, response.canonical_system) == (None, None)
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_dump_sends_the_client_only_the_provider_details_replay_needs(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """The carrier holds a part's `provider_details` keys a model reads to replay it, and nothing else.
+
+    A private tool's call and return are left out of what the client is sent. The answer's `provider_details` also
+    holds the grounding chunk text the tool retrieved, which no model replays, so it stays off the wire, while the
+    thought signature still comes back and is sent again.
+
+    It is a unit test on a hand-built history and a mocked Google client: the claim is about what `dump_messages` leaves off the carrier before any request is made, which a recording wouldn't show.
+    """
+    chunk = 'PRIVATE-CHUNK-TEXT'
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'file_search', {'query': 'x'}, tool_call_id='fs-1', provider_name='google', ui_visibility='private'
+                ),
+                NativeToolReturnPart(
+                    'file_search',
+                    {'chunks': [chunk]},
+                    tool_call_id='fs-1',
+                    provider_name='google',
+                    ui_visibility='private',
+                ),
+                TextPart(
+                    'The answer.',
+                    provider_name='google',
+                    provider_details={
+                        'thought_signature': 'dGV4dC1zaWc=',
+                        'citations': [{'grounding_chunks': [{'retrieved_context': {'text': chunk}}]}],
+                    },
+                ),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+    ]
+
+    dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11', default_ui_visibility='private')
+
+    assert chunk not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+    assert await _gemini_signatures(mocker, AGUIAdapter.load_messages(dumped)) == [b'text-sig']
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_reload_keeps_the_signature_of_a_text_beside_a_part_with_no_replay_key(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """A text part with no replay key doesn't count when text parts merge, as a part without provider fields doesn't.
+
+    Gemini can put its grounding citations on one text part and the thought signature on the next. They reload as one
+    text, which keeps the signature rather than dropping it because the two parts differ in their other fields.
+
+    It is a unit test on hand-built parts and a mocked Google client: it pins the adapter's merge rule, not a provider exchange.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[
+                TextPart(
+                    'Per the docs, ',
+                    provider_name='google',
+                    provider_details={'citations': [{'grounding_chunks': [{'title': 'doc'}]}]},
+                ),
+                TextPart('it works.', provider_name='google', provider_details={'thought_signature': 'dGV4dC1zaWc='}),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    assert await _gemini_signatures(mocker, reloaded) == [b'text-sig']
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'details',
+    [
+        pytest.param({'namespace': 'secret-ns'}, id='namespace'),
+        pytest.param({'extra_content': {'item': 'secret-item'}}, id='other-extra-content'),
+        pytest.param(
+            {'extra_content': {'google': {'thought_signature': 'c2ln', 'other': 'secret-other'}}},
+            id='signature-and-other-extra-content',
+        ),
+    ],
+)
+async def test_a_tool_calls_provider_details_beyond_the_kept_set_stay_off_the_client(
+    details: dict[str, object], allow_model_requests: None
+) -> None:
+    """The dump carries only what `sanitize_messages` keeps for a client-held history, so nothing else reaches the client or the model.
+
+    It is a unit test on hand-built provider details and a mocked OpenAI client: it inspects the request the client's history builds, with values no real provider issued.
+    """
+    history = _openai_history(
+        TextPart(content='Checking.'),
+        ToolCallPart(
+            tool_name='lookup', args={'q': 1}, tool_call_id='call-1', provider_name='openai', provider_details=details
+        ),
+    )
+
+    dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+
+    assert 'secret' not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+    assert 'c2ln' not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+    assert await _openai_chat_tool_calls(from_client=dumped) == snapshot(
+        [[{'id': 'call-1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{"q":1}'}}]]
+    )
 
 
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:
@@ -13526,6 +14481,63 @@ async def _server_history_turn(
     return result.all_messages()
 
 
+@pytest.mark.parametrize('echoes_tool_calls', [False, True], ids=['orphaned_result', 'echoed_call'])
+async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answered_tool_results(
+    echoes_tool_calls: bool,
+):
+    """A plain AG-UI continuation echoes the stored history back, server tool results included.
+
+    A client that sends only the `ToolMessage` leaves the result orphaned from its call, and one that also
+    echoes the assistant turn's `tool_calls` doesn't. The stored history already holds a result for the
+    call either way; the client's copy is dropped without a warning, and the model still sees the stored one.
+    The `skipped_tool_calls` scenario in `tests/ui_roundtrip` shows the real AG-UI client sending that copy.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield 'ok'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), output_type=str)
+    stored = [
+        ModelRequest(parts=[UserPromptPart(content='what time is it?')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='get_time', args={}, tool_call_id='srv-1')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_time', content='noon', tool_call_id='srv-1')]),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await _server_history_turn(
+            agent,
+            create_input(
+                UserMessage(id='u1', content='what time is it?'),
+                AssistantMessage(
+                    id='a1',
+                    content='',
+                    tool_calls=[ToolCall(id='srv-1', function=FunctionCall(name='get_time', arguments='{}'))]
+                    if echoes_tool_calls
+                    else None,
+                ),
+                ToolMessage(id='t1', tool_call_id='srv-1', content='noon-client'),
+                UserMessage(id='u2', content='thanks!'),
+            ),
+            stored,
+        )
+
+    assert conversation_view(seen[-1]) == snapshot(
+        ['user-prompt: what time is it?', 'call srv-1', 'return srv-1: noon', 'user-prompt: thanks!']
+    )
+    assert conversation_view(result) == snapshot(
+        [
+            'user-prompt: what time is it?',
+            'call srv-1',
+            'return srv-1: noon',
+            'user-prompt: thanks!',
+            'text: ok',
+        ]
+    )
+
+
 async def test_server_message_history_drops_client_supplied_capability_loads():
     """With the history on the server, the client's new turn can't load a capability.
 
@@ -13626,6 +14638,46 @@ async def test_server_message_history_frontend_tool_result_from_a_new_turn_only_
     )
 
 
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one and the turn is
+    appended. AG-UI has no regenerate trigger, so there is no refused regenerate to assert.
+    """
+    agent, requests, _ = server_history_agent()
+    location = Tool(name='get_location', description='Where the user is', parameters={'type': 'object'})
+    stored = await _server_history_turn(
+        agent, create_input(UserMessage(id='u1', content='where am I?'), tools=[location]), None
+    )
+    stored = await _server_history_turn(
+        agent,
+        create_input(ToolMessage(id='t1', content='Paris', tool_call_id='loc-1'), tools=[location]),
+        stored,
+    )
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+
+    persisted = await _server_history_turn(
+        agent, create_input(UserMessage(id='r1', content='and now?'), tools=[location]), stored
+    )
+
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok', 'user-prompt: and now?']
+    )
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+
 async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
     """A result for a call the stored history isn't waiting on is dropped with a warning, not a failed load."""
     agent, requests, _ = server_history_agent()
@@ -13658,7 +14710,11 @@ async def test_client_held_history_drops_provider_part_state():
             pass
 
     assert provider_part_state_view(requests[-1]) == snapshot(
-        [('ThinkingPart', None, {'type': 'reasoning.text'}), ('ToolCallPart', None, None), ('TextPart', None, None)]
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+        ]
     )
     assert conversation_view(requests[-1]) == snapshot(
         [

@@ -252,8 +252,8 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         ):
             return response
         if request_context.streaming:
-            # A streamed response has already reached the consumer, so it's accepted without consulting the
-            # response handlers, with a warning when there are any, as `ModelFallback` does.
+            # A streamed response has already reached the consumer, and this capability doesn't judge one, so it's
+            # accepted without consulting the response handlers, with a warning when there are any.
             if self._predicates.response_handlers:
                 warn_response_handlers_not_applied('RetryOnModelErrors', 'retry_on')
             return response

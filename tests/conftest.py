@@ -746,7 +746,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('threading.Lock.acquire', 'coverage/collector.py', 'lock_data'),
     # A session, and a plugin host built outside the shell, work in the current directory unless given one.
     ('os.getcwd', 'pydantic_ai_pax/runtime/session.py', '__init__'),
-    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'workspace'),
+    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'directory'),
     # The test's model holds another writer's lock on the session database open on purpose, on its own connection.
     ('sqlite3.Connection.execute', 'tests/pax/test_sessions.py', 'model'),
 ]
@@ -779,7 +779,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
-    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    # The paths of Pax's own settings or the web orchestrator's state, which `/permissions` protects, are resolved once as the shell is built.
     ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),

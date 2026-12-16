@@ -133,7 +133,7 @@ class SessionChannel:
         sessions = self.session.sessions
         return Snapshot(
             session=SessionInfo(
-                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.workspace)
+                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.directory)
             ),
             items=items,
             running=self.running,
@@ -239,7 +239,8 @@ class SessionChannel:
             self._show(ItemAdded(item=user_item(part, id=f'steer{self._steered}', image_ids=self._image_ids)))
 
     def _show(self, message: ItemMessage) -> None:
-        self._turn.apply(message)
+        if self.running:  # Only a turn's items are kept, for a browser that connects mid-turn.
+            self._turn.apply(message)
         self.publish(message)
 
     def run_started(self, prompt: str | Sequence[UserContent] | None, *, run_id: str | None = None) -> None:
@@ -409,7 +410,7 @@ class SessionChannel:
 
     async def files(self, query: str) -> list[CompletionInfo]:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
-        return await self.service.files.find(self.session.workspace, query)
+        return await self.service.files.find(self.session.directory, query)
 
     def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
         """Answer one of the session's open questions, or decline it with `None`."""

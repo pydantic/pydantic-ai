@@ -43,7 +43,6 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -94,6 +93,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.function_models import streamed
 
 
@@ -199,11 +199,7 @@ async def test_stock_delegates_keep_speculative_plugins_and_workspace(tmp_path: 
         assert {tool.name for tool in info.function_tools} == {'run_code', 'write_file', 'edit_file', 'load_capability'}
         assert guidance('read-only').strip() in (info.instructions or '')
         if len(messages) == 1:
-            [request] = messages
-            assert isinstance(request, ModelRequest)
-            [part] = request.parts
-            assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
-            prompt = part.content
+            [prompt] = sent_texts(messages)
             prompts.append(prompt)
             code = (
                 'await delegate_task(agent_name="self", task="child task")'
@@ -871,7 +867,7 @@ class TestWorkspaceMount:
             console=Console(file=io.StringIO()),
             settings=table,
             session_id=lambda: 'session-1',
-            workspace=lambda: tmp_path,
+            directory=lambda: tmp_path,
         )
         plugin = load_plugin(HooksPlugin, host)
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
@@ -905,7 +901,7 @@ class TestWorkspaceMount:
             console=Console(file=io.StringIO()),
             settings=settings,
             session_id=lambda: 'session-1',
-            workspace=lambda: tmp_path,
+            directory=lambda: tmp_path,
             wake=lambda: True,
         )
         plugin = await prepare_plugin(plugin_type, host)
