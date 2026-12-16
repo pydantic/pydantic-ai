@@ -10,9 +10,11 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, SetToolMetadata
+from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
@@ -336,9 +338,20 @@ async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(d
     assert calls == []
 
 
-async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(dbos: DBOS, tmp_path: Path) -> None:
+async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(
+    dbos: DBOS, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Skills can journal discovery before DBOS refuses the delegate toolset, but agent discovery never starts."""
     calls: list[str] = []
+
+    operations: list[tuple[str, str]] = []
+    execute = WorkspaceCall.execute
+
+    async def record(call: WorkspaceCall, workspace: Workspace) -> WorkspaceCallResult:
+        operations.append((call.method, call.path))
+        return await execute(call, workspace)
+
+    monkeypatch.setattr(WorkspaceCall, 'execute', record)
 
     class DiskAgents(SubAgents[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
@@ -380,11 +393,20 @@ async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(dbos: DBOS, t
     control = await run('skills_only', [Skills[None]('skills')])
     assert calls == ['model']
     calls.clear()
+    # Bound discovery from the control alone, before DBOS prepares the model request.
+    setup = control[: control.index('DBOS.patch-pydantic_ai:concurrent_units')]
+    assert setup == [
+        'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash',
+        'capability__workspace.call',
+        'capability__workspace.call',
+    ]
+    discovery = operations.copy()
+    assert discovery == [('ensure', ''), ('stat', str(tmp_path / 'skills'))]
     for name in ('skills_first', 'disk_first'):
+        operations.clear()
         skills = Skills[None]('skills')
         disk = DiskAgents(agent_folders='agents')
         steps = await run(name, [skills, disk] if name == 'skills_first' else [disk, skills])
         assert calls == []
-        assert steps == control[: len(steps)]
-        assert steps[0] == 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
-        assert 'capability__workspace.call' in steps
+        assert steps == setup
+        assert operations == discovery  # No extra reads or substitutions of an agent folder.
