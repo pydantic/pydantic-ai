@@ -29,7 +29,7 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._handler import (
     current_standing,
     declines_for_request_limit,
@@ -332,7 +332,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
         # A request of the run, like a summary's, so it's checked against the request limit too.
-        if (limits := reserved_usage_limits(ctx.usage_limits)) is not None:  # pragma: no branch
+        if (limits := request_step_usage_limits(ctx)) is not None:  # pragma: no branch
             limits.check_before_request(nested_usage(ctx).usage)
         try:
             response = await model_request(

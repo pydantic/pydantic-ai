@@ -1460,19 +1460,57 @@ class TestLLMReminder:
 
     async def test_reserves_a_request_for_the_pending_parent_call(self, caplog: pytest.LogCaptureFixture) -> None:
         """The last slot belongs to the parent request that already cleared its preflight check."""
-        store: dict[str, str] = {}
-        ctx = _ctx(
-            messages=[ModelRequest(parts=[UserPromptPart('ship the fix')])],
-            usage=RunUsage(requests=1),
-            usage_limits=UsageLimits(request_limit=2),
+        generated: dict[str, str] = {}
+        seen: dict[str, list[ModelMessage]] = {}
+
+        def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            seen['messages'] = messages
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            capabilities=[
+                SystemReminders(dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(generated))])
+            ],
         )
+        usage = RunUsage(requests=1)
         with caplog.at_level(logging.WARNING, logger='pydantic_ai_harness.system_reminders'):
-            result = await LLMReminder(interval=1, model=_capture_model(store))(ctx)
-        assert result is not None
-        assert result == _GOAL_NOTE  # GoalReanchor fallback, no nested request spent
-        assert ctx.usage.requests == 1
+            await agent.run('ship the fix', usage=usage, usage_limits=UsageLimits(request_limit=2))
+        assert generated == {}  # GoalReanchor fallback, no nested request spent
+        assert _GOAL_NOTE in _all_text(seen['messages'])
+        assert usage.requests == 2
         # Skipping generation on a spent budget is documented behavior, not a failure to warn about.
         assert _reminder_records(caplog) == []
+
+    async def test_generation_fits_a_request_limit_of_two(self) -> None:
+        """The parent's request and one generation make exactly two requests, which `request_limit=2` allows."""
+        generated: dict[str, str] = {}
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')])),
+            capabilities=[
+                SystemReminders(dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(generated))])
+            ],
+        )
+        result = await agent.run('ship the fix', usage_limits=UsageLimits(request_limit=2))
+        assert result.output == 'done'
+        assert generated != {}
+        assert result.usage.requests == 2
+
+    async def test_durable_generation_fits_a_request_limit_of_two(self) -> None:
+        generated: dict[str, str] = {}
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')])),
+            name='system_reminders',
+            capabilities=[
+                SystemReminders(
+                    id='system_reminders', dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(generated))]
+                ),
+                RecordingDurability(),
+            ],
+        )
+        result = await agent.run('ship the fix', usage_limits=UsageLimits(request_limit=2))
+        assert result.output == 'done'
+        assert generated != {}
 
     async def test_other_usage_limit_failure_is_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         def over_limit(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:

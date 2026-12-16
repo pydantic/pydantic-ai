@@ -42,7 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import is_parent_message, user_prompt_text
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored, warn_default_changed
 from pydantic_ai_harness.system_reminders._events import ReminderFiredEvent
 
@@ -735,7 +735,7 @@ class LLMReminder(Generic[AgentDepsT]):
                 transcript,
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
-                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                usage_limits=ctx.usage_limits,
                 capabilities=parent_instrumentation(ctx),
             )
         text = result.output.strip()
@@ -759,7 +759,7 @@ def _model_label(model: Model | KnownModelName | str) -> str:
 
 def _request_reserved_for_parent(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether a nested request would spend the request already approved for the parent."""
-    limits = reserved_usage_limits(ctx.usage_limits)
+    limits = request_step_usage_limits(ctx)
     return limits is not None and limits.request_limit is not None and ctx.usage.requests >= limits.request_limit
 
 

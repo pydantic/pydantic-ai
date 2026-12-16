@@ -7,6 +7,10 @@ from dataclasses import replace
 from typing import TypeVar
 
 from pydantic_ai import RunContext
+from pydantic_ai._usage_reservations import (
+    claimed_request as claimed_request,
+    reserved_usage_limits as core_reserved_usage_limits,
+)
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 T = TypeVar('T')
@@ -30,14 +34,25 @@ def leaves_a_turn_after_nested_request(ctx: RunContext[object]) -> bool:
 
 
 def reserved_usage_limits(limits: UsageLimits | None) -> UsageLimits | None:
-    """Reserve the pending parent request before a nested model call made from a hook.
+    """Reserve the pending parent request before a nested model call made outside the request step.
 
-    The hook may run after the parent request's limit check. Reducing a finite request limit
-    prevents the nested call from spending the request that was already approved for the parent.
+    For callers that run before the request step reserves its request (model selection) or after it
+    (tool execution), where nothing covers the parent's next request. Inside the request step, core's
+    ledger already covers the pending request: use `request_step_usage_limits`, or plain `ctx.usage_limits`
+    for a nested run on the shared `ctx.usage`.
     """
     if limits is None or limits.request_limit is None:
         return limits
     return replace(limits, request_limit=max(0, limits.request_limit - 1))
+
+
+def request_step_usage_limits(ctx: RunContext[object]) -> UsageLimits | None:
+    """`ctx.usage_limits` less the requests core has reserved, for a nested call made inside the request step.
+
+    For a nested call on a usage other than the shared `ctx.usage`, and for a manual pre-check. Within a durable
+    operation the limits are already reduced when the context is serialized, and this leaves them as they are.
+    """
+    return core_reserved_usage_limits(ctx.usage, ctx.usage_limits)
 
 
 async def run_with_count_tokens_fallback(

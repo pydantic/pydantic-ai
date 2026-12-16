@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = (
     'RequestReservation',
     'ToolCallReservation',
+    'claimed_request',
     'release_counted_tool_call',
     'reserved_requests',
     'reserved_tool_calls',
@@ -87,6 +88,31 @@ _running_call: ContextVar[_RunningCall | None] = ContextVar('pydantic_ai.running
 
 Each call runs in its own task, so concurrent calls each see their own.
 """
+
+
+@dataclass(eq=False)
+class _Claim:
+    usage: RunUsage
+    spent: bool = False
+
+
+_claim: ContextVar[_Claim | None] = ContextVar('pydantic_ai.claimed_request', default=None)
+"""The request a caller already counted in `usage.requests` for the nested run it's about to start."""
+
+
+@contextmanager
+def claimed_request(usage: RunUsage) -> Generator[None]:
+    """Mark the first request a run makes on `usage` in this block as already counted in `usage.requests`.
+
+    A caller that adds one to `usage.requests` before it awaits a nested run, so that runs sharing `usage` see the
+    request in flight, has counted it. That request is checked but not reserved again, or other runs would count
+    it twice. Later requests of the nested run, a retry say, reserve as usual.
+    """
+    token = _claim.set(_Claim(usage))
+    try:
+        yield
+    finally:
+        _claim.reset(token)
 
 
 def reserved_tool_calls(usage: RunUsage) -> int:
@@ -182,6 +208,10 @@ class RequestReservation:
         """
         self.release()
         self.check(usage_limits, self.usage)
+        claim = _claim.get()
+        if claim is not None and claim.usage is self.usage and not claim.spent:
+            claim.spent = True
+            return
         if usage_limits.request_limit is not None:
             self._held = True
             _reserve(self.usage, requests=1)

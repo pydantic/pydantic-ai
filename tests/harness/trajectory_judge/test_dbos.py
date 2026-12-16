@@ -10,6 +10,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.usage import UsageLimits
 from tests.conftest import try_import
 
 from ._durable_agent import judge_calls, judge_respond, respond, steering, trajectory_judge, work
@@ -64,3 +65,23 @@ async def test_replay_reuses_the_recorded_evaluation(dbos: DBOS) -> None:
     assert await handle.get_result(polling_interval_sec=0.01) == first
     assert len(first) == 1
     assert len(judge_calls) == 2, 'the replay asked the judge again'
+
+
+async def test_evaluation_fits_a_tight_request_limit(dbos: DBOS) -> None:
+    """The parent's two requests and one evaluation are three requests, which `request_limit=3` allows."""
+    agent = Agent(
+        FunctionModel(respond),
+        name='trajectory_judge_dbos_limit',
+        deps_type=type(None),
+        tools=[work],
+        capabilities=[trajectory_judge(FunctionModel(judge_respond)), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='trajectory_judge_dbos_limit')
+    async def workflow() -> int:
+        return (await agent.run('Summarize notes.txt', usage_limits=UsageLimits(request_limit=3))).usage.requests
+
+    judge_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await workflow() == 3
+    assert len(judge_calls) == 1
