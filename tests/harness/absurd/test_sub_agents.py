@@ -5,17 +5,19 @@ from __future__ import annotations
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 
 from ...conftest import try_import
-from ..sub_agents._delegation import delegate_each, delegate_once, worker
+from ..sub_agents._delegation import delegate_each, delegate_once, delegating_each, worker
 
 with try_import() as imports_successful:
     from absurd_sdk import AsyncAbsurd
 
     from pydantic_ai_harness.absurd import AbsurdDurability
 
-    from ._task import checkpoints, reenter_running_task, running_task_context
+    from ._task import checkpoints, reenter_running_task, running_task_context, tool_result
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='absurd-sdk not installed')
 
@@ -145,3 +147,53 @@ async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
         'lead__model.request#2',
         'lead__model.request#3',
     ]
+
+
+async def test_over_budget_call_after_the_upgrade_refuses_in_its_own_unit_on_the_old_path(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task recorded before the patch up to its first delegation, resumed after, refuses the next one in a unit.
+
+    The run answers `False` for its whole life, so the live over-budget call is refused inside the delegate's unit
+    rather than in the run's own code, which would record nothing and change the steps its next retry replays.
+    """
+    calls: list[str] = []
+    respond = delegating_each(('worker', 'worker'), calls)
+    crash = True
+
+    def interrupted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if crash and any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            raise RuntimeError('worker lost')
+        return respond(messages, info)
+
+    agent = Agent(
+        FunctionModel(interrupted),
+        name='lead',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(worker(calls), max_calls=1)], agent_folders=None),
+            AbsurdDurability[None](),
+        ],
+    )
+    unit = 'lead__function_toolset__sub_agents.call_tool:delegate_task'
+
+    async def before_the_patch(ctx: object, patch_id: str) -> bool:
+        return False
+
+    with monkeypatch.context() as before:
+        before.setattr('pydantic_ai_harness.sub_agents._capability.replay_patched', before_the_patch)
+        async with running_task_context(absurd, 'old', max_attempts=3) as old:
+            with pytest.raises(RuntimeError, match='worker lost'):
+                await agent.run('go')
+    assert list(await checkpoints(absurd, old.task_id)) == ['lead__model.request', unit]
+    assert calls == ['lead', 'worker']
+
+    calls.clear()
+    crash = False
+    async with reenter_running_task(absurd, old.task_id):
+        output = (await agent.run('go')).output
+    assert 'exhausted for this run' in output
+    assert calls == ['lead', 'lead']
+    stored = await checkpoints(absurd, old.task_id)
+    assert list(stored) == ['lead__model.request', unit, 'lead__model.request#2', f'{unit}#2', 'lead__model.request#3']
+    assert 'exhausted for this run' in str(tool_result(stored[f'{unit}#2']))
