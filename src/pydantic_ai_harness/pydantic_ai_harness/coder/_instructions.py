@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal
 
-from pydantic_ai.messages import InstructionPart
+from pydantic_ai.messages import Authority, InstructionPart
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 if TYPE_CHECKING:
+    from pydantic_ai.workspaces import Workspace
     from pydantic_ai_harness.repo_context import RepoContext
 
 Autonomy = Literal['low', 'medium', 'high', 'max']
@@ -176,20 +177,43 @@ def _model_specific(
     return instruction
 
 
+def path_authority_levels(workspace: Workspace) -> set[Authority]:
+    """The levels the workspace's `path_authority` zones set.
+
+    Decided from configuration alone: no file is looked up and no workspace method is called, since `Coder` decides
+    its notes in `for_run`, before the run is authorized, where a call could provision a sandbox. A zone at another
+    level than the workspace's may or may not cover an instruction file, so a note then only says what's true either
+    way. The configured zones are read from the workspace's private layers: the public `lowest_authority_under` is
+    async and resolves paths in the workspace, which is the call this avoids.
+    """
+    return {
+        level
+        for _, path_authority in workspace._authority_layers()  # pyright: ignore[reportPrivateUsage]
+        for level in path_authority.values()
+    }
+
+
 def _delegation_authority(delegate_tool: str) -> Callable[[RunContext[AgentDepsT]], InstructionPart]:
     """The `capability:coder_instructions:delegation_authority` block, which qualifies the `delegation` rule.
 
     The rule says `AGENTS.md` can ask for delegation, but below `'operator'` workspace authority `RepoContext`
     withholds it or sends it as data. The rule stays as it is at every authority, so the cached prefix doesn't depend
     on the workspace, and this block says only the user can ask, to models that get the rule, when the run's
-    workspace is below `'operator'`. A change of authority between runs of a conversation, such as Pax's `/trust`,
-    then appends the note, or its withdrawal, to the history (`on_change='append'`) instead of rewriting the
-    instructions. It's empty otherwise, so the model is sent nothing extra.
+    workspace is below `'operator'` and no `path_authority` zone raises a path to `'operator'`. A change of authority
+    between runs of a conversation, such as Pax's `/trust`, then appends the note, or its withdrawal, to the history
+    (`on_change='append'`) instead of rewriting the instructions. It's empty otherwise, so the model is sent nothing
+    extra.
     """
     note = _DELEGATION_USER_ONLY.format(tool_name=delegate_tool)
 
     def instruction(ctx: RunContext[AgentDepsT]) -> InstructionPart:
-        applies = ctx.workspace.authority != 'operator' and _profile_says(ctx.model, _delegates_unprompted)
+        workspace = ctx.workspace
+        # A zone raised to `'operator'` can hold an `AGENTS.md` that `RepoContext` loads as instructions.
+        applies = (
+            workspace.authority != 'operator'
+            and 'operator' not in path_authority_levels(workspace)
+            and _profile_says(ctx.model, _delegates_unprompted)
+        )
         return InstructionPart(note if applies else '', name='delegation_authority', on_change='append')
 
     return instruction

@@ -1064,6 +1064,28 @@ Available sub-agents:
         [note] = [part.content for part in parts if part.name == 'delegation_authority']
         assert _DELEGATION_USER_ONLY in note
 
+    async def test_a_run_below_operator_authority_with_a_zone_raised_to_operator_gets_no_delegation_note(
+        self, tmp_path: Path
+    ) -> None:
+        """A `path_authority` zone at `'operator'` lets `RepoContext` load `AGENTS.md` as instructions, so it can still
+        ask for delegation and the note isn't sent."""
+        model = TestModel(call_tools=[], profile={'delegates_unprompted': True})
+        (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='none',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        assert any(
+            'Be terse.' in part.content for part in parts if part.id is not None and 'repo_context' in str(part.id)
+        )
+        text = '\n'.join(part.content for part in parts)
+        assert _DELEGATION_RULE in text
+        assert _DELEGATION_USER_ONLY not in text
+
     async def test_a_model_without_the_delegation_rule_gets_no_delegation_note(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
         workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
