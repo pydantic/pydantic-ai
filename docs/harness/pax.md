@@ -540,6 +540,8 @@ file in the folder you start Pax in: it is Pax's own configuration, and Pax load
 trusted (for a repository, its main checkout), whatever the session's workspace is: at startup for a folder saved
 as trusted, or right after you answer **Yes** at the trust question for an undecided one (which lists the `.env`'s
 variable names, never their values). Otherwise it is not loaded, with a notice.
+Trust in your home folder or the filesystem root is never saved, so a `.env` there loads only after a **Yes** in a
+terminal session started there; set its variables in your environment to have them in every run.
 Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
 use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
 move Pax's own folders, pick its browser or set its telemetry endpoint, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,

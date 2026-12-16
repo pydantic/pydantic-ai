@@ -619,6 +619,11 @@ Only the terminal session asks. A headless run (`pax -p`), `pax --web`, `pax acp
 `pax plugins`, `--login`, `pax update` and a run without a terminal have nobody to ask, so there an
 undecided launch directory's `.env` stays unloaded, with the notice.
 
+In your home folder or the filesystem root, no trust decision is saved (see [Folder trust](#folder-trust)),
+so a `.env` there loads only after a **Yes** in a terminal session started there, never in the runs
+above, and the notice says so. To have those variables everywhere, set them in your environment, for
+example by sourcing the `.env` in your shell's startup file.
+
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
 `.env` never moves Pax's own folders, picks its browser or sets its telemetry endpoint: values it sets for
 `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and

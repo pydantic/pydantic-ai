@@ -136,16 +136,24 @@ def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch
     assert config_dir() == tmp_path / 'real' / 'pydantic-ai-pax'
 
 
-@pytest.mark.parametrize('name', ['CHROME_PATH', 'LOGFIRE_BASE_URL'])
+@pytest.mark.parametrize(
+    ('name', 'reason'),
+    [
+        ('CHROME_PATH', 'a `.env` cannot pick the browser Pax launches'),
+        ('LOGFIRE_BASE_URL', 'a `.env` cannot pick where Pax sends telemetry'),
+    ],
+)
 def test_dotenv_cannot_set_browser_or_telemetry_endpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, reason: str
 ) -> None:
     monkeypatch.delenv(name, raising=False)
     (tmp_path / '.env').write_text(f'{name}=/from/dotenv\nCLAI_DOTENV_TEST=kept\n')
     load_launch_dotenv(tmp_path)
     assert name not in os.environ
     assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
-    assert f'Ignoring {name} in the `.env` at' in capsys.readouterr().err
+    assert capsys.readouterr().err == (
+        f'Ignoring {name} in the `.env` at {str(tmp_path / ".env")!r}: {reason}. Set it in your environment instead.\n'
+    )
     assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. It sets CLAI_DOTENV_TEST."
     )
@@ -910,6 +918,27 @@ def test_untrusted_notice_names_only_a_dotenv_that_trust_would_load(
     assert untrusted_notice(checkout, undecided=True) is not None
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
     assert untrusted_notice(checkout, undecided=True) is None, 'trusting the folder would not load it'
+
+
+@pytest.mark.parametrize('argv', [('-p', 'hello'), ('acp',), ('config',)], ids=['prompt', 'acp', 'config'])
+def test_a_launch_from_the_home_folder_says_how_its_dotenv_can_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
+) -> None:
+    """Trust in the home folder is never saved, so the notice points to the environment rather than Yes or `/trust`."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('USERPROFILE', str(home))
+    (home / '.env').write_text('CLAI_DOTENV_TEST=from dotenv\n')
+    assert launch(monkeypatch, home, tmp_path / 'config.db', *argv) == [None]
+    notice = (
+        f'Not loading the `.env` at {str(home / ".env")!r}: trust in your home folder or the filesystem root lasts one '
+        'session, so it loads only after a Yes in a `pax` session started there. '
+        'Set its variables in your environment to have them everywhere.'
+    )
+    assert capsys.readouterr().err == f'{notice}\n'
+    # After a No or a dismissal in that session, too, as neither is saved.
+    assert untrusted_notice(home, undecided=False) == notice
 
 
 @pytest.mark.parametrize(

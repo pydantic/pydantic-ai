@@ -36,6 +36,13 @@ BROWSER_AND_TELEMETRY_VARIABLES = ('CHROME_PATH', 'LOGFIRE_BASE_URL')
 IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES)
 """What a `.env` cannot set: your environment still can."""
 
+_IGNORED_BECAUSE = {
+    **dict.fromkeys(PATH_VARIABLES, "a `.env` cannot move Pax's own folders"),
+    'CHROME_PATH': 'a `.env` cannot pick the browser Pax launches',
+    'LOGFIRE_BASE_URL': 'a `.env` cannot pick where Pax sends telemetry',
+}
+"""Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
+
 PREVIEW_BYTES = 64 * 1024
 """How much of a `.env` the trust prompt reads to name its variables, as it runs before the folder is trusted.
 
@@ -93,15 +100,25 @@ def untrusted_notice(folder: Path, *, undecided: bool) -> str | None:
     """Say that `folder`'s `.env` is not loaded because the folder is not trusted; `None` when it has none to load.
 
     `undecided` is for a folder nobody was asked about yet, which the trust question in a terminal session decides.
-    Otherwise `/trust` is the way to change the decision.
+    Otherwise `/trust` is the way to change the decision. Neither is saved for your home folder or the filesystem
+    root, so there the notice points to your environment instead.
     """
+    from pydantic_ai_pax.runtime.workspace_trust import trust_scope
+
     try:
         path = _launch_dotenv(folder)
+        remembered = path is not None and trust_scope(folder).remembered
     # Unreadable folders have no `.env` to mention.
     except OSError:  # pragma: no cover
         return None
     if path is None:
         return None
+    if not remembered:
+        return (
+            f'Not loading the `.env` at {path!r}: trust in your home folder or the filesystem root lasts one session, '
+            'so it loads only after a Yes in a `pax` session started there. '
+            'Set its variables in your environment to have them everywhere.'
+        )
     if undecided:
         return f'Not loading the `.env` at {path!r}, as its folder is not trusted. Start `pax` there and answer Yes to trust it.'
     return f"Not loading the `.env` at {path!r}, as its folder isn't trusted: `/trust` changes it from the next start."
@@ -192,6 +209,17 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
     return f'{warning} It sets {shown}{more}.{suffix}'
 
 
+def _say_ignored(path: str, ignored: list[str]) -> None:
+    """Say which of `IGNORED_VARIABLES` the `.env` at `path` set and were removed again, one line per reason."""
+    for reason in dict.fromkeys(_IGNORED_BECAUSE[name] for name in ignored):
+        names = [name for name in ignored if _IGNORED_BECAUSE[name] == reason]
+        them = 'it' if len(names) == 1 else 'them'
+        print(
+            f'Ignoring {", ".join(names)} in the `.env` at {path!r}: {reason}. Set {them} in your environment instead.',
+            file=sys.stderr,
+        )
+
+
 def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
@@ -208,11 +236,6 @@ def load_launch_dotenv(folder: Path) -> None:
             ignored = [name for name in IGNORED_VARIABLES if name in unset and name in os.environ]
             for name in ignored:
                 del os.environ[name]
-            if ignored:
-                print(
-                    f"Ignoring {', '.join(ignored)} in the `.env` at {path!r}: it cannot move Pax's own folders. "
-                    'Set it in your environment instead.',
-                    file=sys.stderr,
-                )
+            _say_ignored(path, ignored)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {path or ".env"!r}: {exc}', file=sys.stderr)
