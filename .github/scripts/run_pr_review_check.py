@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
 import re
@@ -188,27 +187,35 @@ SYNTAX_ERROR_CLAIM = re.compile(
 )
 
 
-def parses(head: Path, path: str) -> bool:
-    """Whether the head's copy of a Python file parses on this runner's Python."""
-    file = head / path
-    if not path.endswith(('.py', '.pyi')) or file.is_symlink() or not file.is_file():
+def misquoted_match(finding: ReviewFinding, head: Path | None) -> bool:
+    """Verify the specific `mat` misquote against the reported line, not just a mention of SyntaxError."""
+    if (
+        head is None
+        or finding.side != 'RIGHT'
+        or not finding.path.endswith('.py')
+        or not SYNTAX_ERROR_CLAIM.search(finding.body)
+    ):
         return False
+    quote = re.search(r"""\bmat(['"])""", finding.body)
+    if not quote:
+        return False
+    file = head / finding.path
     try:
-        ast.parse(file.read_bytes(), filename=path)
-    except (SyntaxError, ValueError):
-        # Syntax newer than this runner's Python fails too, so such a file keeps its finding.
+        if not file.is_file() or file.resolve() != file.absolute():
+            return False
+        source = file.read_bytes()
+        line = source.split(b'\n')[finding.line - 1].decode()
+        if (
+            not line.lstrip().startswith('with pytest.raises(')
+            or f', match=f{quote[1]}' not in line
+            or quote[0] in line
+        ):
+            return False
+        # Compile without executing. Parsing alone accepts e.g. a repeated keyword argument.
+        compile(source, finding.path, 'exec', dont_inherit=True)
+    except (IndexError, OSError, RuntimeError, SyntaxError, ValueError):
         return False
     return True
-
-
-def false_syntax_error(finding: ReviewFinding, head: Path | None) -> bool:
-    """A finding on the head's side that reports a syntax error in a Python file that parses."""
-    return (
-        head is not None
-        and finding.side == 'RIGHT'
-        and SYNTAX_ERROR_CLAIM.search(finding.body) is not None
-        and parses(head, finding.path)
-    )
 
 
 def check_result(
@@ -244,17 +251,15 @@ def check_result(
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
             # weakness it did not add. A finding on a file outside this check is misplaced. Only the severity of
-            # either leaves this job, so the publisher can fail a blocking one. So does a syntax error reported in a
-            # Python file that parses, which the model misread.
+            # either leaves this job, so the publisher can fail a blocking one.
             # The labeler reports areas, never findings.
             for finding in [] if check.name == AREA_LABELER.name else result.findings:
-                in_scope = finding.path in files and (finding.side, finding.line) in changed.get(
+                if finding.path not in files or (finding.side, finding.line) not in changed.get(
                     finding.path, frozenset()
-                )
-                if in_scope and not false_syntax_error(finding, head):
-                    findings.append(finding)
-                else:
+                ):
                     dropped[finding.severity] += 1
+                elif check.name != 'tests-and-dependencies' or not misquoted_match(finding, head):
+                    findings.append(finding)
             coverage, private_report = result.coverage, result.private_report
             if check.name == AREA_LABELER.name:
                 areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
@@ -397,8 +402,7 @@ def main() -> None:
     (output / f'{check.name}.json').write_text(result.model_dump_json(), encoding='utf-8')
     print(
         f'{check.name}: {result.outcome}, {len(result.findings)} findings, '
-        f'{sum(result.dropped.values())} dropped (outside its files or the changed lines, or a syntax error the file '
-        f'does not have), {usage.steps} steps, '
+        f'{sum(result.dropped.values())} dropped outside its files or the changed lines, {usage.steps} steps, '
         f'{usage.tokens:,} tokens, {usage.seconds} s'
     )
 

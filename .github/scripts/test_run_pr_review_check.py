@@ -42,7 +42,7 @@ from douwebot_opencode_run import (
     run_with_fallback,
     step_tokens,
 )
-from pr_review_checks import AREA_LABELER, CHECKS, GENERAL, ReviewCheck, changed_files, select
+from pr_review_checks import AREA_LABELER, CHECKS, GENERAL, ReviewCheck, changed_files, check_named, select
 from review_areas import AREAS
 from run_pr_review_check import (
     Usage,
@@ -1499,6 +1499,8 @@ def _finding_result(body: str, *, side: str = 'RIGHT') -> str:
     )
 
 
+TEST_CHECK = check_named('tests-and-dependencies')
+RAISES = "with pytest.raises(ValueError, match=f'A step {item.id!r}'):\n    pass\n"
 MISREAD = "This line is a Python syntax error: `mat'A step {item.id!r}'` has an invalid token."
 
 
@@ -1506,37 +1508,47 @@ MISREAD = "This line is a Python syntax error: `mat'A step {item.id!r}'` has an 
     ('source', 'body', 'side', 'kept'),
     [
         # The misread seen on two PRs: the file has `match=f'...'` and parses.
-        ("with pytest.raises(ValueError, match=f'A step {item.id!r}'):\n    pass\n", MISREAD, 'RIGHT', False),
-        ('x = 1\n', '`pytest.raises(E, mat"...")` is invalid Python: the module fails to import.', 'RIGHT', False),
+        (RAISES, MISREAD, 'RIGHT', False),
+        (RAISES.replace("'", '"'), '`pytest.raises(E, mat"...")` is invalid Python.', 'RIGHT', False),
+        (RAISES + 'f(x=1, x=2)\n', MISREAD, 'RIGHT', True),
+        ('x = 1\n' + RAISES, MISREAD, 'RIGHT', True),
+        (RAISES, 'This expression raises SyntaxError when passed to eval.', 'RIGHT', True),
         # A real syntax error stays.
         ("with pytest.raises(ValueError, mat'A step'):\n    pass\n", MISREAD, 'RIGHT', True),
         # Other findings and the base side are untouched.
         ('x = 1\n', 'This assertion never runs: the fixture skips it.', 'RIGHT', True),
-        ('x = 1\n', MISREAD, 'LEFT', True),
+        (RAISES, MISREAD, 'LEFT', True),
+        ("eval(code)  # pytest.raises(E, match=f'A step')\n", MISREAD, 'RIGHT', True),
     ],
 )
-def test_syntax_error_in_a_file_that_parses_is_dropped(
+def test_only_the_verified_match_misquote_is_ignored(
     tmp_path: Path, source: str, body: str, side: str, kept: bool
 ) -> None:
-    """A model that misreads a line as a syntax error doesn't get to post it on a file that parses."""
+    """A verified misquote neither posts a finding nor fails the publisher as an out-of-scope blocker."""
     head = tmp_path / 'head'
     head.mkdir()
-    (head / 'a.py').write_text(source, encoding='utf-8')
+    (head / 'a.py').write_text('\n\n' + source, encoding='utf-8')
     changed = {'a.py': frozenset({(side, 3)})}
     result, _ = check_result(
-        CHECK, ['a.py'], _stream(tmp_path, _finding_result(body, side=side)), Usage(steps=2), changed=changed, head=head
+        TEST_CHECK,
+        ['a.py'],
+        _stream(tmp_path, _finding_result(body, side=side)),
+        Usage(steps=2),
+        changed=changed,
+        head=head,
     )
-    assert (len(result.findings), sum(result.dropped.values())) == ((1, 0) if kept else (0, 1))
+    assert len(result.findings) == int(kept)
+    assert result.dropped == {}
 
 
 def test_syntax_error_claim_on_a_missing_or_linked_file_stays(tmp_path: Path) -> None:
     """Only a regular Python file in the head that parses can clear the claim."""
     head = tmp_path / 'head'
     head.mkdir()
-    (tmp_path / 'outside.py').write_text('x = 1\n', encoding='utf-8')
+    (tmp_path / 'outside.py').write_text('\n\n' + RAISES, encoding='utf-8')
     (head / 'a.py').symlink_to(tmp_path / 'outside.py')
     result, _ = check_result(
-        CHECK, ['a.py'], _stream(tmp_path, _finding_result(MISREAD)), Usage(steps=2), changed=CHANGED, head=head
+        TEST_CHECK, ['a.py'], _stream(tmp_path, _finding_result(MISREAD)), Usage(steps=2), changed=CHANGED, head=head
     )
     assert len(result.findings) == 1
 
