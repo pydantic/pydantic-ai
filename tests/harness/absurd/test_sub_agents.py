@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from pydantic_ai import Agent
@@ -20,6 +22,22 @@ with try_import() as imports_successful:
     from ._task import checkpoints, reenter_running_task, running_task_context, tool_result
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='absurd-sdk not installed')
+
+_REFUSAL_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
+"""The run-level patch that moves over-budget refusal into the run's own code."""
+
+
+def _before_the_refusal_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the over-budget refusal's patch `False` without recording it, as the code before the patch did.
+
+    Answered where the engine answers, so the run's early ask and `SubAgents`' own read agree. Other patches go through.
+    """
+    patched = AbsurdDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def before(self: AbsurdDurability[Any], patch_id: str) -> bool:
+        return False if patch_id == _REFUSAL_PATCH else await patched(self, patch_id)
+
+    monkeypatch.setattr(AbsurdDurability, '_patched', before)
 
 
 async def test_delegation_runs_in_a_step(absurd: AsyncAbsurd) -> None:
@@ -105,7 +123,8 @@ async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
     """A task recorded before the refusal patch keeps refusing inside the delegate's unit; a new one refuses in the run.
 
     Before the patch nothing asked the replay patch, so no marker was recorded and the over-budget call ran a unit that
-    returned the refusal. Answering `False` without recording a marker records the same task.
+    returned the refusal. Answering `False` without recording a marker records the same task. Replaying it under the
+    patch finds its checkpoints ahead, so it records `False` and keeps that path.
     """
     calls: list[str] = []
     agent = Agent(
@@ -119,12 +138,10 @@ async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
     )
     unit = 'lead__function_toolset__sub_agents.call_tool:delegate_task'
     old_path = ['lead__model.request', unit, 'lead__model.request#2', f'{unit}#2', 'lead__model.request#3']
-
-    async def before_the_patch(ctx: object, patch_id: str) -> bool:
-        return False
+    marker = f'pydantic_ai:patch:{_REFUSAL_PATCH}'
 
     with monkeypatch.context() as before:
-        before.setattr('pydantic_ai_harness.sub_agents._capability.replay_patched', before_the_patch)
+        _before_the_refusal_patch(before)
         async with running_task_context(absurd, 'old', max_attempts=3) as old:
             output = (await agent.run('go')).output
     assert 'exhausted for this run' in output
@@ -135,13 +152,15 @@ async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
     async with reenter_running_task(absurd, old.task_id):
         assert (await agent.run('go')).output == output
     assert calls == []
-    assert list(await checkpoints(absurd, old.task_id)) == old_path
+    replayed = await checkpoints(absurd, old.task_id)
+    assert replayed[marker] is False
+    assert [name for name in replayed if name != marker] == old_path
 
     async with running_task_context(absurd, 'new') as new:
         assert (await agent.run('go')).output == output
     stored = await checkpoints(absurd, new.task_id)
-    assert stored['pydantic_ai:patch:pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'] is True
-    assert [name for name in stored if not name.startswith('pydantic_ai:patch:')] == [
+    assert stored[marker] is True
+    assert [name for name in stored if name != marker] == [
         'lead__model.request',
         unit,
         'lead__model.request#2',
@@ -154,8 +173,9 @@ async def test_over_budget_call_after_the_upgrade_refuses_in_its_own_unit_on_the
 ) -> None:
     """A task recorded before the patch up to its first delegation, resumed after, refuses the next one in a unit.
 
-    The run answers `False` for its whole life, so the live over-budget call is refused inside the delegate's unit
-    rather than in the run's own code, which would record nothing and change the steps its next retry replays.
+    The resumed attempt finds the task's checkpoints ahead, so the run answers `False` for its whole life, and the live
+    over-budget call is refused inside the delegate's unit rather than in the run's own code, which would record
+    nothing and change the steps its next retry replays.
     """
     calls: list[str] = []
     respond = delegating_each(('worker', 'worker'), calls)
@@ -176,12 +196,10 @@ async def test_over_budget_call_after_the_upgrade_refuses_in_its_own_unit_on_the
         ],
     )
     unit = 'lead__function_toolset__sub_agents.call_tool:delegate_task'
-
-    async def before_the_patch(ctx: object, patch_id: str) -> bool:
-        return False
+    marker = f'pydantic_ai:patch:{_REFUSAL_PATCH}'
 
     with monkeypatch.context() as before:
-        before.setattr('pydantic_ai_harness.sub_agents._capability.replay_patched', before_the_patch)
+        _before_the_refusal_patch(before)
         async with running_task_context(absurd, 'old', max_attempts=3) as old:
             with pytest.raises(RuntimeError, match='worker lost'):
                 await agent.run('go')
@@ -195,5 +213,12 @@ async def test_over_budget_call_after_the_upgrade_refuses_in_its_own_unit_on_the
     assert 'exhausted for this run' in output
     assert calls == ['lead', 'lead']
     stored = await checkpoints(absurd, old.task_id)
-    assert list(stored) == ['lead__model.request', unit, 'lead__model.request#2', f'{unit}#2', 'lead__model.request#3']
+    assert stored[marker] is False
+    assert [name for name in stored if name != marker] == [
+        'lead__model.request',
+        unit,
+        'lead__model.request#2',
+        f'{unit}#2',
+        'lead__model.request#3',
+    ]
     assert 'exhausted for this run' in str(tool_result(stored[f'{unit}#2']))
