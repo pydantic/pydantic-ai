@@ -14,12 +14,9 @@ from typing import Literal, Protocol, cast
 import anyio
 from typing_extensions import get_protocol_members
 
+from pydantic_ai._media_types import media_type_for_file_name
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import (
-    Authority,
-    BinaryContent,
-    _media_type_from_file_name,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.messages import Authority, BinaryContent
 
 from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
 from .protocol import (
@@ -1054,7 +1051,7 @@ class Workspace(WorkspaceBackend):
         [`stat`][pydantic_ai.workspaces.Workspace.stat]`(path).size` first to refuse large files.
         """
         data = await self.read_bytes(path)
-        media_type = _media_type_from_file_name(self.paths.basename(path))
+        media_type = media_type_for_file_name(self.paths.basename(path))
         return BinaryContent.narrow_type(BinaryContent(data=data, media_type=media_type))
 
     async def write_text(self, path: str, content: str, *, encoding: str = 'utf-8') -> None:
