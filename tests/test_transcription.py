@@ -829,7 +829,7 @@ async def test_openai_multiple_languages_uses_first_entry_on_single_language_mod
 
 @requires_openai
 def test_openai_profile_defaults():
-    """Pins `_default_profile()` capability flags for `gpt-transcribe`, `gpt-4o-transcribe`, and `whisper-1`."""
+    """Not a VCR test: profile flags are resolved locally at construction before any HTTP request, so a cassette cannot pin them."""
     provider = OpenAIProvider(api_key='test-key')
     gpt_transcribe = OpenAITranscriptionModel('gpt-transcribe', provider=provider)
     assert gpt_transcribe.profile.get('supports_multiple_languages') is True
