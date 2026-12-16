@@ -170,6 +170,7 @@ from ..workspace_fakes import FakeWorkspace
 def test_public_engine_builder_exports() -> None:
     assert durable_exec.__all__ == [
         'BaseDurabilityCapability',
+        'UnitRunner',
         'conversation_id_from_run_id',
         'ToolsetCallToolId',
         'CallableOperationBackend',
@@ -1067,6 +1068,9 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
+        # Whether the consumer read a streamed response to its end, set caller-side just before `after_model_request`
+        # judges it, for `ModelFallback` and the agent's own re-attempt check; a durable hook never sees it.
+        '_stream_reattemptable',
         # Set by `ModelFallback.prepare_model_request` for the first attempt of a new pass and read by
         # `RetryOnModelErrors.prepare_model_request` right after it, both caller-side; a durable hook never sees it.
         '_new_fallback_pass',
@@ -1370,6 +1374,34 @@ async def test_validation_error_crosses_call_tool_result_boundary() -> None:
         unwrap_tool_call_result(payload)
 
 
+@pytest.mark.parametrize('is_async', [False, True])
+async def test_args_validator_signature_matched_args_across_boundary(is_async: bool) -> None:
+    """A validator that mirrors a `*args` tool runs inside the durable unit on JSON-decoded arguments.
+
+    Not a VCR test: it checks argument binding across the JSON codec, which no provider request exercises.
+    """
+    received: list[tuple[Any, ...]] = []
+
+    def typed(ctx: RunContext[None], first: int, /, *rest: int) -> int:
+        return first + sum(rest)
+
+    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received.append((first, rest))
+
+    async def validate_async(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received.append((first, rest))
+
+    toolset = FunctionToolset(tools=[Tool(typed, args_validator=validate_async if is_async else validate)])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['typed']
+
+    args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'first': 1, 'rest': [2, 3]}))
+    await run_args_validator(tool, args, ctx)
+    assert await toolset.call_tool('typed', args, ctx, tool) == 6
+    assert args == {'first': 1, 'rest': [2, 3]}
+    assert received == [(1, (2, 3))]
+
+
 @pytest.mark.parametrize('exc_type', [RunCancelled, RunTimedOut])
 async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[RunCancelled]) -> None:
     """A sub-agent's `RunCancelled` raised in a durable unit is raised again, with its type, on the other side.
@@ -1396,7 +1428,7 @@ class _StartOrderJournalDurability(JournalDurability):
         durable_unit_noun='unit',
         durable_container_noun='journal',
         codec=JSON_CODEC,
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
     )
 
 
@@ -1428,7 +1460,7 @@ async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(st
         '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
         'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
         'units in a different order and read the recorded result of another unit '
-        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        '(see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         if start_order
         else 'live work: 0'
     ]
@@ -1458,7 +1490,7 @@ async def test_in_flight_follows_an_engine_passed_per_run() -> None:
         '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
         'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
         'units in a different order and read the recorded result of another unit '
-        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        '(see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
     ]
 
 

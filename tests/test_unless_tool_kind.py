@@ -139,7 +139,8 @@ def test_an_unloaded_deferred_toolset_that_needs_entering_contributes_no_kinds()
     class NeedsEntering(FunctionToolset[object]):
         entered = 0
 
-        async def __aenter__(self):  # pragma: no cover - the test asserts it's never entered
+        # The test asserts it's never entered.
+        async def __aenter__(self):  # pragma: no cover
             self.entered += 1
             return self
 

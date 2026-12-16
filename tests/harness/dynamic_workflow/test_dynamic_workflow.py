@@ -6,8 +6,10 @@ import asyncio
 import functools
 import importlib.util
 import re
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from importlib.machinery import ModuleSpec
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
@@ -24,6 +26,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools
+from pydantic_ai.durable_exec import UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -53,9 +56,10 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowCall,
     WorkflowResourceLimits,
 )
+from tests.harness._recording_durability import RecordingDurability
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
-from ._concurrent_sub_agents import DeferredStarts
+from ._concurrent_sub_agents import EXPECTED, DeferredStarts, build_orchestrator, summarize_model
 
 requires_jsonschema = pytest.mark.skipif(
     importlib.util.find_spec('jsonschema') is None, reason='jsonschema not installed'
@@ -1490,6 +1494,90 @@ async def test_sub_agents_hit_parent_usage_limits() -> None:
     ctx.usage.requests = 1
     with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
         await _run_script(ts, "await researcher(task='x')", ctx)
+
+
+_T = TypeVar('_T')
+
+
+async def _run_body(body: Callable[[], Awaitable[_T]]) -> _T:
+    return await body()
+
+
+class _UnitDurability(RecordingDurability):
+    """Runs concurrent work as units of its own, as an engine that identifies units by start order does."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        return _run_body
+
+
+@pytest.mark.parametrize('durability', [RecordingDurability, _UnitDurability])
+async def test_durable_sub_agents_charge_usage_against_parent_limits(durability: type[RecordingDurability]) -> None:
+    # In a unit of its own or not, a sub-agent shares the parent's usage live, so limits bound the whole tree.
+    failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[durability()])
+    usages: list[RunUsage] = []
+
+    @failing.tool
+    def step(ctx: RunContext[object]) -> str:
+        usages.append(ctx.usage)
+        return 'next'
+
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=failing)])
+    ctx = replace(_ctx(), root_capability=durability())
+    ctx.usage_limits = UsageLimits(request_limit=2)
+    ctx.usage.requests = 1
+    with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
+        await _run_script(ts, "await failing(task='x')", ctx)
+    assert ctx.usage.requests == 2
+    assert usages[0] is ctx.usage
+
+
+class _FailingUnitDurability(RecordingDurability):
+    """Runs concurrent work as units whose engine fails with an error naming its internals."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[_T]]) -> _T:
+            raise RuntimeError(f'checkpoint mismatch at internal step {key}')
+
+        return run
+
+
+async def test_a_unit_engine_error_stays_on_the_host() -> None:
+    sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_FailingUnitDurability()])
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
+    ctx = replace(_ctx(), root_capability=RecordingDurability())
+    with pytest.raises(ModelRetry) as exc_info:
+        await _run_script(ts, "await sub(task='x')", ctx)
+    assert "sub-agent 'sub' raised RuntimeError" in str(exc_info.value)
+    assert 'internal step' not in str(exc_info.value)
+
+
+async def test_sub_agents_on_an_engine_without_start_order_run_concurrently_under_a_plain_orchestrator() -> None:
+    """Only a delegate on an engine that identifies units by start order needs a durable orchestrator to overlap."""
+    calls: list[str] = []
+    orchestrator = build_orchestrator(RecordingDurability, summarize_model(calls), durable_orchestrator=False)
+    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
+    assert calls[-1] == 'alpha 3'
+
+
+class _StartOrderDurability(RecordingDurability):
+    """An engine that identifies units by start order and can scope them."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[object]) -> bool:  # pragma: no cover
+        # Never asked under a plain orchestrator, which rules out overlap first; if it were, it would allow it.
+        return True
+
+
+async def test_sub_agents_on_a_start_order_engine_run_one_at_a_time_under_a_plain_orchestrator() -> None:
+    """Without a durable orchestrator to name their units, a start-order engine's delegates don't overlap."""
+    calls: list[str] = []
+    orchestrator = build_orchestrator(
+        _StartOrderDurability, summarize_model(calls, alpha_waits_for_beta=False), durable_orchestrator=False
+    )
+    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
+    assert calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
 
 
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:

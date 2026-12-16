@@ -479,8 +479,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
@@ -1585,7 +1591,9 @@ async def _deactivate_in_order(
     """
     errors: list[Exception] = []
     for capability in list(capabilities):
-        ctx._activated_capabilities.pop(id(capability), None)  # pyright: ignore[reportPrivateUsage]
+        # An earlier wrapper may already have deactivated this child through its group.
+        if ctx._activated_capabilities.pop(id(capability), None) is None:  # pyright: ignore[reportPrivateUsage]
+            continue
         try:
             await capability.on_deactivate(_ctx_for_cap(capability, ctx))
         except Exception as error:

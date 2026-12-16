@@ -533,12 +533,14 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
         '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
+        '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
+        '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
     }
     carried_via_derived_key = {
         # Carried as `_capability_state`, the `tool_access='copy'` values a child task starts from, and only when

@@ -34,7 +34,7 @@ from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
-from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
@@ -435,7 +435,7 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
 
 RejectedResponseOutcome: TypeAlias = Literal['retried', 'replaced']
 """What followed a rejected response, as a UI rejection payload's `outcome` reports it: `'retried'` when the model was
-asked again, or `'replaced'` when a capability answered instead."""
+asked again, or `'replaced'` when a capability or another attempt at the request answered instead."""
 
 
 def model_response_rejected_payload(event: ModelResponseRejectedEvent) -> dict[str, Any]:
@@ -890,10 +890,11 @@ class _DefaultUIVisibility(AbstractCapability[AgentDepsT]):
     stream sent.
     """
 
-    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
-    _safe_at_runtime: ClassVar[bool] = True
-
     visibility: ToolUIVisibility
+
+    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [
@@ -1380,6 +1381,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
           [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] is `True`.
         - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] is reset
           unless [`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs] is `False`.
+        - Native tool parts, part-level provider ids and `provider_details` keys outside a short list of labels
+          and signatures are dropped (`strip_provider_part_state=True`), so a later request doesn't continue
+          provider state from the client's copy of an earlier response. Native tool search parts are kept with only
+          their queries and the names of the tools found, so a tool they revealed can still be approved. Keep the
+          history on the server with
+          [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history] or a
+          [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store] to keep that state.
         - Tool calls at the end of the history are kept when they correspond to a resolution in
           `deferred_tool_results`, so human-in-the-loop resumption continues to work.
         - The UI message id that [`load_messages`][pydantic_ai.ui.UIAdapter.load_messages] keeps on each
@@ -1402,6 +1410,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             allowed_file_url_force_download=self.allowed_file_url_force_download,
             allow_uploaded_files=self.allow_uploaded_files,
             strip_workspace_refs=self.strip_workspace_refs,
+            strip_provider_part_state=True,
             resolved_tool_call_ids=resolved_tool_call_ids,
         )
         for message, source in zip(sanitized, sources):

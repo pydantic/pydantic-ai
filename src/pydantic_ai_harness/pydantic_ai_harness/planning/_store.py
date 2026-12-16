@@ -345,10 +345,11 @@ class SqlitePlanStore:
         self._ready = False
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self._database)
+        connection = sqlite3.connect(self._database, timeout=30)
         if not self._ready:
             try:
                 # Fails while another connection holds the database locked.
+                connection.execute('PRAGMA journal_mode = WAL')
                 connection.execute(
                     f'CREATE TABLE IF NOT EXISTS {self._table} ('
                     'session TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL, '

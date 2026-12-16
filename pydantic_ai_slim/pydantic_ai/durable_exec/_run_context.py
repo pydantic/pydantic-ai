@@ -11,7 +11,14 @@ from typing_extensions import TypeVar
 from pydantic_ai import messages as _messages
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
-from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
+from pydantic_ai._run_context import (
+    AnchoredEvidence,
+    CapabilityEventT,
+    CustomEventT,
+    ToolNamePath,
+    _PermissionLayers,  # pyright: ignore[reportPrivateUsage]
+    permission_layers,
+)
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
@@ -78,7 +85,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
 # `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
-# `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span.
+# `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span, and
+# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -92,6 +100,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_tool_name',
     '_dispatched_capability',
     '_answered_by',
+    '_tool_call',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,
@@ -112,6 +121,8 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
+# `_permission_layers` is carried only when the harness set a managed layer for the call, so other payloads are
+# unchanged; `__init__` wraps what arrives, `None` included, in a fresh holder.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
 # has: a payload without them, also from a worker that predates them, opens its spans as before.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
@@ -122,6 +133,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
+    ('_permission_layers', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -182,6 +194,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         for name, wire_type, adapter in _REHYDRATORS:
             if isinstance(value := self.__dict__.get(name), wire_type):
                 self.__dict__[name] = adapter.validate_python(value)
+        if not isinstance(layers := self.__dict__['_permission_layers'], _PermissionLayers):
+            self.__dict__['_permission_layers'] = _PermissionLayers(layers)
         # `dataclasses.replace` rebuilds a context from its instance fields, so only the carried
         # fields (plus the dispatch snapshots) are listed: a copy made inside the unit keeps them.
         setattr(
@@ -396,6 +410,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
+        # Only when the harness set a managed layer for this call, so every other payload is unchanged.
+        if (layers := permission_layers(ctx)) is not None:
+            serialized['_permission_layers'] = layers
         if (tool_def := _dispatched_tool_def(ctx)) is not None:
             # The capability the dispatched tool belongs to, `None` for the application's, which `attributed_to`
             # reads as it would from the tool manager in-process. Carried only when the tool is known, so a unit

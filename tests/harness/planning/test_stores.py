@@ -283,6 +283,23 @@ class TestSqliteSpecifics:
         assert child.parent_id == parent.id
         assert child.depends_on == [parent.id]
 
+    async def test_uses_wal_and_a_long_busy_timeout(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Concurrent sessions share `plan.db`; local SQLite setup with no provider request, so not a VCR test."""
+        database = str(tmp_path / 'p.db')
+        timeouts: list[float] = []
+        connect = sqlite3.connect
+
+        def recording_connect(database: str, timeout: float) -> sqlite3.Connection:
+            timeouts.append(timeout)
+            return connect(database, timeout=timeout)
+
+        monkeypatch.setattr(sqlite3, 'connect', recording_connect)
+        await SqlitePlanStore(database).get_items()
+        monkeypatch.undo()
+        assert timeouts == [30]
+        with closing(sqlite3.connect(database)) as connection:
+            assert connection.execute('PRAGMA journal_mode').fetchone() == ('wal',)
+
     def test_invalid_table_name_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match='invalid table name'):
             SqlitePlanStore(str(tmp_path / 'p.db'), table='bad name;drop')
@@ -299,7 +316,7 @@ class TestSqliteSpecifics:
         opened: list[sqlite3.Connection] = []
         connect = sqlite3.connect
 
-        def connect_without_waiting(database: str) -> sqlite3.Connection:
+        def connect_without_waiting(database: str, timeout: float) -> sqlite3.Connection:
             connection = connect(database, timeout=0, check_same_thread=False)
             opened.append(connection)
             return connection

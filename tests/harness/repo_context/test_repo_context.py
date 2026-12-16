@@ -662,6 +662,34 @@ project
         await cap.before_run(ctx)
         assert 'home' in (_render_capability_instructions(cap, ctx) or '')
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_exclude_files_skips_a_file_for_the_next_filename(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.claude' / 'CLAUDE.md', 'global')
+        _write(tmp_path / 'AGENTS.md', 'home')
+        (tmp_path / 'linked').symlink_to(tmp_path / '.claude')
+        _write(tmp_path / 'repo' / '.claude' / 'CLAUDE.md', 'repo')
+        cap = RepoContext[object](
+            home_dir=tmp_path,
+            filenames=('.claude/CLAUDE.md', 'AGENTS.md'),
+            exclude_files=[str(tmp_path / 'linked' / 'CLAUDE.md')],
+            nested_traversal=False,
+        )
+        ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'repo')))
+        await cap.before_run(ctx)
+        assert _render_capability_instructions(cap, ctx) == snapshot("""\
+<context-file path="../AGENTS.md">
+home
+</context-file>
+
+<context-file path=".claude/CLAUDE.md">
+repo
+</context-file>\
+""")
+
+    def test_exclude_files_rejects_a_single_path(self) -> None:
+        with pytest.raises(UserError, match='takes a sequence of paths'):
+            RepoContext[object](exclude_files='~/.claude/CLAUDE.md')
+
     async def test_walk_up_none_scans_only_the_working_dir(self, tmp_path: Path) -> None:
         (tmp_path / '.git').mkdir()
         _write(tmp_path / 'AGENTS.md', 'repo root')
@@ -1189,6 +1217,27 @@ class TestNestedTraversal:
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert _repo_notes(result.all_messages()) == []
         assert 'SECRET' not in str(result.all_messages())
+
+    async def test_nested_traversal_skips_an_excluded_file(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.claude' / 'CLAUDE.md', 'GLOBAL')
+        _write(tmp_path / '.claude' / 'settings.json', '{}')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {
+                    0: DeltaToolCall(name='read_file', json_args='{"path":".claude/settings.json"}', tool_call_id='x')
+                }
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(exclude_files=['.claude/CLAUDE.md'], nested_inject='contents'),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert 'GLOBAL' not in str(result.all_messages())
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     @pytest.mark.parametrize(

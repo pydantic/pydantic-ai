@@ -392,6 +392,30 @@ async def test_a_deferred_group_activates_and_deactivates_with_its_children() ->
     )
 
 
+@pytest.mark.parametrize('with_capability', [False, True])
+async def test_teardown_does_not_rebuild_validation_context(with_capability: bool) -> None:
+    log: list[str] = []
+
+    def metadata(ctx: RunContext[None]) -> dict[str, bool]:
+        return {'final': bool(ctx.messages and isinstance(ctx.messages[-1], ModelResponse))}
+
+    def validation_context(ctx: RunContext[None]) -> None:
+        # Metadata is resolved once more at the end of a successful run. No validation follows it.
+        assert not (ctx.metadata and ctx.metadata.get('final'))
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[_recorder('audit', log, with_toolset=False)] if with_capability else [],
+        deps_type=type(None),
+        metadata=metadata,
+        validation_context=validation_context,
+    )
+    result = await agent.run('hi')
+    assert result.output == 'done'
+    assert result.metadata == {'final': True}
+    assert log.count('audit: deactivate') == int(with_capability)
+
+
 async def test_a_run_that_fails_still_deactivates() -> None:
     log: list[str] = []
 
@@ -918,6 +942,25 @@ async def test_a_capability_a_per_step_dynamic_capability_drops_deactivates_at_t
             'model request',
         ]
     )
+
+
+@pytest.mark.moves_cache_prefix(reason=_LEAVES_MID_RUN)
+async def test_dropping_a_wrapped_deferred_group_deactivates_each_child_once() -> None:
+    log: list[str] = []
+    group = CombinedCapability[None](
+        [_recorder('one', log, with_toolset=False), _recorder('two', log, with_toolset=False)],
+        id='group',
+        description='A group.',
+        defer_loading=True,
+    )
+    wrapper = WrapperCapability[None](wrapped=group)
+    agent = Agent(
+        FunctionModel(_loads(log, 'group')),
+        capabilities=[DynamicCapability[None](_until_step(wrapper, 1), per_run_step=True)],
+        deps_type=type(None),
+    )
+    await agent.run('hi')
+    assert [line for line in log if line.endswith(': deactivate')] == ['two: deactivate', 'one: deactivate']
 
 
 @pytest.mark.moves_cache_prefix(reason=_LEAVES_MID_RUN)
