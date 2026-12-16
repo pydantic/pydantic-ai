@@ -311,7 +311,7 @@ async def test_a_tool_already_named_like_a_gate_tool_is_refused() -> None:
     taken = FunctionToolset[None](id='other')
 
     @taken.tool_plain(name=DOCS_GATE)
-    def call_docs_tool() -> str:
+    def named_like_the_gate() -> str:
         return 'taken'  # pragma: no cover
 
     agent = Agent(model(Seen()), deps_type=type(None), toolsets=[lowered, taken])

@@ -132,10 +132,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
     Core wraps the whole assembled toolset in this, after every `get_wrapper_toolset` pass and `prepare_tools`, so it
     decides from each step's final definitions (`ToolDefinition.description_authority`): a run whose definitions are
     all the operator's is passed through as it is. The below-operator ones are grouped by `capability_id`, else
-    `toolset_id`, and each group is replaced by `call_<namespace>_tool`; the operator's stay native. A call to a gate
-    tool is dispatched back through a nested `ToolManager` over the same wrapped toolset, so the real tool's hooks,
-    validation, approval and every wrapper apply as for a native call. The catalog of each group is stated in history
-    as data, not sent here: see `catalogs`.
+    `toolset_id`, and each group is replaced by `call_<kind>_<hash>_tool` (see `gate_tool_name`); the operator's stay
+    native. A call to a gate tool is dispatched back through a nested `ToolManager` over the same wrapped toolset, so
+    the real tool's hooks, validation, approval and every wrapper apply as for a native call. The catalog of each group
+    is stated in history as data, not sent here: see `catalogs`.
     """
 
     _groups: dict[str, GateGroup[AgentDepsT]] = field(
