@@ -359,8 +359,8 @@ async def test_combined_toolset_partial_entry_rollback():
     async with combined:
         combined.toolsets = [child, FailingToolset()]
         with pytest.raises(RuntimeError, match='child failed to enter'):
-            async with combined:
-                pytest.fail('Entered despite child failure')
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(combined)
         assert child.active_entries == 1
     assert child.active_entries == 0
 
@@ -434,6 +434,15 @@ async def test_combined_toolset_close_from_another_task():
         async with anyio.create_task_group() as group:
             group.start_soon(enter)
         assert child.active_entries == 1
+    assert child.active_entries == 0
+
+
+async def test_combined_toolset_exit_without_entry():
+    child = TrackingToolset()
+    combined = CombinedToolset([child])
+
+    async with AsyncExitStack() as stack:
+        stack.push_async_exit(combined)
     assert child.active_entries == 0
 
 
