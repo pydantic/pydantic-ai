@@ -6,7 +6,7 @@ fork start without one. It is off by default, since its tools and guidance go wi
 """
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,25 +45,42 @@ _MARKS = {
 """Each status's mark and the theme role its step is painted in; `''` keeps the terminal's colour."""
 
 
+def run_planning(ctx: RunContext[DepsT]) -> Planning[DepsT] | None:
+    """The run's `Planning`, found by type.
+
+    A plan event's `capability_id` is set by whoever emits it, so it doesn't say which `Planning` owns the plan.
+    """
+    return next((cap for cap in ctx.capabilities.values() if isinstance(cap, Planning)), None)
+
+
 @dataclass
 class _TrackedRun:
     """A shown conversation's active run: its store and the plan-changing tool calls queued to render."""
 
-    store: SqlitePlanStore
+    store: PlanStore
     call_ids: set[str] = field(default_factory=set[str])
 
 
 @dataclass
-class _PlanPanels(AbstractCapability[DepsT]):
+class PlanPanels(AbstractCapability[DepsT]):
     """Bind each shown-conversation plan change to its tool call id, and drop state when the run ends."""
 
+    fallback_conversation: Callable[[], str | None] | None = None
+    database: Path | None = None
+    _db_ready: bool = field(default=False, init=False, repr=False)
     _runs: dict[str | None, _TrackedRun] = field(default_factory=dict[str | None, _TrackedRun], init=False, repr=False)
     _panels: dict[str, Sequence[PlanItem]] = field(
         default_factory=dict[str, Sequence[PlanItem]], init=False, repr=False
     )
 
-    def track(self, run_id: str | None, store: SqlitePlanStore) -> None:
+    def track(self, run_id: str | None, store: PlanStore) -> None:
         self._runs[run_id] = _TrackedRun(store)
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        del ctx
+        if self.database is not None and not self._db_ready:
+            await to_thread.run_sync(_create_private, self.database)
+            self._db_ready = True
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         try:
@@ -77,12 +94,28 @@ class _PlanPanels(AbstractCapability[DepsT]):
     async def _changed(
         self, ctx: RunContext[DepsT], event: PlanCreatedEvent | PlanUpdatedEvent | PlanDeletedEvent
     ) -> None:
-        if event.tool_call_id is not None and (tracked := self._runs.get(ctx.run_id)) is not None:
+        if event.tool_call_id is None:
+            return
+        if (tracked := self._runs.get(ctx.run_id)) is not None:
             self._panels[event.tool_call_id] = await tracked.store.get_items()
             tracked.call_ids.add(event.tool_call_id)
+        elif (
+            self.fallback_conversation is not None
+            and ctx.conversation_id == self.fallback_conversation()
+            and (owner := run_planning(ctx)) is not None
+        ):
+            store = owner.resolve_store(ctx)
+            self._runs[ctx.run_id] = _TrackedRun(store, {event.tool_call_id})
+            self._panels[event.tool_call_id] = await store.get_items()
 
     def take(self, tool_call_id: str) -> Sequence[PlanItem] | None:
         return self._panels.pop(tool_call_id, None)
+
+    def render(self, event: AgentStreamEvent) -> RenderableType | None:
+        """The plan panel to draw after `event`, when it is the result of a call that changed the plan."""
+        if isinstance(event, FunctionToolResultEvent) and (items := self.take(event.part.tool_call_id)) is not None:
+            return render_plan_panel(items)
+        return None
 
 
 def render_plan_panel(items: Sequence[PlanItem]) -> Group:
@@ -107,6 +140,12 @@ def _create_private(path: Path) -> None:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
 
 
+async def clear_plan(database: Path | None, conversation_id: str) -> None:
+    """Clear the saved plan for `conversation_id` when `database` exists."""
+    if database is not None and await to_thread.run_sync(database.exists):
+        await SqlitePlanStore(str(database), session=conversation_id).set_items([])
+
+
 class PlanningPlugin(Plugin[NoSettings, DepsT]):
     """Harness `Planning` with a plan per saved conversation, and the plan drawn after each plan tool that changes it."""
 
@@ -115,7 +154,7 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         database = host.settings_database
         self._database = None if database is None else database.with_name(PLAN_DATABASE)
         self._planning = Planning[DepsT](store_resolver=self._store)
-        self._panels = _PlanPanels[DepsT]()
+        self._panels = PlanPanels[DepsT]()
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self._planning, self._panels)
@@ -126,8 +165,7 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
             await to_thread.run_sync(_create_private, self._database)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
-        if self._database is not None and await to_thread.run_sync(self._database.exists):
-            await SqlitePlanStore(str(self._database), session=event.conversation_id).set_items([])
+        await clear_plan(self._database, event.conversation_id)
 
     def _store(self, ctx: RunContext[DepsT]) -> PlanStore:
         """The plan of the conversation on screen; any other run, such as a delegated task's, plans in memory."""
@@ -139,9 +177,4 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         return store
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
-        if (
-            isinstance(event, FunctionToolResultEvent)
-            and (items := self._panels.take(event.part.tool_call_id)) is not None
-        ):
-            return render_plan_panel(items)
-        return None
+        return self._panels.render(event)

@@ -33,13 +33,13 @@ finds no earlier sessions with actionable friction, say so plainly and stop with
 Where a change belongs (pick the narrowest, cheapest form that would have prevented the failure):
 1. A skill (`.agents/skills/` or `.claude/skills/`, or user-level under `~/`) for a workflow with a \
 clear trigger -- loaded only on demand.
-2. A script, test, or hook (`.clai/settings.json` `hooks`) for a deterministic check that should not \
+2. A script, test, or hook (`.pax/settings.json` `hooks`) for a deterministic check that should not \
 be skipped.
 3. A short rule in `AGENTS.md` (or `CLAUDE.md` if the repo uses it) last, because always-on \
 instructions cost context on every turn. Removing or tightening a stale or misleading rule is often \
 better than adding one.
-4. For Pax plugin changes, read the installed customization docs (`read_pax_docs('customization')`) \
-before proposing code.
+4. For Pax plugin changes, read the installed customization docs before proposing code: \
+`load_capability('pax_customization')`, then `read_pax_docs('customization')`.
 
 Proposal:
 - Summarize the evidence (each moment, what failed, what worked, and its citation).

@@ -85,8 +85,8 @@ export interface Dialog {
 /** A tool call `/permissions` holds until the user approves it. */
 export interface ApprovalInfo {
   tool: string
-  action: 'command' | 'write'
-  /** The command, or the path the call writes. */
+  action: 'command' | 'write' | 'tool' | (string & {})
+  /** The command, the path the call writes, or the tool call and its arguments. */
   subject: string
   /** Why the session's permission mode asks. */
   reason: string
@@ -98,8 +98,10 @@ export interface Questions {
   id: string
   questions: QuestionInfo[]
   asker: string | null
-  /** Set when the question asks to approve a held tool call: answer it with one of its labels, or a reason to deny. */
+  /** Details of a call `/permissions` holds, for its card: answer it with one of its labels, or a reason to deny. */
   approval: ApprovalInfo | null
+  /** Set on every approval the server asks for (a held tool call or a plan), which only the user answers. */
+  needs_user_approval: boolean
 }
 
 export interface SessionInfo {
@@ -265,7 +267,7 @@ export type ChatMessage =
 /** The orchestrator chat: sent on connect, as a turn starts, and when it starts over. */
 export interface OrchestratorState {
   type: 'orchestrator_state'
-  /** Whether the `workspaces` plugin is on; the orchestrator runs only then. */
+  /** Whether the `worktrees` plugin is on; the orchestrator runs only then. */
   enabled: boolean
   running: boolean
   /** The model its next turn runs on: the saved default a new session starts with, not a session's own choice. */
@@ -287,6 +289,8 @@ export interface LiveEntry {
   busy: boolean
   title: string | null
   workspace: string
+  /** The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle. */
+  kept: boolean
 }
 
 /** A prompt can steer the running turn; a `/command` or `!` shell line, queued from the terminal, cannot. */
@@ -369,7 +373,8 @@ export type ServerMessage =
   | { type: 'dialog_shown'; id: string; text: string }
   | { type: 'dialog_closed'; id: string }
   | { type: 'theme'; theme: ThemeInfo }
-  | { type: 'sessions' }
+  /** `saved_in`: the workspace of the session whose turn was saved, when that is the change. */
+  | { type: 'sessions'; saved_in: string | null }
   | { type: 'plugins' }
   | { type: 'settings' }
   | { type: 'update'; update: UpdateInfo | null }

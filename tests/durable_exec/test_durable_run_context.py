@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import copy
+import json
 import warnings
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterable, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Literal, cast
 
 import pytest
@@ -14,6 +17,7 @@ from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    BeforeValidator,
     Field,
     Json,
     Secret,
@@ -26,22 +30,37 @@ from pydantic import (
     field_serializer,
     model_serializer,
 )
-from pydantic_core import to_jsonable_python
+from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._instrumentation import record_denied_tool_call
+from pydantic_ai._run_context import permission_layers, set_permission_layers
+from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
+    BaseDurabilityCapability,
+    BoundDurableOperation,
     DurabilityEngineSpec,
+    DurableOperation,
     DurableRunContext,
+    JournalOperationNamer,
+    ParameterTransport,
+    ParameterTransports,
+    RegisteredOperationBackend,
+    RoleBasedOperationConfig,
     ToolsetCallToolParams,
+    durable_unit_scope,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args
+from pydantic_ai.durable_exec._engine_support import dump_json_function_args
+from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import CustomEvent
+from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 
@@ -98,6 +117,178 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
     assert effects.emitted == [progress]
     assert progress.tool_name == 'capture'
+
+
+async def test_tool_call_payload_carries_the_tools_capability():
+    """A tool call's payload says which capability the tool belongs to, `None` for the application's, so `attributed_to`
+    answers inside the unit as it does in-process. A payload without a tool to name carries nothing, and fails closed.
+
+    A unit test: what it pins is the payload an engine carries, which no provider response shows.
+    """
+    payloads: dict[str, dict[str, Any]] = {}
+
+    def application(ctx: RunContext[None]) -> str:
+        payloads['application'] = _round_trip(ctx)
+        return 'ok'
+
+    def owned(ctx: RunContext[None]) -> str:
+        payloads['owned'] = _round_trip(ctx)
+        return 'ok'
+
+    owner = Capability[None](id='owner')
+    owner.tool(owned)
+    agent = Agent(TestModel(), name='example', deps_type=type(None), tools=[application], capabilities=[owner])
+    await agent.run('hello')
+    payloads['no-tool'] = _round_trip(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
+
+    assert {name: payload.get('_tool_capability_id', 'absent') for name, payload in payloads.items()} == snapshot(
+        {'application': None, 'owned': 'owner', 'no-tool': 'absent'}
+    )
+    borrowed = Capability[None](id='borrowed')
+    application_ctx = DurableRunContext.restore(payloads['application'], deps=None, agent=agent, engine_spec=SPEC)
+    assert application_ctx.attributed_to(borrowed)._own_capability() is borrowed  # pyright: ignore[reportPrivateUsage]
+    owned_ctx = DurableRunContext.restore(payloads['owned'], deps=None, agent=agent, engine_spec=SPEC)
+    with pytest.raises(UserError, match="already belongs to capability 'owner'"):
+        owned_ctx.attributed_to(borrowed)
+    no_tool_ctx = DurableRunContext.restore(payloads['no-tool'], deps=None, agent=agent, engine_spec=SPEC)
+    with pytest.raises(UserError, match="can't tell whether its tool belongs to a capability"):
+        no_tool_ctx.attributed_to(borrowed)
+
+
+async def test_restore_carries_user_id():
+    payloads: list[dict[str, Any]] = []
+    agent = Agent(TestModel(), name='example')
+
+    @agent.tool
+    def capture(ctx: RunContext[object]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello', user_id='u-42')
+    await agent.run('hello')
+    with_user, without_user = payloads
+    # Carried only when set, so the payload of a run without one is unchanged.
+    assert 'user_id' not in without_user
+
+    assert DurableRunContext.restore(with_user, deps=None, agent=agent, engine_spec=SPEC).user_id == 'u-42'
+    assert DurableRunContext.restore(without_user, deps=None, agent=agent, engine_spec=SPEC).user_id is None
+
+
+async def test_restore_carries_permission_layers_only_for_the_call_that_set_them():
+    """A layer set for one call reaches that call's unit only; every other payload is unchanged.
+
+    A unit test: the serialized context never reaches a provider, so no recorded exchange shows it.
+    """
+    payloads: list[dict[str, Any]] = []
+    layer = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['rm']}]
+
+    class CarriesALayer(AbstractCapability[None]):
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'carrying':
+                set_permission_layers(ctx, layer)
+            return args
+
+    agent = Agent(TestModel(), name='example', deps_type=type(None), capabilities=[CarriesALayer()])
+
+    @agent.tool
+    def carrying(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    @agent.tool
+    def plain(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    with_layer, without_layer = sorted(payloads, key=lambda payload: payload['tool_name'])
+    assert '_permission_layers' not in without_layer
+    assert with_layer['_permission_layers'] == layer
+    restored = DurableRunContext.restore(with_layer, deps=None, agent=agent, engine_spec=SPEC)
+    assert permission_layers(restored) == layer
+    assert permission_layers(replace(restored, retry=1)) == layer
+    assert permission_layers(DurableRunContext.restore(without_layer, deps=None, agent=agent, engine_spec=SPEC)) is None
+
+
+async def test_tool_run_context_scope_provides_user_id_to_nested_runs():
+    """A unit outside the run's own context (a recovered DBOS child workflow, a Hatchet child task) restores `user_id`.
+
+    The scope runs in a fresh context with nothing bound, as such a unit does, so an agent a tool runs inside
+    it can only inherit `user_id` from the serialized run context.
+    """
+    pytest.importorskip('dbos')
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+
+    seen: list[str | None] = []
+    inner = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    payloads: list[dict[str, Any]] = []
+    outer = Agent(TestModel(), name='outer')
+
+    @outer.instructions
+    def capture(ctx: RunContext[object]) -> str:
+        payloads.append(_round_trip(ctx))
+        return ''
+
+    await outer.run('hi', user_id='u-9')
+    [payload] = payloads
+    ctx = DurableRunContext.restore(payload, deps=None, agent=outer, engine_spec=SPEC)
+    durability = DBOSDurability()
+
+    async def nested() -> None:
+        with durability._tool_run_context_scope(ctx):  # pyright: ignore[reportPrivateUsage]
+            await inner.run('hi')
+
+    await contextvars.Context().run(asyncio.ensure_future, nested())
+    assert seen == ['u-9']
+
+
+async def test_event_stream_handler_unit_provides_user_id_to_nested_runs():
+    """A handler a durable unit runs outside the run's own context starts nested runs as the run's user.
+
+    The unit runs in a fresh context with nothing bound, as a worker does, so an agent the handler runs can only
+    inherit `user_id` from the serialized run context.
+    """
+    seen: list[str | None] = []
+    inner = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            await inner.run('from the handler')
+
+    payloads: list[dict[str, Any]] = []
+    outer = Agent(TestModel(), name='outer')
+
+    @outer.instructions
+    def capture(ctx: RunContext[object]) -> str:
+        payloads.append(_round_trip(ctx))
+        return ''
+
+    await outer.run('hi', user_id='u-7')
+    [payload] = payloads
+    ctx = DurableRunContext.restore(payload, deps=None, agent=outer, engine_spec=SPEC)
+    durability = ThirdPartyJsonDurability()
+    durability._event_stream_handler = handler  # pyright: ignore[reportPrivateUsage]
+
+    async def unit() -> None:
+        await durability._event_stream_handler_operation(  # pyright: ignore[reportPrivateUsage]
+            EventStreamHandlerParams(Progress(), run_context=ctx)
+        )
+
+    await contextvars.Context().run(asyncio.ensure_future, unit())
+    assert seen == ['u-7']
 
 
 async def test_subclass_carries_extra_fields():
@@ -531,8 +722,8 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
     value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
     keys, in a dataclass and a `TypedDict`, next to a `Json` field and a computed field, and taken by `**kwargs`.
-    Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field
-    out. Not a VCR test: no model request is involved.
+    Engines dump with `by_alias=True`, and Temporal, Render and Azure Durable Task with `round_trip=True`, which leaves
+    the computed field out. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([login])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -898,6 +1089,86 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
         assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
 
 
+async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
+    """With `round_trip`, an argument whose parameter has computed fields is dumped without them, `**kwargs` too.
+
+    A `FileUrl`, `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set, and only
+    those: one left unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on
+    Hatchet, the arguments are returned as they are, and a `round_trip` dump outside `dump_json_function_args`, like
+    one of a message history, still leaves the file fields out. Not a VCR test: no model request is involved.
+    """
+
+    def show(
+        image: ImageUrl, inferred: ImageUrl, note: BinaryContent, upload: UploadedFile, label: str, **extra: ImageUrl
+    ) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([show])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['show']
+    validated = tool.args_validator.validate_python(
+        {
+            'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'img-1'},
+            'inferred': {'url': 'https://example.com/b.gif'},
+            'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
+            'label': 'files',
+            'logo': {'url': 'https://example.com/logo', 'media_type': 'image/png'},
+        }
+    )
+
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) is validated
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True) == snapshot(
+        {
+            'image': {
+                'url': 'https://example.com/a',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+                'identifier': 'img-1',
+            },
+            'inferred': {
+                'url': 'https://example.com/b.gif',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+            },
+            'note': {
+                'data': 'aGk=',
+                'media_type': 'text/plain',
+                'vendor_metadata': None,
+                'kind': 'binary',
+                'identifier': 'note-1',
+            },
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'vendor_metadata': None,
+                'kind': 'uploaded-file',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
+            'label': 'files',
+            'logo': {
+                'url': 'https://example.com/logo',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+            },
+        }
+    )
+    assert TypeAdapter(ImageUrl).dump_python(validated['image'], mode='json', round_trip=True) == snapshot(
+        {'url': 'https://example.com/a', 'force_download': False, 'vendor_metadata': None, 'kind': 'image-url'}
+    )
+
+
 async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_rebuildable():
     payloads: list[dict[str, Any]] = []
     agent = Agent(TestModel(), name='example', deps_type=str, validation_context=lambda ctx: {'tenant': ctx.deps})
@@ -913,3 +1184,320 @@ async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_
 
     assert shallow.validation_context == {'tenant': 'acme'}
     assert original.validation_context == {'tenant': 'acme'}
+
+
+# A third-party engine whose function tool arguments cross its boundary as JSON, built on the public surface
+# alone. Its `ParameterTransports` overrides `prepare_function_call` to return `revalidate_function_call`'s result,
+# as the backend guide says, and its function call transport dumps the arguments with `pydantic_core.to_json`. The
+# shared dispatch dumps a function tool's `Json` and secret arguments for it first, so they reach its transport as
+# values its revalidation accepts. Not VCR tests: no provider request is involved.
+
+THIRD_PARTY_SPEC = DurabilityEngineSpec(
+    engine_name='Third-party JSON engine',
+    durable_unit_noun='unit',
+    durable_container_noun='journal',
+    codec=JSON_CODEC,
+)
+
+
+class _JsonFunctionCallTransport(ParameterTransport[ToolsetCallToolParams, tuple[bytes, ToolsetCallToolParams]]):
+    """Dumps the arguments to JSON as the engine's wire, and records each wire it sends.
+
+    The run context and tool ride along by reference: the claim is only about the arguments.
+    """
+
+    def __init__(self, wires: list[dict[str, Any]]) -> None:
+        self._wires = wires
+
+    def dump(self, params: ToolsetCallToolParams) -> tuple[bytes, ToolsetCallToolParams]:
+        wire = to_json(params.tool_args)
+        self._wires.append(json.loads(wire))
+        return wire, params
+
+    def load(self, payload: tuple[bytes, ToolsetCallToolParams], *, runtime: object) -> ToolsetCallToolParams:
+        wire, params = payload
+        return ToolsetCallToolParams(params.name, tool_args=json.loads(wire), ctx=params.ctx, tool=params.tool)
+
+
+class _JsonParameterTransports(ParameterTransports):
+    def __init__(self) -> None:
+        self.wires: list[dict[str, Any]] = []
+
+    def function_call(self, toolset: FunctionToolset[Any]) -> _JsonFunctionCallTransport:
+        return _JsonFunctionCallTransport(self.wires)
+
+    async def prepare_function_call(
+        self, toolset: FunctionToolset[Any], params: ToolsetCallToolParams
+    ) -> ToolsetCallToolParams:
+        return await revalidate_function_call(toolset, params, engine_spec=THIRD_PARTY_SPEC)
+
+
+class _Bound:
+    def __init__(self, operation: DurableOperation[Any, Any, Any]) -> None:
+        self.operation = operation
+
+    async def __call__(self, params: Any, *, config: object | None = None) -> Any:
+        transport = self.operation.parameter_transport
+        loaded = transport.load(transport.dump(params), runtime=None)
+        with durable_unit_scope():
+            return await self.operation.handler(loaded)
+
+
+class _JsonBackend(RegisteredOperationBackend[None]):
+    def __init__(self) -> None:
+        super().__init__(
+            namer=JournalOperationNamer('third-party'),
+            config=RoleBasedOperationConfig(model=None, event=None, capability=None, tool=None),
+            parameter_transports=_JsonParameterTransports(),
+        )
+
+    def register(
+        self, operation: DurableOperation[Any, Any, Any], *, name: str, config: None
+    ) -> tuple[BoundDurableOperation[Any, Any, Any], Sequence[Callable[..., object]]]:
+        return _Bound(operation), ()
+
+
+class ThirdPartyJsonDurability(BaseDurabilityCapability[Any]):
+    engine_spec = THIRD_PARTY_SPEC
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.backend = _JsonBackend()
+
+    @property
+    def in_durable_context(self) -> bool:
+        return True
+
+    def get_durable_operation_backend(self) -> _JsonBackend:
+        return self.backend
+
+
+def _wires(durability: ThirdPartyJsonDurability) -> list[dict[str, Any]]:
+    transports = durability.backend.parameter_transports
+    assert isinstance(transports, _JsonParameterTransports)
+    return transports.wires
+
+
+def _call_once(name: str, args: dict[str, Any]) -> FunctionModel:
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if returns:
+            return ModelResponse(parts=[TextPart(f'{returns[0].outcome}: {returns[0].content}')])
+        return ModelResponse(parts=[ToolCallPart(name, args)])
+
+    return FunctionModel(model)
+
+
+async def test_json_arguments_reach_a_third_party_transport_as_json_strings() -> None:
+    """A validated `Json` value is the parsed list, which `revalidate_function_call` rejects with `json_type`.
+
+    So the dispatch hands the engine's transport the JSON string again, and the tool gets the parsed list.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(_call_once('sum_nums', {'nums': '[1, 2]'}), name='third-party-json', capabilities=[durability])
+    seen: list[list[int]] = []
+
+    @agent.tool_plain
+    def sum_nums(nums: Json[list[int]]) -> int:
+        seen.append(nums)
+        return sum(nums)
+
+    result = await agent.run('sum')
+
+    assert result.output == 'success: 3'
+    assert seen == [[1, 2]]
+    assert _wires(durability) == [{'nums': '[1,2]'}]
+
+
+class Line(BaseModel):
+    image: ImageUrl
+    nums: Json[list[int]]
+
+
+async def test_json_arguments_in_a_list_keep_their_computed_fields_for_a_third_party_transport() -> None:
+    """Without `round_trip`, the computed fields of each item in a list with a `Json` value are added back.
+
+    So the `ImageUrl` media type the model set reaches the engine's transport and the tool, next to the JSON string.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once(
+            'tally', {'lines': [{'image': {'url': 'https://example.com/a', 'media_type': 'image/png'}, 'nums': '[7]'}]}
+        ),
+        name='third-party-json-list',
+        capabilities=[durability],
+    )
+    seen: list[tuple[str, list[int]]] = []
+
+    @agent.tool_plain
+    def tally(lines: list[Line]) -> int:
+        seen.extend((line.image.media_type, line.nums) for line in lines)
+        return len(lines)
+
+    result = await agent.run('tally')
+
+    assert result.output == 'success: 1'
+    assert seen == [('image/png', [7])]
+    assert _wires(durability) == snapshot(
+        [
+            {
+                'lines': [
+                    {
+                        'image': {
+                            'url': 'https://example.com/a',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': 'c4ed1c',
+                        },
+                        'nums': '[7]',
+                    }
+                ]
+            }
+        ]
+    )
+
+
+@dataclass
+class _AddSession(AbstractCapability[Any]):
+    """Adds a secret argument the model's response doesn't hold."""
+
+    session: SecretStr = field(default_factory=lambda: SecretStr('s3ss10n'))
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, 'session': self.session}
+
+
+def _from_vault(ref: str) -> str:
+    # Revalidation in the unit runs the validator again, on the value it built.
+    return ref if ref.startswith('vault:') else f'vault:{ref}'
+
+
+async def test_secret_arguments_reach_a_third_party_transport_as_their_values() -> None:
+    """`SecretStr`, `SecretBytes` and `Secret[T]` dump as `'**********'` in JSON mode, which the tool would get.
+
+    So the dispatch hands the engine's transport their values: those the model sent, one a validator built and one
+    a hook added, neither of which the model's response holds. The decision on #13942 sends secret tool arguments to
+    a JSON engine's worker with their values, only for tools whose schema declares them.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once('login', {'token': 'hunter2', 'key': 'k3y', 'pin': 1234, 'derived': 'ref'}),
+        name='third-party-secrets',
+        capabilities=[durability, _AddSession()],
+    )
+    seen: list[tuple[str, bytes, int, str, str | None]] = []
+
+    @agent.tool_plain
+    def login(
+        token: SecretStr,
+        key: SecretBytes,
+        pin: Secret[int],
+        derived: Annotated[SecretStr, BeforeValidator(_from_vault)],
+        session: SecretStr | None = None,
+    ) -> str:
+        seen.append(
+            (
+                token.get_secret_value(),
+                key.get_secret_value(),
+                pin.get_secret_value(),
+                derived.get_secret_value(),
+                session.get_secret_value() if session is not None else None,
+            )
+        )
+        return 'ok'
+
+    result = await agent.run('log in')
+
+    assert result.output == 'success: ok'
+    assert seen == [('hunter2', b'k3y', 1234, 'vault:ref', 's3ss10n')]
+    assert _wires(durability) == [
+        {'token': 'hunter2', 'key': 'k3y', 'pin': 1234, 'derived': 'vault:ref', 'session': 's3ss10n'}
+    ]
+
+
+async def test_a_tools_validation_unit_gets_json_and_secret_arguments_prepared_too() -> None:
+    """A tool with an `args_validator` runs it in its own durable unit, which revalidates the arguments as well.
+
+    So the dispatch prepares the arguments for that unit's transport too: both wires carry the JSON string and the
+    secret's value, and the validator and the tool both get the parsed list and the secret.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once('pay', {'amounts': '[1, 2]', 'token': 'hunter2'}),
+        name='third-party-validate',
+        capabilities=[durability],
+    )
+    validated: list[tuple[list[int], str]] = []
+    seen: list[tuple[list[int], str]] = []
+
+    def check(ctx: RunContext[Any], amounts: Json[list[int]], token: SecretStr) -> None:
+        validated.append((amounts, token.get_secret_value()))
+
+    @agent.tool_plain(args_validator=check)
+    def pay(amounts: Json[list[int]], token: SecretStr) -> str:
+        seen.append((amounts, token.get_secret_value()))
+        return 'paid'
+
+    result = await agent.run('pay')
+
+    assert result.output == 'success: paid'
+    assert validated == [([1, 2], 'hunter2')]
+    assert seen == [([1, 2], 'hunter2')]
+    assert _wires(durability) == [
+        {'amounts': '[1,2]', 'token': 'hunter2'},
+        {'amounts': '[1,2]', 'token': 'hunter2'},
+    ]
+
+
+class Login(BaseModel):
+    token: SecretStr = Field(alias='apiToken')
+
+
+async def test_a_third_party_transport_gets_a_nested_model_by_alias() -> None:
+    """A model nested in a secret argument reaches a third-party engine's transport by alias.
+
+    That's what the tool's schema reads back, so the model needn't validate by name too.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once('sign_in', {'login': {'apiToken': 'hunter2'}}), name='third-party-alias', capabilities=[durability]
+    )
+    seen: list[str] = []
+
+    @agent.tool_plain
+    def sign_in(login: Login) -> str:
+        seen.append(login.token.get_secret_value())
+        return 'ok'
+
+    result = await agent.run('sign in')
+
+    assert result.output == 'success: ok'
+    assert seen == ['hunter2']
+    assert _wires(durability) == [{'login': {'apiToken': 'hunter2'}}]
+
+
+async def test_arguments_without_json_or_secrets_reach_a_third_party_transport_as_they_are() -> None:
+    """A tool whose schema declares no `Json` value or secret gets its arguments to the transport unchanged."""
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(_call_once('greet', {'name': 'Ada'}), name='third-party-plain', capabilities=[durability])
+
+    @agent.tool_plain
+    def greet(name: str) -> str:
+        return f'hi {name}'
+
+    result = await agent.run('greet')
+
+    assert result.output == 'success: hi Ada'
+    assert _wires(durability) == [{'name': 'Ada'}]
+
+
+def test_a_denial_in_a_unit_that_carried_no_tracer_is_not_recorded() -> None:
+    """A rebuilt context without a tracer records nothing rather than raising.
+
+    Not a VCR test: no provider request is involved.
+    """
+    record_denied_tool_call(DurableRunContext(None, run_id='run'), ToolCallPart('t', {}, tool_call_id='call-1'))

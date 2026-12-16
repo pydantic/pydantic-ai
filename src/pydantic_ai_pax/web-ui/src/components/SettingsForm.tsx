@@ -2,15 +2,13 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from '../api'
 import type { JsonValue, PluginForm } from '../protocol'
 import { type Field, fields, same, shown } from '../settings'
-import { CheckIcon } from './icons'
+import { useSavedFlash } from '../hooks'
+import { SettingRowLayout, ToggleSwitch } from './FormControls'
+import { errorMessage } from '../format'
 
 /** Save one setting, or reset it to its default with `undefined`. */
 type Save = (value: JsonValue | undefined) => void
 type Invalid = (message: string) => void
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 /** A plugin's settings, one row per field of its settings model; each change saves at once, as its terminal menu does. */
 export function SettingsForm({
@@ -27,7 +25,7 @@ export function SettingsForm({
   const rows = useMemo(() => fields(form.json_schema), [form.json_schema])
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState<string | null>(null)
-  const [saved, setSaved] = useState<string | null>(null)
+  const [saved, flash] = useSavedFlash()
 
   const invalid = (key: string) => (text: string) => setErrors((current) => ({ ...current, [key]: text }))
 
@@ -36,12 +34,11 @@ export function SettingsForm({
     try {
       await (value === undefined ? api.pluginSettings(plugin, {}, [key]) : api.pluginSettings(plugin, { [key]: value }))
       setErrors((current) => Object.fromEntries(Object.entries(current).filter(([name]) => name !== key)))
-      setSaved(key)
-      window.setTimeout(() => setSaved((current) => (current === key ? null : current)), 1600)
+      flash(key)
     } catch (error) {
       const rejected = error instanceof ApiError ? Object.entries(error.fields) : []
       if (rejected.length === 0) {
-        onError(message(error))
+        onError(errorMessage(error))
         return
       }
       // A path such as `token.name` belongs to the `token` row.
@@ -104,36 +101,18 @@ function SettingRow({
   const id = useId()
   const resettable = field.default !== undefined && !same(value, field.default)
   const inline = INLINE.has(field.control.kind)
-  const editor = <Editor id={id} field={field} value={value} readOnly={readOnly} onSave={onSave} onInvalid={onInvalid} />
   return (
-    <div className={`setting ${inline ? 'inline' : ''} ${error ? 'invalid' : ''}`}>
-      <div className="setting-info">
-        <div className="setting-head">
-          <label className="setting-label" htmlFor={id}>
-            {field.label}
-          </label>
-          <code className="setting-key">{field.key}</code>
-          {state === 'saving' && <span className="setting-state">Saving…</span>}
-          {state === 'saved' && (
-            <span className="setting-state saved">
-              <CheckIcon size={12} /> Saved
-            </span>
-          )}
-          {resettable && !readOnly && (
-            <button className="setting-reset" onClick={() => onSave(undefined)} title={`Reset to ${shown(field.default)}`}>
-              Reset
-            </button>
-          )}
-        </div>
-        {field.description && <p className="setting-description">{field.description}</p>}
-      </div>
-      <div className="setting-control">{editor}</div>
-      {error && (
-        <p className="setting-error" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
+    <SettingRowLayout
+      htmlFor={id}
+      label={field.label}
+      settingKey={field.key}
+      description={field.description}
+      state={state}
+      reset={resettable && !readOnly ? { to: shown(field.default), onReset: () => onSave(undefined) } : undefined}
+      inline={inline}
+      error={error}
+      control={<Editor id={id} field={field} value={value} readOnly={readOnly} onSave={onSave} onInvalid={onInvalid} />}
+    />
   )
 }
 
@@ -155,18 +134,7 @@ function Editor({
   const control = field.control
   switch (control.kind) {
     case 'switch':
-      return (
-        <button
-          id={id}
-          className={`toggle ${value === true ? 'on' : ''}`}
-          role="switch"
-          aria-checked={value === true}
-          disabled={readOnly}
-          onClick={() => onSave(value !== true)}
-        >
-          <span />
-        </button>
-      )
+      return <ToggleSwitch id={id} on={value === true} disabled={readOnly} onClick={() => onSave(value !== true)} />
     case 'choice': {
       const index = control.options.findIndex((option) => same(option, value))
       return (

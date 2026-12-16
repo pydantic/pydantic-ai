@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 from collections import Counter
 from functools import partial
 
@@ -20,12 +19,13 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     ToolOutput,
     color_system,
     inspection_argument,
+    render_to_ansi,
     terminal_text,
     tool_arguments_text,
 )
 
 _FILE, _LISTING, _SEARCH = ('file', 'files'), ('listing', 'listings'), ('search', 'searches')
-_NOUNS: dict[str, tuple[str, str]] = {
+GATHERING_NOUNS: dict[str, tuple[str, str]] = {
     'read_file': _FILE,
     'file_info': _FILE,
     'list_directory': _LISTING,
@@ -35,7 +35,7 @@ _NOUNS: dict[str, tuple[str, str]] = {
     'grep': _SEARCH,
 }
 
-GATHERING_TOOLS = frozenset(_NOUNS)
+GATHERING_TOOLS = frozenset(GATHERING_NOUNS)
 """Tools whose consecutive calls share one line: harness `FileSystem`'s `READ_ONLY_TOOL_NAMES`, each with its noun."""
 
 
@@ -51,22 +51,23 @@ def explored_ansi(*, source: str, width: int, colors: ColorSystemName | None, ex
     stream console's colour system; see `render_markdown`.
     """
     calls = [line.partition('\t')[::2] for line in source.splitlines() if line]
-    counts = Counter(_NOUNS[name] for name, _ in calls)
+    counts = Counter(GATHERING_NOUNS[name] for name, _ in calls)
     summary = ', '.join(f'{count} {one if count == 1 else many}' for (one, many), count in counts.items())
     muted, accent = theme.color(theme.MUTED), theme.color(theme.ACCENT)
-    output = io.StringIO()
-    console = Console(file=output, force_terminal=True, color_system=colors, width=width)
     head = Text.assemble(('● ', muted), ('Explored', accent), (f' {summary}', muted))
     if not expanded and head.cell_len + len(EXPAND_HINT) + 3 <= width:
         head.append(f' · {EXPAND_HINT}', style=muted)
-    console.print(head, overflow='ellipsis', no_wrap=True)
-    if expanded:
-        for index, (name, argument) in enumerate(calls):
-            # Printed whole: the transcript wraps it, so a long path stays readable.
-            console.print(_call_row(name, argument, first=index == 0), no_wrap=True, overflow='ignore', crop=False)
-    if source.endswith('\n\n'):
-        console.print()
-    return output.getvalue()
+
+    def draw(console: Console) -> None:
+        console.print(head, overflow='ellipsis', no_wrap=True)
+        if expanded:
+            for index, (name, argument) in enumerate(calls):
+                # Printed whole: the transcript wraps it, so a long path stays readable.
+                console.print(_call_row(name, argument, first=index == 0), no_wrap=True, overflow='ignore', crop=False)
+        if source.endswith('\n\n'):
+            console.print()
+
+    return render_to_ansi(draw, width=width, colors=colors)
 
 
 def _call_row(name: str, argument: str, *, first: bool) -> Text:

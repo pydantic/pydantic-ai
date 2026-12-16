@@ -23,7 +23,11 @@ _PAX_DOCS: dict[str, tuple[str, str]] = {
     'plugins': (
         'PLUGINS.md',
         'The plugin contract: MCP servers, credentials, the built-in plugins and integrations, and '
-        'writing, installing, and testing plugins.',
+        'installing and managing plugins.',
+    ),
+    'writing-plugins': (
+        'docs/writing-plugins.md',
+        'Writing plugins: everything a `Plugin` declares, what its `PluginHost` reaches, and testing it.',
     ),
     'customization': (
         'pydantic_ai_pax/customization.md',
@@ -38,9 +42,13 @@ Docs outside the package are copied into `pydantic_ai_pax/_docs/` by the wheel's
 """
 
 _HARNESS_DOCS = (
+    'advisor',
+    'announce_current_time',
     'ask_user',
     'boxd_sandbox',
     'boxlite_sandbox',
+    'bubblewrap_sandbox',
+    'cdp_browser',
     'code_mode',
     'coder',
     'compaction',
@@ -56,33 +64,50 @@ _HARNESS_DOCS = (
     'google_workspace',
     'grain',
     'guardrails',
+    'ipython_code_mode',
+    'keenable',
     'kubernetes_sandbox',
+    'label_cross_model_history',
     'linear',
     'logfire_mcp',
+    'macroscope',
+    'memory',
     'modal_sandbox',
     'notion',
     'opensandbox_sandbox',
     'ordinal',
+    'peers',
     'permissions',
+    'plan_mode',
     'planning',
+    'playwright',
     'posthog',
+    'pydantic_ai_docs',
     'pylon',
     'refine_output',
+    'repair_tool_arguments',
     'render_sandbox',
     'repo_context',
+    'report_stale_files',
+    'report_tool_errors',
     'require_verification',
     'shell',
     'skills',
     'slack',
     'smart_search',
     'smol_sandbox',
+    'spend_limits',
     'sprites_sandbox',
     'step_persistence',
     'sub_agents',
+    'timers',
     'tool_call_judge',
+    'tool_output_limits',
+    'warn_on_cache_busts',
+    'work_log',
     'wrap_up_at_limits',
 )
-"""The harness capabilities Pax uses, whose READMEs ship in the `pydantic-ai-harness` package."""
+"""The harness capabilities Pax uses, `Coder`'s included, whose READMEs ship in the `pydantic-ai-harness` package."""
 
 _DOC_IDS = (*_PAX_DOCS, *(f'harness/{name}' for name in _HARNESS_DOCS))
 

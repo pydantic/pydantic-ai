@@ -68,6 +68,32 @@ pytestmark = []
 class TestBeforeOutputValidate:
     """before_output_validate can transform raw output before parsing."""
 
+    async def test_works_on_own_copy_of_args(self):
+        """The output validation stage works on its own copy of the call arguments.
+
+        Not a VCR test: argument copying is in-memory framework behavior.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert info.output_tools
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'value': 1})])
+
+        @dataclass
+        class EditArgsCap(AbstractCapability[Any]):
+            async def before_output_validate(
+                self, ctx: RunContext[Any], *, output_context: OutputContext, output: str | dict[str, Any]
+            ) -> str | dict[str, Any]:
+                assert isinstance(output, dict)
+                output['value'] = 2
+                return output
+
+        agent = Agent(FunctionModel(model_fn), output_type=MyOutput, capabilities=[EditArgsCap()])
+        result = await agent.run('hi')
+
+        assert result.output == MyOutput(value=2)
+        call = next(part for m in result.all_messages() for part in m.parts if isinstance(part, ToolCallPart))
+        assert call.args == {'value': 1}
+
     async def test_structured_prompted_output(self):
         """before_output_validate transforms raw text before Pydantic validation for PromptedOutput."""
 

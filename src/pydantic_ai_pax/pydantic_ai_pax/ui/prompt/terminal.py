@@ -3,7 +3,7 @@
 import io
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from anyio import CancelScope, Event, create_task_group
 from prompt_toolkit import PromptSession
@@ -19,7 +19,9 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import color_system
 from pydantic_ai_pax.ui.terminal_background import drain_late_reply
+from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.cli.self_update import WebHandoff
@@ -43,6 +45,11 @@ class _Nowhere(io.StringIO):
 NOWHERE = _Nowhere()
 
 
+def is_hidden(console: Console) -> bool:
+    """Whether `console` belongs to a session the terminal does not show."""
+    return console.file is NOWHERE
+
+
 class Terminal(Generic[DepsT, OutputT]):
     """The terminal Pax runs in, showing one live session of its process at a time.
 
@@ -64,6 +71,8 @@ class Terminal(Generic[DepsT, OutputT]):
         self.history = history
         self.images = ImageInput()
         """Images pasted for the next prompt of the session shown."""
+        self.title_state = TerminalTitleState()
+        """OSC 0 title-stack ownership shared across the sessions this terminal shows."""
         self.editor: LivePrompt | None = None
         """The editor, while `drive` runs and the console is a terminal."""
         self.prompt: PromptSession[str] | None = None
@@ -85,7 +94,7 @@ class Terminal(Generic[DepsT, OutputT]):
     def session_console(self) -> Console:
         """A console for a session this terminal may show later: it prints nowhere until then, in its colours."""
         return Console(
-            file=NOWHERE, color_system=_color_system(self.console), legacy_windows=self.console.legacy_windows
+            file=NOWHERE, color_system=color_system(self.console), legacy_windows=self.console.legacy_windows
         )
 
     def attach(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
@@ -105,8 +114,10 @@ class Terminal(Generic[DepsT, OutputT]):
 
     async def show(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
         """Show `runtime`, live in this process, as `/resume` would: on a clear screen, with its history."""
+        previous = self._shown()
         with runtime.redrawn():
-            self.attach(runtime)
+            async with previous.screen.releasing():
+                self.attach(runtime)
             await runtime.sessions.show_resumed()
             runtime.console.print(
                 f'Showing session {runtime.session.conversation_id}, which is live in this Pax.', markup=False
@@ -160,7 +171,7 @@ class Terminal(Generic[DepsT, OutputT]):
             yield
             return
         drain_late_reply()  # Just before the editor reads keys, the last moment a late reply can be told apart.
-        self.editor = LivePrompt(
+        editor = self.editor = LivePrompt(
             console=self.console,
             commands=self._shown().commands,
             history=self.history,
@@ -169,11 +180,13 @@ class Terminal(Generic[DepsT, OutputT]):
             toolbar=lambda: self._shown().status.toolbar(width=self.console.width),
             steer=lambda text: self._shown().steer(text),
             run_now=lambda text: self._shown().run_now(text),
+            selected=lambda spans: self._shown().select(spans),
             transcript=self.transcript,
             chords={
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),
                 'ctrl-b': lambda: self._shown().tasks.promote(),
             },
+            toggle_plan_mode=lambda: self._shown().plan_mode.toggle(),
             pinned=lambda: self._shown().speculation.row(),
             spinner=lambda: self._shown().spinners.active(),
             panel=lambda glyph: (*self._shown().tasks.rows(glyph), *self._shown().forks.rows(glyph)),
@@ -193,9 +206,21 @@ class Terminal(Generic[DepsT, OutputT]):
             full_screen=self._shown().context.settings.full_screen,
         )
         try:
-            async with self.editor.opened():
-                self._shown().bind(self.editor)
-                yield
+            async with editor.opened():
+                self._shown().bind(editor)
+                live_segment = self._shown().status.live()
+
+                def repaint_live() -> None:
+                    nonlocal live_segment
+                    if (current := self._shown().status.live()) != live_segment:
+                        live_segment = current
+                        editor.paint()
+
+                unsubscribe = home.process.live.subscribe(repaint_live)
+                try:
+                    yield
+                finally:
+                    unsubscribe()
         finally:
             self._shown().bind(None)
             self.editor = None
@@ -225,11 +250,3 @@ class Terminal(Generic[DepsT, OutputT]):
         prompt.key_bindings = self.images.bindings()
         prompt.app.on_reset += self.images.resume_notice
         return prompt
-
-
-def _color_system(console: Console) -> Literal['standard', '256', 'truecolor', 'windows'] | None:
-    match console.color_system:
-        case 'standard' | '256' | 'truecolor' | 'windows' as system:
-            return system
-        case _:
-            return None

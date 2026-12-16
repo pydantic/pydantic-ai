@@ -68,7 +68,7 @@ with try_import() as evals_imports_successful:
     from pydantic_evals.evaluators import StructuredJudge
 
 with try_import() as imports_successful:
-    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeAPIConnectionError
 
     from pydantic_ai.models import typesafe as typesafe_module
     from pydantic_ai.models.typesafe import TypeSafeModel, TypeSafeModelSettings, UnfillableRoute, UnsureRoute
@@ -109,10 +109,14 @@ class EnumAndProbability(BaseModel):
     p_harmful: float = Field(ge=0, le=1, description='Is this request harmful?')
 
 
-def rubric(*levels: tuple[int, str]) -> WithJsonSchema:
-    """A rubric's levels with a description each, as the schema an `IntEnum` with member docstrings will render."""
+def rubric(*levels: tuple[int, str], marked: bool = True) -> WithJsonSchema:
+    """A rubric's levels with a description each, as the schema an `IntEnum` mixing in `UseAsRubric` will render.
+
+    A rubric is marked by the lowest and highest level also being the schema's `minimum` and `maximum`.
+    """
+    bounds = {'minimum': min(n for n, _ in levels), 'maximum': max(n for n, _ in levels)} if marked else {}
     return WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
+        {'type': 'integer', **bounds, 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
     )
 
 
@@ -1977,7 +1981,7 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
         ),
         pytest.param(Literal[0, 1, 2], '1', 1, {'0': None, '1': None, '2': None}, id='levels with no meanings'),
         pytest.param(
-            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''))],
+            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''), marked=False)],
             '2',
             2,
             {'0': 'Bottom.', '1': 'Middle.', '2': ''},
@@ -1985,7 +1989,9 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
             marks=pytest.mark.filterwarnings('ignore::pydantic_ai.PartialRubricWarning'),
         ),
         pytest.param(
-            Annotated[Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)))],
+            Annotated[
+                Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)), marked=False)
+            ],
             '10',
             10,
             {str(level): f'Level {level}.' for level in range(11)},
@@ -2916,6 +2922,21 @@ async def test_connection_error(allow_model_requests: None):
     agent = Agent(FallbackModel(model, TestModel()), output_type=bool, instructions='Is this fine?')
     result = await agent.run('anything')
     assert result.response.model_name == 'test'
+
+
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def reject_header(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await Agent(mock_model(reject_header), output_type=bool, instructions='Is this fine?').run('anything')
+    assert exc_info.value.message == "Connection error: Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, TypeSafeAPIConnectionError)
 
 
 async def test_transport_status_error(allow_model_requests: None):
