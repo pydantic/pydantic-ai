@@ -234,9 +234,7 @@ class SdkModelLiteral:
 
 
 SDK_MODEL_LITERALS = [
-    SdkModelLiteral(
-        'openai', 'openai', AllModels, OpenAIModelName, frozenset({'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'})
-    ),
+    SdkModelLiteral('openai', 'openai', AllModels, OpenAIModelName),
     SdkModelLiteral('openai-image', 'openai', ImageModel, LatestOpenAIImageModelNames),
     SdkModelLiteral('openai-embedding', 'openai', EmbeddingModel, LatestOpenAIEmbeddingModelNames),
     SdkModelLiteral('anthropic', 'anthropic', ModelParam, AnthropicModelName, frozenset({'claude-fable-5-2'})),
@@ -328,12 +326,23 @@ SDK_MODEL_IDS: dict[str, list[str]] = {
             'gpt-5.6-sol',
             'gpt-5.6-terra',
             'gpt-6-astra',
+            'gpt-6-astra-healthcare',
             'gpt-6-cyber',
             'gpt-6-luna',
+            'gpt-6-luna-healthcare',
             'gpt-6-rosalind',
             'gpt-6-sol',
             'gpt-6.1-sol',
+            'gpt-6.1-sol-healthcare',
             'gpt-6.1-terra',
+            'gpt-6.1-terra-healthcare',
+            'gpt-6.2-astra',
+            'gpt-6.2-astra-healthcare',
+            'gpt-6.2-astra-law',
+            'gpt-6.2-sol',
+            'gpt-6.2-sol-healthcare',
+            'gpt-6.3-astra',
+            'gpt-6.3-astra-healthcare',
             'gpt-audio-mini',
             'gpt-audio-mini-2025-12-15',
             'gpt-daybreak-blue-latest',

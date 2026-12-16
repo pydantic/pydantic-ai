@@ -4,7 +4,6 @@ import hashlib
 import os
 import re
 import sqlite3
-import stat
 from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
+from pydantic_ai_pax.config.private_files import read_regular_file
 
 # Re-exported: plugins imported them from here before `paths` existed.
 from pydantic_ai_pax.paths import (
@@ -27,7 +27,7 @@ _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _CHAIN: TypeAdapter[list[str]] = TypeAdapter(list[str])
 # Keep the original IDs on disk so older builds share the same preferences, without loading a second plugin.
-_PLUGIN_NAMES = {'logfire': 'observability'}
+_PLUGIN_NAMES = {'logfire': 'observability', 'workspaces': 'worktrees', 'sandbox': 'workspace'}
 _STORED_PLUGIN_NAMES = {name: stored for stored, name in _PLUGIN_NAMES.items()}
 _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 """Factories are stored under `pydantic_clai2`, which older builds import too; `PluginSettings` renames it on read."""
@@ -115,18 +115,6 @@ class StoredAccount:
     """The plugin `/login` name that signed it in, such as `claude`; `None` when Pax keeps its credentials."""
 
 
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
-"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
-
-
-def read_regular_file(path: Path) -> bytes:
-    """The bytes of the regular file at `path`, through symlinks; an `OSError` for anything else."""
-    with os.fdopen(os.open(path, _OPEN_FLAGS), 'rb') as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise OSError(f'{path} is not a regular file')
-        return file.read()
-
-
 def _approved_key(path: Path, scope: str | None) -> str:
     return str(path) if scope is None else f'{scope}\0{path}'
 
@@ -147,9 +135,14 @@ def setting_json(value: JsonValue) -> str:
 class SettingsStore:
     """Persist overrides, never credentials or conversation messages."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        """Open or initialize a settings database at an explicit or user path."""
+    def __init__(self, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
+        """Open or initialize a settings database at an explicit or user path.
+
+        `typed_paths` are the other spellings of `path` a command can name, such as a symlinked folder as the user
+        typed it: only `protected_paths` reads them.
+        """
         self.path: Path = path or config_dir() / 'config.db'
+        self.typed_paths: tuple[Path, ...] = tuple(typed_paths)
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
