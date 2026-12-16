@@ -2186,6 +2186,7 @@ class TestDurableExecution:
         with pytest.raises(UsageLimitExceeded) as exc_info:
             await agent.run('do the thing', usage=usage, usage_limits=UsageLimits(request_limit=2))
         assert (usage.requests, judge_calls) == (1, 1)
+        # The judge's run gets one slot above the configured limit for its own claim, so its error names 3, as the background path's does.
         assert str(exc_info.value) == snapshot(
             'The next request would exceed the request_limit of 3. Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
         )
