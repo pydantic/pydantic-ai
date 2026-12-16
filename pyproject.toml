@@ -240,11 +240,11 @@ termflow-md = "2026-12-16T00:00:00Z"
 # pytest-xdist 3.9.0, the dev group's floor, was released on 2026-12-11, inside the 7-day window above.
 # TODO(dsfaccini): Remove after 2026-12-18 UTC, then run `uv lock`.
 pytest-xdist = "2026-12-12T00:00:00Z"
-# openai 3.67.0, the `openai` extras' floor, was released on 2026-12-11, inside the 7-day window above. This cutoff
-# admits it and 3.68.0 and leaves out 3.69.0.
-# TODO(dsfaccini): Remove after 2026-12-19 05:00 UTC, then run `uv lock` and
+# openai 3.70.0, the `openai` extras' floor, was released on 2026-12-16, inside the 7-day window above. This cutoff
+# admits it and leaves out 3.71.0.
+# TODO(dsfaccini): Remove after 2026-12-23 01:00 UTC, then run `uv lock` and
 # `uv lock --script .github/scripts/pydantic-ai-runner`.
-openai = "2026-12-12T12:00:00Z"
+openai = "2026-12-16T04:00:00Z"
 
 [dependency-groups]
 dev = [
