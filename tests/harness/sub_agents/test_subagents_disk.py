@@ -51,7 +51,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskControl,
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
-from pydantic_ai_harness.sub_agents._parts import SubAgentListingPart
+from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
 
@@ -946,7 +946,14 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         await Agent(parent, capabilities=[cap, UserTask(), LocalWorkspace(tmp_path, authority='user')]).run('go')
 
         assert _framed(seen) == ['<agent_definition>You research. Cite sources.</agent_definition>']
-        assert _parts_of(seen, UserPromptPart)[-1].content == 'Look up X.'
+        [request] = [
+            message
+            for message in seen
+            if isinstance(message, ModelRequest)
+            and any(isinstance(part, UserPromptPart) and part.content == 'Look up X.' for part in message.parts)
+        ]
+        kinds = [type(part) for part in request.parts]
+        assert kinds.index(SubAgentDefinitionPart) < kinds.index(UserPromptPart)
 
     async def test_each_definition_takes_its_own_tier(self, tmp_path: Path) -> None:
         folder = tmp_path / '.agents' / 'agents'
