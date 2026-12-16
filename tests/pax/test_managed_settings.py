@@ -325,15 +325,14 @@ def test_each_layer_beats_the_one_below(tmp_path: Path) -> None:
             },
         },
     )
-    layered = layer_settings(
-        store={'run.request_limit': 200, 'display.shell_lines': 21, 'run.tool_retries': 9},
-        project={'display.shell_lines': 31, 'display.grep_lines': 32},
-        flags={'model': 'openai:gpt-5.5'},
+    settings = layer_settings(
+        store={'run.request_limit': 200, 'display.shell_lines': 21, 'run.tool_retries': 9, 'run.code_mode': True},
+        project={'display.shell_lines': 31, 'display.grep_lines': 32, 'model': 'openai:gpt-5'},
+        flags={'model': 'openai:gpt-5.5', 'display.grep_lines': 42},
         implied={'run.code_mode': False},
         managed=managed,
     )
-    settings = layered
-    assert (settings.request_limit, settings.shell_lines, settings.grep_lines) == (200, 31, 32)
+    assert (settings.request_limit, settings.shell_lines, settings.grep_lines) == (200, 31, 42)
     assert (settings.tool_retries, settings.model, settings.code_mode) == (5, 'openai:gpt-5.5', False)
 
 
