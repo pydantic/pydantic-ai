@@ -977,7 +977,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # `'user'`: listed in the conversation.
         assert _framed(seen.parent[0]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
 
-    async def test_an_operator_definition_wins_a_name_clash_with_a_user_one(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('discovery_order', [('mine', 'team'), ('team', 'mine')], ids=['mine-first', 'team-first'])
+    async def test_an_operator_definition_wins_a_name_clash_with_a_user_one(
+        self, tmp_path: Path, discovery_order: tuple[str, str]
+    ) -> None:
         """A user's file can't displace an agent the operator configured, even from an earlier folder."""
         folder = tmp_path / '.agents' / 'agents'
         _write_agent(folder / 'mine', 'researcher.md', '---\nname: researcher\ndescription: Mine.\n---\nMine.')
@@ -989,7 +992,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         )
         seen = _Seen()
         parent, _ = _delegating(seen, None)
-        cap: SubAgents[object] = SubAgents(agent_folders=['.agents/agents/mine', '.agents/agents/team'])
+        cap: SubAgents[object] = SubAgents(agent_folders=[f'.agents/agents/{name}' for name in discovery_order])
 
         with pytest.warns(UserWarning, match="Disk sub-agent 'researcher' is shadowed"):
             await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
