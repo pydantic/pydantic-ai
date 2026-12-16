@@ -5778,9 +5778,10 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                                 self.resolve_metadata(agent_run.ctx)
                     finally:
                         # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
-                        await _deactivate_recording_failure(
-                            _agent_graph.build_run_context(agent_run.ctx), deactivation_errors
-                        )
+                        if graph_deps.activated_capabilities:
+                            teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
+                            teardown_ctx.validation_context = run_ctx.validation_context
+                            await _deactivate_recording_failure(teardown_ctx, deactivation_errors)
 
 
 async def _deactivate_recording_failure(run_context: RunContext[Any], failures: list[Exception]) -> None:

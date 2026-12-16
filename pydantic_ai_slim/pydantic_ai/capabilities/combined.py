@@ -1586,7 +1586,9 @@ async def _deactivate_in_order(
     """
     errors: list[Exception] = []
     for capability in list(capabilities):
-        ctx._activated_capabilities.pop(id(capability), None)  # pyright: ignore[reportPrivateUsage]
+        # An earlier wrapper may already have deactivated this child through its group.
+        if ctx._activated_capabilities.pop(id(capability), None) is None:  # pyright: ignore[reportPrivateUsage]
+            continue
         try:
             await capability.on_deactivate(_ctx_for_cap(capability, ctx))
         except Exception as error:

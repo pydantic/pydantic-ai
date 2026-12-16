@@ -1412,8 +1412,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         It fires for every capability that was activated and is still active when the run ends, in reverse order of
         activation, after the run's [in-flight work][pydantic_ai.tools.RunContext.in_flight] that doesn't outlive it
-        has stopped and before the capability's toolsets are exited. It runs shielded from cancellation, and also when
-        the run fails or is cancelled, so cleanup that must always happen belongs here rather than in
+        has stopped and before the capability's toolsets are exited. It runs even if the run fails or is cancelled.
+        A shield protects cleanup from enclosing AnyIO cancel scopes, but a direct `asyncio.Task.cancel()` can
+        interrupt an awaiting hook and skip subsequent hooks. Put cleanup here rather than in
         [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run], which a failed or cancelled run may skip.
 
         A capability that a [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops

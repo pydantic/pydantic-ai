@@ -253,7 +253,7 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 | Always-on, or deferred and already loaded in the history the run resumes from | As the run's first step begins | At run end |
 | Deferred, loaded by the model | In the `load_capability` call, after its toolsets are entered | At run end |
 | Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
-| Run fails or is cancelled | | Still runs, shielded from cancellation |
+| Run fails or is cancelled | | Shielded from enclosing AnyIO cancel scopes. Direct `asyncio.Task.cancel()` can interrupt cleanup and skip later hooks. |
 
 - Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
 - `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
