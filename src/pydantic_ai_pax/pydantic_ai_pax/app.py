@@ -436,7 +436,8 @@ async def _decide_trust(
     """
     trust = shell.session.trust
     if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
-        # No question about the launch folder here; without a question at all (a pinned workspace), `/trust` is the way.
+        # No question about the launch folder here; without a question at all (a pinned workspace), `/trust` is the way,
+        # except in the home folder or the filesystem root, whose notice says so.
         await _say_dotenv_untrusted(console, loads_after_trust(), undecided=trust is not None)
         return
     target, detail = await to_thread.run_sync(

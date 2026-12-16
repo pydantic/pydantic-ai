@@ -1,4 +1,4 @@
-"""The launch folder's `.env`, Pax's own configuration, loads once, unless that folder is an untrusted local workspace.
+"""The launch folder's `.env`, Pax's own configuration, loads once, only when that folder is trusted, whatever the workspace.
 
 Not VCR tests: they cover local `.env` parsing, trust decisions and CLI startup, and make no model request.
 """
@@ -156,6 +156,22 @@ def test_dotenv_cannot_set_browser_or_telemetry_endpoint(
     )
     assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. It sets CLAI_DOTENV_TEST."
+    )
+
+
+def test_each_reason_for_ignoring_variables_gets_its_own_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'CHROME_PATH'):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / '.env').write_text('CHROME_PATH=/b\nXDG_STATE_HOME=/s\nXDG_CONFIG_HOME=/c\n')
+    load_launch_dotenv(tmp_path)
+    path = repr(str(tmp_path / '.env'))
+    assert capsys.readouterr().err == (
+        f"Ignoring XDG_CONFIG_HOME, XDG_STATE_HOME in the `.env` at {path}: a `.env` cannot move Pax's own folders. "
+        'Set them in your environment instead.\n'
+        f'Ignoring CHROME_PATH in the `.env` at {path}: a `.env` cannot pick the browser Pax launches. '
+        'Set it in your environment instead.\n'
     )
 
 
@@ -933,7 +949,7 @@ def test_a_launch_from_the_home_folder_says_how_its_dotenv_can_apply(
     assert launch(monkeypatch, home, tmp_path / 'config.db', *argv) == [None]
     notice = (
         f'Not loading the `.env` at {str(home / ".env")!r}: trust in your home folder or the filesystem root lasts one '
-        'session, so it loads only after a Yes at the trust question of a terminal `pax` session started there. '
+        'session, so it loads only after a Yes when a terminal `pax` session started there asks about it. '
         'Set its variables in your environment to have them everywhere.'
     )
     assert capsys.readouterr().err == f'{notice}\n'

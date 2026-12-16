@@ -175,7 +175,7 @@ Type `/` to see every command, or `/help` for the full list.
 
 Pax reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
-the folder has a `.env` file, Pax loads it as its own configuration, such as API keys for its models (see
+the folder has a `.env` file and you trust the folder, Pax loads it as its own configuration, such as API keys for its models (see
 [API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists

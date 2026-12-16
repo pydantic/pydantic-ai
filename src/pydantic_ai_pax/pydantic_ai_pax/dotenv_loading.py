@@ -116,7 +116,7 @@ def untrusted_notice(folder: Path, *, undecided: bool) -> str | None:
     if not remembered:
         return (
             f'Not loading the `.env` at {path!r}: trust in your home folder or the filesystem root lasts one session, '
-            'so it loads only after a Yes at the trust question of a terminal `pax` session started there. '
+            'so it loads only after a Yes when a terminal `pax` session started there asks about it. '
             'Set its variables in your environment to have them everywhere.'
         )
     if undecided:
