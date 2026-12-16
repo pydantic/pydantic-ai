@@ -18,7 +18,6 @@ import posixpath
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 
@@ -59,7 +58,7 @@ class _Tripwire:
         self.armed = False
         self.trips: list[tuple[str, str]] = []
 
-    def check(self, event: str, args: tuple[Any, ...]) -> None:
+    def check(self, event: str, args: tuple[object, ...]) -> None:
         if not self.armed:
             return
         if event in _PROCESS_EVENTS:
@@ -68,7 +67,7 @@ class _Tripwire:
             # A rename or copy names its source and its destination; either may be on the host.
             for target in args[: 2 if event in _TWO_PATH_EVENTS else 1]:
                 if isinstance(target, str | bytes | os.PathLike):
-                    self._check_path(event, cast('str | bytes', target))
+                    self._check_path(event, os.fspath(target))
 
     def _check_path(self, event: str, target: str | bytes) -> None:
         # Not `os.path.abspath`, which reads the working directory: a blocking call on the event loop.
@@ -80,7 +79,7 @@ class _Tripwire:
 _tripwires: list[_Tripwire] = []
 
 
-def _audit(event: str, args: tuple[Any, ...]) -> None:
+def _audit(event: str, args: tuple[object, ...]) -> None:
     for tripwire in _tripwires:
         tripwire.check(event, args)
 
@@ -127,7 +126,7 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
-def _calling(*calls: tuple[str, dict[str, Any]], seen: list[list[ModelMessage]]) -> FunctionModel:
+def _calling(*calls: tuple[str, dict[str, object]], seen: list[list[ModelMessage]]) -> FunctionModel:
     """Make `calls` in the first step, then finish; record the messages of every step."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
@@ -152,7 +151,7 @@ async def _run(
     host: _Tripwire,
     workspace: WorkspaceBackend,
     capability: AbstractCapability[None],
-    *calls: tuple[str, dict[str, Any]],
+    *calls: tuple[str, dict[str, object]],
 ) -> list[list[ModelMessage]]:
     seen: list[list[ModelMessage]] = []
     agent = Agent(_calling(*calls, seen=seen), deps_type=type(None), capabilities=[capability])
