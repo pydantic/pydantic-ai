@@ -1571,10 +1571,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still
             # held to its authority, and named by its class.
             capability_id = type(owner).__name__
+        elif owner is None and capability_id is None:
+            # A tool stamped with a capability the run can't find is still that capability's, not the application's.
+            capability_id = self._dispatched_tool_capability_id()
         # Read before stamping, which converts what a capability below operator authority built by hand.
         hand_built = None if capability_id is None else hand_built_capability_speech(pending.messages)
         if capability_id is not None:
-            ceiling: _messages.Authority = 'operator' if owner is None else owner._effective_authority  # pyright: ignore[reportPrivateUsage]
+            # Without its capability there's no ceiling to read, so it fails closed at the lowest.
+            ceiling: _messages.Authority = 'none' if owner is None else owner._effective_authority  # pyright: ignore[reportPrivateUsage]
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
