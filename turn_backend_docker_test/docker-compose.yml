@@ -1,0 +1,19 @@
+# The sandbox a `TurnBackend` runs every `CodeMode` turn on: `docker compose up -d --build --wait`.
+services:
+  sandbox:
+    build: .
+    command: python /sandbox/server.py
+    volumes:
+      - ..:/src:ro
+      - ./server.py:/sandbox/server.py:ro
+      - ./workspace:/workspace
+    ports:
+      - 127.0.0.1:18765:8765
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://localhost:8765/health')"]
+      interval: 2s
+      retries: 15

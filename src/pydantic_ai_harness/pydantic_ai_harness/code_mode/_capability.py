@@ -35,7 +35,15 @@ from pydantic_ai_harness._combine import one_per_id
 
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
-from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
+from pydantic_ai_harness._monty_turns import (
+    MontyTurn,
+    TurnBackend,
+    TurnRequest,
+    is_turn_backend,
+    redacted_error_type,
+    run_backend_turn,
+    run_monty_turn,
+)
 from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
@@ -51,6 +59,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeResourceLimits,
     CodeModeToolset,
     as_os_handler,
+    check_backend_repl_store,
     check_external_modules,
     downgrade_read_write_mounts,
     monty_sandbox_from_url,
@@ -271,10 +280,10 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     execution mode is sequential. See the Code Mode guide for the mechanics.
     """
 
-    monty_sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None = field(
-        default=None, repr=False
-    )
-    """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, called for each run, or for each turn when turns run as activities. Unset, code runs locally.
+    monty_sandbox: (
+        str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | TurnBackend[AgentDepsT] | None
+    ) = field(default=None, repr=False)
+    """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, called for each run, or for each turn when turns run as activities, or a [`TurnBackend`][pydantic_ai_harness.code_mode.TurnBackend] that runs each turn itself. Unset, code runs locally.
 
     A remote pool's `request_timeout` adds a per-turn transport deadline to `max_duration_seconds`.
     Under durable execution, only the transport deadline applies in workflow or orchestrator code; a
@@ -354,6 +363,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
         self.monty_sandbox_url = None
+        if is_turn_backend(self.monty_sandbox):
+            check_backend_repl_store(self.repl_store)
         self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
         check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
@@ -486,6 +497,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         """
         assert self.monty_sandbox is not None, 'only a remote sandbox runs turns as durable operations'
         try:
+            if is_turn_backend(backend := self.monty_sandbox):
+                return await run_backend_turn(backend, ctx, request)
             async with await build_remote_pool(self.monty_sandbox, request.limits) as pool:
                 return await run_monty_turn(
                     pool,

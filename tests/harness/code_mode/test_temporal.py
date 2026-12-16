@@ -99,6 +99,7 @@ from pydantic_ai_harness.plan_mode import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
+from tests.harness.code_mode.local_turn_backend import LocalBackend
 from tests.harness.code_mode.main_recorded_temporal_sequential_call import (
     MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY,
     MainRecordedSequentialCallWorkflow,
@@ -318,6 +319,27 @@ storing_code_mode_agent = _code_mode_agent('storing', CodeMode(monty_sandbox=sto
 not_storing_code_mode_agent = _code_mode_agent(
     'not_storing', CodeMode(id='code', monty_sandbox=partial(stored_session_pool, stores=False))
 )
+
+# A `TurnBackend` runs every turn as an activity, and refuses what would put one in the workflow.
+turn_backend = LocalBackend()
+backend_code_mode_agent = _code_mode_agent('backend', CodeMode(id='code', monty_sandbox=turn_backend))
+refused_backend_agents = {
+    # `os_access` may call workflow APIs, so it keeps turns in the workflow.
+    'os_access': (
+        _code_mode_agent(
+            'backend_os_access', CodeMode(id='code', monty_sandbox=LocalBackend(), os_access=_workflow_os)
+        ),
+        'remove `os_access`',
+    ),
+    # A `CodeMode` a `DynamicCapability` returns has no turn activity bound.
+    'dynamic': (
+        _code_mode_agent(
+            'backend_dynamic',
+            DynamicCapability(lambda ctx: CodeMode(id='code', monty_sandbox=LocalBackend()), id='dynamic_backend'),
+        ),
+        'not from a `DynamicCapability`',
+    ),
+}
 
 # Runs that keep the workflow-side path although the server stores sessions.
 workflow_side_code_mode_agents = {
@@ -859,6 +881,8 @@ AGENTS = {
     for agent in [
         storing_code_mode_agent,
         not_storing_code_mode_agent,
+        backend_code_mode_agent,
+        *(agent for agent, _ in refused_backend_agents.values()),
         *workflow_side_code_mode_agents.values(),
         *call_site_agents.values(),
         refusing_code_mode_agent,
@@ -1421,6 +1445,41 @@ async def test_remote_turns_fail_when_the_server_refuses_to_store(client: Client
     assert cause.message.startswith("The Monty server could not store the session's state")
     history = await _history(client, workflow_id)
     assert _activity_types(history) == ['model_request', 'monty_turn']
+
+
+async def test_turn_backend_runs_each_turn_as_an_activity_and_replays(client: Client, workflow_id: str) -> None:
+    """A `TurnBackend` is called from the `monty_turn` activity, so its I/O is recorded rather than replayed."""
+    turn_backend.requests.clear()
+    assert await _run(client, workflow_id, backend_code_mode_agent) == 'done: 70'
+    history = await _history(client, workflow_id)
+    assert _activity_types(history) == ['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'] + [
+        'model_request',
+        'monty_turn',
+        'model_request',
+    ]
+    assert len(turn_backend.requests) == 4
+    replay = await Replayer(
+        workflows=[AgentWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=_workflow_runner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    # The replay read the turns from history: the backend was not asked again.
+    assert len(turn_backend.requests) == 4
+
+
+@pytest.mark.parametrize('reason', ['os_access', 'dynamic'])
+async def test_turn_backend_is_refused_where_the_workflow_would_run_it(
+    client: Client, workflow_id: str, reason: str
+) -> None:
+    """Turns that would stay in the workflow, where a backend's I/O would repeat on replay, fail the run."""
+    agent, change = refused_backend_agents[reason]
+    with pytest.raises(WorkflowFailureError) as exc_info:
+        await _run(client, workflow_id, agent)
+    cause = exc_info.value.cause
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == 'UserError'
+    assert "can't run a `TurnBackend` in workflow" in cause.message
+    assert change in cause.message
+    assert 'monty_turn' not in _activity_types(await _history(client, workflow_id))
 
 
 @pytest.mark.parametrize('reason', ['overlay', 'write_limit', 'os_access', 'dynamic', 'unpatched'])

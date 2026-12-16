@@ -553,6 +553,39 @@ Only code execution moves to the worker. Tools, `os_access`, and `print` output 
 
 Run the server on `pydantic-monty>=1.7.0`, the first release that imports every module the `run_code` description lists. Servers before 1.5 speak WebSockets, which this client no longer uses.
 
+### Run turns on your own sandbox
+
+If the sandbox is not a Monty server, such as a container per conversation that you manage, pass a [`TurnBackend`][pydantic_ai_harness.code_mode.TurnBackend] as `monty_sandbox`. Code Mode then keeps no session of its own: it sends each turn to the backend's `run_turn` and starts the next turn from the `state` that `run_turn` returns, so the backend decides where the interpreter runs and where its state is kept. A turn is the part of a snippet between two waits on the host, such as a nested tool call or a sleep, and [`TurnRequest`][pydantic_ai_harness.code_mode.TurnRequest] says what to run: `code` to feed, or a `resume` to continue the call the previous turn paused at.
+
+```python
+from pydantic_monty import AsyncMonty
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.code_mode import MontyTurn, TurnRequest, run_monty_session_turn
+
+
+class LocalSandbox:
+    async def run_turn(self, ctx: RunContext[str], request: TurnRequest) -> MontyTurn:
+        # `ctx.deps` can pick the sandbox that belongs to this conversation; this one is a throwaway pool.
+        async with (
+            AsyncMonty() as pool,
+            pool.checkout(
+                limits=request.limits,
+                type_check=request.type_check_stubs is not None,
+                type_check_stubs=request.type_check_stubs,
+            ) as session,
+        ):
+            return await run_monty_session_turn(session, request, mount=None)
+
+
+agent = Agent('{ anthropic:medium }', deps_type=str, capabilities=[CodeMode(monty_sandbox=LocalSandbox())])
+```
+
+`run_monty_session_turn` loads the session from `request.state`, runs the turn, and returns the [`MontyTurn`][pydantic_ai_harness.code_mode.MontyTurn], with the session dumped into `state` as base64. A backend that keeps the dump elsewhere, such as on the sandbox's disk, can store it there and return a reference to it as `state`; the next request carries that reference back. Return `kind='failed'` with a `MontyFailure` for what the model can fix, and raise for what it cannot, such as an unreachable sandbox: the run then fails with that error. A turn that carries more than 1 MiB is cut for you.
+
+Without a durable engine the backend is called in your process. Under Temporal or another durable engine, each turn is a durable operation, as in [Remote turns as activities](#remote-turns-as-activities), so `run_turn` runs on the worker and its I/O is recorded rather than repeated on replay. A backend never runs in workflow code: the cases that keep a remote server's turns there, such as `os_access`, an `'overlay'` mount, or `id=None`, fail the run with a `UserError` naming the change that allows them. A `repl_store` can't be combined with a backend, which keeps the REPL state itself.
+
 ### Error handling
 
 Pool creation, connection, and session checkout errors (bad credentials, an invalid server URL, a pool factory exception) propagate to the code calling the agent, not to the model as [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], since it can't fix sandbox configuration. A checkout refused with `caller_cap`, `capacity`, or `worker_unavailable` is first retried once after a short backoff. In a Temporal workflow, the exception reaches workflow code and follows the [workflow failure policy](#temporal-durability), not the model retry policy.
@@ -605,7 +638,7 @@ Keep workflow-side code deterministic:
 
 ### Remote turns as activities
 
-With a remote `monty_sandbox`, Code Mode runs each turn as its own activity. A turn is the part of a snippet between two waits on the host, such as a nested tool call or a sleep. The server stores the session after each turn, so sandbox computation no longer counts against the workflow task's 2-second limit, and replay reads each turn's result from history.
+With a remote `monty_sandbox`, or a `TurnBackend`, Code Mode runs each turn as its own activity. A turn is the part of a snippet between two waits on the host, such as a nested tool call or a sleep. The server stores the session after each turn, so sandbox computation no longer counts against the workflow task's 2-second limit, and replay reads each turn's result from history.
 
 This needs a Monty server that stores sessions, such as Logfire Agent Sandboxes. On a server that stores none, snippets run in workflow code as described above. If a storing server can't store a session's state, the turn raises `UserError` and the workflow fails without retrying.
 
@@ -913,3 +946,11 @@ capabilities:
 ::: pydantic_ai_harness.CodeMode
 
 ::: pydantic_ai_harness.code_mode.CodeModeReplStore
+
+::: pydantic_ai_harness.code_mode.TurnBackend
+
+::: pydantic_ai_harness.code_mode.TurnRequest
+
+::: pydantic_ai_harness.code_mode.MontyTurn
+
+::: pydantic_ai_harness.code_mode.run_monty_session_turn
