@@ -15,7 +15,7 @@ request calls it too. It's a no-op on a history it already recorded the loads in
 and capability ids, so it runs workflow-side in a durable run.
 
 The same steps call `keep_surviving_parts`, which adds again the capability parts whose kind declares a survival
-policy (see `CapabilityPartSurvival`) that the compaction dropped, in the same place.
+policy (see `CompactionSurvival`) that the compaction dropped, in the same place.
 """
 
 from __future__ import annotations
@@ -235,7 +235,7 @@ def keep_loaded_state(
 
 
 def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
-    """The latest part per key of each capability part kind with a `keep_latest` policy, in the order they were found.
+    """The latest part per key of each capability part kind with `keep_latest_by`, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
     The latest is the one created last: by `timestamp`, then by `record_id`, a UUIDv7 that orders the parts a process
@@ -245,7 +245,7 @@ def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
     for message in post_compaction_window(messages):
         for part in message.parts:
-            if not isinstance(part, CapabilityPart) or (key := part._survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
+            if not isinstance(part, CapabilityPart) or (key := part._compaction_survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
                 continue
             if (found := latest.get(key)) is None or (part.timestamp, part.record_id) >= (
                 found.timestamp,
@@ -262,7 +262,7 @@ def keep_surviving_parts(
 ) -> list[ModelMessage]:
     """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
 
-    Such a part is the latest of its kind for its key, as its kind's `keep_latest` policy says, in *original*'s
+    Such a part is the latest of its kind for its key, as its kind's `keep_latest_by` policy says, in *original*'s
     post-compaction window. It's dropped when no capability part with its `record_id` is in *compacted*'s, and then
     it's added again as stored, in a request of its own where the load records go. A no-op when nothing was dropped,
     including on its own result.

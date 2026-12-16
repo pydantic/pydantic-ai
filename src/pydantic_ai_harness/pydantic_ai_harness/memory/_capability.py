@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
+    CompactionSurvival,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -92,7 +93,7 @@ class MemorySnapshotPart(
     namespace='memory',
     name='snapshot',
     tag='memory',
-    keep_latest=('scope_hash', 'memory_id'),
+    compaction_survival=CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id')),
 ):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
 

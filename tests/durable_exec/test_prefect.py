@@ -136,8 +136,8 @@ from pydantic_ai.messages import (
     AgentInstructionSource,
     Authority,
     CapabilityPart,
-    CapabilityPartSurvival,
     CapabilitySource,
+    CompactionSurvival,
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
@@ -2940,7 +2940,7 @@ def test_cache_policy_excludes_a_capability_parts_per_record_fields():
 
 
 def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinned():
-    """A part with no `survival` keys as it did before the field existed, so a flow retried across the upgrade hits.
+    """A part with no `compaction_survival` keys as before the field existed, so a flow retried across the upgrade hits.
 
     The digest was computed before the field was added. A set policy stays in the key.
 
@@ -2958,7 +2958,7 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
         content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
     )
     assert key_for(part) == snapshot('4c7003f34cf68519b724ba7f0ba60c89')
-    assert key_for(replace(part, survival=CapabilityPartSurvival(keep_latest=()))) != key_for(part)
+    assert key_for(replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))) != key_for(part)
 
 
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():

@@ -438,7 +438,7 @@ The class arguments declare the part's kind and, for a data kind, how its conten
 | `tag` | Data kinds only, and required there. The lowercase snake_case tag a data part's content goes in. Prefer an existing tag that says what the content *is*, such as `tool_result`. System-voice tags such as `system`, names ending in `_diff`, and the reserved `pyai:` prefix are refused. |
 | `attributes` | Data kinds only. The typed fields whose values go on the tag as attributes, in that order: strings or integers, left off when `None`. Keep them to identity and outcome, such as whose output it is. |
 | `note` | Data kinds only. A fixed sentence in the application's voice that goes with each data part, naming its frame with `{frame}`, which renders as the tag, such as `<review_feedback>`. Name the frame, never its position: providers order system and user content their own way. |
-| `keep_latest` | The typed fields that key the parts of the kind whose latest one [survives compaction](#surviving-compaction), or `()` for the single latest part of the kind. |
+| `compaction_survival` | A [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival] whose `keep_latest_by` names the typed fields that key the parts of the kind whose latest one [survives compaction](#surviving-compaction), or `()` for the single latest part of the kind. |
 
 A data part from the example reaches the model as its note, then the tagged content:
 
@@ -552,17 +552,20 @@ Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromp
 
 ### Surviving compaction {#surviving-compaction}
 
-A [compaction](compaction.md) replaces the history before it with a summary, so a part holding state the model should keep seeing, such as a memory snapshot or the current state of a task board, would be gone from the next request. A kind whose latest part must stay declares `keep_latest`, the typed fields whose values tell its parts apart:
+A [compaction](compaction.md) replaces the history before it with a summary, so a part holding state the model should keep seeing, such as a memory snapshot or the current state of a task board, would be gone from the next request. A kind whose latest part must stay declares `compaction_survival` with a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival], whose `keep_latest_by` names the typed fields whose values tell its parts apart:
 
 ```python {title="surviving_compaction.py"}
 from dataclasses import dataclass
 
-from pydantic_ai import DataCapabilityPart
+from pydantic_ai import CompactionSurvival, DataCapabilityPart
 
 
 @dataclass(kw_only=True)
 class TaskBoardPart(
-    DataCapabilityPart[str], namespace='tasks', tag='task_board', keep_latest=('board_id',)
+    DataCapabilityPart[str],
+    namespace='tasks',
+    tag='task_board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board_id',)),
 ):
     board_id: str
 
@@ -571,11 +574,11 @@ print(TaskBoardPart.kind)
 #> tasks.task_board
 ```
 
-After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. One it keeps stays where it was, after the restored latest part, until a later compaction drops it: a compaction that keeps older messages but drops newer ones should drop the older parts of a kept key too. Pass `keep_latest=()` to keep only the single latest part of the kind.
+After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. One it keeps stays where it was, after the restored latest part, until a later compaction drops it: a compaction that keeps older messages but drops newer ones should drop the older parts of a kept key too. Pass `compaction_survival=CompactionSurvival(keep_latest_by=())` to keep only the single latest part of the kind.
 
 A key is never retired: once a part has had a key, the latest part with that key is added again after every later compaction. So key a kind by fields with a small, bounded set of values, such as a memory scope, and not by something that keeps growing, such as a task ID.
 
-The keyed fields hold strings or integers (or `None`), and an instruction kind with `keep_latest` can't have `'request'`-scoped parts. A part gets its kind's policy when your code creates it, and stores it as its [`survival`][pydantic_ai.messages.CapabilityPart.survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too. Loading history never adds a policy: a part stored before its kind declared `keep_latest` has none, and a compaction can drop it like any other part, so a stored conversation keeps sending the same messages after an upgrade. A kind without `keep_latest` is compacted like any other part.
+The keyed fields hold strings or integers (or `None`), and an instruction kind whose `compaction_survival` sets `keep_latest_by` can't have `'request'`-scoped parts. A part gets its kind's policy when your code creates it, and stores it as its [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too. Loading history never adds a policy: a part stored before its kind declared `compaction_survival` has none, and a compaction can drop it like any other part, so a stored conversation keeps sending the same messages after an upgrade. A kind without `compaction_survival` is compacted like any other part.
 
 ## Framing data in prompt text
 

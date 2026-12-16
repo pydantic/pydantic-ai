@@ -27,6 +27,7 @@ from pydantic_ai import (
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    CompactionSurvival,
     InstructionId,
     ModelMessage,
     ModelRequest,
@@ -3664,7 +3665,11 @@ async def test_a_run_without_a_compaction_part_records_nothing():
 
 @dataclass(kw_only=True)
 class _BoardStatePart(
-    DataCapabilityPart[str], namespace='test_capability_compaction', name='board', tag='board', keep_latest=('board',)
+    DataCapabilityPart[str],
+    namespace='test_capability_compaction',
+    name='board',
+    tag='board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board',)),
 ):
     board: str
 

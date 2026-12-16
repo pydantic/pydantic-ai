@@ -1426,7 +1426,7 @@ def _keep_capability_loads(
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
     them, which ends the kept tail after them. The capability parts that must survive compaction it dropped are added
-    again in the same place (see `CapabilityPartSurvival`).
+    again in the same place (see `CompactionSurvival`).
 
     The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
