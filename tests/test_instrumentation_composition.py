@@ -696,6 +696,8 @@ def test_class_path_passes_over_a_framework_class_not_exported_under_its_name() 
 def test_class_path_is_the_public_path_when_no_export_is_in_sys_modules(monkeypatch: pytest.MonkeyPatch) -> None:
     """The class path is the exported one even when the first lookup sees a `sys.modules` without the exporting modules.
 
+    Or with a fresh copy of them, whose classes are copies of the ones the run holds.
+
     As in a Temporal workflow sandbox, whose `sys.modules` starts without them and whose importer passes the
     loaded `pydantic_ai` packages through on import. The path used to fall back to the private defining module
     there, and the cache kept that answer for the process. Unit, not VCR: it needs a `sys.modules` without the
@@ -703,7 +705,7 @@ def test_class_path_is_the_public_path_when_no_export_is_in_sys_modules(monkeypa
     """
     import builtins
     import sys
-    from types import SimpleNamespace
+    from types import ModuleType, SimpleNamespace
 
     from pydantic_ai import _instrumentation
     from pydantic_ai.capabilities import ToolSearch
@@ -727,6 +729,20 @@ def test_class_path_is_the_public_path_when_no_export_is_in_sys_modules(monkeypa
         assert public_class_path(BillingGuard) == 'pydantic_ai.capabilities.AbstractCapability'
         assert public_class_path(OutputToolset) == 'pydantic_ai.toolsets.AbstractToolset'
     assert 'pydantic_ai.capabilities' in sandbox_modules
+
+    # A sandbox that imports the package afresh exports copies of its classes, not the ones the run holds.
+    fresh = ModuleType('pydantic_ai.capabilities')
+    for cls in (ToolSearch, AbstractCapability):
+        setattr(
+            fresh,
+            cls.__name__,
+            type(cls.__name__, (), {'__module__': cls.__module__, '__qualname__': cls.__qualname__}),
+        )
+    public_class_path.cache_clear()
+    with monkeypatch.context() as sandbox:
+        sandbox.setattr(_instrumentation, 'sys', SimpleNamespace(modules={**host_modules, fresh.__name__: fresh}))
+        assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'
+        assert public_class_path(BillingGuard) == 'pydantic_ai.capabilities.AbstractCapability'
 
     # Out of the sandbox, the cache holds the same public paths, and a fresh lookup agrees.
     assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'

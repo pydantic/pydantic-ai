@@ -719,7 +719,7 @@ def public_class_path(cls: type[AbstractCapability[Any]] | type[AbstractToolset[
         prefixes = ['.'.join(parts[:depth]) for depth in range(2, len(parts) + 1)]
         for prefix in [*itertools.takewhile(lambda p: not p.rpartition('.')[2].startswith('_'), prefixes), parts[0]]:
             # Read the module's namespace directly: `getattr` would run a deprecation shim's `__getattr__`.
-            if vars(_loaded_package(prefix)).get(name) is base:
+            if _same_class(vars(_loaded_package(prefix)).get(name), base):
                 return f'{prefix}.{name}'
     # Unreachable: `AbstractCapability` and `AbstractToolset` are in every such MRO, exported from their packages.
     raise AssertionError(f'{cls!r} extends no exported Pydantic AI or Harness class')  # pragma: no cover
@@ -735,6 +735,15 @@ def _loaded_package(name: str) -> ModuleType:
     """
     __import__(name)
     return sys.modules[name]
+
+
+def _same_class(exported: object, cls: type) -> bool:
+    """Whether `exported` is `cls`, or a copy of it from a second import of its module, as a sandbox may make."""
+    return (
+        isinstance(exported, type)
+        and exported.__module__ == cls.__module__
+        and exported.__qualname__ == cls.__qualname__
+    )
 
 
 class _ComponentRecord(TypedDict, total=False):
