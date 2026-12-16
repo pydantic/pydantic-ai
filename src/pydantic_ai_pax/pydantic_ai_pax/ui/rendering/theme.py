@@ -403,3 +403,8 @@ def sgr(role: str, *, bold: bool = False) -> str:
     else:
         code = str(_BASIC[resolved])
     return f'\x1b[{prefix}{code}m'
+
+
+def paint(text: str, *, role: str, bold: bool = False) -> str:
+    """`text` in `role`'s colour for surfaces that bypass Rich; `text` must be terminal-safe."""
+    return f'{sgr(role, bold=bold)}{text}\x1b[0m'

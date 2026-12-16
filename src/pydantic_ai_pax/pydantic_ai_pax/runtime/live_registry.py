@@ -244,8 +244,8 @@ def _record_socket(record: LiveRecord) -> Path:
 _ProbeResult = LiveProcess | ResponseTooLargeError | None
 
 
-def _read_record(path: Path) -> tuple[LiveRecord, int, Path, int] | None:
-    """A private record and its inode, with its owned socket and that socket's inode."""
+def _read_record(path: Path) -> tuple[LiveRecord, os.stat_result, Path, os.stat_result] | None:
+    """A private record and its status, with its owned socket and that socket's status."""
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         return None
@@ -257,7 +257,7 @@ def _read_record(path: Path) -> tuple[LiveRecord, int, Path, int] | None:
         if not sock.exists():
             _unlink_if_unchanged(path, info.st_ino)
         return None
-    return record, info.st_ino, sock, sock.lstat().st_ino
+    return record, info, sock, sock.lstat()
 
 
 async def _probe_record(path: Path) -> _ProbeResult:
@@ -265,7 +265,8 @@ async def _probe_record(path: Path) -> _ProbeResult:
         found = await to_thread.run_sync(_read_record, path)
         if found is None:
             return None
-        record, record_inode, sock, inode = found
+        record, record_info, sock, sock_info = found
+        record_inode, inode = record_info.st_ino, sock_info.st_ino
         try:
             os.kill(record.pid, 0)
         except ProcessLookupError:
@@ -280,6 +281,9 @@ async def _probe_record(path: Path) -> _ProbeResult:
         try:
             hello = await request(sock, HelloRequest())
         except ConnectionRefusedError:
+            # A socket newer than the record is a Pax with the reused PID that is not listening yet.
+            if sock_info.st_ctime_ns <= record_info.st_mtime_ns:
+                await to_thread.run_sync(_unlink_if_unchanged, sock, inode)
             await to_thread.run_sync(_unlink_if_unchanged, path, record_inode)
             return None
         except ResponseTooLargeError as exc:
@@ -330,6 +334,22 @@ def _socket_path(directory: Path, pid: int) -> tuple[Path, int | None]:
     if not _owned_socket(path):
         raise PermissionError(f'Unsafe Pax socket {path}')
     return path, path.lstat().st_ino
+
+
+def _staged(path: Path) -> Path:
+    """A name beside `path`, no longer than it, that only this bind uses: a failure before it is in place removes only it."""
+    return path.with_name(f'{path.stem}.{secrets.token_hex(2)}')
+
+
+def _put_in_place(staged: Path, path: Path) -> int:
+    """Link the socket bound at `staged` to `path`, failing as binding there would if one is there; its inode."""
+    try:
+        inode = staged.lstat().st_ino
+        os.link(staged, path)
+    finally:
+        with suppress(OSError):  # Left over, it names no socket anyone looks for.
+            staged.unlink(missing_ok=True)
+    return inode
 
 
 def _unlink_abandoned(path: Path, inode: int) -> None:
@@ -391,10 +411,10 @@ class LiveRegistry:
             entries.append(
                 LiveEntry(
                     id=session.id,
-                    name=session.workspace.name or 'session',
+                    name=session.directory.name or 'session',
                     conversation_id=session.conversation.conversation_id,
                     title=session.conversation.title or '',
-                    workspace=str(session.workspace),
+                    workspace=str(session.directory),
                     model=session.status.model,
                     status=status,
                     status_since=since,
@@ -481,17 +501,18 @@ class LiveRegistry:
             else:
                 raise OSError(f'Pax socket already active at {path}')
         self.socket_path = path
+        staged = _staged(path)
         listener = socket.socket(socket.AF_UNIX)
         try:
             # The umask is process-wide, so it only changes while no other task can run.
             previous_umask = os.umask(0o077)
             try:
-                listener.bind(str(path))
+                listener.bind(str(staged))
             finally:
                 os.umask(previous_umask)
             # Shielded so no cancellation lands between binding and knowing which inode to remove.
             with _shielded():
-                socket_inode = (await to_thread.run_sync(path.lstat)).st_ino
+                socket_inode = await to_thread.run_sync(_put_in_place, staged, path)
         except BaseException:
             listener.close()
             raise

@@ -1,6 +1,7 @@
 """`/update`: release lookup, install commands, the footer notice, and the shell exit after an install."""
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -1440,6 +1441,13 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '--resume',
         'abc',
     ]
+    # `--database` stays the resolved path: the as-typed one travels in the environment and only keeps it protected.
+    linked = _args(database=tmp_path / 'real' / 'c.db', database_as_typed=(tmp_path / 'link' / 'c.db',))
+    assert relaunch_argv(linked, executable='/b/pax', session_id=None) == [
+        '/b/pax',
+        '--database',
+        str(tmp_path / 'real' / 'c.db'),
+    ]
     # A `--minimal` launch keeps its plugin restriction, in the terminal and with `--web`.
     assert relaunch_argv(_args(minimal=True), executable='/b/pax', session_id='s') == [
         '/b/pax',
@@ -2151,6 +2159,54 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
     # Nor does a later launch: with nothing remembered, no banner has announced the check.
     monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     assert checked_latest(transport=transport) is None
+
+
+def test_hold_environment_removes_its_lock_at_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clean exit leaves no `.lock` behind for `/update` to sweep."""
+    hooks: list[tuple[Callable[..., None], tuple[object, ...]]] = []
+
+    def register(hook: Callable[..., None], *args: object) -> None:
+        hooks.append((hook, args))
+
+    monkeypatch.setattr(atexit, 'register', register)
+    (tmp_path / 'uv-receipt.toml').write_text('')
+    held = self_update.hold_environment(tmp_path)
+    assert held is not None
+    [lock] = (tmp_path / self_update.RUNNING).iterdir()
+    assert lock.suffix == '.lock'
+    for hook, args in hooks:
+        hook(*args)
+    assert held.closed and not lock.exists()
+
+
+def test_running_elsewhere_sweeps_pending_files_a_crash_left(tmp_path: Path) -> None:
+    running = tmp_path / self_update.RUNNING
+    running.mkdir()
+    crashed, starting = running / '4242-0-a.pending', running / '4343-0-b.pending'
+    crashed.write_text('')
+    starting.write_text('')
+    crashed_at = time.time() - 3600
+    os.utime(crashed, (crashed_at, crashed_at))
+    assert self_update.running_elsewhere(tmp_path) == []
+    assert not crashed.exists() and starting.exists(), 'a process still starting keeps its file'
+
+
+async def test_a_failed_windows_hand_off_removes_the_overrides_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    write = self_update._write_overrides  # pyright: ignore[reportPrivateUsage]
+    written: list[Path] = []
+
+    def recording(text: str) -> Path:
+        written.append(write(text))
+        return written[-1]
+
+    monkeypatch.setattr(self_update, '_write_overrides', recording)
+    updates, _ = _updates(['main'])
+    updates.windows = True
+    updates.hand_off = Mock(side_effect=OSError('no PowerShell'))
+    with pytest.raises(OSError, match='no PowerShell'):
+        await updates.command([])
+    [overrides] = written
+    assert not overrides.exists()
 
 
 def test_the_about_menu_waits_for_the_check_only_when_it_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

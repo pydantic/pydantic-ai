@@ -24,21 +24,47 @@ from pydantic_ai_harness.cdp_browser import (
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard
 from pydantic_ai_pax.runtime.session import latest_workspace_ref, local_workspace_provider
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
 
 
-class CDPBrowserSettings(BaseModel):
-    """The JSON a `cdp_browser` declaration may carry: `CDPBrowser`'s configurable options."""
+class BrowserBaseSettings(BaseModel):
+    """The settings the `browser` and `cdp_browser` declarations share."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     headless: bool = Field(
         default=True,
-        description='Run Chrome without a window; a visible window lets the model paste from your desktop clipboard.',
+        description='Run the browser without a window; a visible window lets the model paste from your desktop clipboard.',
     )
+    allowed_domains: list[str] | None = Field(
+        default=None,
+        description=(
+            'Domains, with their subdomains, that navigation and page data requests (`fetch`, XHR, WebSocket, '
+            '`sendBeacon`) may reach; images and other subresources are not limited. Unset allows every public host.'
+        ),
+    )
+    block_private_addresses: bool = Field(
+        default=True,
+        description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
+    )
+
+    @field_validator('allowed_domains')
+    @classmethod
+    def _non_empty_domains(cls, domains: list[str] | None) -> list[str] | None:
+        if domains is None:
+            return None
+        cleaned = [domain.strip() for domain in domains if domain.strip()]
+        if not cleaned:
+            raise ValueError('Name at least one domain, or reset to allow every public host.')
+        return cleaned
+
+
+class CDPBrowserSettings(BrowserBaseSettings):
+    """The JSON a `cdp_browser` declaration may carry: `CDPBrowser`'s configurable options."""
+
     chrome_path: str | None = Field(
         default=None,
         description='Path to the Chrome or Chromium binary; leave blank to use `CHROME_PATH` or auto-detect.',
@@ -46,17 +72,6 @@ class CDPBrowserSettings(BaseModel):
     chrome_sandbox: bool = Field(
         default=True,
         description='Run Chrome with its renderer sandbox. Turn off only where the sandbox cannot start.',
-    )
-    allowed_domains: list[str] | None = Field(
-        default=None,
-        description=(
-            'Domains that navigation and page data requests (`fetch`, XHR, WebSocket) may reach; images and other '
-            'subresources are not limited. `None` allows every public host.'
-        ),
-    )
-    block_private_addresses: bool = Field(
-        default=True,
-        description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
     )
 
     @field_validator('chrome_path')
@@ -68,16 +83,6 @@ class CDPBrowserSettings(BaseModel):
         if not stripped:
             raise ValueError('Enter a path to Chrome or Chromium, or reset to auto-detect.')
         return stripped
-
-    @field_validator('allowed_domains')
-    @classmethod
-    def _non_empty_domains(cls, domains: list[str] | None) -> list[str] | None:
-        if domains is None:
-            return None
-        cleaned = [domain.strip() for domain in domains if domain.strip()]
-        if not cleaned:
-            raise ValueError('Name at least one domain, or reset to allow every public host.')
-        return cleaned
 
 
 def _executable_exists(path: str) -> bool:
@@ -133,9 +138,6 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS),
         )
 
-    def _permission_mode(self) -> str:
-        return host_permission_mode(self.host.setting)
-
     async def _check_available(self) -> str | None:
         try:
             await anyio.to_thread.run_sync(_check_chrome_available, self.settings.chrome_path)
@@ -147,7 +149,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         # Chrome reads this machine's files, so in a sandbox even a launch-folder file may be one the sandbox lacks.
         ref = latest_workspace_ref(ctx.messages)
         sandboxed = ref is not None and ref.provider != local_workspace_provider()
-        root = None if sandboxed else self.host.workspace
+        root = None if sandboxed else self.host.directory
         if not (outside := await uploads_outside(str(args.get('method')), args.get('params'), root=root)):
             return None
         # Name the file Chrome will read, which a symlink can hide.
@@ -161,9 +163,9 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
             self._browser,
-            ToolHoldGuard[DepsT](
+            ToolHoldGuard[DepsT].for_host(
+                self.host,
                 capability_id=CAPABILITY_ID,
-                permission_mode=self._permission_mode,
                 reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
                 upload_hold=self._upload_hold,

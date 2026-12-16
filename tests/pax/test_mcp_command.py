@@ -9,6 +9,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+import anyio
 import pytest
 from pydantic import HttpUrl
 from rich.console import Console
@@ -28,6 +29,7 @@ from pydantic_ai_pax.mcp import (
     MCPServers,
     MCPSettings,
     MCPStore,
+    ServerEntry,
     ServerForm,
     SSEServer,
     StdioServer,
@@ -342,7 +344,10 @@ async def test_edit_prefills_renames_and_cancels(tmp_path: Path) -> None:
     assert json.loads(form.config) == {'type': 'stdio', 'command': 'python', 'env': {'A': 'b'}}
     assert form.title == 'Edit MCP Server' and 'Save changes' in [option.label for option in form.options()]
     assert form.name_problem('local') is None, 'keeping the name is not a clash'
+    await anyio.to_thread.run_sync(lambda: store.logs.mkdir(parents=True))
+    await anyio.to_thread.run_sync(store.log_path('local').write_text, 'old')
     assert (await command(['edit', 'local'])).startswith('Updated renamed.')
+    assert not await anyio.to_thread.run_sync(store.log_path('local').exists), "the old name's log goes"
     assert list(store.load().servers) == ['renamed']
     assert store.load().servers['renamed'] == StdioServer(type='stdio', command='uvx', args=['new'], timeout=5)
     assert await command(['edit', 'renamed']) == 'No changes.'
@@ -834,3 +839,20 @@ async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: 
     sub_entry = command.servers.get('local').server
     assert isinstance(sub_entry, StdioServer)
     assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')
+
+
+def test_dashboard_uptime_reads_like_other_durations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the dashboard renders local server state, with no model or network request."""
+    command, store = make(tmp_path)
+    uptimes = {'stopped': None, 'a': 59, 'b': 60, 'c': 3661, 'd': 86400}
+    for name in uptimes:
+        store.put(name, stdio())
+
+    def uptime(entry: ServerEntry) -> float | None:
+        return uptimes[entry.name]
+
+    monkeypatch.setattr(command.servers, 'uptime', uptime)
+    labels = {'stopped': '-', 'a': '59s', 'b': '1m', 'c': '1h 1m 1s', 'd': '1d'}
+    rows = {line.split()[1]: line for line in command.dashboard().splitlines()[2:7]}
+    assert all(f'  user     {labels[name]:<11}  ' in row for name, row in rows.items())
+    assert rows.keys() == labels.keys()

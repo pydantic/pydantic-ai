@@ -250,7 +250,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.user_tag == 'git-email':
-            await self._identify(self.host.workspace)
+            await self._identify(self.host.directory)
         self._session_tracing.start()
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
@@ -319,7 +319,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     def _email(self) -> str | None:
         """The email `user_tag` names for the current session: its workspace's Git email only with `git-email`."""
         if self.settings.user_tag == 'git-email':
-            return self._emails.get(self.host.workspace)
+            return self._emails.get(self.host.directory)
         account = self.settings.account
         if self.settings.user_tag == 'logfire-account' and account is not None and account.token == self.settings.token:
             return account.email
@@ -329,7 +329,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         email = await git_email(cwd=workspace)
         self._emails[workspace] = email
         if email and self.host.live is not None:
-            live = [session for session in self.host.live.listing() if session.workspace == workspace]
+            live = [session for session in self.host.live.listing() if session.directory == workspace]
             self._session_tracing.identify(_held(live), email)
 
     def _live_changed(self, sessions: LiveSessions) -> None:
@@ -341,7 +341,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         self._session_tracing.switch(_held(live))
         if self.settings.user_tag != 'git-email':
             return
-        for workspace in {session.workspace for session in live} - self._emails.keys():
+        for workspace in {session.directory for session in live} - self._emails.keys():
             self._emails[workspace] = None
             identifying = asyncio.get_running_loop().create_task(self._identify(workspace))
             self._identifying.add(identifying)
@@ -585,29 +585,28 @@ def _destination(
     """
     if config.token is None or config.send_to_logfire is False:
         return None, config.send_to_logfire
-    keys = load_keys()
-    if config.token.name not in keys:
-        host.warn(
-            f'Logfire is not sending telemetry: {config.token.name} is not in /keys. Save it there, then run '
-            '/plugins reload observability.'
-        )
+    problem = f'Logfire is not sending telemetry: {config.token.name} is not in /keys.'
+    if (token := _resolve_optional_key(config.token, host, problem)) is None:
         return None, False
-    return keys[config.token.name].get_secret_value(), config.send_to_logfire
+    return token, config.send_to_logfire
 
 
 def _variables_key(config: LogfireSettings, host: PluginHost[None]) -> str | None:
     """The API key to read managed variables with: the chosen `/keys` entry, else none, so the SDK reads `LOGFIRE_API_KEY`."""
     if config.variables_key is None:
         return None
-    keys = load_keys()
     name = config.variables_key.name
-    if name not in keys:
-        host.warn(
-            f'Logfire cannot read managed variables with {name}: it is not in /keys. Save it there, then run '
-            '/plugins reload observability.'
-        )
+    return _resolve_optional_key(
+        config.variables_key, host, f'Logfire cannot read managed variables with {name}: it is not in /keys.'
+    )
+
+
+def _resolve_optional_key(reference: KeyReference, host: PluginHost[None], problem: str) -> str | None:
+    """The `/keys` value `reference` names, or `None` after warning `problem` when it is not saved there."""
+    if (key := load_keys().get(reference.name)) is None:
+        host.warn(f'{problem} Save it there, then run /plugins reload observability.')
         return None
-    return keys[name].get_secret_value()
+    return key.get_secret_value()
 
 
 def _shutdown(instance: logfire.Logfire) -> bool:

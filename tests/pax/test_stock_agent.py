@@ -15,7 +15,7 @@ from pydantic import JsonValue
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai.capabilities import Capability, LocalWorkspace, Thinking
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models import Model, override_allow_model_requests
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
@@ -32,6 +32,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.loader import PluginSettingsError
 from pydantic_ai_pax.runtime import stock_agent
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.function_models import EnteredModel
 
 
@@ -199,7 +200,7 @@ async def test_capabilities_reach_delegated_tasks(tmp_path: Path) -> None:
         if (answer := _answered(messages)) is not None:
             yield answer
             return
-        prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([messages[0]])[0]
         caller = 'parent' if prompt == 'parent' else 'child'
         tools[caller] = {tool.name for tool in info.function_tools}
         if caller == 'parent':
@@ -392,13 +393,7 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         instructions = info.instructions or ''
-        prompts = [
-            part.content
-            for msg in messages
-            for part in msg.parts
-            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-        ]
-        if prompts == ['self work']:
+        if sent_texts(messages) == ['self work']:
             seen_self.append(instructions)
             yield 'self ok'
             return
@@ -425,7 +420,7 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
     assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')
 
 
-_FILES_SENTENCE = "Instruction files (AGENTS.override.md, AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+_FILES_SENTENCE = "Instruction files (AGENTS.override.md, AGENTS.md, CLAUDE.md, .claude/CLAUDE.md) for the project, if any, are already in your context; don't search for them."
 _NESTED_SENTENCE = (
     "A subdirectory's instruction files are added to your context "
     'the first time you read, list, write or edit something in it.'
