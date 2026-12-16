@@ -51,6 +51,7 @@ from ._native_tools import (
     map_mcp_list_tools,
     map_web_search_tool_call,
 )
+from ._persistent import timing_part
 from ._response_fields import (
     RESPONSES_FINISH_REASON_MAP,
     map_compaction_item,
@@ -272,7 +273,10 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             case responses.ResponseOutputItemAddedEvent():
                 yield from self._map_output_item_added(chunk)
             case responses.ResponseOutputItemDoneEvent():
-                yield from self._map_output_item_done(chunk.item)
+                if timing := timing_part(chunk.item, self.provider_name):
+                    yield self._parts_manager.handle_part(vendor_part_id=chunk.item.id, part=timing)
+                else:
+                    yield from self._map_output_item_done(chunk.item)
             case responses.ResponseReasoningSummaryPartAddedEvent():
                 yield from self._map_reasoning_summary_delta(chunk.item_id, chunk.summary_index, chunk.part.text)
             case responses.ResponseReasoningSummaryTextDeltaEvent():
@@ -502,6 +506,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 yield self._handle_function_call_part(item)
             case responses.ResponseComputerToolCall() | responses.ResponseReasoningItem():
                 # A computer call's actions all arrive in its `done` event, so it is mapped there.
+                pass
+            case (
+                responses.ResponseReasoningDeadline()
+                | responses.ResponseCurrentTimeReminder()
+                | responses.ResponseClockCall()
+                | responses.ResponseClockCallOutput()
+            ):
+                # The persistent reasoning timing items are mapped from their `done` event, by `timing_part`.
                 pass
             case responses.ResponseOutputMessage():
                 if item.phase is not None:

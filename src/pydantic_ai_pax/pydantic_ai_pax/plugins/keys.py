@@ -5,11 +5,10 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 """
 
 import asyncio
-import concurrent.futures
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import ClassVar, TypeVar
+from typing import ClassVar
 
 from anyio import to_thread
 from pydantic import BaseModel, ValidationError
@@ -27,14 +26,11 @@ from pydantic_ai_pax.config.api_keys import (
 )
 from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
-from pydantic_ai_pax.plugins.menus import Dialogs, Option
+from pydantic_ai_pax.plugins.menus import Action, Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
 __all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
-
-ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'
 """The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
@@ -114,6 +110,33 @@ class KeySlot:
             return None
         await finish_write(asyncio.to_thread(self.save, reference))
         return reference
+
+    def pick_action(
+        self,
+        *,
+        label: str,
+        chosen: Callable[[KeyReference], str],
+        unchanged: Sequence[str] = (),
+        check: Callable[[str], None] = lambda value: None,
+    ) -> Action:
+        """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
+
+        async def pick(dialogs: Dialogs) -> list[str]:
+            try:
+                reference = await self.choose(dialogs, label=label, check=check)
+            except (ValueError, UserError) as exc:  # Rejected by `check`, or deleted from `/keys` since it was picked.
+                return [str(exc)]
+            return list(unchanged) if reference is None else [chosen(reference)]
+
+        return pick
+
+    def display(self, *, unset: str, invalid: str = '(invalid; choose again)') -> str:
+        """The chosen key's name for a settings menu row, `unset` when none is chosen, `invalid` when unreadable. Blocking."""
+        try:
+            reference = self.load()
+        except UserError:
+            return invalid
+        return unset if reference is None else reference.name
 
     def note(self, *, unset: str = '') -> str:
         """Short status note for a settings menu `FieldRow`: `unset` when none chosen, empty when present in `/keys`. Blocking."""
@@ -217,21 +240,3 @@ class _ShowsLink:
         minutes = round(self.session.timeout / 60)
         show(f'Waiting up to {minutes} minutes. If no browser opened, open this URL:\n\n{flow.authorization_url()}')
         await self.session.sign_in(flow, show=lambda url: None)
-
-
-def on_loop(
-    operation: Callable[[], Coroutine[object, object, ResultT]], loop: asyncio.AbstractEventLoop
-) -> ResultT | None:
-    """Run an async flow from a menu worker thread; `None` when the worker is told to stop first.
-
-    The flow's own widgets watch their own stop signal, so a stopping worker must cancel it explicitly, then wait
-    for it to wind down.
-    """
-    running = asyncio.run_coroutine_threadsafe(operation(), loop)
-    # Poll with `wait`, not `result(timeout=)`: its `TimeoutError` is the builtin, which the flow may raise too.
-    while not concurrent.futures.wait([running], timeout=0.05).done:
-        if worker_stopping():
-            running.cancel()
-            concurrent.futures.wait([running])  # A started `/keys` write finishes before the menu is released.
-            return None
-    return running.result()

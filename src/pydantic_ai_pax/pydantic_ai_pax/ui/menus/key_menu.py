@@ -23,6 +23,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
     SAVE_AND_CLOSE_DETAILS,
     TERMINAL,
+    RowHandlers,
     Runners,
     is_save_and_close,
     picked,
@@ -218,13 +219,11 @@ def key_action(change: Callable[[Dialogs], Awaitable[str]]) -> Action:
 
 
 def keys_menu(*, store: SettingsStore) -> SettingsMenu:
-    """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one.
-
-    Reads the saved names, so call it off the loop.
-    """
+    """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one."""
     source = KeysSource(store=store)
-    actions: dict[str, Action] = {name: key_action(partial(change_key, name, store=store)) for name in source.names()}
-    actions[ADD] = key_action(add_key)
+    actions = RowHandlers(
+        source, lambda name: key_action(add_key if name == ADD else partial(change_key, name, store=store))
+    )
     return SettingsMenu(source=source, actions=actions, searchable=False)
 
 

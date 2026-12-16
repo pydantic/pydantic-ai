@@ -26,10 +26,11 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, render_question
 from pydantic_ai_pax.builtin_plugins.web.app import ASGIApp, create_app
-from pydantic_ai_pax.builtin_plugins.web.server import LOOPBACK, WebServer
+from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.builtin_plugins.web.service import Observer, WebService
 from pydantic_ai_pax.builtin_plugins.web.workspaces import conversation_switched
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
@@ -154,7 +155,7 @@ class WebPlugin(Plugin[WebSettings]):
             # A `$BROWSER` command with `%s` runs in the foreground until the browser quits.
             await to_thread.run_sync(open_browser, page.as_uri(), abandon_on_cancel=True)
         return f'Web UI {"running" if started else "already running"} at {url}' + (
-            '' if self._host in LOOPBACK else '\nOther machines can reach it: keep the link private.'
+            '' if self._host in LOOPBACK_HOSTS else '\nOther machines can reach it: keep the link private.'
         )
 
     async def _stop_command(self) -> str:
