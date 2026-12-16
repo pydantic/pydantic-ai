@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -46,7 +47,8 @@ PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # uv holds every dependency to releases older than `exclude-newer`; `exclude-newer-package` sets another cutoff per
 # package, or `false` to lift it. Each lets a release that is hours old into the lock.
-COOLDOWN_FILE = 'pyproject.toml'
+# uv reads `uv.toml` ahead of `pyproject.toml` in the same directory, so either file can set the cutoffs.
+COOLDOWN_FILES = frozenset({'pyproject.toml', 'uv.toml'})
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
@@ -531,11 +533,16 @@ def _later(old: Cutoff, new: Cutoff) -> bool:
 
 
 def _uv_config(path: str, text: str | None) -> _Uv:
-    """The cooldown keys of a `pyproject.toml`; a file that is absent sets none. An unreadable one fails the gate."""
+    """The cooldown keys of a `pyproject.toml` or `uv.toml`; a file that is absent sets none. An unreadable one raises."""
     if text is None:
         return _Uv()
     try:
-        return _Pyproject.model_validate(tomllib.loads(text)).tool.uv
+        document = tomllib.loads(text)
+        return (
+            _Uv.model_validate(document)
+            if PurePosixPath(path).name == 'uv.toml'
+            else _Pyproject.model_validate(document).tool.uv
+        )
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         raise GateError(f'Cannot read the dependency cooldown keys of {path}: {type(error).__name__}.') from error
 
@@ -546,46 +553,68 @@ def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
     Removing the global cutoff widens it. Removing an entry, or moving a cutoff earlier, does not.
     """
     names = [
-        f'`{package}`'
+        package
         for package, cutoff in sorted(new.exclude_newer_package.items())
         if package not in old.exclude_newer_package or _later(old.exclude_newer_package[package], cutoff)
     ]
     if old.exclude_newer is not None and (new.exclude_newer is None or _later(old.exclude_newer, new.exclude_newer)):
-        names.insert(0, '`exclude-newer`')
+        names.insert(0, 'exclude-newer')
     return names
 
 
 def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
     """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
 
-    The trigger parses each changed `pyproject.toml` at the merge base and at the head. The approver must hold write
-    access on the current head and be neither the author nor an account that pushed a change to the exemption keys
-    that the head still carries. A review's `commit_id` ties an approval to the head.
+    The trigger parses each changed `pyproject.toml` and `uv.toml` at the merge base and at the head. The approver
+    must hold write access on the current head and be neither the author nor an account that pushed a change to a
+    widened key that the head still carries. A review's `commit_id` ties an approval to the head.
     """
-    files = [file for file in github.changed_files() if PurePosixPath(file.filename).name == COOLDOWN_FILE]
+    files = [file for file in github.changed_files() if PurePosixPath(file.filename).name in COOLDOWN_FILES]
     merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
     widened: dict[str, list[str]] = {}
+    earlier_paths: dict[str, str] = {}
     for file in files:
-        old = _uv_config(
-            file.previous_filename or file.filename,
-            github.file_text(file.previous_filename or file.filename, merge_base),
-        )
+        earlier = file.previous_filename or file.filename
+        old = _uv_config(earlier, github.file_text(earlier, merge_base))
         text = github.file_text(file.filename, pull.head.sha)
         if text is None and file.status != 'removed':
             raise GateError(f'Cannot read {file.filename} at the head.')
         if names := widened_exemptions(old, _uv_config(file.filename, text)):
             widened[file.filename] = names
+            earlier_paths[file.filename] = earlier
     if not widened:
-        return Verdict(summary=[f'No `{COOLDOWN_FILE}` adds or widens a dependency cooldown exemption.'])
+        return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
 
     def keys_at(sha: str) -> dict[str, str]:
-        return {
-            path: json.dumps(_uv_config(path, github.file_text(path, sha)).model_dump(mode='json'), sort_keys=True)
-            for path in widened
-        }
+        """Each widened key's cutoff at `sha`. A file that does not parse there reads as a state of its own."""
+        state: dict[str, str] = {}
+        for path, names in widened.items():
+            text = github.file_text(path, sha)
+            if text is None:
+                text = github.file_text(earlier_paths[path], sha)
+            try:
+                config = _uv_config(path, text)
+            except GateError:
+                state |= {
+                    f'{path}:{name}': f'unreadable {hashlib.sha256((text or "").encode()).hexdigest()}'
+                    for name in names
+                }
+                continue
+            for name in names:
+                cutoff = config.exclude_newer if name == 'exclude-newer' else config.exclude_newer_package.get(name)
+                state[f'{path}:{name}'] = json.dumps(cutoff, default=str)
+        return state
 
-    pushed = head_pushers(github, pull, sorted(widened), keys_at, lambda login, actor: True)
-    exempted = ', '.join(f'{path}: {", ".join(names)}' for path, names in sorted(widened.items()))
+    pushed = head_pushers(
+        github,
+        pull,
+        [f'{path}:{name}' for path, names in widened.items() for name in names],
+        keys_at,
+        lambda login, actor: True,
+    )
+    exempted = ', '.join(
+        f'{path}: {", ".join(f"`{name}`" for name in names)}' for path, names in sorted(widened.items())
+    )
     if pushed is None:
         return Verdict(
             failures=[

@@ -1380,7 +1380,7 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
     github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=AHEAD_GROUP, entries=[]), ancestors=None)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    # Nothing was read, so no gate reports a pass, `douwebot` included.
+    # Nothing was read, so no judged gate reports a pass; `cooldown` passes in a merge group by design.
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
         'dispositions': 'failure',
@@ -3295,9 +3295,7 @@ def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files
     nested = 'packages/x/pyproject.toml'
     assert verdicts(cooldown_github(pyproject(), pyproject(a=False), path=nested, reviews=[]))['cooldown'].failures
     other = cooldown_github(pyproject(), pyproject(a=False), path='docs/pyproject.toml.md', reviews=[])
-    assert verdicts(other)['cooldown'].summary == [
-        'No `pyproject.toml` adds or widens a dependency cooldown exemption.'
-    ]
+    assert verdicts(other)['cooldown'].summary == ['No file adds or widens a dependency cooldown exemption.']
     assert not verdicts(other)['cooldown'].failures
 
 
@@ -3404,3 +3402,65 @@ def test_a_merge_group_passes_the_cooldown_gate_without_judging_the_pull_request
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['cooldown'] == 'success'
+
+
+def test_a_uv_toml_sets_the_same_cutoffs_as_a_pyproject() -> None:
+    """uv reads `uv.toml` ahead of `pyproject.toml`, so an exemption there skips no review."""
+    base, head = '[exclude-newer-package]\nxx = "2026-12-02T00:00:00Z"', '[exclude-newer-package]\nxx = false'
+    assert verdicts(cooldown_github(base, head, path='uv.toml', reviews=[]))['cooldown'].failures
+    assert not verdicts(cooldown_github(base, base, path='uv.toml', reviews=[]))['cooldown'].failures
+
+
+def test_a_global_cutoff_of_false_disables_the_cooldown() -> None:
+    github = cooldown_github('[tool.uv]\nexclude-newer = "7 days"', '[tool.uv]\nexclude-newer = false', reviews=[])
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_an_unreadable_pushed_state_counts_as_a_change_and_excludes_its_pusher() -> None:
+    """A commit with merge-conflict markers must not fail the other gates; its pusher cannot approve."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: '<<<<<<< HEAD\n[tool.uv'})
+    assert verdicts(github)['cooldown'].failures
+    github.current_reviews = [review(user=review_gates.ReviewUser(id=17, login='second', type='User'))]
+    github.writers.add('second')
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_renamed_file_keeps_the_pusher_who_wrote_the_exemption_at_its_old_path() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(None, WIDENED, path='new/pyproject.toml', pushes=pushes, reviews=[review(user=MAINTAINER)])
+    github.files = [
+        ChangedFile(filename='new/pyproject.toml', previous_filename='old/pyproject.toml', status='renamed')
+    ]
+    github.texts[('old/pyproject.toml', OLD_HEAD)] = pyproject()
+    github.texts[('old/pyproject.toml', BRANCHED)] = WIDENED
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_push_that_changes_other_cutoffs_does_not_exclude_its_pusher() -> None:
+    """An approver who merged `main` into the branch changed another entry, not the widened one."""
+    head = pyproject(a=LATER, termflow__md=LATER)
+    pushes = [push(PUSHED, HEAD, WRITER), push(BRANCHED, PUSHED, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        pyproject(a=LATER), head, pushes=pushes, pushed={BRANCHED: pyproject(a=EARLIER), PUSHED: pyproject(a=LATER)}
+    )
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_gh_cli_file_text_quotes_the_path_and_does_not_read_a_missing_commit_as_a_missing_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    answer = ['HTTP 404: Not Found']
+
+    def fake_api(self: GhCli, *args: str, **_: object) -> str:
+        calls.append(args[-1])
+        raise GateError(answer[0])
+
+    monkeypatch.setattr(GhCli, '_api', fake_api)
+    github = GhCli('o/r', 1)
+    assert github.file_text('a?ref=x&b=/pyproject.toml', 'f' * 40) is None
+    assert calls == [f'repos/o/r/contents/a%3Fref%3Dx%26b%3D/pyproject.toml?ref={"f" * 40}']
+    answer[0] = 'No commit found for the ref ffff (HTTP 404)'
+    with pytest.raises(GateError, match='No commit found'):
+        github.file_text('pyproject.toml', 'f' * 40)

@@ -290,21 +290,25 @@ change, move it to a branch a maintainer pushes, and restoring the file also cle
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
 `Gate: dependency cooldown exemption approved` guards the cooldown that `[tool.uv] exclude-newer` sets: it holds every
-dependency to releases at least 7 days old, and `[tool.uv.exclude-newer-package]` exempts single packages from that
+dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that
 window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
-The gate parses every changed `pyproject.toml`, at any depth, at the merge base and at the head, and never greps the diff.
+The gate parses every changed `pyproject.toml` and `uv.toml`, at any depth, at the merge base and at the head, and never
+greps the diff. uv reads `uv.toml` ahead of `pyproject.toml` in the same directory, so either file can set the keys.
 It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
-`exclude-newer` moving later or being removed. Removing or tightening an exemption does not trigger it. An unreadable
-`pyproject.toml`, or a cutoff the gate cannot order against the old one (a timestamp against a duration, or a value it
-cannot parse), fails the gate. A renamed `pyproject.toml` is compared with its old path.
+`exclude-newer` moving later, to `false` or being removed. Removing or tightening an exemption does not trigger it. A
+cutoff the gate cannot order against the old one (a timestamp against a duration, or a value it cannot parse) counts as
+later. A changed file that does not parse, at the merge base or the head, fails the gate. A renamed file is compared with
+its old path.
 When it triggers, it passes only when a `User` with `write` or `admin` permission has an `APPROVED` review on the current
-head (the review's `commit_id` is the head) that no later review of theirs requested changes on or dismissed. That approver is neither the author nor
-any account that pushed a change to these keys that the head still carries. The pusher check is the walk of
-`Gate: .github changes by a maintainer` (`head_pushers`), run over the exemption keys of each widened file, and it
-records every account, not only those without write access. The log must trace the branch back to its base, or the gate
-fails. Without a trigger the gate passes at once. The gate reads only `pyproject.toml`: a `uv.toml` and the inline
-metadata of a script (`.github/scripts/pydantic-ai-runner`) are outside it. In a merge group it passes without reading
-anything, so the queue never waits on it.
+head (the review's `commit_id` is the head) that no later review of theirs requested changes on or dismissed. That
+approver is neither the author nor any account that pushed a change to one of the widened keys that the head still
+carries. The pusher check is the walk of `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened
+key, and it records every account, not only those without write access. A pushed commit whose file does not parse reads
+as a change to every widened key of that file. The log must trace the branch back to its base, or the gate fails. Without
+a trigger the gate passes at once. The gate reads no `uv.lock` and no inline metadata of a script
+(`.github/scripts/pydantic-ai-runner`): the first is generated, and the second is under `.github/`, which
+`Gate: .github changes by a maintainer` guards. In a merge group it passes without reading anything, so the queue never
+waits on it.
 The `main` ruleset does not require this context yet. A repository admin adds it to the required checks, from the
 `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on a status
 nothing posts.
@@ -361,7 +365,7 @@ the comparison fails the gate. No verdict trusts the name of a merge group's bra
 `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
 from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
 re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
-re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
+re-reads them with the pull request after evaluating, retrying up to three times and failing the gates it judges when they keep
 changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
 douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
 dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or

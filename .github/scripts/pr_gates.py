@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal, Protocol, TypeVar, assert_never
+from urllib.parse import quote
 
 from check_api_compatibility import WAIVERS, read_waiver
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -191,9 +192,12 @@ class GhCli:
 
     def file_text(self, path: str, ref: str) -> str | None:
         try:
-            return self._api('-H', 'Accept: application/vnd.github.raw+json', f'{self._repo}/contents/{path}?ref={ref}')
+            return self._api(
+                '-H', 'Accept: application/vnd.github.raw+json', f'{self._repo}/contents/{quote(path)}?ref={ref}'
+            )
         except GateError as error:
-            if 'HTTP 404' in str(error):
+            # A 404 for a commit the repository cannot resolve is not a missing file.
+            if 'HTTP 404' in str(error) and 'No commit found' not in str(error):
                 return None
             raise
 
