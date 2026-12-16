@@ -1190,7 +1190,9 @@ async def test_a_held_edit_keeps_its_slot_on_send_and_steers_on_the_steer_key(ke
         for text in ('first', 'second', 'third'):
             live.submit(text)
         first, second, third = live.queued_prompts()
-        live.buffer.insert('earlier')
+        image = BinaryContent(data=b'earlier image', media_type='image/png')
+        marker = live.images.attach([image])
+        live.buffer.insert('earlier ' + marker)
         live.buffer.cursor = 3
         earlier = live.buffer
         live.edit_queue_entry(second)
@@ -1198,11 +1200,14 @@ async def test_a_held_edit_keeps_its_slot_on_send_and_steers_on_the_steer_key(ke
         async with running(live):
             live.feed(key)
             assert live.buffer is earlier and live.buffer.cursor == 3
+            live.images.retain(live.drafts)
+            assert live.images.resolve(live.buffer.text)[1] == [image]
             if key == 'enter':
                 assert steered == [] and live.queued_messages == ('first', 'direction', 'third')
                 assert live.queued_prompts()[1].id == second.id
             else:
                 assert steered == ['direction'] and live.queued_prompts() == [first, third]
+            assert live.history.get_strings().count('direction') == 1
             pending = live.queued_messages
             live.feed('escape')  # Stop the test's active work; the queue runs next, as after any interrupt.
         assert live.queued_messages == pending
