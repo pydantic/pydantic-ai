@@ -11,6 +11,7 @@ from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -886,10 +887,7 @@ class TestPermissionRules:
         def deploy(env: str, replicas: int = 1) -> str:
             return f'deployed {env}'
 
-        rules = [
-            PermissionRule('ask', tools=['deploy'], args={'env': 'prod*'}, reason='Production needs a look.'),
-            PermissionRule('ask', tools=['deploy'], args={'replicas': '*'}),
-        ]
+        rules = [PermissionRule('ask', tools=['deploy'], args={'env': 'prod*'}, reason='Production needs a look.')]
         agent = _rules_agent(
             _calls(('deploy', {'env': 'staging', 'replicas': 3}), ('deploy', {'env': 'production'})),
             rules,
@@ -908,6 +906,71 @@ class TestPermissionRules:
             deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: True}),
         )
         assert resumed.output == 'deployed production'
+
+    @pytest.mark.parametrize('managed', [False, True])
+    @pytest.mark.parametrize(
+        ('rule', 'tools'),
+        [
+            (PermissionRule('deny', tools=['refund'], args={'amount': '5*'}), '`refund`'),
+            (PermissionRule('ask', tools=['refund'], args={'reson': '*'}), '`refund`'),
+            (PermissionRule('deny', tools=['refund'], args={'tags': 'vip'}), '`refund`'),
+            (PermissionRule('deny', tools=['refund'], args={'reason': '*', 'amount': '5*'}), '`refund`'),
+            (PermissionRule('deny', args={'nope': '*'}), '`run_command`, `refund`'),
+        ],
+    )
+    async def test_ask_or_deny_rule_on_an_argument_no_tool_takes_as_a_string_raises(
+        self, rule: PermissionRule, tools: str, managed: bool
+    ) -> None:
+        """A missing or non-string argument matches no glob, so the calls the rule names would follow the mode."""
+
+        def refund(amount: float, reason: str, tags: list[str]) -> str:
+            raise NotImplementedError
+
+        agent = Agent[None, str](
+            _calls(),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL, Tool(refund)],
+            capabilities=[Permissions(managed_rules=[rule]) if managed else Permissions(rules=[rule])],
+        )
+        [name] = [name for name in rule.args if name != 'reason']
+        verb = 'denies' if rule.verdict == 'deny' else 'asks about'
+
+        with pytest.raises(UserError) as error:
+            await agent.run('go')
+
+        assert str(error.value) == (
+            f'A permission rule that {verb} calls globs the argument `{name}`, which none of the tools it applies to '
+            f'({tools}) takes as a string, so the rule would match no call.'
+        )
+
+    @pytest.mark.parametrize(
+        'rule',
+        [
+            PermissionRule('allow', tools=['refund'], args={'amount': '5*'}),
+            PermissionRule('deny', tools=['refund'], args={'note': 'x*'}),
+            PermissionRule('deny', tools=['refund'], args={'currency': 'x*'}),
+            PermissionRule('deny', tools=['refund'], args={'ref': 'x*'}),
+            PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
+            PermissionRule('deny', args={'reason': 'x*'}),
+        ],
+    )
+    async def test_rules_that_can_match_a_string_argument_dont_raise(self, rule: PermissionRule) -> None:
+        """Allow rules, string-typed or untyped parameters, absent tools, and rules any tool can match are accepted."""
+
+        def refund(
+            amount: float,
+            reason: str,
+            note: str | None = None,
+            currency: Literal['usd', 'eur'] = 'usd',
+            ref: Any = None,
+        ) -> str:
+            raise NotImplementedError
+
+        agent = Agent[None, str](
+            _calls(), deps_type=type(None), tools=[_SHELL_TOOL, Tool(refund)], capabilities=[Permissions(rules=[rule])]
+        )
+
+        assert (await agent.run('go')).output == 'done'
 
     async def test_allow_rule_overrides_the_mode_and_ask_rule_names_the_written_path(self, tmp_path: Path) -> None:
         rules = [

@@ -73,6 +73,9 @@ class PermissionRule(Generic[AgentDepsT]):
     args: Mapping[str, str] = field(default_factory=dict[str, str])
     """Globs for string arguments by name, such as `{'path': 'docs/*'}`; a missing or non-string argument doesn't match.
 
+    An `'ask'` or `'deny'` rule raises `UserError` when the agent prepares its tools if none of the tools it applies to
+    takes one of these arguments as a string, since it would match no call.
+
     An `'allow'` rule that globs a shell tool's command argument never matches: use `command` to allow commands.
 
     Each value is matched as given and as a normalized path: an `'allow'` rule needs both to match, others either,

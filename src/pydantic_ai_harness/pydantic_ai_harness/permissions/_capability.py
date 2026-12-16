@@ -36,6 +36,7 @@ from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness._warn import warn_deferred_control
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import (
@@ -377,6 +378,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Downgrade `CodeMode`'s `'read-write'` mounts in `'read-only'` mode, as their writes can't be asked about."""
         return self.mode_for(ctx) == 'read-only'
 
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Raise `UserError` for an ask or deny rule globbing an argument that no tool it applies to takes as a string.
+
+        Such a rule matches no call, so the calls it was written for would follow the mode instead.
+        """
+        for rule in (*self.managed_rules, *self.rules):
+            if rule.verdict != 'allow' and rule.args:
+                _check_args(rule, [tool for tool in tool_defs if await matches_tool_selector(rule.tools, ctx, tool)])
+        return tool_defs
+
     async def after_tool_validate(
         self,
         ctx: RunContext[AgentDepsT],
@@ -638,6 +649,35 @@ async def _decided(
     )
 
 
+def _check_args(rule: PermissionRule[Any], applying: Sequence[ToolDefinition]) -> None:
+    """Raise `UserError` when none of `applying`, the tools `rule` applies to, takes one of its `args` as a string."""
+    missing = next((name for name in rule.args if not any(_takes_string(tool, name) for tool in applying)), None)
+    if applying and missing is not None:
+        tools = ', '.join(f'`{tool.name}`' for tool in applying)
+        raise UserError(
+            f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls globs the argument '
+            f'`{missing}`, which none of the tools it applies to ({tools}) takes as a string, so the rule would match '
+            'no call.'
+        )
+
+
+def _takes_string(tool_def: ToolDefinition, name: str) -> bool:
+    """Whether `tool_def` declares a parameter `name` that may be a string, as `PermissionRule.args` globs need."""
+    properties = tool_def.parameters_json_schema.get('properties')
+    return is_str_keyed_dict(properties) and _may_be_string(properties.get(name))
+
+
+def _may_be_string(schema: object) -> bool:
+    """Whether a JSON schema may accept a string; one without a `type`, such as a `$ref`, counts as possibly one."""
+    if not is_str_keyed_dict(schema):
+        return False
+    variants = schema.get('anyOf', schema.get('oneOf'))
+    if is_object_list(variants):
+        return any(_may_be_string(variant) for variant in variants)
+    kind = schema.get('type')
+    return kind is None or kind == 'string' or (is_object_list(kind) and 'string' in kind)
+
+
 def _subject(
     tool_def: ToolDefinition, args: dict[str, Any], command: str | None
 ) -> tuple[PermissionAction, str] | None:
@@ -856,6 +896,10 @@ class _InheritedPermissions(Permissions[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Return `None`: only `SubAgents` builds it, so no agent spec names it."""
         return None
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Check no rule here: the parent's `Permissions` checks them against its tools, which a delegate may lack."""
+        return tool_defs
 
 
 class CarriedLayer(TypedDict):
