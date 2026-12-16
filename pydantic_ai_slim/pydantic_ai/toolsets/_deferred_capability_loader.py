@@ -20,6 +20,7 @@ from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMe
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import BaseExceptionGroup
+from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities.abstract import durable_container_spec
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -204,10 +205,12 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         except BaseException as error:
             # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
-            # activated either way, and the cleanup is shielded so the cancellation can't skip it.
+            # activated either way, and the cleanup is shielded so the cancellation can't skip it. Its activation is
+            # kept when a durable engine suspends the run, which isn't over: the resumed run deactivates it at its end.
             rollback_errors: list[Exception] = []
             with anyio.CancelScope(shield=True):
-                rollback_errors = await roll_back_activation(ctx, activated)
+                if not suspends_run(ctx, error):
+                    rollback_errors = await roll_back_activation(ctx, activated)
                 for toolset in owned:
                     # A failing exit is secondary to the load error, which is chained, and its message can hold
                     # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.

@@ -1099,3 +1099,72 @@ async def test_a_run_resumed_from_a_suspended_response_activates_before_the_requ
     ).run(message_history=[ModelRequest.user_text_prompt('hi'), suspended])
 
     assert log == ['audit: before_run', 'audit: activate (active=True)', 'model request', 'audit: deactivate']
+
+
+@pytest.mark.parametrize('deferred', [False, True])
+async def test_the_instance_for_run_returns_receives_the_hooks(deferred: bool) -> None:
+    """The hooks fire on the per-run copy `for_run` returns, not on the instance the agent was built with."""
+    log: list[str] = []
+
+    @dataclass
+    class PerRun(_Recorder):
+        copy: bool = False
+
+        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+            return PerRun(
+                log=self.log, id=self.id, description=self.description, defer_loading=self.defer_loading, copy=True
+            )
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.log.append(f'activate (copy={self.copy})')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            self.log.append(f'deactivate (copy={self.copy})')
+
+    capability = PerRun(log=log, id='billing', description='The billing.' if deferred else None, defer_loading=deferred)
+    model = FunctionModel(_loads(log, 'billing') if deferred else _answers(log))
+    agent = Agent(model, capabilities=[capability], deps_type=type(None))
+
+    await agent.run('hi')
+
+    assert [line for line in log if 'activate' in line] == ['activate (copy=True)', 'deactivate (copy=True)']
+
+
+async def test_a_capability_a_per_run_dynamic_capability_returns_activates_at_the_start_and_deactivates_at_the_end() -> (
+    None
+):
+    log: list[str] = []
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[DynamicCapability[None](lambda ctx: _recorder('audit', log, with_toolset=False))],
+        deps_type=type(None),
+    )
+
+    await agent.run('hi')
+
+    assert log == ['audit: before_run', 'audit: activate (active=True)', 'model request', 'audit: deactivate']
+
+
+async def test_the_children_of_a_combined_capability_activate_in_order_and_deactivate_in_reverse() -> None:
+    log: list[str] = []
+    group = CombinedCapability[None](
+        [_recorder('one', log, with_toolset=False), _recorder('two', log, with_toolset=False)]
+    )
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[group, _recorder('three', log, with_toolset=False)],
+        deps_type=type(None),
+    )
+
+    await agent.run('hi')
+
+    assert [line for line in log if 'activate' in line] == snapshot(
+        [
+            'one: activate (active=True)',
+            'two: activate (active=True)',
+            'three: activate (active=True)',
+            'three: deactivate',
+            'two: deactivate',
+            'one: deactivate',
+        ]
+    )
