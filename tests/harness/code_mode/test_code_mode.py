@@ -6367,43 +6367,37 @@ class TestCodeModeOSAccess:
         assert wrapper.mount is mount
 
     @pytest.mark.parametrize(
-        ('code', 'secret_kind'),
+        'code',
         [
-            pytest.param("open('/etc/hostname').read()", 'hostname', id='builtin-open-host-file'),
-            pytest.param(
-                "from pathlib import Path\nPath('/etc/hostname').read_text()", 'hostname', id='pathlib-read-host-file'
-            ),
-            pytest.param("import os\nos.getenv('HOME')", 'home', id='os-getenv-home'),
-            pytest.param('import os\nos.environ', 'home', id='os-environ'),
-            pytest.param('import socket', None, id='import-socket'),
-            pytest.param('import subprocess', None, id='import-subprocess'),
+            pytest.param("open('{sentinel}').read()", id='builtin-open-host-file'),
+            pytest.param("from pathlib import Path\nPath('{sentinel}').read_text()", id='pathlib-read-host-file'),
+            pytest.param("import os\nos.getenv('CODE_MODE_SECRET_16130')", id='os-getenv'),
+            pytest.param('import os\nos.environ', id='os-environ'),
+            pytest.param('import socket', id='import-socket'),
+            pytest.param('import subprocess', id='import-subprocess'),
         ],
     )
     async def test_default_code_mode_denies_host_files_environment_network(
-        self, code: str, secret_kind: str | None
+        self, code: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A default `CodeMode()` denies host files, the environment, and network access.
 
         `THREAT_MODEL.md` rules out the sandbox reaching host files, environment or network that no
-        mount or handler grants. Each probe must fail as a `ModelRetry` and must not leak the host
-        value it went after; the leak assertion is skipped when the host has no such value at all.
+        mount or handler grants. Each probe must fail as a `ModelRetry` and must not leak the sentinel
+        file or environment value planted for it, so the leak assertion cannot pass vacuously.
+        The denial wording belongs to Monty and is not asserted.
         """
+        sentinel_file = tmp_path / 'host-secret.txt'
+        sentinel_file.write_text('host-file-secret-16130')
+        monkeypatch.setenv('CODE_MODE_SECRET_16130', 'env-secret-16130')
         wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
         assert isinstance(wrapper, CodeModeToolset)
         ctx = await build_ctx(None, wrapper)
         tools = await wrapper.get_tools(ctx)
         with pytest.raises(ModelRetry) as raised:
-            await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
-        error = str(raised.value)
-        if secret_kind == 'hostname':
-            secret = Path('/etc/hostname').read_text(encoding='utf-8') if Path('/etc/hostname').exists() else ''
-        elif secret_kind == 'home':
-            secret = os.environ.get('HOME', '')
-        else:
-            secret = ''
-        # No assertion on the exact denial wording; only that no host value leaked.
-        if secret:
-            assert secret not in error
+            await wrapper.call_tool('run_code', {'code': code.format(sentinel=sentinel_file)}, ctx, tools['run_code'])
+        assert 'host-file-secret-16130' not in str(raised.value)
+        assert 'env-secret-16130' not in str(raised.value)
 
     async def test_mount_dir_refuses_path_traversal_escape(self, tmp_path: Path) -> None:
         """A mounted directory read cannot escape the mount root through `..`.
