@@ -21,7 +21,7 @@ from pydantic_ai.capabilities.abstract import (
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.capabilities.context_state import ContextState, StateFunc, add_state_function
+from pydantic_ai.capabilities.context_state import ContextState, StateDecorator, StateFuncT, add_state_function
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -527,9 +527,7 @@ class Capability(AbstractCapability[AgentDepsT]):
 
         return decorator if func is None else decorator(func)
 
-    def state(
-        self, *, authority: Authority, key: str | None = None
-    ) -> Callable[[StateFunc[AgentDepsT]], StateFunc[AgentDepsT]]:
+    def state(self, *, authority: Authority, key: str | None = None) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that returns the current value of a piece of state the model sees.
 
         Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: a value your code reads at run time rather than writes
@@ -566,7 +564,7 @@ class Capability(AbstractCapability[AgentDepsT]):
             UserError: If a state function for the same key is already registered on this capability.
         """
 
-        def decorator(func: StateFunc[AgentDepsT]) -> StateFunc[AgentDepsT]:
+        def decorator(func: StateFuncT) -> StateFuncT:
             add_state_function(self._state, func, key=key, authority=authority)
             return func
 

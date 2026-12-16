@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
@@ -16,6 +16,23 @@ StateFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Any] | Callable[[], An
 """A function `@agent.state` registers: it may or may not take [`RunContext`][pydantic_ai.tools.RunContext], may or may
 not be async, and returns the current value, as [`ContextState.value`][pydantic_ai.capabilities.ContextState.value]
 does."""
+
+StateFuncT = TypeVar('StateFuncT', bound=StateFunc[Any])
+
+_StateDepsT = TypeVar('_StateDepsT')
+_StateValueT = TypeVar('_StateValueT')
+
+
+class StateDecorator(Protocol[_StateDepsT]):
+    """The decorator `@agent.state(...)` returns: it registers a [`StateFunc`][pydantic_ai.capabilities.context_state.StateFunc] and returns it with its own type."""
+
+    @overload
+    def __call__(
+        self, func: Callable[[RunContext[_StateDepsT]], _StateValueT], /
+    ) -> Callable[[RunContext[_StateDepsT]], _StateValueT]: ...
+
+    @overload
+    def __call__(self, func: Callable[[], _StateValueT], /) -> Callable[[], _StateValueT]: ...
 
 
 @dataclass

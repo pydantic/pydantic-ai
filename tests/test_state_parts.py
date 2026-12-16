@@ -12,7 +12,7 @@ import os
 import random
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, assert_type
@@ -2206,6 +2206,8 @@ async def test_agent_state_states_a_value_under_the_functions_name_and_appends_a
     def current_user(ctx: RunContext[Deps]) -> str:
         return ctx.deps.state
 
+    assert_type(current_user, Callable[[RunContext[Deps]], str])
+
     deps = Deps('Alice')
     first = await agent.run('Hi', deps=deps)
     # The value is state, not instructions: the instructions the model got are the agent's own.
@@ -2249,6 +2251,8 @@ async def test_agent_state_takes_an_explicit_key_and_sync_or_async_functions_wit
     def mode() -> str:
         return 'shopping'
 
+    assert_type(mode, Callable[[], str])
+
     result = await agent.run('Hi', deps=Deps(['milk']))
     assert {(part.key, part.text, part.source.authority) for part in records(result.all_messages())} == {
         ('weather', '{"sky":"clear"}', 'none'),
@@ -2283,6 +2287,14 @@ def test_agent_state_requires_an_authority_and_a_key_once():
     @capability.state(authority='user')
     def basket() -> str:  # pragma: no cover
         return 'milk'
+
+    # The decorators return the function with its own type, and still check its `RunContext` against the deps type.
+    assert_type(cart, Callable[[], str])
+    assert_type(basket, Callable[[], str])
+
+    @capability.state(authority='user')  # pyright: ignore[reportArgumentType,reportCallIssue,reportUntypedFunctionDecorator]
+    def shelf(ctx: RunContext[int]) -> str:  # pragma: no cover
+        return 'eggs'
 
     with pytest.raises(UserError, match="A state function for the key 'basket' is already registered"):
         capability.state(authority='user')(basket)
