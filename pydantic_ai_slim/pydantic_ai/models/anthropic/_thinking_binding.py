@@ -14,7 +14,7 @@ from ...profiles import ModelProfile
 from ...profiles.anthropic import AnthropicModelProfile
 from .._thinking_binding import (
     STALE_THINKING_BLOCK_MARKER,
-    THINKING_BINDING_BETA as ANTHROPIC_THINKING_BINDING_BETA,
+    THINKING_BINDING_BETA,
     AnthropicStaleThinkingBlockWarning,
     can_add_drop_block as _can_add_drop_block,
     drop_stale_thinking_blocks as _drop_stale_thinking_blocks,
@@ -139,7 +139,7 @@ def thinking_with_stale_block_history(
     if not keep_dropping:
         return thinking, betas, None, effective_thinking
     thinking_override = drop_stale_thinking_blocks(effective_thinking)
-    return OMIT, betas | {ANTHROPIC_THINKING_BINDING_BETA}, thinking_override, thinking_override
+    return OMIT, betas | {THINKING_BINDING_BETA}, thinking_override, thinking_override
 
 
 def warn_stale_thinking_block_recovery(model_name: str, *, stacklevel: int = 2) -> None:

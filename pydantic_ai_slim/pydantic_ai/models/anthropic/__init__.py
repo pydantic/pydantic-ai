@@ -135,6 +135,7 @@ from .._prompt_cache import (
     split_cache_setting,
     split_instruction_cache_points,
 )
+from .._thinking_binding import THINKING_BINDING_BETA as ANTHROPIC_THINKING_BINDING_BETA
 from .._tool_choice import resolve_tool_choice
 
 try:
@@ -341,7 +342,6 @@ try:
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
     from ._strict_schema_warning import AnthropicLossyStrictSchemaWarning, warn_lossy_strict_tool
     from ._thinking_binding import (
-        ANTHROPIC_THINKING_BINDING_BETA,
         drop_stale_thinking_blocks,
         is_stale_thinking_block_error,
         mark_history_to_drop_stale_thinking_blocks_for_count_tokens,
