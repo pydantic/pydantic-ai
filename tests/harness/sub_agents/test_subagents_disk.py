@@ -233,7 +233,7 @@ class TestDiskLoading:
             listing = await _listing(cap, workspace)
             assert listing is not None and '- packaged' in listing and 'project' not in listing
 
-    async def test_definitions_below_operator_authority_are_not_loaded(self, tmp_path: Path) -> None:
+    async def test_definitions_at_none_authority_are_not_loaded(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / 'app' / '.agents' / 'agents', 'packaged.md', 'Ship it.')
         _write_agent(tmp_path / 'run' / '.agents' / 'agents', 'project.md', 'Project work.')
         app = LocalWorkspaceBackend(tmp_path / 'app')

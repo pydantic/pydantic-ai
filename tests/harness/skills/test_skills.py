@@ -1000,10 +1000,10 @@ def _clashing(tmp_path: Path, path_authority: Mapping[str, Literal['user', 'none
     )
 
 
-def _configured(libraries: list[str], combine: bool, *, duplicate_names: DuplicateNames = 'error') -> Skills[Any]:
+def _configured(libraries: list[str], combine: bool, *, duplicate_names: DuplicateNames = 'error') -> Skills[object]:
     """`libraries` in one configuration, or each in its own, combined: the two places a name clash is settled."""
     if combine:
-        return _combined(*(Skills[Any](library, duplicate_names=duplicate_names) for library in libraries))
+        return _combined(*(Skills[object](library, duplicate_names=duplicate_names) for library in libraries))
     return Skills(libraries, duplicate_names=duplicate_names)
 
 

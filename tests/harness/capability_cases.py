@@ -197,9 +197,9 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
 
 
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
+"""The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 SKILLS_NAME_CLASH_STEP = 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
 """Every `Skills` asks its name clash rule's replay patch, which DBOS records as a step, before its workspace calls."""
-"""The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
