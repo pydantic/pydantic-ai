@@ -527,9 +527,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         A `ToolMessage` carries no tool name, so it only loads after the `AssistantMessage` that made the
         call, which a client sending only its new messages leaves out. The stored history's pending call
         stands in for it, so nothing the client sends decides which call it answers. A result for a call
-        that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway —
-        unless the stored history's last response made the call and a later request already answers it, as it does
-        for a result a client echoing the stored history back, as a plain continuation does, resends. That drops quietly.
+        that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway. The
+        exception is a call of the stored history's last response that the history already answers: a plain
+        continuation echoes the stored history back and so resends that result, which drops without a warning.
         """
         messages = self.run_input.messages
         orphaned = _orphaned_tool_call_ids(messages)

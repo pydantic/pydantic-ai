@@ -652,10 +652,10 @@ def _take_new_turn(
     Tool results in the new turn are kept only for calls the stored history's last response is still
     waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
     name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
-    sent. Copies of the results kept from the cut request are dropped without a warning, as an
-    honest client resubmits them too, and so are results for calls of that response the history already
-    answers, which a client echoing the stored history back, as a plain continuation does, resends.
-    Other results drop with one. Compaction parts are never kept, as
+    sent. Two kinds of result are dropped without a warning, because an honest client sends them: copies of the
+    results kept from the cut request, and results for calls of the last response that the history already
+    answers, which a plain continuation sends when it echoes the stored history back. Other results drop with
+    one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
