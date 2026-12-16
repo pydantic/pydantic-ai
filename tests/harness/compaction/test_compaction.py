@@ -57,6 +57,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilitySource,
     CompactionPart,
+    CompactionSurvival,
     DataCapabilityPart,
     FilePart,
     ImageUrl,
@@ -5982,7 +5983,11 @@ class TestPinsSurviveStrategies:
 
 @dataclass(kw_only=True)
 class _BoardPart(
-    DataCapabilityPart[str], namespace='test_pinning', name='board', tag='pinning_board', keep_latest=('board_id',)
+    DataCapabilityPart[str],
+    namespace='test_pinning',
+    name='board',
+    tag='pinning_board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board_id',)),
 ):
     board_id: str
 
@@ -5998,7 +6003,7 @@ def _boards(messages: list[ModelMessage]) -> list[str]:
 
 
 class TestSurvivingPartsArePinned:
-    """The harness strategies keep the latest part of each key of a `keep_latest` kind, as they keep a pin."""
+    """The harness strategies keep the latest part of each key of a kind with `compaction_survival`, as they keep a pin."""
 
     @pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
     async def test_the_latest_part_of_each_key_is_kept_once_after_the_compaction(self, strategy: str) -> None:
@@ -6050,16 +6055,16 @@ class TestSurvivingPartsArePinned:
         ] == ['- newer']
 
     async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
-        """A snapshot an earlier release stored has no `survival`, so core doesn't keep it, but the strategies do.
+        """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
 
         Until a later snapshot of its scope and capability supersedes it.
         """
         sliding = SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
         stored = MemorySnapshotPart(
-            content='- stored', source=ModelSource('model'), scope_hash='s', memory_id='', survival=None
+            content='- stored', source=ModelSource('model'), scope_hash='s', memory_id='', compaction_survival=None
         )
         current = MemorySnapshotPart(content='- current', source=ModelSource('model'), scope_hash='s', memory_id='')
-        assert current.survival is not None
+        assert current.compaction_survival is not None
         history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start'), stored]), _assistant('x')]
 
         kept = await compacted(sliding, [*history, _user('go')])

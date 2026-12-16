@@ -78,9 +78,9 @@ def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedP
 def is_pinned(part: object) -> bool:
     """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a capability part that survives compaction.
 
-    That's a part whose kind declares `keep_latest`, such as a `Memory` snapshot: the harness strategies keep the latest
-    one of each key as they keep a pin, where core would add it again after any other compaction that drops it. A
-    `Memory` snapshot an earlier release stored has no such policy, and is still kept.
+    That's a part whose kind declares `compaction_survival`, such as a `Memory` snapshot: the harness strategies keep
+    the latest one of each key as they keep a pin, where core would add it again after any other compaction that drops
+    it. A `Memory` snapshot an earlier release stored has no such policy, and is still kept.
     """
     if isinstance(part, PinnedPart | MemorySnapshotPart) or _keeps_latest(part):
         return True
@@ -126,8 +126,8 @@ def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
 
 
 def _keeps_latest(part: object) -> bool:
-    """Whether *part* is a capability part whose stored `survival` keeps the latest part of its key across compaction."""
-    return isinstance(part, CapabilityPart) and part.survival is not None and part.survival.keep_latest is not None
+    """Whether *part* is a capability part whose stored `compaction_survival` keeps the latest part of its key."""
+    return isinstance(part, CapabilityPart) and part.compaction_survival is not None
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:
