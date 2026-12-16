@@ -4590,7 +4590,8 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
             for item in [part.content] if isinstance(part.content, str) else part.content:
                 if isinstance(item, str):
                     texts.append(item)
-                elif isinstance(item, TextContent):
+                else:
+                    assert isinstance(item, TextContent)
                     texts.append(item.content)
     text = '\n'.join(texts)
     assert "from the user: the application attached it on the user's behalf" in text
