@@ -347,6 +347,42 @@ class TestDecisions:
         assert ran == ['danger:1']
         assert len(reviews) == 1, 'a decision the person made is not reviewed again'
 
+    async def test_an_approved_call_records_the_reviewer_as_its_answerer_and_a_person_decided_call_records_none(
+        self,
+    ) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        model = _reviewer_model(lambda prompt: 'no' if '"x": 1' in prompt else 'yes')
+        agent = _agent(
+            _reviewer(model),
+            outer=_outer_model(_danger(1, 'call-1'), _danger(2, 'call-2')),
+            ran=[],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        first = await agent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        second = await agent.run(
+            message_history=first.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-2': True}),
+        )
+        answerers = {
+            part.tool_call_id: part.answered_by
+            for message in second.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        assert answerers == {'call-1': 'approval_reviewer', 'call-2': None}
+        span_answerers = {
+            (span.attributes or {}).get('gen_ai.tool.call.id'): (span.attributes or {}).get(
+                'pydantic_ai.approval.answered_by'
+            )
+            for span in exporter.get_finished_spans()
+            if span.name.startswith('execute_tool')
+        }
+        assert span_answerers == {'call-1': 'approval_reviewer', 'call-2': None}
+
     async def test_a_mixed_batch_approves_some_calls_and_leaves_the_rest(self) -> None:
         ran: list[str] = []
         reviews: list[ApprovalReview] = []
