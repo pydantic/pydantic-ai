@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypeAlias, assert_never
 
 from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
-from pydantic_core import core_schema
+from pydantic_core import core_schema, to_json
 from typing_extensions import TypeIs
 
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UserError
@@ -404,18 +404,16 @@ def replay_verdict(recorded: RecordedVerdict, original: object) -> tuple[Guardra
     return verdict, recorded.position
 
 
-def guard_at(guard: object, position: int) -> GuardCallable | None:
-    """The guard at `position` in a `guard` field, or `None` when there is no callable there.
+def guard_at(guard: GuardCallable | Sequence[GuardCallable], position: int) -> GuardCallable | None:
+    """The guard at `position` in a `guard` field, or `None` when the chain is shorter.
 
-    It only names a guard on a span, so it never raises: a guard can have changed its own field
-    while it ran, and a durable run replays the position recorded with its verdict, not the
-    guard, so the chain can have changed since. The verdict still applies as it did before; the
-    span names the guard now at that position, a different one if the chain was reordered, or
-    none if it is now shorter.
+    It only names a guard on a span, so it never raises: a durable run replays the position
+    recorded with its verdict, not the guard, so the chain can have changed since. The verdict
+    still applies as it did before; the span names the guard now at that position, a different
+    one if the chain was reordered, or none if it is now shorter.
     """
     guards = tuple(guard) if is_guard_chain(guard) else (guard,)
-    entry = guards[position] if position < len(guards) else None
-    return entry if callable(entry) else None
+    return guards[position] if position < len(guards) else None
 
 
 def decision_attributes(
@@ -441,7 +439,7 @@ def decision_attributes(
     if position is not None:
         attributes['pydantic_ai.guardrail.position'] = position
     if tool_name is not None:
-        attributes['pydantic_ai.guardrail.tool'] = tool_name
+        attributes['gen_ai.tool.name'] = tool_name
     return attributes
 
 
@@ -501,15 +499,21 @@ def trace_redaction(
     It names no guard or position: several guards in a chain can each replace part of the value.
 
     The replacement value is attached only when `ctx.trace_include_content` is
-    set, and only then turned into text, since `str()` of a guard's replacement
-    can raise or be costly. The original value never is: it is the content the
+    set, and only then turned into text (JSON unless it is already text), since
+    serializing a guard's replacement can raise or be costly. The original value never is: it is the content the
     guard removed. This covers this span only: core spans opened before the
     guard ran, such as a tool call's `execute_tool` span, can record the original.
     """
     ctx.instrumentation.record_decision(
         f'guardrail redacted {direction}',
         attributes=decision_attributes(direction, 'replace', guard=None, position=None, tool_name=tool_name),
-        content={'pydantic_ai.guardrail.replacement': str(replacement)} if ctx.trace_include_content else None,
+        content={
+            'pydantic_ai.guardrail.replacement': replacement
+            if isinstance(replacement, str)
+            else to_json(replacement, fallback=str).decode()
+        }
+        if ctx.trace_include_content
+        else None,
     )
 
 
@@ -533,7 +537,7 @@ def trace_approval(
         f'guardrail deferred {direction}',
         attributes={
             **decision_attributes(direction, 'approve', guard=guard, position=None, tool_name=tool_name),
-            'pydantic_ai.guardrail.tool_call_id': tool_call_id,
+            'gen_ai.tool.call.id': tool_call_id,
         },
-        content={'pydantic_ai.guardrail.arguments': str(args)} if ctx.trace_include_content else None,
+        content={'pydantic_ai.guardrail.arguments': to_json(args).decode()} if ctx.trace_include_content else None,
     )

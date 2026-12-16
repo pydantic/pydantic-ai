@@ -25,13 +25,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
-from pydantic_ai_harness.guardrails._shared import (
-    GuardOutcome,
-    as_guards,
-    evaluate_all,
-    trace_block,
-    trace_redaction,
-)
+from pydantic_ai_harness.guardrails._shared import GuardOutcome, as_guards, evaluate_all, trace_block, trace_redaction
 
 StreamGuardrailPart = TextPart | ThinkingPart | ToolCallPart
 """The streamed parts a `StreamGuardrail` holds back and screens."""

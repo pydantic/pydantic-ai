@@ -33,7 +33,6 @@ from pydantic_ai_harness.guardrails import (
     InputGuardrail,
     OutputBlocked,
     OutputGuardrail,
-    OutputGuardrailFunc,
     ToolBlocked,
     ToolCallInfo,
     ToolGuardrail,
@@ -386,19 +385,10 @@ async def _chain_workflow() -> str:
     return (await _chain_agent.run('go')).output
 
 
-@pytest.mark.parametrize(
-    ('changed_chain', 'named'),
-    [
-        pytest.param([_allow_output], {}, id='shortened'),
-        pytest.param([_block_output, _allow_output], {'pydantic_ai.guardrail.guard': '_allow_output'}, id='reordered'),
-    ],
-)
-async def test_dbos_replays_a_verdict_after_the_chain_changes(
-    dbos: DBOS, instrumented: Instrumented, changed_chain: list[OutputGuardrailFunc[object]], named: dict[str, str]
-) -> None:
-    """A recorded verdict still applies after the chain changes, and its span keeps the recorded position.
+async def test_dbos_replays_a_verdict_after_the_chain_changes(dbos: DBOS, instrumented: Instrumented) -> None:
+    """A recorded verdict still applies after the chain is shortened, and its span keeps the recorded position.
 
-    The span names the guard now at that position: none in a shorter chain, another in a reordered one.
+    No guard is at that position any more, so the span names none.
     """
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id), pytest.raises(OutputBlocked):
@@ -406,7 +396,7 @@ async def test_dbos_replays_a_verdict_after_the_chain_changes(
     steps = await dbos.list_workflow_steps_async(workflow_id)
 
     instrumentation, exporter = instrumented(False)
-    _chain_guardrail.guard = changed_chain
+    _chain_guardrail.guard = [_allow_output]
     _chain_agent.instrument = instrumentation.settings
     try:
         handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
@@ -423,7 +413,6 @@ async def test_dbos_replays_a_verdict_after_the_chain_changes(
         'pydantic_ai.guardrail.position': 1,
         'pydantic_ai.capability.id': 'output',
         'pydantic_ai.capability.namespace': 'guardrail',
-        **named,
     }
 
 

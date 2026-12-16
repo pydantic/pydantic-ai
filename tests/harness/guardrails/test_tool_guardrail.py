@@ -1191,7 +1191,7 @@ class TestTracing:
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'block',
             'pydantic_ai.guardrail.guard': '_deny',
-            'pydantic_ai.guardrail.tool': 'lookup',
+            'gen_ai.tool.name': 'lookup',
             'pydantic_ai.guardrail.message': 'denied',
         }
 
@@ -1208,7 +1208,7 @@ class TestTracing:
             'pydantic_ai.guardrail.direction': 'tool result',
             'pydantic_ai.guardrail.action': 'block',
             'pydantic_ai.guardrail.guard': '_deny',
-            'pydantic_ai.guardrail.tool': 'lookup',
+            'gen_ai.tool.name': 'lookup',
         }
 
     async def test_redaction_span_carries_only_the_replacement_when_content_is_included(self):
@@ -1223,7 +1223,7 @@ class TestTracing:
             'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool result',
             'pydantic_ai.guardrail.action': 'replace',
-            'pydantic_ai.guardrail.tool': 'lookup',
+            'gen_ai.tool.name': 'lookup',
             'pydantic_ai.guardrail.replacement': 'clean',
         }
 
@@ -1239,7 +1239,7 @@ class TestTracing:
             'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'replace',
-            'pydantic_ai.guardrail.tool': 'lookup',
+            'gen_ai.tool.name': 'lookup',
         }
 
     async def test_the_approval_span_names_the_guard_and_carries_the_arguments(self):
@@ -1258,9 +1258,9 @@ class TestTracing:
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'approve',
             'pydantic_ai.guardrail.guard': '_ask_approval',
-            'pydantic_ai.guardrail.tool': 'lookup',
-            'pydantic_ai.guardrail.tool_call_id': 'call-1',
-            'pydantic_ai.guardrail.arguments': "{'q': 'x'}",
+            'gen_ai.tool.name': 'lookup',
+            'gen_ai.tool.call.id': 'call-1',
+            'pydantic_ai.guardrail.arguments': '{"q":"x"}',
         }
 
     async def test_the_approval_span_omits_the_arguments_by_default(self):
@@ -1275,8 +1275,8 @@ class TestTracing:
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'approve',
             'pydantic_ai.guardrail.guard': '_ask_approval',
-            'pydantic_ai.guardrail.tool': 'lookup',
-            'pydantic_ai.guardrail.tool_call_id': 'call-1',
+            'gen_ai.tool.name': 'lookup',
+            'gen_ai.tool.call.id': 'call-1',
         }
 
 

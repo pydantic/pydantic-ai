@@ -340,7 +340,8 @@ class TestStreamGuardrail:
             async for _ in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events()):
                 pass
 
-        content = {'pydantic_ai.guardrail.replacement': str(TextPart(content='[redacted]'))} if include_content else {}
+        replacement = '{"content":"[redacted]","id":null,"provider_name":null,"provider_details":null,"citations":null,"part_kind":"text"}'
+        content = {'pydantic_ai.guardrail.replacement': replacement} if include_content else {}
         message = {'pydantic_ai.guardrail.message': 'no SSNs'} if include_content else {}
         named = {'pydantic_ai.guardrail.guard': guard.__qualname__, 'pydantic_ai.guardrail.position': 0}
         assert [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()] == [
@@ -505,7 +506,7 @@ class TestStreamGuardrail:
                 'pydantic_ai.guardrail.action': 'block',
                 'pydantic_ai.guardrail.guard': refuse.__qualname__,
                 'pydantic_ai.guardrail.position': 0,
-                'pydantic_ai.guardrail.tool': 'weather',
+                'gen_ai.tool.name': 'weather',
             }
         ]
 
