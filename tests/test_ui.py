@@ -2974,6 +2974,31 @@ async def test_server_message_history_plain_continuation_does_not_warn_for_alrea
     )
 
 
+async def test_server_message_history_echo_after_text_tail_does_not_warn():
+    """A client echoing a stored history that ends in text, with an earlier tool exchange, resends nothing new."""
+    agent, requests = _recording_agent()
+    call = ModelResponse(parts=[ToolCallPart('get_time', {}, tool_call_id='server-call')])
+    result = _with_ui_id(ModelRequest(parts=[ToolReturnPart('get_time', 'noon', tool_call_id='server-call')]), 't1')
+    text = ModelResponse(parts=[TextPart('it is noon')])
+    stored = [_with_ui_id(ModelRequest.user_text_prompt('time?'), 'u1'), call, result, text]
+    client = [*stored, _with_ui_id(ModelRequest.user_text_prompt('thanks!'), 'u2')]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'user-prompt: time?',
+            'call server-call',
+            'return server-call: noon',
+            'text: it is noon',
+            'user-prompt: thanks!',
+        ]
+    )
+
+
 async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
     """A server tool and a frontend tool called together: the client answers the frontend call and echoes the server's.
 
