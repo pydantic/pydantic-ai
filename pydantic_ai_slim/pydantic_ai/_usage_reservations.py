@@ -58,8 +58,8 @@ something against it, and a reservation keeps its `RunUsage` alive, so the `id` 
 
 def _reserve(usage: RunUsage, *, tool_calls: int = 0, requests: int = 0) -> None:
     entry = _reserved.setdefault(id(usage), _Reserved())
-    entry.tool_calls += tool_calls
-    entry.requests += requests
+    entry.tool_calls += tool_calls  # usage-attribution: a reservation count in the side table, not a run's usage
+    entry.requests += requests  # usage-attribution: a reservation count in the side table, not a run's usage
 
 
 def _unreserve(usage: RunUsage, *, tool_calls: int = 0, requests: int = 0) -> None:
