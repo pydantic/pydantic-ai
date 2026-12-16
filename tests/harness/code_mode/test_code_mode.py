@@ -1552,7 +1552,10 @@ class TestCodeMode:
 
         The code sees each one only as an unresolved future, so without the list the model can't tell they ran
         and repeats their side effects. The sequential `mark` call is a barrier that settles the calls before it,
-        so which ones finished and which one was stopped is deterministic.
+        so which ones finished and which one was stopped is deterministic. `hang` is not behind a barrier, so the
+        code sleeps once after calling it: that yields to the event loop, which runs the step `hang`'s task was
+        already queued for before it resumes the code, and that first step records the call as started.
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
         """
         executed: list[str] = []
 
@@ -1572,7 +1575,6 @@ class TestCodeMode:
 
         async def hang() -> str:
             """Never return."""
-            executed.append('hang')
             await anyio.Event().wait()
             raise AssertionError('unreachable')
 
@@ -1585,12 +1587,23 @@ class TestCodeMode:
 
         result = await wrapper.call_tool(
             'run_code',
-            {'code': ('a = record(value=1)\nb = boom()\nc = mark()\nd = hang()\nprint(a)\n[b, c, d]')},
+            {
+                'code': (
+                    'import time\n'
+                    'a = record(value=1)\n'
+                    'b = boom()\n'
+                    'c = mark()\n'
+                    'd = hang()\n'
+                    'time.sleep(0)\n'
+                    'print(a)\n'
+                    '[b, c, d]'
+                )
+            },
             ctx,
             tools['run_code'],
         )
 
-        assert executed == ['record 1', 'mark', 'hang']
+        assert executed == ['record 1', 'mark']
         assert result.return_value == snapshot(
             {
                 'output': """\
@@ -1613,7 +1626,10 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         assert len(result.metadata['tool_calls']) == 4
 
     async def test_a_denied_unawaited_call_is_not_listed(self) -> None:
-        """A denied call ran nothing, so it isn't listed among the unawaited calls that started."""
+        """A denied call ran nothing, so it isn't listed among the unawaited calls that started.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
 
         async def record(value: int) -> str:
             """Record a value."""
@@ -1662,7 +1678,10 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
 
     async def test_a_single_unawaited_call_is_named_in_the_singular(self) -> None:
-        """The note counts one call as one call."""
+        """The note counts one call as one call.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
 
         async def record(value: int) -> str:
             """Record a value."""
@@ -1688,7 +1707,10 @@ Calling it again repeats whatever it already did. Use `await` to get a result.\
         )
 
     async def test_unawaited_call_that_never_started_is_not_listed(self) -> None:
-        """In `'sequential'` mode a call runs only when awaited, so one never awaited ran nothing to report."""
+        """In `'sequential'` mode a call runs only when awaited, so one never awaited ran nothing to report.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
         executed: list[int] = []
 
         async def record(value: int) -> int:
@@ -1710,7 +1732,10 @@ Calling it again repeats whatever it already did. Use `await` to get a result.\
         assert result.return_value == snapshot({'output': '<coroutine external_future(0)>\n', 'result': 'done'})
 
     async def test_unawaited_call_runs_and_is_listed_once_a_sequential_tool_is_called(self) -> None:
-        """In `'sequential'` mode, calling a `sequential=True` tool first runs the calls started before it."""
+        """In `'sequential'` mode, calling a `sequential=True` tool first runs the calls started before it.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
         executed: list[str] = []
 
         async def record(value: int) -> str:
@@ -1800,7 +1825,10 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
 
     async def test_awaited_calls_add_nothing_to_the_result(self) -> None:
-        """A snippet that awaits every call gets the same result as before unawaited calls were listed."""
+        """A snippet that awaits every call gets the same result as before unawaited calls were listed.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
 
         async def record(value: int) -> str:
             """Record a value."""
