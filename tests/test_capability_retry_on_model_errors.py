@@ -138,6 +138,18 @@ async def test_gives_up_after_max_attempts():
     assert len(delays) == 3
 
 
+async def test_does_not_wait_after_the_last_graph_attempt():
+    answered: list[str] = []
+    errors: list[Exception] = [ModelOverloadedError('primary', 'overloaded', retry_after=1)] * 100
+    agent = Agent(_flaky('primary', errors, answered), capabilities=[RetryOnModelErrors(max_attempts=101)])
+
+    with _recorded_sleeps() as delays, pytest.raises(UserError, match='maximum of 100 times'):
+        await agent.run('x')
+
+    assert answered == ['primary'] * 100
+    assert delays == [1] * 99
+
+
 async def test_counts_attempts_at_a_wrapped_model():
     """A model wrapped in another, as durable execution wraps it, is the same model on every attempt."""
     answered: list[str] = []
@@ -793,6 +805,21 @@ async def test_retries_a_rejected_response():
     )
     # The rejected response was billed, so it counts towards the run's usage.
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.requests) == (20, 10, 1)
+
+
+async def test_does_not_wait_after_rejecting_the_last_graph_attempt():
+    answered: list[str] = []
+    agent = Agent(
+        _answers('primary', ['nope'] * 100, answered),
+        capabilities=[RetryOnModelErrors(retry_on=_is_refusal, max_attempts=101, max_delay=1)],
+    )
+
+    with _recorded_sleeps() as delays, pytest.raises(UserError, match='maximum of 100 times'):
+        await agent.run('x')
+
+    assert answered == ['primary'] * 100
+    assert len(delays) == 99
+    assert all(0.5 <= delay <= 1 for delay in delays)
 
 
 async def test_accepts_the_last_rejected_response():

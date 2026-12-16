@@ -110,6 +110,8 @@ Once a model has been attempted `max_attempts` times (`3` by default, the first 
 
 Before each retry, the agent waits as long as the error's [`retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] says the provider asked for. Without one, it backs off exponentially: `initial_delay` seconds (`1` by default) before the first retry, doubling for each retry after it, up to `max_delay` seconds (`30` by default). A random part of up to half of each wait is taken off, so that many runs failing at the same moment don't all retry at the same moment too.
 
+If the capability tries to retry after the request step has reached the agent's attempt ceiling, the agent raises `UserError` without another wait.
+
 A request is not retried, and the error is raised at once, when the wait would be longer than `max_delay`, as a provider asking for minutes rather than seconds usually means a quota resets later, or when the wait would end after the request's or the run's [deadline](../timeouts.md#bounding-a-whole-run). Either way, a `ModelFallback` can then move on to another model while the run still has time.
 
 A [`request_timeout`](../timeouts.md#model-request-deadlines) covers a request to a model with all its retries and the waits between them: each retry gets what's left of the deadline the first attempt started with, and a wait that would end after it isn't made. A retry that runs out of time raises a [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout] whose `timeout` is what was left for that attempt, not the `request_timeout` you set. A model `ModelFallback` moves on to gets a fresh deadline, as without `RetryOnModelErrors`.

@@ -78,6 +78,7 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
     XSearchTool,
+    _agent_graph,
 )
 from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -1646,6 +1647,52 @@ async def test_durability_retry_waits_on_a_durable_timer(client: Client):
     )
     assert _scheduled_activity_count(history) == 3
     assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
+
+
+terminal_retry_agent = Agent(
+    FunctionModel(_unavailable_model_fn, model_name='unavailable'),
+    name='terminal_retry_timer',
+    capabilities=[RetryOnModelErrors(max_attempts=3), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn(sandboxed=False)
+class TerminalRetryWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        try:
+            return (await terminal_retry_agent.run(prompt)).output
+        except UserError as exc:
+            return str(exc)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['new', 'recorded before the patch'])
+async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
+    with monkeypatch.context() as mp:
+        if not patched:
+            real_patched = workflow.patched
+
+            def before_the_patch(patch_id: str) -> bool:
+                return patch_id != 'pydantic_ai:skip_terminal_model_retry_sleep' and real_patched(patch_id)
+
+            mp.setattr(workflow, 'patched', before_the_patch)
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[TerminalRetryWorkflow],
+            plugins=[AgentPlugin(terminal_retry_agent)],
+        ):
+            handle = await client.start_workflow(
+                TerminalRetryWorkflow.run, 'hello', id=f'terminal-retry-{uuid.uuid4()}', task_queue=TASK_QUEUE
+            )
+            assert 'maximum of 2 times' in await handle.result()
+            history = await handle.fetch_history()
+
+    assert _scheduled_activity_count(history) == 2
+    assert sum(event.HasField('timer_started_event_attributes') for event in history.events) == (1 if patched else 2)
+    replay = await Replayer(workflows=[TerminalRetryWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 _flaky_calls: list[str] = []

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
 
+from pydantic_ai import _agent_graph
 from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
     TRANSIENT_MODEL_ERRORS,
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 __all__ = ('TRANSIENT_MODEL_ERRORS', 'RetryOnModelErrors')
+
+_SKIP_TERMINAL_SLEEP_PATCH = 'pydantic_ai:skip_terminal_model_retry_sleep'
 
 # `TRANSIENT_MODEL_ERRORS` by name, for the spec schema.
 _DEFAULT_SPEC_RETRY_ON: tuple[SpecModelError, ...] = (
@@ -234,7 +237,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         retry_after = error.retry_after if isinstance(error, ModelAPIError) else None
         if (delay := self._delay(ctx, retry_after)) is None:
             raise error
-        await self._retry_later(delay)
+        await self._retry_later(ctx, attempt=request_context.attempt, delay=delay)
 
     async def after_model_request(
         self,
@@ -263,7 +266,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
             return response
         # The core records the rejected response's tokens and cost before the next attempt, and lists the attempt
         # on the response that answers.
-        await self._retry_later(delay)
+        await self._retry_later(ctx, attempt=request_context.attempt, delay=delay)
 
     def _delay(self, ctx: RunContext[AgentDepsT], retry_after: float | None) -> float | None:
         """How long to wait before the next attempt, or `None` if the request shouldn't be retried."""
@@ -283,9 +286,14 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
             return None
         return delay
 
-    async def _retry_later(self, delay: float) -> NoReturn:
-        # Through the agent graph's sleep, which a durable execution engine replaces with its own durable timer.
-        await _agent_graph_sleep(delay)
+    async def _retry_later(self, ctx: RunContext[AgentDepsT], *, attempt: int, delay: float) -> NoReturn:
+        from pydantic_ai.durable_exec._patches import replay_patched
+
+        # The graph rejects the next attempt at its ceiling. Only replay sleeps already recorded there.
+        if attempt < _agent_graph.MAX_MODEL_REQUEST_ATTEMPTS or not await replay_patched(
+            ctx, _SKIP_TERMINAL_SLEEP_PATCH
+        ):
+            await _agent_graph_sleep(delay)
         raise RetryModelRequest()
 
     @classmethod
