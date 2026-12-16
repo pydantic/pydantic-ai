@@ -1576,7 +1576,7 @@ class TestCodeMode:
         async def hang() -> str:
             """Never return."""
             await anyio.Event().wait()
-            raise AssertionError('unreachable')
+            raise AssertionError('unreachable')  # pragma: no cover
 
         wrapper = CodeMode[object]().get_wrapper_toolset(
             FunctionToolset[object](tools=[Tool(record), Tool(boom), Tool(mark, sequential=True), Tool(hang)])
@@ -1713,7 +1713,7 @@ Calling it again repeats whatever it already did. Use `await` to get a result.\
         """
         executed: list[int] = []
 
-        async def record(value: int) -> int:
+        async def record(value: int) -> int:  # pragma: no cover - never awaited, so never runs
             """Record a value."""
             executed.append(value)
             return value
