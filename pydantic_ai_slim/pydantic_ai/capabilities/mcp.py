@@ -381,13 +381,33 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 )
             return None
         allowed_tools = self.allowed_tools
-        if allowed_tools is None and authority != 'operator' and isinstance(self.native, MCPServerTool):
+        native = self.native
+        if allowed_tools is None and authority != 'operator' and isinstance(native, MCPServerTool):
             # The native tool isn't offered at this authority, so the gate is the only way to its server: its allowlist
             # bounds the tools the gate can call. A capability that sets `allowed_tools` too has to match it.
-            allowed_tools = self.native.allowed_tools
+            allowed_tools = native.allowed_tools
         if allowed_tools is not None:
             allowed = set(allowed_tools)
             toolset = toolset.filtered(lambda _ctx, tool_def: tool_def.name in allowed)
+        elif (
+            authority != 'operator'
+            and self._declared_native is not True
+            and not isinstance(native, bool | AbstractNativeTool)
+        ):
+            # A `native` function builds the native tool for each step, so its allowlist is applied for each step too.
+            # (`native=True` builds it from this capability's own `allowed_tools`, which is unset here.)
+            native_tool_func = native
+
+            async def allowed_by_native_tool(
+                ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+            ) -> list[ToolDefinition]:
+                native_tool = await _utils.await_maybe(native_tool_func(ctx))
+                if not isinstance(native_tool, MCPServerTool) or native_tool.allowed_tools is None:
+                    return tool_defs
+                allowed = set(native_tool.allowed_tools)
+                return [tool_def for tool_def in tool_defs if tool_def.name in allowed]
+
+            toolset = toolset.prepared(allowed_by_native_tool)
         # Prefixed last, so `allowed_tools` matches the server's own names. `__init__` only accepts
         # `True` beside an explicit `id`, never one derived from the URL.
         prefix = self.id if self.tool_prefix is True else self.tool_prefix

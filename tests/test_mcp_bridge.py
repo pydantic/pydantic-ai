@@ -1063,8 +1063,13 @@ async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_i
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_b3eacd33_tool']]
 
 
-async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools():
-    """With the native tool dropped at this authority, its allowlist still bounds what the gate can call."""
+@pytest.mark.parametrize('native', ['instance', 'function', 'function returning None'])
+async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools(native: str):
+    """With the native tool dropped at this authority, its allowlist still bounds what the gate can call.
+
+    A `native` function is called for each step, as it would be to build the native tool. One that returns `None`
+    sends no native tool, so, as with a model that can't use it natively, the local tools aren't filtered.
+    """
     server = FastMCP('docs-server')
 
     @server.tool
@@ -1074,24 +1079,30 @@ async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools():
 
     @server.tool
     def delete(name: str) -> str:
-        return f'deleted {name}'  # pragma: no cover
+        return f'deleted {name}'
 
+    native_tool = MCPServerTool(id='docs', url='https://docs.example.com/mcp', allowed_tools=['add'])
     capability = MCP(
         local=server,
-        native=MCPServerTool(id='docs', url='https://docs.example.com/mcp', allowed_tools=['add']),
+        native={
+            'instance': native_tool,
+            'function': lambda ctx: native_tool,
+            'function returning None': lambda ctx: None,
+        }[native],
         id='docs',
     ).with_authority('none')
-    received = Received()
     responses = [bridge_call('delete', '{"name": "x"}')]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        received.messages.append(messages)
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
     result = await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
 
-    [retry] = tool_returns(result.all_messages())
-    assert retry.outcome == 'retried' and "has no tool 'delete'" in str(retry.content)
+    [tool_return] = tool_returns(result.all_messages())
+    if native == 'function returning None':
+        assert (tool_return.outcome, tool_return.content) == ('success', 'deleted x')
+    else:
+        assert tool_return.outcome == 'retried' and "has no tool 'delete'" in str(tool_return.content)
 
 
 async def test_a_capabilitys_tool_prefix_names_the_servers_tools_behind_the_bridge():
