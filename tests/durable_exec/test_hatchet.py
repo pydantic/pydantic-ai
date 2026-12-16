@@ -22,7 +22,7 @@ from uuid import uuid4
 
 import anyio
 import pytest
-from pydantic import BaseModel, Field, Json
+from pydantic import BaseModel, ConfigDict, Field, Json, ValidationError, computed_field
 
 from pydantic_ai import (
     Agent,
@@ -30,6 +30,7 @@ from pydantic_ai import (
     AgentStreamEvent,
     FinalResultEvent,
     FunctionToolResultEvent,
+    ImageUrl,
     InstrumentationSettings,
     ModelMessage,
     ModelRequest,
@@ -128,6 +129,7 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
+    from pydantic_ai.durable_exec._engine_support import dump_function_call_args
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
@@ -1126,6 +1128,49 @@ def _build_json_argument(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+class _Order(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2
+
+
+def _build_computed_field_argument(hatchet: Hatchet) -> Scenario:
+    """Function tools whose parameters take a model with a computed field and `extra='forbid'`, and a file item."""
+    calls: list[str] = []
+
+    async def place(order: _Order) -> int:
+        calls.append(type(order).__name__)
+        return order.doubled
+
+    async def ship(orders: list[_Order], note: str) -> str:
+        calls.append(f'list[{type(orders[0]).__name__}]')
+        return f'{note}:{sum(order.doubled for order in orders)}'
+
+    async def show(image: ImageUrl) -> str:
+        calls.append(type(image).__name__)
+        return f'{image.media_type}/{image.identifier}'
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer(
+            {
+                'place': {'order': {'qty': 2}},
+                'ship': {'orders': [{'qty': 1}, {'qty': 3}], 'note': 'n'},
+                'show': {'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'i'}},
+            }
+        ),
+        name='computed_field_argument',
+        toolsets=[FunctionToolset([place, ship, show], id='tools')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_file_shaped_data(hatchet: Hatchet) -> Scenario:
     """A tool returning plain data shaped like serialized file parts, which its task must hand back as data."""
     durability = HatchetDurability[Any](hatchet)
@@ -1257,6 +1302,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'deferred_quiet': _build_deferred_capability(hatchet, 'deferred_quiet', loads=False),
         'deferred_loading': _build_deferred_capability(hatchet, 'deferred_loading', loads=True),
         'json_argument': _build_json_argument(hatchet),
+        'computed_field_argument': _build_computed_field_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
@@ -1829,6 +1875,45 @@ async def test_json_tool_argument_crosses_into_its_task(app: App):
     """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
     assert await _run(app, 'json_argument') == {'output': 'total=3'}
     assert app.scenarios['json_argument'].calls == ['dict']
+
+
+async def test_computed_field_tool_argument_crosses_into_its_task(app: App):
+    """A model argument with a computed field and `extra='forbid'` revalidates in the tool's task.
+
+    A file item keeps the `media_type` and `identifier` its caller set.
+    """
+    assert await _run(app, 'computed_field_argument') == snapshot({'output': 'place=4, ship=n:8, show=image/png/i'})
+    assert sorted(app.scenarios['computed_field_argument'].calls) == snapshot(['ImageUrl', '_Order', 'list[_Order]'])
+
+
+async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
+    """The task input of a call whose argument has computed fields still carries them, as it did before they were
+    left out at revalidation, so a durable task recorded before that replays its child task with the same input."""
+
+    async def place(order: _Order) -> int:  # pragma: no cover - only its schema is used
+        return order.doubled
+
+    transports = HatchetParameterTransports(_bound_durability(app, 'computed_field_inputs'))
+    toolset = FunctionToolset[Any]([place], id='tools')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['place']
+    tool_args = dump_function_call_args(transports, toolset, tool, {'order': _Order(qty=2)})
+    task_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('place', tool_args=tool_args, ctx=ctx, tool=tool)
+    )
+    assert isinstance(task_input.params, dict)
+    assert task_input.params['tool_args'] == {'order': {'qty': 2, 'doubled': 4}}
+
+    # Arguments the schema rejects for anything but a computed field fail the task as they did, as do ones of a call
+    # whose task input didn't carry the tool's definition.
+    for args, call_tool in [
+        ({'order': {'qty': 'many', 'doubled': 4}}, tool),
+        ({'order': {'qty': 2, 'doubled': 4}}, None),
+    ]:
+        with pytest.raises(ValidationError):
+            await transports.prepare_function_call(
+                toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
+            )
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):

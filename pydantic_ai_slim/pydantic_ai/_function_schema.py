@@ -7,6 +7,7 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
@@ -109,6 +110,8 @@ class FunctionSchema:
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema has computed fields."""
+    computed_field_names: frozenset[str] = frozenset()
+    """The name and any alias of each computed field in the arguments' schemas, for `without_rejected_computed_fields`."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
@@ -155,6 +158,25 @@ class FunctionSchema:
             if self.revalidator is None:
                 raise
             return self.revalidator.validate_python(args_dict, context=context)
+
+    def without_rejected_computed_fields(
+        self, args_dict: dict[str, Any], error: ValidationError
+    ) -> dict[str, Any] | None:
+        """`args_dict` without the computed fields `revalidate` rejected with `error`, or `None` if it rejected more.
+
+        Arguments dumped without `round_trip` carry each value's computed fields, which a model with
+        `extra='forbid'` rejects as extra inputs. Only those inputs are left out: a computed field the schema
+        accepts, like a file item's `identifier`, is kept, and so is every argument `error` doesn't point into.
+        """
+        prefix: tuple[int | str, ...] = () if self.single_arg_name is None else (self.single_arg_name,)
+        locs: list[tuple[int | str, ...]] = []
+        for detail in error.errors():
+            loc = detail['loc']
+            if detail['type'] != 'extra_forbidden' or not loc or loc[-1] not in self.computed_field_names:
+                return None
+            locs.append((*prefix, *loc))
+        stripped = deepcopy(args_dict)
+        return stripped if all(_removed_at(stripped, loc) for loc in locs) else None
 
     def dump_json_parameters(
         self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
@@ -462,6 +484,7 @@ def function_schema(
         ),
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
+        computed_field_names=_computed_field_names(arguments),
     )
 
 
@@ -832,6 +855,42 @@ def _argument_serializers(
         else None
     )
     return parameter_serializers, kwargs_serializer
+
+
+def _removed_at(value: Any, loc: tuple[int | str, ...]) -> bool:
+    """Remove the key at `loc` from `value`, returning whether `loc` was a path to a key in it.
+
+    A location through a union member's tag, for example, isn't one.
+    """
+    *path, name = loc
+    for key in path:
+        if is_str_dict(value) and isinstance(key, str) and key in value:
+            value = value[key]
+        elif is_list(value) and isinstance(key, int) and 0 <= key < len(value):
+            value = value[key]
+        else:
+            return False
+    if not (is_str_dict(value) and name in value):
+        return False
+    del value[name]
+    return True
+
+
+def _computed_field_names(arguments: _ArgumentSchemas) -> frozenset[str]:
+    """The name and any alias of each computed field in the schema of a parameter or of `**kwargs`."""
+    names: set[str] = set()
+
+    def collect(node: dict[str, Any]) -> bool:
+        for computed in node.get('computed_fields') or ():
+            names.add(computed['property_name'])
+            if (alias := computed.get('alias')) is not None:
+                names.add(alias)
+        # Never a match, so every schema is visited.
+        return False
+
+    for schema in (*arguments.parameters.values(), arguments.kwargs):
+        arguments.contains(schema, collect)
+    return frozenset(names)
 
 
 def _secret_moving_arguments(arguments: _ArgumentSchemas) -> tuple[frozenset[str], bool]:
