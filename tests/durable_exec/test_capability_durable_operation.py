@@ -3950,7 +3950,11 @@ async def test_dbos_capability_operation_end_to_end(dbos: DBOS) -> None:
 async def test_dbos_durable_before_model_request_under_a_history_processing_container_processes_once(
     dbos: DBOS,
 ) -> None:
-    """A container's durable `before_model_request` runs as a DBOS step without processing the history again."""
+    """A container's durable `before_model_request` runs as a DBOS step without processing the history again.
+
+    Not a VCR test: what's asserted is the durable step and the history processing around it, which a local model
+    shows; no provider response is involved.
+    """
     seen: list[list[ModelMessage]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
