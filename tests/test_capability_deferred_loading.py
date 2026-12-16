@@ -4765,20 +4765,25 @@ async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Lit
         assert 'Catalog marker' not in (info.instructions or '')
         assert 'catalog_demo: Catalog marker' in repr(messages)
         assert 'load_capability' in [tool.name for tool in info.function_tools]
-        assert info.model_request_parameters.deferred_capabilities == [DeferredCapabilityEntry(id='catalog_demo')]
+        assert info.model_request_parameters.deferred_capabilities == [
+            DeferredCapabilityEntry(id='catalog_demo'),
+            DeferredCapabilityEntry(id='catalog_bare'),
+        ]
         return ModelResponse(parts=[TextPart('ok')])
 
     plugin = Capability[object](id='catalog_demo', defer_loading=True, description='Catalog marker').with_authority(
         level
     )
-    result = await Agent(FunctionModel(respond), capabilities=[plugin]).run('hi')
+    # Without a description, the entry is the bare id.
+    bare = Capability[object](id='catalog_bare', defer_loading=True).with_authority(level)
+    result = await Agent(FunctionModel(respond), capabilities=[plugin, bare]).run('hi')
 
     assert [
-        part.authority
+        (part.content, part.authority)
         for message in result.all_messages()
         for part in message.parts
-        if isinstance(part, InstructionDeltaPart) and part.content == 'catalog_demo: Catalog marker'
-    ] == [level]
+        if isinstance(part, InstructionDeltaPart)
+    ] == [('catalog_demo: Catalog marker', level), ('catalog_bare', level)]
 
 
 async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_stay_distinct():
