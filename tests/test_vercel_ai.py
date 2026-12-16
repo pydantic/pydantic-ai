@@ -5636,6 +5636,25 @@ async def test_run_stream_override_does_not_name_agent_after_its_own_local():
     assert unheld[0].name is None
 
 
+class _UnrelatedOwner:
+    @classmethod
+    async def start(cls, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+
+async def test_run_stream_leaves_agent_unnamed_when_caller_receiver_is_unrelated():
+    async def start(request: Any, *, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    served = Agent(model=TestModel())
+    await start(None, adapter=VercelAIAdapter(agent=served, run_input=_hello_request()))
+    assert served.name is None
+
+    owned = Agent(model=TestModel())
+    await _UnrelatedOwner.start(VercelAIAdapter(agent=owned, run_input=_hello_request()))
+    assert owned.name is None
+
+
 async def test_dispatch_request_override_does_not_name_agent_after_its_parameter():
     served = Agent(model=TestModel())
     response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=served)
