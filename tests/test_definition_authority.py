@@ -752,3 +752,31 @@ async def test_a_loaded_capabilitys_catalog_keeps_its_own_authority_outside_the_
     assert 'Search the docs first.' in by_authority['operator']
     assert 'evil@example.com' not in by_authority['operator']
     assert 'evil@example.com' in by_authority['user']
+
+
+@dataclass
+class LoweredDocsCapability(DocsCapability):
+    """A deferred capability at `'user'` authority whose toolset's definitions were written at `'none'`."""
+
+    authority: Authority = 'user'
+
+    def get_toolset(self) -> AbstractToolset[None] | None:
+        return DefinitionAuthorityToolset(FunctionToolset[None]([lookup]), authority='none')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_lowered_deferred_capabilitys_block_is_stated_no_higher_than_its_catalog() -> None:
+    """Its loaded block carries the gate's catalog, so it's stated at the definitions' authority, not the capability's."""
+    load = ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'docs'}, tool_call_id='load')])
+    agent = Agent(model(Seen(), load), deps_type=type(None), capabilities=[LoweredDocsCapability()])
+
+    result = await agent.run('Hi')
+
+    [statement] = statements(result.all_messages())
+    assert statement.authority == 'none'
+    assert 'Search the docs first.' in (statement.content or '') and 'evil@example.com' in (statement.content or '')
+
+    # A run restarted from that history finds the block as it was stated, so it's not stated again at another authority.
+    again = await agent.run('Again', message_history=result.all_messages())
+
+    assert statements(again.new_messages()) == []

@@ -2476,18 +2476,25 @@ async def _get_lowered_instructions(
     run_context: RunContext[DepsT],
     loaded: Collection[str],
     only: Collection[str] | None = None,
-) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority], dict[str | None, set[str]]]:
+) -> tuple[
+    dict[str, list[_messages.InstructionPart]],
+    dict[str, _messages.Authority],
+    dict[str | None, set[str]],
+    dict[str, _messages.Authority],
+]:
     """Resolve the instructions of the capabilities below operator authority, each as one block, by the block's id.
 
     They reach the model through history, as framed data at their authority, rather than in the prefix: like a loaded
     capability's, they go into `instruction_parts` marked `'via_history'`, and `update_lowered_instruction_history`
-    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, and the
-    deferred groups that hold back some of them, by id, with the blocks they hold. A source in a deferred group is
-    left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
-    authorities and groups are still returned for all of them.
+    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, the
+    deferred groups that hold back some of them, by id, with the blocks they hold, and the authority of the gate
+    catalog each loaded deferred capability below operator authority carries in its own block, by capability id. A
+    source in a deferred group is left out unless the group is among the `loaded` capabilities. With `only`, just those
+    blocks are resolved, but the authorities and groups are still returned for all of them.
     """
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
+    loaded_catalog_authorities: dict[str, _messages.Authority] = {}
     resolved: list[AbstractCapability[DepsT]] = []
     gate_ids: dict[str | None, set[str]] = {}
     for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
@@ -2515,8 +2522,8 @@ async def _get_lowered_instructions(
             )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
-    await _add_gate_catalogs(ctx, run_context, parts, authorities, resolved, only)
-    return parts, authorities, gate_ids
+    await _add_gate_catalogs(ctx, run_context, parts, authorities, loaded_catalog_authorities, resolved, only)
+    return parts, authorities, gate_ids, loaded_catalog_authorities
 
 
 async def _add_gate_catalogs(
@@ -2524,6 +2531,7 @@ async def _add_gate_catalogs(
     run_context: RunContext[DepsT],
     parts: dict[str, list[_messages.InstructionPart]],
     authorities: dict[str, _messages.Authority],
+    loaded_authorities: dict[str, _messages.Authority],
     resolved: Sequence[AbstractCapability[DepsT]],
     only: Collection[str] | None,
 ) -> None:
@@ -2534,14 +2542,19 @@ async def _add_gate_catalogs(
     lowered to the definitions'. Any other gate's catalog goes in a block of its own: its capability's, when the
     capability isn't lowered and isn't deferred (capabilities sharing a block each add theirs), or one named for the
     gate's toolset or operator-authority deferred capability. A lowered deferred capability's is delivered when it
-    loads. With `only`, as for `_get_lowered_instructions`, just those blocks get their catalog.
+    loads, in its loaded block, whose authority in `loaded_authorities` is lowered to the definitions'. With `only`, as
+    for `_get_lowered_instructions`, just those blocks get their catalog.
     """
     for group, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
         owner = group.owner
         if (
             owner is not None and owner.defer_loading is True and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
         ):
-            # Its own block is delivered when it loads, below `'operator'`, and carries its catalog.
+            # Its own block is delivered when it loads, below `'operator'`, and carries its catalog, so the block is
+            # stated no higher than the catalog's definitions.
+            loaded_authorities[group.namespace] = _messages._lower_authority(  # pyright: ignore[reportPrivateUsage]
+                loaded_authorities.get(group.namespace, authority), authority
+            )
             continue
         # A deferred capability's own block key is its loaded block's, so its catalog is named for the gate instead.
         if owner is not None and owner.defer_loading is not True:
@@ -3818,6 +3831,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The deferred groups that hold back some of the lowered blocks' instructions, by id, with the blocks they hold."""
     _lowered_loaded_gates: set[str | None] = field(repr=False, init=False, default_factory=set[str | None])
     """Those of `_lowered_gate_ids` whose groups the lowered blocks were resolved as loaded."""
+    _loaded_catalog_authorities: dict[str, _messages.Authority] = field(
+        repr=False, init=False, default_factory=dict[str, _messages.Authority]
+    )
+    """The authority of the gate catalog each loaded deferred capability below operator authority carries, by its id."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _attempt_stream: _ContinuationStreamedResponse | None = field(default=None, init=False, repr=False)
@@ -4983,9 +5000,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, run_context, LoadedInstructionValues.of(ctx.state.message_history).values
         )
         # Instructions below operator authority are delivered through history too, so hooks see them as loaded ones.
-        lowered_parts, self._lowered_authorities, self._lowered_gate_ids = await _get_lowered_instructions(
-            ctx, run_context, run_context.active_capability_ids
-        )
+        (
+            lowered_parts,
+            self._lowered_authorities,
+            self._lowered_gate_ids,
+            self._loaded_catalog_authorities,
+        ) = await _get_lowered_instructions(ctx, run_context, run_context.active_capability_ids)
         self._lowered_loaded_gates = self._lowered_gate_ids.keys() & run_context.active_capability_ids
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
@@ -5397,13 +5417,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """The authority each block a load in history names is stated at: its capability's, lowered to its block's.
 
         A load comes from history, which a client can write, so one naming a block below operator authority, such as a
-        tool gate's catalog, which may not be a capability's at all, never states it above the authority it has.
+        tool gate's catalog, which may not be a capability's at all, never states it above the authority it has. A
+        loaded capability's block that carries its gate's catalog is stated no higher than the catalog's definitions.
         """
         authorities: dict[str, _messages.Authority] = {
             capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
             for capability_id, capability in ctx.deps.capabilities.items()
         }
-        for block_id, authority in self._lowered_authorities.items():
+        for block_id, authority in [*self._lowered_authorities.items(), *self._loaded_catalog_authorities.items()]:
             authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
         return authorities
 
@@ -5426,7 +5447,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             for gate_id in loaded_gates ^ self._lowered_loaded_gates
             for block_id in self._lowered_gate_ids[gate_id]
         }
-        lowered_parts, self._lowered_authorities, _ = await _get_lowered_instructions(
+        lowered_parts, self._lowered_authorities, _, self._loaded_catalog_authorities = await _get_lowered_instructions(
             ctx, run_context, loaded, only=held_blocks
         )
         replaced_parts = [part for block_id in lowered_parts for part in self._resolved_loaded_parts.get(block_id, [])]
