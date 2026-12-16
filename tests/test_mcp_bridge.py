@@ -24,6 +24,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CapabilityOrdering,
     HandleDeferredToolCalls,
     Instrumentation,
     PrepareTools,
@@ -74,6 +75,7 @@ with try_import() as imports_successful:
     from pydantic_ai.capabilities import MCP
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai.native_tools import MCPServerTool
+    from pydantic_ai_harness import ToolBridge
     from pydantic_ai_harness.code_mode import CodeMode
     from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
@@ -1298,6 +1300,77 @@ async def test_tool_search_reveals_the_servers_tool_through_the_gate_tool():
         'call_mcp_46b42b42_tool',
         3,
     )
+
+
+@dataclass
+class RequireApprovalOfAdd(AbstractCapability[None]):
+    """Wraps the run's toolset from outside `ToolSearch`, `CodeMode` and `ToolBridge`, around their tool listing."""
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return toolset.approval_required(lambda ctx, tool_def, tool_args: tool_def.name == 'add')
+
+
+@pytest.mark.parametrize('approved', [True, False])
+@pytest.mark.parametrize('case', ['tool_search', 'tool_search_native', 'code_mode', 'tool_bridge'])
+async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(case: str, approved: bool):
+    """A wrapper outside `ToolSearch`, `CodeMode` or `ToolBridge` handles the server call, as it does the native call.
+
+    The bridge folded a lowered server's tools inside those wrappers' own tool listing, so a call it sent through the
+    toolset they wrapped missed the wrappers outside them. The gate wraps the run's toolset after every wrapper toolset,
+    and sends the call back through all of them. `CodeMode` and `ToolBridge` here leave the gated tool native. The
+    `tool_search_native` case is the same tool on a server with authority, called directly.
+    """
+    asked: list[tuple[str, dict[str, object] | str | None]] = []
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        asked.extend((call.tool_name, call.args) for call in requests.approvals)
+        return requests.build_results(approvals={call.tool_call_id: approved for call in requests.approvals})
+
+    lowered = case != 'tool_search_native'
+    call = (
+        bridge_call('add', '{"a": 1, "b": 2}')
+        if lowered
+        else ModelResponse(parts=[ToolCallPart('add', {'a': 1, 'b': 2}, tool_call_id='call')])
+    )
+    responses = [call]
+    folder: AbstractCapability[None]
+    if case.startswith('tool_search'):
+        # Tool search, inside the gate, searches the server's own tools, so it finds the gated tool as the native one.
+        responses.insert(
+            0, ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['Add two numbers']}, tool_call_id='s')])
+        )
+        folder = ToolSearch(tools='all')
+    elif case == 'code_mode':
+        folder = CodeMode(tools=[])
+    else:
+        folder = ToolBridge(tools=[])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    capability = MCP(local=docs_server(), id='docs')
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        # An output tool puts the run's output toolset beside its other tools, around the gate too.
+        output_type=[str, int],
+        capabilities=[
+            RequireApprovalOfAdd(),
+            capability.with_authority('none') if lowered else capability,
+            folder,
+            HandleDeferredToolCalls(handler),
+        ],
+    )
+    result = await agent.run('hi')
+
+    assert asked == [('add', {'a': 1, 'b': 2})]
+    last_return = tool_returns(result.all_messages())[-1]
+    # A denied server call fails the gate call, which has no approval of its own to deny.
+    denied = ('failed' if lowered else 'denied', 'The tool call was denied.')
+    assert (last_return.outcome, last_return.content) == (('success', 3) if approved else denied)
 
 
 async def test_the_servers_tools_keep_their_authority_across_a_durable_unit():
