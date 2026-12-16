@@ -270,6 +270,18 @@ class ConversationStoreContract:
         expected = (1, 1) if backend.collects_garbage else (2, 1)
         assert (await backend.count_entries(), await backend.count_messages()) == expected
 
+    async def test_a_message_repeated_in_one_history_keeps_an_entry_per_position(self, backend: Backend) -> None:
+        again, ok = _prompt('again'), ModelResponse(parts=[TextPart('ok')])
+        conversation = Conversation(messages=[again, ok, again, ok])
+        record = await _saved(backend.store, conversation)
+
+        history = await backend.store.read_history(record.head_id)
+
+        assert [entry.message for entry in history] == conversation.messages
+        assert len({entry.id for entry in history}) == 4
+        assert await backend.store.load(conversation.conversation_id) == conversation
+        assert (await backend.count_entries(), await backend.count_messages()) == (4, 2)
+
     async def test_an_entry_reads_back_alone(self, backend: Backend) -> None:
         conversation = Conversation(messages=[_prompt('one'), ModelResponse(parts=[TextPart('two')])])
         record = await _saved(backend.store, conversation)
