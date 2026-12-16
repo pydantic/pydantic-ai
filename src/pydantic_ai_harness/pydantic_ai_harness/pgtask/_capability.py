@@ -10,20 +10,27 @@ except ImportError as _import_error:
         'you can use the `pgtask` optional group -- `pip install "pydantic-ai-harness[pgtask]"`'
     ) from _import_error
 
-from collections.abc import Mapping
-from contextlib import ExitStack
+import asyncio
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.capabilities import WrapRunHandler
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec, conversation_id_from_run_id
-from pydantic_ai.external_events import external_event_scope
+from pydantic_ai.durable_exec import (
+    BaseDurabilityCapability,
+    DurabilityEngineSpec,
+    UnitRunner,
+    conversation_id_from_run_id,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._durable import run_in_unit_scope
 
-from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
+from .._replay_divergence import ReplayDivergenceError
+from ._context import ENGINE_NAME, PatchAnswers, RecordingFailed, TaskSteps, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
 
@@ -31,6 +38,34 @@ PGTaskParallelExecutionMode = Literal['sequential', 'parallel_ordered_events']
 """Tool-call execution modes usable with pgtask: a subset of `ParallelExecutionMode`. `'parallel'` is
 excluded because a recurring step name is numbered in the order the steps are reached, which must be
 the same on replay."""
+
+
+async def _record_patch_answer(steps: TaskSteps, patch_id: str) -> bool:
+    """Answer whether this task takes the patch, and record the answer, or read the one an earlier attempt recorded.
+
+    A step is found by its name and occurrence, so a step the patch adds can take the place of a recorded step with the
+    same name. A task can only have been recorded past this point without the patch if an earlier attempt ran the code
+    before it, so the first attempt takes the patch. A later attempt that finds no answer recorded keeps the old path:
+    either an earlier attempt passed this point without the patch, or one with it stopped before asking, and the old
+    path still works then. A resume after a sleep or a signal is a new attempt too. The answer is recorded under a name
+    only this patch uses, which shifts no other step.
+    """
+
+    async def decide() -> bool:
+        return steps.task.attempt == 1
+
+    # Unscoped: the first asker may be in any concurrent unit, and every unit must find the same marker.
+    return await steps.step(f'pydantic_ai:patch:{patch_id}', decide, scoped=False)
+
+
+def _settle_patch_answer(answers: PatchAnswers, patch_id: str, recording: asyncio.Task[bool]) -> None:
+    # A failed recording took the marker's occurrence already, so recording again in this attempt would record it as
+    # occurrence 1, which no later attempt finds. The attempt fails instead, and the task's next attempt records it in
+    # the marker's place.
+    if recording.cancelled() or recording.exception() is not None:
+        answers[patch_id] = RecordingFailed()
+    else:
+        answers[patch_id] = recording.result()
 
 
 @dataclass(init=False)
@@ -70,6 +105,15 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(TaskSuspended,),
+        # A retried run re-runs the task, and `TaskSteps` maps its steps to checkpoints in order.
+        replays_orchestrator_code=True,
+        # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
+        # suspends the task by ending the run.
+        steps_identified_by_start_order=True,
+        # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
+        _suspends_by_ending_run=True,
+        # A replayed tool step whose arguments differ from the recorded call's fails the run.
+        nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # pgtask has no non-retryable error type, so a serialization failure retries until `max_attempts` runs out.
 
@@ -111,6 +155,39 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
 
+    async def _patched(self, patch_id: str) -> bool:
+        steps = current_task_steps()
+        # Only asked in the durable context, which guarantees a task.
+        assert steps is not None
+        answers = steps.patch_answers
+        answer = answers.get(patch_id)
+        if isinstance(answer, bool):
+            return answer
+        if isinstance(answer, RecordingFailed):
+            raise RuntimeError(
+                f'Recording the answer for replay patch {patch_id!r} failed earlier in this attempt of the task, '
+                'so it can only be asked again when the task is retried.'
+            )
+        if answer is None:
+            answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(steps, patch_id))
+            answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))
+        return await asyncio.shield(answer)
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return True
+
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.in_durable_context
+
+    def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
+        # Tasks can each run a run with the same explicit ID.
+        steps = current_task_steps()
+        return (steps.task.id if steps is not None else None, ctx.run_id)
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
+        """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
+        return partial(run_in_unit_scope, key) if self.in_durable_context else None
+
     def get_default_run_id(self) -> str | None:
         steps = current_task_steps()
         # A run inside a step doesn't run again when the step is replayed, so it isn't counted.
@@ -125,11 +202,12 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         return PGTaskOperationBackend(agent_name=self.name, default_model_id=self.default_model_id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, and wait for external events durably in a task."""
+        """Apply the configured parallel-execution mode to every run."""
         agent = self.agent
         assert agent is not None
-        with ExitStack() as stack:
-            stack.enter_context(agent.parallel_tool_call_execution_mode(self._parallel_execution_mode))
-            if self.in_durable_context:
-                stack.enter_context(external_event_scope(PGTaskExternalEventWaiter(self.name)))
+        with agent.parallel_tool_call_execution_mode(self._parallel_execution_mode):
             return await super().wrap_run(ctx, handler=handler)
+
+    def external_event_waiter(self) -> PGTaskExternalEventWaiter:
+        """Wait for external events durably in a task, with a pgtask signal that suspends it until it arrives."""
+        return PGTaskExternalEventWaiter(self.name)

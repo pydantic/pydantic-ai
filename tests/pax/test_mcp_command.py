@@ -4,15 +4,19 @@ import hashlib
 import io
 import json
 import os
+import socket
 import sys
+from functools import partial
 from pathlib import Path
 
+import anyio
 import pytest
 from pydantic import HttpUrl
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+import pydantic_ai_pax.mcp.form as mcp_form
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.mcp import (
     CLAUDE_MCP_FILE,
@@ -25,6 +29,7 @@ from pydantic_ai_pax.mcp import (
     MCPServers,
     MCPSettings,
     MCPStore,
+    ServerEntry,
     ServerForm,
     SSEServer,
     StdioServer,
@@ -32,9 +37,14 @@ from pydantic_ai_pax.mcp import (
     run_form,
 )
 from pydantic_ai_pax.plugins import PluginHost, collect
+from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
+from pydantic_ai_pax.ui.menus.text_editor import editor_command
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.dialog_script import Back, Finish, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
+from tests.pax.planted_programs import plant_programs, which_in_working_directory
 
 ESC = MenuResult(cancelled=True)
 
@@ -85,6 +95,23 @@ async def test_install_stdio_through_the_form(tmp_path: Path) -> None:
         type='stdio', command='uvx', args=['my-server'], env={'TOKEN': '$MY_TOKEN'}
     )
     assert '! files' in await command([]), 'MY_TOKEN is not set'
+
+
+async def test_a_failed_oauth_sign_in_hides_a_rejected_header_value(tmp_path: Path) -> None:
+    """The transport echoes the header value it rejects; `/mcp auth` and the menu's sign-in report without it.
+
+    Not a VCR test: the transport fails locally, before any model request.
+    """
+    command, store = make(tmp_path)
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store.put('oa', HTTPServer(type='http', url=url, headers={'X-Api-Key': 'malformedVALUE9f3a2b\n'}, auth='oauth'))
+        message = await command.run(['auth', 'oa'], dialogs=ScriptedDialogs([Finish()]), editor=None)
+    assert message.startswith('Could not sign in to oa: ')
+    assert 'malformedVALUE9f3a2b' not in message
+    assert "Illegal header value '[redacted]'" in message
 
 
 async def test_install_remote_with_type_swap_and_oauth(tmp_path: Path) -> None:
@@ -145,7 +172,7 @@ def test_form_rows_preview_and_examples(tmp_path: Path) -> None:
         'Server Type: stdio',
         'Command: npx -y @modelcontextprotocol/server-filesystem /path/to/dir',
         'On demand: on',
-        'Description: (from the server)',
+        'Description: (server name)',
         'JSON Configuration (valid)',
         'Load example for stdio',
         'Save & Install',
@@ -191,6 +218,17 @@ async def test_json_fallback_when_no_editor_runs(tmp_path: Path) -> None:
     assert not await run_form(form, TerminalDialogs(script.runners), editor=lambda _: None)
     assert json.loads(form.config) == {'command': 'uvx'}
     assert script.opened == ['choice', 'text', 'choice', 'text', 'choice', 'text', 'choice']
+
+
+async def test_json_dialog_refuses_json_with_an_oversized_integer(tmp_path: Path) -> None:
+    """JSON `json.loads` rejects for an integer past the digit limit opens as it is, and the dialog refuses it."""
+    oversized = '{"command": ' + '1' * 5_000 + '}'
+    form = ServerForm(MCPStore(tmp_path / 'config'))
+    form.config = oversized
+    dialogs = ScriptedDialogs([Pick(value='json'), Type(text=oversized)])
+    with pytest.raises(AssertionError, match='Invalid JSON'):
+        await run_form(form, dialogs, editor=lambda _: None)
+    assert dialogs.asked[1].initial == oversized
 
 
 async def test_without_an_editor_the_dialog_edits_the_indented_json(tmp_path: Path) -> None:
@@ -243,6 +281,61 @@ async def test_missing_program_is_reported(tmp_path: Path, monkeypatch: pytest.M
     assert 'npx is not on PATH' in await command(['install'])
 
 
+@pytest.mark.parametrize(
+    ('value', 'expected'),
+    [
+        (r'C:\Windows\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        (r'"C:\Program Files\x.exe" --wait', ['C:\\Program Files\\x.exe', '--wait']),
+        (r"'C:\Program Files\x.exe' --wait", ['C:\\Program Files\\x.exe', '--wait']),
+        ('code --wait', ['code', '--wait']),
+        ("'code' --wait", ['code', '--wait']),
+        ('--user-data-dir="C:/My Profile" --wait', ['--user-data-dir=C:/My Profile', '--wait']),
+        (r'C:\\Windows\\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        (r'C:/Program\ Files/x.exe -w', ['C:/Program Files/x.exe', '-w']),
+        (r'--title="say \"hi\""', ['--title=say "hi"']),
+        ('C:/My\u00a0Tools/edit.exe --wait', ['C:/My\u00a0Tools/edit.exe', '--wait']),
+        (r"'\\server\share\ed.exe' -w", ['\\\\server\\share\\ed.exe', '-w']),
+        ('', []),
+    ],
+)
+def test_editor_command_on_windows_keeps_backslashes(
+    value: str, expected: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv('EDITOR', raising=False)
+    monkeypatch.setenv('VISUAL', value)
+    assert editor_command(windows=True) == expected
+
+
+@pytest.mark.parametrize(
+    ('value', 'message'),
+    [('code "unclosed', 'No closing quotation'), ('code C:\\dir\\', 'No escaped character')],
+)
+def test_editor_command_on_windows_rejects_what_a_shell_could_not_split(
+    value: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('VISUAL', value)
+    with pytest.raises(ValueError, match=message):
+        editor_command(windows=True)
+
+
+def test_editor_command_on_posix_still_reads_backslashes_as_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('VISUAL', r'C:\Windows\notepad.exe "a b" --wait')
+    assert editor_command(windows=False) == ['C:Windowsnotepad.exe', 'a b', '--wait']
+
+
+def test_the_form_hints_at_a_missing_command_by_the_lookup_that_starts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows a program only in the working directory is not started, so the form must say it is not on `PATH`."""
+    plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(mcp_form.shutil, 'which', which_in_working_directory)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path / 'repo')
+    form = ServerForm(store)
+    assert 'tool is not on PATH' in mcp_form.saved_message(form, stdio('tool'))
+
+
 async def test_edit_prefills_renames_and_cancels(tmp_path: Path) -> None:
     script = Script(lists=[], choices=[pick('name'), pick('json'), pick('save'), ESC], texts=[typed('renamed')])
     command, store = make(tmp_path, script, edits=[json.dumps({'command': 'uvx', 'args': ['new'], 'timeout': 5})])
@@ -251,7 +344,10 @@ async def test_edit_prefills_renames_and_cancels(tmp_path: Path) -> None:
     assert json.loads(form.config) == {'type': 'stdio', 'command': 'python', 'env': {'A': 'b'}}
     assert form.title == 'Edit MCP Server' and 'Save changes' in [option.label for option in form.options()]
     assert form.name_problem('local') is None, 'keeping the name is not a clash'
+    await anyio.to_thread.run_sync(lambda: store.logs.mkdir(parents=True))
+    await anyio.to_thread.run_sync(store.log_path('local').write_text, 'old')
     assert (await command(['edit', 'local'])).startswith('Updated renamed.')
+    assert not await anyio.to_thread.run_sync(store.log_path('local').exists), "the old name's log goes"
     assert list(store.load().servers) == ['renamed']
     assert store.load().servers['renamed'] == StdioServer(type='stdio', command='uvx', args=['new'], timeout=5)
     assert await command(['edit', 'renamed']) == 'No changes.'
@@ -266,9 +362,13 @@ async def test_edit_restarts_a_running_server(tmp_path: Path) -> None:
         'server = MCPServer("t")\n'
         '@server.tool()\ndef ping() -> str:\n    return "pong"\nserver.run()\n'
     )
-    config = json.dumps({'command': sys.executable, 'args': [str(server)], 'cwd': str(tmp_path)})
+    config = json.dumps(
+        {'command': sys.executable, 'args': [str(server)], 'cwd': str(tmp_path), 'timeout': READINESS_WAIT_TIMEOUT}
+    )
     command, store = make(tmp_path, Script(lists=[], choices=[pick('json'), pick('save')], texts=[]), edits=[config])
-    store.put('local', stdio(sys.executable, str(server)))
+    store.put(
+        'local', StdioServer(type='stdio', command=sys.executable, args=[str(server)], timeout=READINESS_WAIT_TIMEOUT)
+    )
     await command(['start', 'local'])
     lines = (await command(['edit', 'local'])).splitlines()
     assert lines[0].startswith('Updated local.')
@@ -295,11 +395,39 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None
     monkeypatch.setenv('VISUAL', 'vim "unclosed')
     assert edit_in_editor('{}') is None, 'an unparsable editor falls back to the one-line input'
+    monkeypatch.setenv('VISUAL', ' ')
+    assert edit_in_editor('{}') is None, 'a blank editor does too'
+
+
+@pytest.mark.parametrize('program', ['edit', 'C:edit'])
+def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
+) -> None:
+    """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: the lookup runs as on Windows, and the editor call records the command it is handed instead
+    of starting a process. A drive alone is no folder: `C:edit` is read from that drive's working directory.
+    """
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'edit.exe')
+    handed: list[list[str]] = []
+
+    def call(argv: list[str]) -> int:
+        handed.append(argv[:-1])
+        return 0
+
+    monkeypatch.setenv('VISUAL', f'{program} --wait')
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(text_editor, 'launch_editor', call)
+    assert edit_in_editor('{}') == '{}'
+    assert handed == [[str(trusted.resolve() / 'edit.exe'), '--wait']], 'the arguments after the program are kept'
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert edit_in_editor('{}') is None
+    assert len(handed) == 1, 'an editor missing from PATH is never taken from the working directory'
 
 
 async def test_project_file_trust(tmp_path: Path) -> None:
     command, store = make(tmp_path)
-    assert 'No .clai/mcp_servers.json' in await command(['trust'])
+    assert 'No .pax/mcp_servers.json' in await command(['trust'])
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text('{"servers": {"team": {"type": "stdio", "command": "team-server"}}}')
@@ -328,6 +456,7 @@ async def test_project_file_trust(tmp_path: Path) -> None:
 
     project.write_text('{"servers": {"bad_name": {}}}')
     store.trust(project)
+    assert store.trust_state(project) == 'trusted', 'accepted bytes declaring no valid servers run nothing'
     with pytest.raises(ValueError, match=r'mcp_servers.json'):
         await command([])
     project.unlink()
@@ -416,7 +545,7 @@ def test_trust_is_all_or_nothing_when_one_file_is_a_symlink(tmp_path: Path) -> N
     elsewhere.write_text('{"mcpServers": {}}')
     claude = tmp_path / 'repo' / CLAUDE_MCP_FILE
     claude.symlink_to(elsewhere)
-    with pytest.raises(ValueError, match=r'\.mcp\.json: a symlink'):
+    with pytest.raises(ValueError, match=r'\.mcp\.json: A symlink'):
         store.trust(*store.project_files())
     assert store.load().trusted_projects == {}
 
@@ -562,7 +691,18 @@ async def test_revoke_disconnects_project_servers(tmp_path: Path) -> None:
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text(
-        json.dumps({'servers': {'team': {'type': 'stdio', 'command': sys.executable, 'args': [str(server)]}}})
+        json.dumps(
+            {
+                'servers': {
+                    'team': {
+                        'type': 'stdio',
+                        'command': sys.executable,
+                        'args': [str(server)],
+                        'timeout': READINESS_WAIT_TIMEOUT,
+                    }
+                }
+            }
+        )
     )
     await command(['trust', 'accept'])
     assert 'Started team' in await command(['start', 'team'])
@@ -582,6 +722,63 @@ def test_oauth_toggle_restores_a_short_timeout(tmp_path: Path) -> None:
     form.toggle_oauth()
     form.toggle_oauth()
     assert json.loads(form.config)['timeout'] == 330, 'a timeout the user chose is kept'
+
+
+async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, and revoking clears shadowed legacy trust too."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    legacy = repo / '.clai' / 'mcp_servers.json'
+    legacy.parent.mkdir(parents=True)
+    legacy_json = json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}})
+    legacy.write_text(legacy_json)
+    monkeypatch.chdir(repo)
+
+    store = MCPStore(tmp_path / 'config')
+    command = MCPCommand(servers=MCPServers(store))
+    assert store.project_files() == [legacy]
+    store.trust(legacy)
+    assert set(store.project_servers()[legacy]) == {'legacy-srv'}
+    assert store.revoke(legacy) == [legacy]
+    assert store.project_servers() == {}
+    store.trust(legacy)
+
+    pax_file = repo / PROJECT_MCP_FILE
+    pax_file.parent.mkdir(parents=True)
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert store.project_files() == [pax_file]
+    store.trust(pax_file)
+    assert set(store.project_servers()[pax_file]) == {'pax-srv'}
+    assert legacy not in store.project_servers()
+
+    # Revoking trust while `.pax/` shadows `.clai/` clears both approvals, so deleting `.pax/` does not re-enable `.clai/`.
+    result = await command(['trust', 'revoke'])
+    assert str(pax_file) in result and str(legacy) in result
+    pax_file.unlink()
+    assert store.project_servers() == {}
+
+    # Revoking also clears an approved `.clai/` file removed during migration, so restoring it later requires trust again.
+    store.trust(legacy)
+    legacy.unlink()
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert str(legacy) in await command(['trust', 'revoke'])
+    pax_file.unlink()
+    legacy.write_text(legacy_json)
+    assert store.project_servers() == {}
+
+    # A nested `.pax/` shadowing an ancestor `.clai/` also clears the ancestor approval on `/mcp trust revoke`.
+    store.trust(legacy)
+    nested = repo / 'sub'
+    nested_pax = nested / PROJECT_MCP_FILE
+    nested_pax.parent.mkdir(parents=True)
+    nested_pax.write_text(json.dumps({'servers': {'sub-srv': {'type': 'http', 'url': 'https://sub.example/mcp'}}}))
+    nested_store = MCPStore(tmp_path / 'config', workspace=nested)
+    nested_command = MCPCommand(servers=MCPServers(nested_store))
+    await nested_command(['trust', 'revoke'])
+    nested_pax.unlink()
+    assert nested_store.project_servers() == {}
 
 
 @pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])
@@ -642,3 +839,20 @@ async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: 
     sub_entry = command.servers.get('local').server
     assert isinstance(sub_entry, StdioServer)
     assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')
+
+
+def test_dashboard_uptime_reads_like_other_durations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the dashboard renders local server state, with no model or network request."""
+    command, store = make(tmp_path)
+    uptimes = {'stopped': None, 'a': 59, 'b': 60, 'c': 3661, 'd': 86400}
+    for name in uptimes:
+        store.put(name, stdio())
+
+    def uptime(entry: ServerEntry) -> float | None:
+        return uptimes[entry.name]
+
+    monkeypatch.setattr(command.servers, 'uptime', uptime)
+    labels = {'stopped': '-', 'a': '59s', 'b': '1m', 'c': '1h 1m 1s', 'd': '1d'}
+    rows = {line.split()[1]: line for line in command.dashboard().splitlines()[2:7]}
+    assert all(f'  user     {labels[name]:<11}  ' in row for name, row in rows.items())
+    assert rows.keys() == labels.keys()

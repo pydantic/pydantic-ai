@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
@@ -57,6 +58,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.web.protocol import history_items
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -64,12 +66,14 @@ from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, Tasks, task_row, task_tree
+from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, TaskRouter, Tasks, task_row, task_tree
 from pydantic_ai_pax.ui.menus.task_view import open_tasks, task_rows, transcript_blocks
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering.history import turn_starts
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.live_script import press
 from tests.pax.test_forks import Model as ForkModel, shell_for
 
@@ -122,8 +126,7 @@ async def test_stock_managed_specialists_and_general_purpose(tmp_path: Path, nam
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
-        assert isinstance(prompt, str)
+        prompt = sent_texts([request])[0]
         if len(messages) == 1:
             prompts.append(prompt)
             names = {tool.name for tool in info.function_tools}
@@ -324,8 +327,6 @@ async def test_presentation_classifies_capability_owned_tool() -> None:
         async for event in stream:
             events.append(event)
 
-    from pydantic_ai.models.test import TestModel
-
     child = Agent(TestModel(custom_output_text='child'), deps_type=object, name='worker')
     parent = Agent(
         FunctionModel(function=respond, stream_function=stream),
@@ -504,8 +505,6 @@ def test_terminal_row_outcomes(success: bool) -> None:
 
 
 async def test_presentation_keeps_ordinary_tool_events() -> None:
-    from pydantic_ai.models.test import TestModel
-
     def ordinary() -> str:
         return 'tool result'
 
@@ -554,6 +553,47 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
     await shell.forks.close()
 
 
+async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
+    """`/tasks resume` names a renamed delegate tool; no model is called, so there is nothing to record."""
+    child = Agent(TestModel(), name='worker')
+    agent = Agent(
+        FunctionModel(stream_function=ForkModel().respond),
+        capabilities=[SubAgents(agents=[SubAgent(child)], tool_name='hand_off', agent_folders=None)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    record = task()
+    record.conversation_id, record.status = shell.session.summary.id, 'finished'
+    shell.tasks.owner.records[record.id] = record
+    entered: list[str] = []
+    shell.tasks.send_input = entered.append
+    async with shell.tasks.owner.opened():
+        assert 'hand_off(resume=' in await shell.tasks_command(['resume', 'aaaa'])
+        await shell.tasks.resume(record.id)
+        shell.editor = LivePrompt(
+            history=InMemoryHistory(),
+            console=shell.console,
+            commands=shell.commands,
+            images=shell.images,
+            interrupts=shell.interrupts,
+            toolbar=lambda: [],
+        )
+        assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
+    assert entered and 'using hand_off with' in entered[0]
+    assert 'using hand_off with' in shell.editor.queued_messages[0]
+    await shell.forks.close()
+
+
 async def test_tasks_without_arguments_opens_the_live_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     screens: list[str] = []
     monkeypatch.setattr(session_runtime, 'open_tasks', partial(open_tasks, run=drive('escape', screens=screens)))
@@ -580,6 +620,18 @@ async def test_live_partial_tail_is_bounded_without_changing_history() -> None:
     assert not ui.partial_truncated
 
 
+async def test_snapshots_share_history_instead_of_copying_it() -> None:
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    record = task()
+    record.messages = [ModelResponse(parts=[TextPart('settled')])]
+    ui.owner.records[record.id] = record
+    await ui.observe(DelegationTaskEvent(task=record, event=PartStartEvent(index=0, part=TextPart('live'))))
+    (snapshot,) = ui.snapshots()
+    assert snapshot.messages[0] is record.messages[0]
+    assert isinstance(live := snapshot.messages[1], ModelResponse) and live.parts == [TextPart('live')]
+    assert len(record.messages) == 1
+
+
 async def test_main_user_interrupt_marks_foreground_child_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -595,7 +647,7 @@ async def test_main_user_interrupt_marks_foreground_child_stopped(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'child':
             signal.raise_signal(signal.SIGINT)
             await asyncio.Event().wait()
@@ -630,7 +682,7 @@ async def test_managed_code_mode_delegation_has_one_typed_row(tmp_path: Path) ->
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'parent' and len(messages) == 1:
             return ModelResponse(
                 parts=[ToolCallPart('run_code', {'code': 'await delegate_task(agent_name="self", task="child")'})]
@@ -701,7 +753,7 @@ async def test_background_completion_continues_parent_without_user_input(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        first = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        first = sent_texts([request])[0]
         if first == 'child':
             child_started.set()
             await release.wait()
@@ -826,7 +878,7 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        first = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        first = sent_texts([request])[0]
         if first == 'child':
             child_started.set()
             await release.wait()
@@ -951,7 +1003,7 @@ async def test_a_background_task_question_reaches_the_parent_which_answers_it(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         first, last = messages[0], messages[-1]
         assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([first])[0]
         if prompt == 'child':
             if len(messages) == 1:
                 await release.wait()
@@ -1066,7 +1118,7 @@ async def test_a_custom_agent_with_task_control_shows_its_tasks_questions(tmp_pa
         plugins=(),
         usage_limits=None,
         console=Console(file=output, width=200),
-        settings=None,
+        settings=Settings(model=None, permissions='full'),
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=(),
         project=ProjectSettings(),
@@ -1111,7 +1163,7 @@ async def test_a_question_asked_after_a_turns_last_read_starts_the_next_turn(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         first, last = messages[0], messages[-1]
         assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([first])[0]
         if prompt == 'child':
             if len(messages) == 1:
                 await ending.wait()
@@ -1256,3 +1308,67 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
             assert 'top-secret-value' not in caplog.text
             assert 'secret_key' not in caplog.text
             assert 'messages:' in caplog.text
+
+
+async def test_stopping_a_sessions_prompts_cancels_its_usage_reads(tmp_path: Path) -> None:
+    """Not a VCR test: it checks that local usage-read tasks are cancelled on close, which a cassette cannot show."""
+    task_id = await saved_task(tmp_path)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    del data['usage']
+    path.write_text(json.dumps(data))
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    async with ui.owner.opened():
+        ui.info(ui.owner.records[task_id])
+        (read,) = ui._usage_reads.values()  # pyright: ignore[reportPrivateUsage]
+        await ui.stop_prompts()
+        assert read.cancelled()
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_closes_the_owner(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One task failing to drain leaves the others cancelled, and the last session waits for the cancelling (#17925).
+
+    Not a VCR test: it checks the lock and cancellation order of local task teardown, with no model request.
+    """
+    router = TaskRouter(directory=None)
+    first, last = (
+        Tasks(console=Console(file=io.StringIO()), conversation_id=lambda name=name: name, router=router)
+        for name in ('first', 'last')
+    )
+    stuck, other = task(conversation_id='first'), task(task_id='b' * 32, conversation_id='first')
+    router.owner.records = {stuck.id: stuck, other.id: other}
+    cancelled: list[str] = []
+    left: list[str] = []
+    release = anyio.Event()
+
+    async def cancel(task_id: str, *, user: bool = True) -> None:
+        cancelled.append(task_id)
+        await release.wait()
+        if task_id == stuck.id:
+            raise RuntimeError('did not finish')
+
+    monkeypatch.setattr(router.owner, 'cancel', cancel)
+    sessions = {view.conversation_id(): router.opened(view=view) for view in (first, last)}
+    for session in sessions.values():
+        await session.__aenter__()
+
+    async def leave(name: str) -> None:
+        await sessions[name].__aexit__(None, None, None)
+        left.append(name)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(leave, 'first')
+            await anyio.wait_all_tasks_blocked()
+            group.start_soon(leave, 'last')
+            await anyio.wait_all_tasks_blocked()
+            try:
+                assert left == []
+            finally:
+                release.set()
+    assert cancelled == [stuck.id, other.id]
+    assert left == ['first', 'last']
+    assert f'Delegated task {stuck.id} did not cancel cleanly' in caplog.text

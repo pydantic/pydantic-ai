@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pre-V1 Pax migration (#15752): /mcp help text updated from .clai/mcp_servers.json to .pax/mcp_servers.json.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15761"
+}

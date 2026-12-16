@@ -34,6 +34,8 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -61,7 +63,8 @@ from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool
+from .._tool_calls import call_tool, scripted_model
+from ._context import bounded_until, parse_command_id as _parse_command_id
 
 
 def _env_toolset(
@@ -99,6 +102,24 @@ def _shell_toolset(
         persist_cwd=False,
         allow_interactive=False,
     )
+
+
+async def test_start_command_declares_that_it_starts_a_background_command(tmp_path: Path) -> None:
+    """`RequireVerification` reads this key, and `BackgroundTools` reads `background`, which must stay unset."""
+    toolset = ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=False,
+        tools=['start_command'],
+    )
+    tools = await toolset.get_tools(_ctx(tmp_path))
+    metadata = tools['start_command'].tool_def.metadata
+    assert metadata is not None
+    assert metadata['starts_background_command'] is True and 'background' not in metadata
 
 
 async def test_command_tools_declare_temporal_budget(tmp_path: Path) -> None:
@@ -150,13 +171,12 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
     ctx = _ctx(working_dir)
     tools = await toolset.get_tools(ctx)
     result = await toolset.call_tool(name, tool_args, ctx, tools[name])
+    if isinstance(result, ToolReturn):
+        # A cap below the truncation marker's length leaves a bare tail, which comes back marked `truncated`.
+        assert result.metadata == {'truncated': True}
+        result = result.return_value
     assert isinstance(result, str)
     return result
-
-
-def _parse_command_id(result: str) -> str:
-    assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
-    return result.split('ID: ')[1].strip()
 
 
 async def _check_until(ts: ShellToolset[None], working_dir: Path, command_id: str, expected: str) -> str:
@@ -424,98 +444,113 @@ class TestCommandValidation:
 
 
 class TestCwdCapture:
-    """The persistent-cwd mechanism records `pwd` out-of-band to a private file inside the
+    """The persistent-cwd mechanism saves the final directory out-of-band to a private file inside the
     workspace, so command output can never spoof the tracked directory."""
 
-    async def test_capture_disabled_returns_command_unchanged(
-        self, toolset: ShellToolset[None], tmp_path: Path
+    async def test_command_removing_its_own_directory_keeps_cwd(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
-        wrapped, cwd_file = await toolset._build_cwd_capture(_ctx(tmp_path), 'echo hi')  # pyright: ignore[reportPrivateUsage]
-        assert wrapped == 'echo hi'
-        assert cwd_file is None
-
-    async def test_capture_records_pwd_out_of_band(self, persist_toolset: ShellToolset[None], tmp_path: Path) -> None:
-        wrapped, cwd_file = await persist_toolset._build_cwd_capture(_ctx(tmp_path), 'echo hi')  # pyright: ignore[reportPrivateUsage]
-        assert cwd_file is not None
-        # pwd is redirected to the private capture file, never echoed to stdout
-        assert f'pwd > {shlex.quote(cwd_file)}' in wrapped
-        assert wrapped.startswith('echo hi')
-
-    async def test_apply_valid_dir_updates_cwd(
-        self, persist_toolset: ShellToolset[None], shell_dir: Path, tmp_path: Path
-    ) -> None:
-        capture = tmp_path / 'cwd'
-        capture.write_text(f'{shell_dir / "subdir"}\n')
-        await persist_toolset._apply_captured_cwd(_ctx(shell_dir), str(capture))  # pyright: ignore[reportPrivateUsage]
-        assert persist_toolset._cwd == str(shell_dir / 'subdir')  # pyright: ignore[reportPrivateUsage]
-
-    async def test_apply_empty_file_keeps_cwd(self, persist_toolset: ShellToolset[None], tmp_path: Path) -> None:
-        capture = tmp_path / 'cwd'
-        capture.write_text('')
-        await persist_toolset._apply_captured_cwd(_ctx(tmp_path), str(capture))  # pyright: ignore[reportPrivateUsage]
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
-
-    async def test_apply_non_dir_keeps_cwd(self, persist_toolset: ShellToolset[None], tmp_path: Path) -> None:
-        capture = tmp_path / 'cwd'
-        capture.write_text(str(tmp_path / 'does_not_exist'))
-        await persist_toolset._apply_captured_cwd(_ctx(tmp_path), str(capture))  # pyright: ignore[reportPrivateUsage]
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
-
-    async def test_apply_file_keeps_cwd(
-        self, persist_toolset: ShellToolset[None], shell_dir: Path, tmp_path: Path
-    ) -> None:
-        capture = tmp_path / 'cwd'
-        capture.write_text(str(shell_dir / 'test.txt'))
-        await persist_toolset._apply_captured_cwd(_ctx(shell_dir), str(capture))  # pyright: ignore[reportPrivateUsage]
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
-
-    async def test_capture_not_utf8_keeps_cwd(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
-        # The wrapper runs `pwd` in the same shell as the model's command, so a
-        # shell function named `pwd` decides the bytes written to the capture
-        # file. Decoding them raises `UnicodeDecodeError`, a `ValueError` and
-        # not an `OSError`, so the guard has to cover both.
-        result = await persist_toolset.run_command(_ctx(shell_dir), r"""pwd() { printf '\377\376'; }""")
+        # The command ends in a directory it removed, so the wrapper drops it and keeps the saved one.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        result = await persist_toolset.run_command(ctx, 'mkdir gone && cd gone && rmdir "$PWD"')
         assert '[exit code' not in result
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
+        assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
 
-    async def test_capture_path_too_long_keeps_cwd(
-        self, persist_toolset: ShellToolset[None], shell_dir: Path, tmp_path: Path
+    async def test_start_command_starts_in_the_saved_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
-        # The recorded path is junk the workspace refuses to stat (ENAMETOOLONG); the
-        # tracked cwd must survive.
-        capture = tmp_path / 'cwd'
-        capture.write_text(f'/{"x" * 300}')
-        await persist_toolset._apply_captured_cwd(_ctx(shell_dir), str(capture))  # pyright: ignore[reportPrivateUsage]
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
+        # `run_command` saves the directory in the shell and `start_command` reads it back in Python.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        command_id = _parse_command_id(await persist_toolset.start_command(ctx, 'pwd'))
+        saved = str(shell_dir / 'subdir')
+        assert saved in await _check_until(persist_toolset, shell_dir, command_id, saved)
 
-    async def test_relative_capture_keeps_cwd(self, persist_toolset: ShellToolset[None], tmp_path: Path) -> None:
-        # A `pwd` function can print anything; a relative path names no workspace directory.
-        result = await persist_toolset.run_command(_ctx(tmp_path), 'pwd() { echo subdir; }')
-        assert '[exit code' not in result
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
-
-    async def test_command_that_exits_early_writes_no_capture(
-        self, persist_toolset: ShellToolset[None], tmp_path: Path
+    async def test_start_command_without_a_saved_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
-        # `exit` skips the capture line; the tracked cwd and the cleanup both tolerate its absence.
-        result = await persist_toolset.run_command(_ctx(tmp_path), 'cd subdir && exit 0')
+        # Before any `cd` there's nothing saved; once this run saved one, a missing file means it was lost.
+        ctx = _ctx(shell_dir)
+        ctx.run_id = 'start-without-state-run'
+        command_id = _parse_command_id(await persist_toolset.start_command(ctx, 'pwd'))
+        assert str(shell_dir) in await _check_until(persist_toolset, shell_dir, command_id, str(shell_dir))
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        for state_file in (shell_dir / '.pydantic-ai-harness/shell/run-state').iterdir():
+            state_file.unlink()
+        with pytest.raises(ModelRetry, match='saved working directory was lost'):
+            await persist_toolset.start_command(ctx, 'pwd')
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+    async def test_a_cd_that_could_not_be_saved_is_not_reported_lost(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # If the wrapper can't write the state file, the run still succeeds, and the next background command
+        # starts in the workspace directory, as before any `cd`, instead of raising that a saved directory was lost.
+        ctx = _ctx(shell_dir)
+        ctx.run_id = 'unwritable-state-run'
+        state_dir = shell_dir / '.pydantic-ai-harness/shell/run-state'
+        state_dir.mkdir(parents=True)
+        state_dir.chmod(0o500)
+        try:
+            await persist_toolset.run_command(ctx, 'cd subdir')
+            command_id = _parse_command_id(await persist_toolset.start_command(ctx, 'pwd'))
+        finally:
+            state_dir.chmod(0o700)
+        assert str(shell_dir) in await _check_until(persist_toolset, shell_dir, command_id, str(shell_dir))
+
+    async def test_output_cannot_spoof_cwd(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
+        # The wrapper's own reports carry a random per-call marker, so output shaped like one is just output.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        spoof = f'printf %s __harness_cwd_{"0" * 32}_removed; exit 1'
+        assert await persist_toolset.run_command(ctx, spoof) == snapshot(
+            '[stdout]\n__harness_cwd_00000000000000000000000000000000_removed\n[exit code: 1]'
+        )
+        assert await persist_toolset.run_command(ctx, 'echo /; pwd') == f'[stdout]\n/\n{shell_dir / "subdir"}\n'
+        assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir / "subdir"}\n'
+
+    async def test_command_that_exits_early_keeps_cwd(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # `exit` skips the save; the next command starts where this one did.
+        ctx = _ctx(shell_dir)
+        result = await persist_toolset.run_command(ctx, 'cd subdir && exit 0')
         assert result == '(no output)'
-        assert persist_toolset._cwd is None  # pyright: ignore[reportPrivateUsage]
+        assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir}\n'
 
-    async def test_capture_file_is_removed(self, persist_toolset: ShellToolset[None], tmp_path: Path) -> None:
-        # The capture lives in the workspace's job directory and is removed after each command,
-        # including one that deletes it first.
-        await persist_toolset.run_command(_ctx(tmp_path), 'true')
-        base = Path(await persist_toolset._jobs_base(_ctx(tmp_path)))  # pyright: ignore[reportPrivateUsage]
-        assert not list(base.glob('cwd-*'))
-        await persist_toolset.run_command(_ctx(tmp_path), f'rm -f {shlex.quote(str(base))}/cwd-*')
-        assert not list(base.glob('cwd-*'))
+    async def test_only_the_saved_directory_is_left(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
+        # The wrapper writes a temporary file and renames it over the saved one, leaving nothing else behind.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        await persist_toolset.run_command(ctx, 'true')
+        state_dir = shell_dir / '.pydantic-ai-harness/shell/run-state'
+        assert [path.read_text() for path in state_dir.iterdir()] == [str(shell_dir / 'subdir')]
+
+    async def test_command_removing_the_state_folder_keeps_its_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # `git clean -fdx` removes the gitignored `.pydantic-ai-harness`; the directory is still saved.
+        ctx = _ctx(shell_dir)
+        assert await persist_toolset.run_command(ctx, 'rm -rf .pydantic-ai-harness && cd subdir') == '(no output)'
+        assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+
+    async def test_command_staying_put_and_removing_the_state_folder_keeps_its_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # The same `git clean -fdx`, run from the saved directory without a `cd`: that directory is saved again.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        assert await persist_toolset.run_command(ctx, 'rm -rf ../.pydantic-ai-harness') == '(no output)'
+        assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        state_dir = shell_dir / '.pydantic-ai-harness/shell/run-state'
+        assert [path.read_text() for path in state_dir.iterdir()] == [str(shell_dir / 'subdir')]
 
 
 class TestForRunIsolation:
     """B3: `get_toolset` builds one shared instance at agent construction, so
     `for_run` must hand each run a fresh copy -- otherwise concurrent runs share
-    `_cwd` and corrupt each other."""
+    which run last saved a directory and mistake each other's saves."""
 
     async def test_for_run_returns_fresh_instance(self, persist_toolset: ShellToolset[None], tmp_path: Path) -> None:
         run1 = await persist_toolset.for_run(_ctx(tmp_path))
@@ -544,12 +579,13 @@ class TestForRunIsolation:
     async def test_persist_cwd_isolated_across_runs(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
         run1 = await persist_toolset.for_run(_ctx(shell_dir))
         assert isinstance(run1, ShellToolset)
-        await run1.run_command(_ctx(shell_dir), 'cd subdir')
-        assert run1._cwd == str(shell_dir / 'subdir')  # pyright: ignore[reportPrivateUsage]
+        ctx = _ctx(shell_dir)
+        await run1.run_command(ctx, 'cd subdir')
+        assert await run1.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir / "subdir"}\n'
         # A second run must start back at the configured root, not inherit run1's cd.
-        run2 = await persist_toolset.for_run(_ctx(shell_dir))
+        run2 = await persist_toolset.for_run(ctx)
         assert isinstance(run2, ShellToolset)
-        assert run2._cwd is None  # pyright: ignore[reportPrivateUsage]
+        assert await run2.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir}\n'
 
 
 class TestDurableJob:
@@ -706,14 +742,53 @@ class TestDurableCwd:
             await fresh.run_command(ctx, 'pwd')
         assert str(shell_dir) in await fresh.run_command(ctx, 'pwd')
 
-    async def test_clearing_the_run_cwd_outside_a_run_keeps_the_directory(
+    async def test_saved_directory_is_checked_once_per_run(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Once a save landed, the wrapper only replaces the state file, so later commands skip the extra round trip.
+        checked: list[str] = []
+        exists = Workspace.exists
+
+        async def counting_exists(self: Workspace, path: str) -> bool:
+            checked.append(path)
+            return await exists(self, path)
+
+        monkeypatch.setattr(Workspace, 'exists', counting_exists)
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        await persist_toolset.run_command(ctx, 'pwd')
+        await persist_toolset.run_command(ctx, 'true')
+        assert len([path for path in checked if '/shell/run-state/' in path]) == 1
+
+    async def test_non_utf8_saved_directory_retries_start_command(
         self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
-        # Without a run ID the directory is kept by the toolset, not saved per run in the workspace.
+        # macOS refuses non-UTF-8 file names, so write the saved path a Linux `cd` would leave.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        (state_file,) = (shell_dir / '.pydantic-ai-harness/shell/run-state').iterdir()
+        state_file.write_bytes(bytes(shell_dir / 'subdir') + b'/\xff')
+        with pytest.raises(ModelRetry, match=f'The previous directory was removed; now in {shell_dir}'):
+            await persist_toolset.start_command(ctx, 'pwd')
+        assert not state_file.exists()
+
+    async def test_removed_cwd_retries_through_extra_output(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        ctx = _run_context(Workspace(_NoisyStreams(shell_dir)))
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        (shell_dir / 'subdir').rename(shell_dir / 'moved-subdir')
+        with pytest.raises(ModelRetry, match='The previous directory was removed'):
+            await persist_toolset.run_command(ctx, 'pwd')
+
+    async def test_clearing_the_run_cwd_outside_a_run_resets_the_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # Without a run ID the directory is saved under the toolset instance, and clearing removes it.
         ctx = _ctx(shell_dir)
         await persist_toolset.run_command(ctx, 'cd subdir')
         await persist_toolset.clear_run_cwd(ctx)
-        assert str(shell_dir / 'subdir') in await persist_toolset.run_command(ctx, 'pwd')
+        assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir.resolve()}\n'
 
 
 class TestCancelledRunCwd:
@@ -752,14 +827,14 @@ class TestSameRunConcurrentCwd:
         async def run_a() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-a; while [ ! -f release-a ]; do sleep 0.01; done; cd subdir'
+                    ctx, f'touch started-a; {bounded_until("[ -f release-a ]")}; cd subdir'
                 )
             )
 
         async def run_b() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-b; while [ ! -f started-a ]; do sleep 0.01; done; cd other'
+                    ctx, f'touch started-b; {bounded_until("[ -f started-a ]")}; cd other'
                 )
             )
             b_finished.set()
@@ -784,13 +859,6 @@ class TestPersistCwdHardening:
         await persist_toolset.run_command(_ctx(tmp_path), 'cd subdir ; true')
         result = await persist_toolset.run_command(_ctx(tmp_path), 'pwd')
         assert 'subdir' in result
-
-    async def test_output_cannot_spoof_cwd(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
-        # The old mechanism parsed cwd from stdout, so a command printing the
-        # sentinel string could redirect the tracked cwd with no real cd.
-        spoof = f'true ; echo __HARNESS_PWD__{shell_dir / "subdir"}'
-        await persist_toolset.run_command(_ctx(shell_dir), spoof)
-        assert persist_toolset._cwd == str(shell_dir)  # pyright: ignore[reportPrivateUsage]
 
 
 class TestSpawnFailures:
@@ -1033,8 +1101,17 @@ class TestRunCommand:
         ctx = _ctx(shell_dir)
         await persist_toolset.run_command(ctx, command="cd 'trailing '")
         result = await persist_toolset.run_command(ctx, command='pwd')
-        assert 'trailing ' in result
-        assert persist_toolset._cwd == str(shell_dir / 'trailing ')  # pyright: ignore[reportPrivateUsage]
+        assert result == f'[stdout]\n{shell_dir / "trailing "}\n'
+
+    async def test_persist_cwd_does_not_save_a_path_with_a_newline(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """The saved directory is read back as one line, so a path with a newline in it is not saved."""
+        (shell_dir / 'two\nlines').mkdir()
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        assert await persist_toolset.run_command(ctx, "cd '../two\nlines'") == '(no output)'
+        assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir / "subdir"}\n'
 
     async def test_persist_cwd_only_on_success(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1046,9 +1123,8 @@ class TestRunCommand:
             persist_cwd=True,
             allow_interactive=False,
         )
-        original = ts._cwd  # pyright: ignore[reportPrivateUsage]
-        await ts.run_command(_ctx(shell_dir), 'cd nonexistent_dir_xyz && false')
-        assert ts._cwd == original  # pyright: ignore[reportPrivateUsage]
+        await ts.run_command(_ctx(shell_dir), 'cd subdir && false')
+        assert await ts.run_command(_ctx(shell_dir), 'pwd') == f'[stdout]\n{shell_dir}\n'
 
     async def test_denied_command_in_run(self, toolset: ShellToolset[None], tmp_path: Path) -> None:
         # B2: a denied command is model-correctable, so it surfaces as ModelRetry
@@ -1087,8 +1163,17 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout_seconds=0.5)
+        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout=0.5)
         assert 'timed out after 0.5s' in result
+
+    def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        """Not a VCR test: it asserts the published argument schema and its validation alias, which no recording pins."""
+        toolset = Shell[None]().get_toolset()
+        assert isinstance(toolset, ShellToolset)
+        schema = toolset.tools['run_command'].function_schema
+        assert set(schema.json_schema['properties']) == {'command', 'timeout'}
+        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1100,9 +1185,8 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        original = ts._cwd  # pyright: ignore[reportPrivateUsage]
         await ts.run_command(_ctx(shell_dir), 'cd subdir')
-        assert ts._cwd == original  # pyright: ignore[reportPrivateUsage]
+        assert await ts.run_command(_ctx(shell_dir), 'pwd') == f'[stdout]\n{shell_dir}\n'
 
     async def test_nonzero_exit_shows_code(self, toolset: ShellToolset[None], tmp_path: Path) -> None:
         result = await toolset.run_command(_ctx(tmp_path), 'exit 1')
@@ -1185,8 +1269,8 @@ class TestRunCommand:
         result = await ts.run_command(_ctx(shell_dir), "printf '%0500d\\n' $(seq 1 100) >&2")
         assert 'XXXX' not in result
 
-    async def test_persist_cwd_updates_after_cd(self, shell_dir: Path) -> None:
-        """CWD should update to the actual directory after a successful cd."""
+    async def test_persist_cwd_without_standard_path(self, shell_dir: Path) -> None:
+        """The saved directory survives a `PATH` that has no standard tools, whether set by `env` or the command."""
         ts = ShellToolset(
             allowed_commands=[],
             denied_commands=[],
@@ -1195,24 +1279,52 @@ class TestRunCommand:
             max_output_chars=50_000,
             persist_cwd=True,
             allow_interactive=False,
+            env={'PATH': '/nonexistent'},
         )
+        (shell_dir / 'subdir' / 'nested').mkdir()
         await ts.run_command(_ctx(shell_dir), 'cd subdir')
-        assert ts._cwd == str(shell_dir / 'subdir')  # pyright: ignore[reportPrivateUsage]
+        await ts.run_command(_ctx(shell_dir), 'PATH=/nonexistent; cd nested')
+        assert await ts.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir" / "nested"}\n'
 
-    async def test_persist_cwd_not_updated_on_failure(self, shell_dir: Path) -> None:
-        """CWD should not update if command fails (exit code non-zero)."""
-        ts = ShellToolset(
-            allowed_commands=[],
-            denied_commands=[],
-            denied_operators=[],
-            default_timeout=10.0,
-            max_output_chars=50_000,
-            persist_cwd=True,
-            allow_interactive=False,
+    async def test_persist_cwd_ignores_functions_and_variables_the_command_defines(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """A command's own functions and aliases don't change how its directory is saved, and it can't point the save elsewhere."""
+        command = 'test() { return 1; }; printf() { :; }; mv() { :; }; alias mv=false; cd subdir'
+        assert await persist_toolset.run_command(_ctx(shell_dir), command) == '(no output)'
+        elsewhere = tmp_path_factory.mktemp('elsewhere') / 'state'
+        output = await persist_toolset.run_command(
+            _ctx(shell_dir), f'unset __harness_state; __harness_state={elsewhere}; cd ..'
         )
-        original = ts._cwd  # pyright: ignore[reportPrivateUsage]
-        await ts.run_command(_ctx(shell_dir), 'false')
-        assert ts._cwd == original  # pyright: ignore[reportPrivateUsage]
+        assert 'read' in output
+        assert not elsewhere.exists()
+        assert (
+            await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        )
+
+    async def test_persist_cwd_save_runs_no_program_the_command_names(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """The command can call the wrapper's save step, but can't make it run a program, which would skip `denied_commands`."""
+        ran = shell_dir / 'ran'
+        await persist_toolset.run_command(_ctx(shell_dir), f'__harness_save sh "touch {ran}"')
+        assert not ran.exists()
+
+    async def test_persist_cwd_command_signals_its_own_shell(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # `$$` is the shell running the command, as without `persist_cwd`, so its own trap handles the signal.
+        command = "trap 'echo handled' TERM; kill -TERM $$; echo continued"
+        assert await persist_toolset.run_command(_ctx(shell_dir), command) == '[stdout]\nhandled\ncontinued\n'
+
+    async def test_persist_cwd_saved_after_an_unterminated_heredoc(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """The command is parsed on its own, so a heredoc it leaves open can't swallow the step that saves its directory."""
+        await persist_toolset.run_command(_ctx(shell_dir), 'cd subdir; cat <<EOF\nhello')
+        assert (
+            await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        )
 
 
 class TestProcessGroupKill:
@@ -1243,6 +1355,28 @@ class TestProcessGroupKill:
         )
         result = await ts.run_command(_ctx(shell_dir), 'echo before_timeout && sleep 100')
         assert 'timed out' in result
+
+    async def test_persist_cwd_cancelled_keeps_the_saved_directory_and_no_staged_file(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """A command stopped before it finished leaves the saved directory as it was and its staged file removed."""
+        ctx = _ctx(shell_dir)
+        started = shell_dir / 'command-started'
+        await persist_toolset.run_command(ctx, 'cd subdir')
+
+        async def run_until_cancelled() -> None:
+            # The command creates the staged file itself, as the save step would just before it is stopped.
+            await persist_toolset.run_command(ctx, f'cd ..; : >"$__harness_staged"; touch {started}; sleep 100')
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_until_cancelled)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: the command signals readiness from a real subprocess, which sets no event
+                while not started.exists():
+                    await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+        assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        assert len(list((shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state').iterdir())) == 1
 
     async def test_start_new_session_used(self, shell_dir: Path) -> None:
         """Verify the child is in a different process group from the parent."""
@@ -1367,6 +1501,34 @@ class TestBackgroundCommands:
         ctx = _ctx(shell_dir)
         tools = await ts.get_tools(ctx)
         assert await ts.call_tool('number', {}, ctx, tools['number']) == 42
+
+    async def test_tool_return_dispatch_handles_string_and_non_string_values(self, shell_dir: Path) -> None:
+        ts = _secret_toolset(max_output_chars=40)
+        non_string = ToolReturn(123, metadata={'exit_code': 9})
+
+        def structured() -> ToolReturn[int]:
+            return non_string
+
+        def masked() -> ToolReturn[str]:
+            return ToolReturn(f'{"x" * 50}{_SECRET}-tail', metadata={'exit_code': 3})
+
+        ts.add_function(structured)
+        ts.add_function(masked)
+        ctx = _ctx(shell_dir)
+        tools = await ts.get_tools(ctx)
+
+        passthrough = await ts.call_tool('structured', {}, ctx, tools['structured'])
+        assert passthrough is non_string
+        assert passthrough == ToolReturn(123, metadata={'exit_code': 9})
+
+        result = await ts.call_tool('masked', {}, ctx, tools['masked'])
+        assert isinstance(result, ToolReturn)
+        assert isinstance(result.return_value, str)
+        assert len(result.return_value) <= 40
+        assert result.return_value.endswith('[REDACTED:TMP_TOKEN]-tail')
+        assert _SECRET not in result.return_value
+        # The cap is below the marker's length, so the cut tail is flagged beside the exit code the tool set.
+        assert result.metadata == {'exit_code': 3, 'truncated': True}
 
     async def test_start_and_check_finished(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1598,20 +1760,6 @@ class TestEdgeCases:
         result = await ts.run_command(_ctx(shell_dir), 'pwd')
         assert str(shell_dir) in result
 
-    async def test_persist_cwd_requires_all_three_conditions(self, shell_dir: Path) -> None:
-        ts = ShellToolset(
-            allowed_commands=[],
-            denied_commands=[],
-            denied_operators=[],
-            default_timeout=10.0,
-            max_output_chars=50_000,
-            persist_cwd=True,
-            allow_interactive=False,
-        )
-        # Successful echo -- sentinel shows same dir, cwd should remain valid
-        await ts.run_command(_ctx(shell_dir), 'echo hi')
-        assert ts._cwd == str(shell_dir)  # pyright: ignore[reportPrivateUsage]
-
 
 class TestShellCapability:
     def test_default_construction(self) -> None:
@@ -1702,11 +1850,11 @@ async def _tools_offered_to_model(cwd: Path, *, shell_first: bool) -> tuple[dict
 
 
 class TestCodeModeInterop:
-    """`run_command` and `start_command` take a command line, so CodeMode leaves them native.
+    """CodeMode leaves every command tool native.
 
-    Folding them into `run_code` would make the model write a Monty script whose argument is a
-    shell script quoted as a Python string. The command-id tools carry no command line, so they
-    stay sandboxed like any other tool.
+    Folding `run_command` or `start_command` into `run_code` would make the model write a Monty script whose
+    argument is a shell script quoted as a Python string. `check_command` and `stop_command` stay beside
+    `start_command`, so a background command's id never crosses between a tool result and generated code.
     """
 
     @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
@@ -1716,24 +1864,10 @@ class TestCodeModeInterop:
             pytest.skip('Agent.run() requires asyncio')
         tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
 
-        assert 'run_command' in tools
-        assert 'start_command' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def run_command' not in catalog
-        assert 'async def start_command' not in catalog
-
-    @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
-    async def test_command_id_tools_are_still_sandboxed(self, tmp_path: Path, shell_first: bool) -> None:
-
-        if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
-            pytest.skip('Agent.run() requires asyncio')
-        tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
-
-        assert 'check_command' not in tools
-        assert 'stop_command' not in tools
         assert 'run_code' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def stop_command' in catalog
+        for name in ('run_command', 'start_command', 'check_command', 'stop_command'):
+            assert name in tools
+            assert f'async def {name}' not in catalog
 
 
 class TestStopEscalation:
@@ -2410,6 +2544,21 @@ class TestEnvControlPropagation:
         assert toolset._resolve_env() == {'PATH': '/usr/bin'}  # pyright: ignore[reportPrivateUsage]
 
 
+class _NoisyStreams(LocalWorkspaceBackend):
+    """Adds output the wrapper didn't write, like an SSH server banner or a shell profile."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        result = await super().run(command, shell=shell, env=env, timeout=timeout)
+        return replace(result, stdout=f'profile\n{result.stdout}', stderr=f'banner\n{result.stderr}')
+
+
 _SECRET = 'sk-secret-123abc'
 
 
@@ -2671,7 +2820,7 @@ class TestDetachedJobRoundTrip:
             result = await call_tool(
                 [Shell[None](tools=['run_command'], denied_commands=[])],
                 'run_command',
-                {'command': wait, 'timeout_seconds': 10},
+                {'command': wait, 'timeout': 10},
                 workspace=LocalWorkspaceBackend(tmp_path),
             )
             assert 'exit code' not in result and 'timed out' not in result
@@ -2792,6 +2941,17 @@ stop command the result names. Commands run in PowerShell, not `sh`. No notifica
 """)
 
 
+async def test_start_command_still_starts_a_command_under_background_tools(tmp_path: Path) -> None:
+    """`BackgroundTools` runs a tool marked `background` as a background task; `start_command` is not one."""
+    output = await call_tool(
+        [Shell[None](denied_commands=[], tools=['start_command']), BackgroundTools()],
+        'start_command',
+        {'command': 'true'},
+        workspace=LocalWorkspaceBackend(tmp_path),
+    )
+    assert output.startswith("Started background command: 'true'")
+
+
 class _RefusedReads(_WindowsCommandsBackend):
     """A workspace that refuses its first `refusals` reads with `error`, as Windows refuses an open that does not
     share delete while a publish holds `status.json` open for `DELETE`."""
@@ -2861,3 +3021,19 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
+
+
+async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:
+    agent = Agent(
+        scripted_model([('shell', {'command': 'echo hello world'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell'], max_output_chars=5)],
+    )
+    result = await agent.run('go')
+    [metadata] = [
+        part.metadata
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'shell'
+    ]
+    assert metadata == {'exit_code': 0, 'truncated': True}
