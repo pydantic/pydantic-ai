@@ -16,6 +16,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, ModelRetry, RunContext, ToolOrOutput
 from pydantic_ai.capabilities import AbstractCapability, NativeTool, PrepareTools, ProcessHistory
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -1262,3 +1263,50 @@ async def test_anthropic_search_hit_on_a_loaded_tool_leaves_it_in_the_cached_too
     ] == snapshot(
         [('first', False, False), ('last', False, True), ('rare', True, False), ('tool_search_tool_bm25', False, False)]
     )
+
+
+async def test_anthropic_reveal_an_unload_ended_leaves_the_tool_in_the_cached_tools_section(allow_model_requests: None):
+    """A tool whose reveal a capability unload ended is declared in the next run as it was before the reveal.
+
+    The unload withdrew the tool, so the reveal no longer counts as an announcement: when a later run declares the
+    tool plainly again, it is not a newcomer, and the tools cache breakpoint stays where it was.
+
+    Not a VCR test: it checks the exact `tools` order and `cache_control` placement of the outgoing request,
+    which cassette matching would not catch.
+    """
+    client = MockAnthropic.create_mock(
+        [completion_message([BetaTextBlock(text='again', type='text')], BetaUsage(input_tokens=1, output_tokens=1))]
+    )
+    model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    agent = Agent(model, model_settings=AnthropicModelSettings(anthropic_cache_tool_definitions=True))
+    agent.tool_plain(name='first')(lambda: 'first ran')
+    agent.tool_plain(name='refund_status')(lambda: 'refund ran')
+    agent.tool_plain(name='last')(lambda: 'last ran')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('loading')]),
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='load'),
+                ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('loaded')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['refunds'])]),
+        ModelResponse(parts=[TextPart('unloaded')]),
+    ]
+
+    result = await agent.run('once more', message_history=history)
+
+    (request,) = get_mock_chat_completion_kwargs(client)
+    assert [
+        (tool.get('name', tool.get('type')), bool(tool.get('defer_loading')), 'cache_control' in tool)
+        for tool in request['tools']
+    ] == snapshot([('first', False, False), ('refund_status', False, False), ('last', False, True)])
+    assert [
+        part.tools_added
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ] == snapshot([])

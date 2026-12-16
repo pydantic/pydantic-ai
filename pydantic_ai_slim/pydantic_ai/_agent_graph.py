@@ -142,6 +142,7 @@ from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
+    unloaded_reveals,
 )
 from ._durable_replay import in_replay_scope, replaying
 from ._genai_prices import best_effort_price, fill_response_cost
@@ -7580,13 +7581,18 @@ def _revealed_tool_names(
 
 
 def _announced_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
-    """Tool names announced by a `ToolAvailabilityDeltaPart` in the post-compaction window."""
+    """Tool names announced by a `ToolAvailabilityDeltaPart` in the post-compaction window.
+
+    Leaves out the reveals a capability's unload has ended, as `parse_discovered_tools` does.
+    """
+    window = _messages.post_compaction_window(messages)
+    ended = unloaded_reveals(window)
     return {
         name
-        for message in _messages.post_compaction_window(messages)
+        for message in window
         if isinstance(message, _messages.ModelRequest)
         for part in message.parts
-        if isinstance(part, _messages.ToolAvailabilityDeltaPart)
+        if isinstance(part, _messages.ToolAvailabilityDeltaPart) and id(part) not in ended
         for name in part.tools_added
     }
 
