@@ -15,7 +15,7 @@ import json
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import FrozenInstanceError, dataclass, fields
+from dataclasses import FrozenInstanceError, dataclass, fields, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Self
@@ -25,11 +25,21 @@ import acp
 import anyio
 import pytest
 from acp import RequestError, schema
+from acp.experimental.negotiation import AgentProtocolRouter
+from acp.experimental.v2 import schema as v2_schema
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, UsageLimitExceeded
-from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai import (
+    Agent,
+    CallToolsNode,
+    DeferredToolRequests,
+    ModelRequestNode,
+    RunContext,
+    Tool,
+    UsageLimitExceeded,
+)
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, Capability, Hooks, RaiseContentFilterError
+from pydantic_ai.exceptions import ApprovalRequired, ContentFilterError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     BinaryContent,
@@ -49,8 +59,15 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models import CompletedStreamedResponse, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingCalls,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
@@ -63,6 +80,7 @@ from pydantic_ai_harness.experimental.acp import (
     ACPSession,
     ACPSessionConfig,
     ACPTerminalToolset,
+    ACPv2Session,
     InMemorySessionStore,
     PydanticAIACPAgent,
     ToolCallPresentation,
@@ -74,10 +92,12 @@ from pydantic_ai_harness.experimental.acp import (
     run_acp_stdio_sync,
 )
 from pydantic_ai_harness.experimental.acp._adapter import (
-    _USAGE_LIMIT_STOP_REASONS,  # pyright: ignore[reportPrivateUsage]
-    _finish_reason_to_stop_reason,  # pyright: ignore[reportPrivateUsage]
     _TurnState,  # pyright: ignore[reportPrivateUsage]
-    _usage_limit_stop_reason,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai_harness.experimental.acp._common import (
+    USAGE_LIMIT_STOP_REASONS as _USAGE_LIMIT_STOP_REASONS,
+    finish_reason_to_stop_reason as _finish_reason_to_stop_reason,
+    usage_limit_stop_reason as _usage_limit_stop_reason,
 )
 from pydantic_ai_harness.experimental.acp._content import PromptContentBlock
 from pydantic_ai_harness.experimental.acp._presentation import (
@@ -99,7 +119,7 @@ from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
 )
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_agent, wire_router_v1, wire_router_v2
 
 # A decider maps a permission request (the tool call) to the option_id the client "clicks",
 # or to None to signal a cancelled permission outcome (the user dismissed the dialog).
@@ -375,8 +395,8 @@ class TestLifecycle:
         session_id = await _start(adapter, client)
 
         blocks: list[PromptContentBlock] = [
-            acp.text_block('look'),
-            acp.image_block(base64.b64encode(raw).decode(), 'image/png'),
+            schema.TextContentBlock(type='text', text='look'),
+            schema.ImageContentBlock(type='image', data=base64.b64encode(raw).decode(), mime_type='image/png'),
         ]
         await adapter.prompt(prompt=blocks, session_id=session_id)
 
@@ -447,7 +467,7 @@ class TestSessionConfig:
         mcp = schema.McpServerStdio(name='fs', command='echo', args=[], env=[])
         session = await adapter.new_session(cwd='/projects/app', mcp_servers=[mcp])
 
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=session.session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session.session_id)
 
         # The factory saw the client's full session setup, nothing silently dropped.
         assert seen[0].cwd == '/projects/app'
@@ -507,8 +527,8 @@ class TestSessionConfig:
         first = (await adapter.new_session(cwd='/a')).session_id
         second = (await adapter.new_session(cwd='/b')).session_id
 
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=first)
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=second)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=first)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=second)
 
         assert [raw_output for _id, _status, raw_output in client.tool_completions()] == ['/a', '/b']
 
@@ -522,7 +542,7 @@ class TestSessionConfig:
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd='/async')
 
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=session.session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session.session_id)
 
         [(_id, _status, raw_output)] = client.tool_completions()
         assert raw_output == '/async'
@@ -542,7 +562,7 @@ class TestSessionConfig:
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd='.')
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session.session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id)
 
         assert 'extra_tool' in {title for _id, title, _status in client.tool_starts()}
 
@@ -561,7 +581,7 @@ class TestSessionConfig:
         adapter.on_connect(client)
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd='.')
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=session.session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session.session_id)
 
         [(_id, _status, raw_output)] = client.tool_completions()
         assert raw_output == str(tmp_path)
@@ -573,7 +593,7 @@ class TestSessionConfig:
         await adapter.initialize(protocol_version=1)
         session_id = (await adapter.new_session(cwd='.')).session_id
 
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session_id)
 
         [(_id, _status, raw_output)] = client.tool_completions()
         assert raw_output == '/fixed'
@@ -585,7 +605,9 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('hello')], session_id=session_id)
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='hello')], session_id=session_id
+        )
 
         assert response.stop_reason == 'end_turn'
         assert set(client.kinds()) == {'agent_message_chunk'}  # streamed as one or more text chunks
@@ -600,7 +622,9 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('weather?')], session_id=session_id)
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='weather?')], session_id=session_id
+        )
 
         assert response.stop_reason == 'end_turn'
         # The structured result is serialized to JSON and sent as a single final assistant message.
@@ -683,7 +707,7 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         chunks = [payload for kind, payload in client.events() if kind == 'agent_message_chunk']
         # Split into several updates, each within the byte budget, and losslessly reassembled.
@@ -696,7 +720,7 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         assert response.usage is not None
         assert response.usage.input_tokens > 0 and response.usage.output_tokens > 0
@@ -710,8 +734,12 @@ class TestStreaming:
         session_id = await _start(adapter, client)
 
         with agent.override(model=selected_model):
-            first = await adapter.prompt(prompt=[acp.text_block('first')], session_id=session_id)
-            second = await adapter.prompt(prompt=[acp.text_block('second')], session_id=session_id)
+            first = await adapter.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='first')], session_id=session_id
+            )
+            second = await adapter.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='second')], session_id=session_id
+            )
 
         assert first.usage is not None and second.usage is not None
         updates = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
@@ -732,7 +760,7 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         assert response.stop_reason == 'max_tokens'
         [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
@@ -752,7 +780,7 @@ class TestStreaming:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(model))
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
         assert update.used == 120
@@ -783,7 +811,7 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         assert response.stop_reason == ('max_tokens' if output_tokens_limit is not None else 'end_turn')
         assert response.usage is not None and response.usage.total_tokens == 180
@@ -795,7 +823,7 @@ class TestStreaming:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
         assert update.size == DEFAULT_CONTEXT_WINDOW
@@ -810,7 +838,7 @@ class TestStreaming:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='done')))
         session_id = await _start(adapter, FailingUsageClient())
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         assert response.stop_reason == 'end_turn'
         assert _user_texts(adapter.session_history(session_id) or []) == ['go']
@@ -822,7 +850,7 @@ class TestStreaming:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(_approval_agent(executed))
         client = FakeClient()  # default decider approves
         session_id = await _start(adapter, client)
-        approval = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        approval = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         # Baseline: the same final pass alone (a model that answers 'done' with no tool call).
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -832,12 +860,26 @@ class TestStreaming:
             Agent(FunctionModel(stream_function=stream))
         )
         baseline_session = await _start(baseline_adapter, FakeClient())
-        baseline = await baseline_adapter.prompt(prompt=[acp.text_block('go')], session_id=baseline_session)
+        baseline = await baseline_adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=baseline_session
+        )
 
         assert approval.usage is not None and baseline.usage is not None
         # Reporting only the resume pass would equal the baseline's output; the sum must also
         # include the first pass's tool-call output.
         assert approval.usage.output_tokens > baseline.usage.output_tokens
+
+
+@dataclass
+class _RefuseWhenNoText(AbstractCapability[None]):
+    """Mark a response with no text and no tool calls as a refusal, so the run ends in `ContentFilterError`."""
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.text or response.tool_calls:
+            return response
+        return replace(response, finish_reason='content_filter')
 
 
 class TestStopReason:
@@ -950,7 +992,9 @@ class TestStopReason:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
 
         assert response.stop_reason == 'end_turn'
         assert response.usage is not None
@@ -983,7 +1027,9 @@ class TestStopReason:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
 
         assert response.stop_reason == 'max_turn_requests'
         # Both requests the turn made, and committed, are counted.
@@ -995,8 +1041,282 @@ class TestStopReason:
         assert _last_prompt(history) == 'go'
         assert sum(isinstance(part, ToolReturnPart) for message in history for part in message.parts) == spins == 2
 
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
         assert follow_up.stop_reason == 'end_turn'
+
+    @pytest.mark.parametrize(
+        'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
+    )
+    async def test_refusal_without_text_ends_the_turn_with_refusal(
+        self, chunks: list[str | dict[int, DeltaThinkingPart]]
+    ) -> None:
+        """A refusal with no text ends the turn with `refusal` and commits nothing of the turn.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+
+        async def refuse(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+                return
+            for chunk in chunks:
+                yield chunk
+
+        agent = Agent(FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+
+        assert response.stop_reason == 'refusal'
+        assert response.usage is not None and response.usage.input_tokens > 0
+        # The refused response, which the run's error carries, never reaches the client.
+        assert not any('content_filter' in str(update) for update in client.updates)
+        # The refused prompt is rolled back with the refusal, so the session carries on and the model
+        # is never sent an empty or reasoning-only assistant turn.
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(message, ModelResponse) for message in follow_up_messages)
+        prompts = [
+            part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == [['next']]
+
+    @pytest.mark.parametrize('after_tool_call', [False, True], ids=['second-turn', 'after-tool-call'])
+    async def test_raised_refusal_keeps_the_history_it_did_not_append(self, after_tool_call: bool) -> None:
+        """`RaiseContentFilterError` raises before the refused response reaches history: nothing is dropped.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+            prompt = _last_prompt(messages)
+            if prompt == 'three':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            elif prompt == 'two' or (
+                isinstance(messages[-1], ModelRequest)
+                and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
+            ):
+                yield {0: DeltaThinkingPart(content='I should refuse.')}
+            elif after_tool_call:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+            else:
+                yield 'ok'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[RaiseContentFilterError(), _RefuseWhenNoText()],
+        )
+
+        @agent.tool_plain
+        def spin() -> str:
+            return 'again'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        if not after_tool_call:
+            await adapter.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session_id, message_id='m1'
+            )
+        first = 'go' if after_tool_call else 'two'
+
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text=first)], session_id=session_id, message_id='m2'
+        )
+        assert refused.stop_reason == 'refusal'
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='three')], session_id=session_id, message_id='m3'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+
+        calls = {part.tool_call_id for m in follow_up_messages for part in m.parts if isinstance(part, ToolCallPart)}
+        returns = {
+            part.tool_call_id for m in follow_up_messages for part in m.parts if isinstance(part, ToolReturnPart)
+        }
+        assert calls == returns
+        responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
+        assert len(responses) == 1
+        assert bool(calls) == after_tool_call
+        prompts = [
+            part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == ([['go'], ['three']] if after_tool_call else [['one'], ['three']])
+
+    @pytest.mark.parametrize('response', ['text', 'tool-call'])
+    async def test_raised_refusal_on_a_response_with_content_ends_the_turn_with_refusal(self, response: str) -> None:
+        """`RaiseContentFilterError` ends the turn with `refusal` for a response with text or tool calls too.
+
+        The turn is stored without the response, so there is no orphan tool call. The client sees the content
+        the response streamed before the raise, never its serialized body in an error. Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        refusing = True
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            elif response == 'text':
+                yield 'I cannot help with that.'
+            else:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        @dataclass
+        class MarkContentFilter(AbstractCapability[None]):
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                return replace(response, finish_reason='content_filter') if refusing else response
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[RaiseContentFilterError(), MarkContentFilter()],
+        )
+
+        @agent.tool_plain
+        def spin() -> str:
+            # The refusal is raised before the tool call runs.
+            return 'again'  # pragma: no cover
+
+        store = InMemorySessionStore()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, session_store=store)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+
+        assert refused.stop_reason == 'refusal'
+        assert not any('content_filter' in str(update) for update in client.updates)
+        stored = await store.load(session_id)
+        assert stored is not None
+        assert stored.messages == adapter.session_history(session_id)
+        assert stored.messages == []
+
+        refusing = False
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(part, ToolCallPart) for m in follow_up_messages for part in m.parts)
+        assert not any(isinstance(m, ModelResponse) for m in follow_up_messages)
+
+    async def test_refusal_raised_before_the_request_keeps_the_earlier_response(self) -> None:
+        """A `ContentFilterError` raised before the turn's request is built drops no earlier response.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        armed = False
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if _last_prompt(messages) == 'three':
+                follow_up_messages.extend(messages)
+            yield 'ok'
+
+        @dataclass
+        class RaiseBeforeRequest(AbstractCapability[None]):
+            async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+                if armed and isinstance(node, ModelRequestNode):
+                    raise ContentFilterError('blocked before the request')
+                return node
+
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                return response if armed else replace(response, finish_reason='content_filter')
+
+        agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[RaiseBeforeRequest()])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        first = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session_id, message_id='m1'
+        )
+        assert first.stop_reason == 'refusal'  # a refusal with text, which the success path reports
+        armed = True
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='two')], session_id=session_id, message_id='m2'
+        )
+        assert refused.stop_reason == 'refusal'
+        armed = False
+        await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='three')], session_id=session_id, message_id='m3'
+        )
+
+        responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
+        assert [(m.text, m.finish_reason) for m in responses] == [('ok', 'content_filter')]
+        prompts = [part.content for m in follow_up_messages for part in m.parts if isinstance(part, UserPromptPart)]
+        # The refused prompt never reached the request, so it is not committed (as for a usage limit there).
+        assert prompts == [['one'], ['three']]
+
+    async def test_refusal_raised_after_a_tool_call_response_commits_no_orphan_calls(self) -> None:
+        """A `ContentFilterError` raised before a response's tool calls run commits nothing of the turn.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is raised from a
+        capability hook, as an application guardrail would.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        armed = True
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            else:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        @dataclass
+        class RaiseOnToolCalls(AbstractCapability[None]):
+            async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+                if armed and isinstance(node, CallToolsNode):
+                    raise ContentFilterError('blocked before the tool calls ran')
+                return node
+
+        agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[RaiseOnToolCalls()])
+
+        @agent.tool_plain
+        def spin() -> str:
+            # The refusal is raised before the tool call runs.
+            return 'again'  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+        assert refused.stop_reason == 'refusal'
+        assert adapter.session_history(session_id) == []
+
+        armed = False
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(part, ToolCallPart) for m in follow_up_messages for part in m.parts)
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""
@@ -1018,7 +1338,9 @@ class TestStopReason:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, usage_limits=UsageLimits(tool_calls_limit=1))
         session_id = await _start(adapter, FakeClient())
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
         assert response.stop_reason == 'max_turn_requests'
 
         history = adapter._sessions[session_id].history  # pyright: ignore[reportPrivateUsage]
@@ -1030,7 +1352,9 @@ class TestStopReason:
         assert response.usage is not None
         assert response.usage.input_tokens > committed_input > 0
         # A dangling call would make this prompt fail with "unprocessed tool calls".
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
         assert follow_up.stop_reason == 'end_turn'
 
     async def test_limit_before_the_first_request_keeps_the_prior_history(self) -> None:
@@ -1040,7 +1364,9 @@ class TestStopReason:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
 
         assert response.stop_reason == 'max_turn_requests'
         assert adapter._sessions[session_id].history == []  # pyright: ignore[reportPrivateUsage]
@@ -1067,7 +1393,9 @@ class TestStopReason:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, session_store=InMemorySessionStore())
         session_id = await _start(adapter, FakeClient())
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
         assert response.stop_reason == 'max_turn_requests'
 
         state = adapter._sessions[session_id]  # pyright: ignore[reportPrivateUsage]
@@ -1075,7 +1403,9 @@ class TestStopReason:
         assert any(isinstance(message, ModelResponse) and message.tool_calls for message in state.history)
         # The committed transcript ends the call as failed, so `session/load` does not replay it as running.
         assert any(getattr(update, 'status', None) == 'failed' for update in state.transcript)
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
         assert follow_up.stop_reason == 'end_turn'
 
     async def test_limit_on_the_retry_keeps_the_rejected_answer(self) -> None:
@@ -1096,12 +1426,16 @@ class TestStopReason:
         adapter: PydanticAIACPAgent[None, Answer] = PydanticAIACPAgent(agent, usage_limits=UsageLimits(request_limit=1))
         session_id = await _start(adapter, FakeClient())
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
         assert response.stop_reason == 'max_turn_requests'
 
         history = adapter._sessions[session_id].history  # pyright: ignore[reportPrivateUsage]
         assert isinstance(history[-1], ModelResponse) and not history[-1].tool_calls
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
         assert follow_up.stop_reason == 'end_turn'
 
     async def test_limit_before_the_run_records_anything_keeps_the_prior_history(self) -> None:
@@ -1115,12 +1449,16 @@ class TestStopReason:
         agent = Agent(TestModel(), capabilities=[Hooks(before_run=check_budget)])
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         session_id = await _start(adapter, FakeClient())
-        first = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        first = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
         assert first.stop_reason == 'end_turn'
         history = list(adapter._sessions[session_id].history)  # pyright: ignore[reportPrivateUsage]
 
         refuse = True
-        response = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
 
         assert response.stop_reason == 'max_turn_requests'
         assert adapter._sessions[session_id].history == history  # pyright: ignore[reportPrivateUsage]
@@ -1148,7 +1486,9 @@ class TestStopReason:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
 
         assert response.stop_reason == 'end_turn'
         assert response.usage is not None
@@ -1200,7 +1540,7 @@ class TestToolCalls:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('weather?')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='weather?')], session_id=session_id)
 
         # tool_call (start) precedes its tool_call_update (completion), then the final text.
         kinds = client.kinds()
@@ -1227,7 +1567,7 @@ class TestToolCalls:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         starts = client.tool_starts()
         completions = client.tool_completions()
@@ -1266,7 +1606,9 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id
+        )
 
         assert response.stop_reason == 'end_turn'
         assert len(client.permission_requests) == 1
@@ -1279,7 +1621,9 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'reject_once')
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id
+        )
 
         assert response.stop_reason == 'end_turn'
         assert executed == []
@@ -1290,7 +1634,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'reject_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         # An approval-gated call starts as `pending` (never shown as running before approval) and,
         # when rejected, goes straight to `failed` without an intervening `in_progress`. One start,
@@ -1313,7 +1657,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         # The lifecycle moves forward only: `pending` while awaiting approval, `in_progress`
         # once the client approves, then `completed`.
@@ -1339,7 +1683,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'reject_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         [(_id, _title, start_status)] = client.tool_starts()
         assert start_status == 'in_progress'  # the pre-run scan could not flag this tool
@@ -1360,7 +1704,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         # Corrected to `pending` before the dialog, then promoted once approved, then completed.
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
@@ -1383,7 +1727,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'reject_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
@@ -1402,7 +1746,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'reject_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         [(_id, _title, start_status)] = client.tool_starts()
         assert start_status == 'in_progress'  # the tool did start, so it is never shown as pending
@@ -1423,12 +1767,17 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         stored = await store.load(session_id)
         assert stored is not None
         persisted_updates = [update for update in client.updates if not isinstance(update, schema.UsageUpdate)]
-        assert stored.updates == [acp.update_user_message_text('delete'), *persisted_updates]
+        assert stored.updates == [
+            schema.UserMessageChunk(
+                session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='delete')
+            ),
+            *persisted_updates,
+        ]
 
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:
         executed: list[str] = []
@@ -1436,8 +1785,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('delete again')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete again')], session_id=session_id)
 
         # The client is asked exactly once; the second turn auto-approves.
         assert len(client.permission_requests) == 1
@@ -1451,8 +1800,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('delete again')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete again')], session_id=session_id)
 
         assert len(client.permission_requests) == 2
         assert executed == ['x', 'x']
@@ -1463,8 +1812,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'reject_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('delete again')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete again')], session_id=session_id)
 
         assert len(client.permission_requests) == 1
         assert executed == []
@@ -1497,8 +1846,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('keep it')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('other now')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='keep it')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='other now')], session_id=session_id)
 
         # Always-allow for `keep` must not auto-approve a different tool: `other` is still asked.
         assert len(client.permission_requests) == 2
@@ -1510,8 +1859,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('tmp.txt')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('.env')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='tmp.txt')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='.env')], session_id=session_id)
 
         # "Always allow delete_file(path='tmp.txt')" must NOT auto-approve delete_file(path='.env'):
         # the second call has a different scope, so the client is asked again.
@@ -1545,8 +1894,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('again')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='again')], session_id=session_id)
 
         # One prompt only: the reordered second call resolves to the same scope and auto-approves.
         assert len(client.permission_requests) == 1
@@ -1578,7 +1927,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: answer)
         session_id = await _start(adapter, client)
         for path in ('secret/a', 'normal', 'secret/b'):
-            await adapter.prompt(prompt=[acp.text_block(path)], session_id=session_id)
+            await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text=path)], session_id=session_id)
 
         assert len(client.permission_requests) == 3
         assert client.permission_options[0] == client.permission_options[2] == ['allow_once', 'reject_once']
@@ -1590,8 +1939,8 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: 'allow_always')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('tmp.txt')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('.env')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='tmp.txt')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='.env')], session_id=session_id)
 
         # Widening the scope to the tool name makes one "always allow" cover any later arguments.
         assert len(client.permission_requests) == 1
@@ -1609,7 +1958,7 @@ class TestPermission:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         [(_id, status, raw_output)] = client.tool_completions()
         assert status == 'completed'
@@ -1627,8 +1976,8 @@ class TestPermission:
         first = await _start(adapter, client)
         second = (await adapter.new_session(cwd='.')).session_id
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=first)
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=second)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=first)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=second)
 
         # "Always allow" in the first session does not carry into the second.
         assert len(client.permission_requests) == 2
@@ -1655,7 +2004,7 @@ class TestPermission:
         client = FakeClient(decider=lambda call: 'allow_once' if call.title == 'keep' else 'reject_once')
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         assert response.stop_reason == 'end_turn'
         assert len(client.permission_requests) == 2
@@ -1684,7 +2033,9 @@ class TestPermission:
         client = _BlockedPermissionClient()
         session_id = await _start(adapter, client)
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(requested.wait(), timeout=5)
         await adapter.cancel(session_id=session_id)
         response = await asyncio.wait_for(turn, timeout=5)
@@ -1695,7 +2046,9 @@ class TestPermission:
         assert start_status == 'pending'  # announced as awaiting approval
         assert (start_id, 'failed') in [(cid, status) for cid, status, _out in client.tool_completions()]
         # The unanswered approval call is closed out, so the next prompt is not refused for it.
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id
+        )
         assert follow_up.stop_reason == 'end_turn'
 
     async def test_cancel_during_permission_cancels_the_turn(self) -> None:
@@ -1704,13 +2057,17 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: None)  # dismissed dialog -> cancelled outcome
         session_id = await _start(adapter, client)
 
-        response = await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id, message_id='msg-1')
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id, message_id='msg-1'
+        )
 
         assert response.stop_reason == 'cancelled'
         assert executed == []
         # The tool the dismissed dialog was for is closed out as failed, not left pending forever.
         assert 'failed' in [status for _id, status, _out in client.tool_completions()]
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id
+        )
         assert follow_up.stop_reason == 'end_turn'
         assert executed == []
 
@@ -1756,7 +2113,9 @@ class TestCancellation:
         session_id = await _start(adapter, client)
 
         turn = asyncio.ensure_future(
-            adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='msg-1')
+            adapter.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='msg-1'
+            )
         )
         await asyncio.wait_for(started.wait(), timeout=5)
         await adapter.cancel(session_id=session_id)
@@ -1778,7 +2137,9 @@ class TestCancellation:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='done')))
         session_id = await _start(adapter, BlockedUsageClient())
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(usage_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel(session_id=session_id)
         response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
@@ -1803,7 +2164,9 @@ class TestCancellation:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
         await adapter.cancel(session_id=session_id)
         response = await asyncio.wait_for(turn, timeout=5)
@@ -1866,7 +2229,9 @@ class TestCancellation:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         session_id = await _start(adapter, FakeClient())
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel(session_id=session_id)
         response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
@@ -1884,7 +2249,9 @@ class TestCancellation:
         assert returns[1].metadata == {'pydantic_ai_synthesized_tool_return': True}
 
         # The next prompt sees all of it and is not refused for the dangling call.
-        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id
+        )
         assert follow_up.stop_reason == 'end_turn'
         assert _user_texts(calls[-1]) == ['go', 'next']
         assert any(
@@ -1907,14 +2274,18 @@ class TestCancellation:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(FunctionModel(stream_function=stream)))
         session_id = await _start(adapter, FakeClient())
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel(session_id=session_id)
         assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
 
         history = adapter.session_history(session_id)
         assert history is not None and _user_texts(history) == ['go']
-        assert (await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)).stop_reason == 'end_turn'
+        assert (
+            await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id)
+        ).stop_reason == 'end_turn'
 
     async def test_cancel_before_the_prompt_reaches_the_run_commits_nothing(self) -> None:
         store = InMemorySessionStore()
@@ -1933,7 +2304,9 @@ class TestCancellation:
         )
         session_id = await _start(adapter, FakeClient())
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel(session_id=session_id)
         assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
@@ -1959,7 +2332,9 @@ class TestCancellation:
         session_id = await _start(adapter, client)
         before = await store.load(session_id)
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
         await adapter.cancel(session_id=session_id)
         response = await asyncio.wait_for(turn, timeout=5)
@@ -1987,7 +2362,9 @@ class TestCancellation:
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd='/ws')
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('run')], session_id=session.session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='run')], session_id=session.session_id)
+        )
         await asyncio.wait_for(client.create_event.wait(), timeout=5)
         await adapter.cancel(session_id=session.session_id)
         client.release_create.set()  # the client answers the create only after the cancellation
@@ -2012,7 +2389,9 @@ class TestCancellation:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
         await adapter.cancel(session_id=session_id)
         await adapter.cancel(session_id=session_id)  # a repeated cancel must not raise or wedge the turn
@@ -2047,7 +2426,9 @@ class TestCancellation:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        prompt_task = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        prompt_task = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
         # A session/cancel and connection teardown race: the prompt handler itself is cancelled
         # while the turn it just cancelled is still unwinding. Its own cancellation must win --
@@ -2064,7 +2445,9 @@ class TestCancellation:
         client = FakeClient(decider=lambda _call: None)  # the user dismisses the dialog
         session_id = await _start(adapter, client)
 
-        prompt_task = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        prompt_task = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         # prompt() sets active_turn once it holds the session lock; acquiring it is a checkpoint.
         session = adapter._sessions[session_id]  # pyright: ignore[reportPrivateUsage]
         with anyio.fail_after(5):
@@ -2096,7 +2479,9 @@ class TestCancellation:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
         # Cancel the prompt coroutine itself (not via adapter.cancel) - e.g. connection teardown.
         turn.cancel()
@@ -2116,12 +2501,12 @@ class TestMultiTurn:
         assert adapter.session_history(session_id) == []
         assert adapter.session_history('no-such-session') is None
 
-        await adapter.prompt(prompt=[acp.text_block('first')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='first')], session_id=session_id)
         first_history = adapter.session_history(session_id)
         assert first_history is not None
         assert _user_texts(first_history) == ['first']
 
-        await adapter.prompt(prompt=[acp.text_block('second')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='second')], session_id=session_id)
         second_history = adapter.session_history(session_id)
         assert second_history is not None
         assert len(second_history) > len(first_history)
@@ -2141,7 +2526,9 @@ class TestMultiTurn:
         cancel_session_id = await _start(cancel_adapter, FakeClient())
         before_cancel = cancel_adapter.session_history(cancel_session_id)
         turn = asyncio.ensure_future(
-            cancel_adapter.prompt(prompt=[acp.text_block('cancel me')], session_id=cancel_session_id)
+            cancel_adapter.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='cancel me')], session_id=cancel_session_id
+            )
         )
         await asyncio.wait_for(started.wait(), timeout=5)
         await cancel_adapter.cancel(session_id=cancel_session_id)
@@ -2158,9 +2545,9 @@ class TestMultiTurn:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('first')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='first')], session_id=session_id)
         first_len = len(adapter._sessions[session_id].history)  # pyright: ignore[reportPrivateUsage]
-        await adapter.prompt(prompt=[acp.text_block('second')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='second')], session_id=session_id)
         second_len = len(adapter._sessions[session_id].history)  # pyright: ignore[reportPrivateUsage]
 
         assert first_len >= 2
@@ -2172,7 +2559,7 @@ class TestMultiTurn:
         first = await _start(adapter, client)
         second = (await adapter.new_session(cwd='.')).session_id
 
-        await adapter.prompt(prompt=[acp.text_block('hi')], session_id=first)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=first)
 
         assert len(adapter._sessions[first].history) >= 2  # pyright: ignore[reportPrivateUsage]
         assert adapter._sessions[second].history == []  # pyright: ignore[reportPrivateUsage]
@@ -2197,8 +2584,8 @@ class TestMultiTurn:
         session_id = await _start(adapter, client)
 
         responses = await asyncio.gather(
-            adapter.prompt(prompt=[acp.text_block('one')], session_id=session_id),
-            adapter.prompt(prompt=[acp.text_block('two')], session_id=session_id),
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session_id),
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='two')], session_id=session_id),
         )
 
         assert [r.stop_reason for r in responses] == ['end_turn', 'end_turn']
@@ -2216,8 +2603,8 @@ class TestMultiTurn:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('first')], session_id=session_id)
-        await adapter.prompt(prompt=[acp.text_block('second')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='first')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='second')], session_id=session_id)
 
         # The model's first turn saw only 'first'; the second turn saw the full history.
         assert seen_user_prompts[0] == ['first']
@@ -2230,7 +2617,9 @@ class TestMultiTurn:
         await adapter.initialize(protocol_version=1)
         sessions = [(await adapter.new_session(cwd='.')).session_id for _ in range(4)]
 
-        await asyncio.gather(*(adapter.prompt(prompt=[acp.text_block('hi')], session_id=s) for s in sessions))
+        await asyncio.gather(
+            *(adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=s) for s in sessions)
+        )
 
         for s in sessions:
             assert len(adapter._sessions[s].history) >= 2  # pyright: ignore[reportPrivateUsage]
@@ -2241,14 +2630,14 @@ class TestSessionClose:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         client = FakeClient()
         session_id = await _start(adapter, client)
-        await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session_id)
 
         await adapter.close_session(session_id=session_id)
 
         assert session_id not in adapter._sessions  # pyright: ignore[reportPrivateUsage]
         # A prompt after close is rejected like any unknown session.
         with pytest.raises(RequestError):
-            await adapter.prompt(prompt=[acp.text_block('again')], session_id=session_id)
+            await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='again')], session_id=session_id)
 
     async def test_close_unknown_session_is_a_noop(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
@@ -2275,7 +2664,9 @@ class TestSessionClose:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         client = FakeClient()
         session_id = await _start(adapter, client)
-        prompt_task = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        prompt_task = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
 
         close_task = asyncio.ensure_future(adapter.close_session(session_id=session_id))
@@ -2307,10 +2698,14 @@ class TestSessionClose:
         session_id = await _start(adapter, client)
         snapshot = await store.load(session_id)
 
-        first = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('one')], session_id=session_id))
+        first = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
         # A second prompt queues on the session's turn lock behind the in-flight first turn.
-        queued = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('two')], session_id=session_id))
+        queued = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='two')], session_id=session_id)
+        )
         await asyncio.sleep(0)
         await adapter.close_session(session_id=session_id)
 
@@ -2344,7 +2739,9 @@ class TestSessionClose:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         client = FakeClient()
         session_id = await _start(adapter, client)
-        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        turn = asyncio.ensure_future(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+        )
         await asyncio.wait_for(started.wait(), timeout=5)
 
         await adapter.close_session(session_id=session_id)
@@ -2364,7 +2761,7 @@ class TestErrors:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         adapter.on_connect(FakeClient())
         with pytest.raises(RequestError) as excinfo:
-            await adapter.prompt(prompt=[acp.text_block('hi')], session_id='missing')
+            await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id='missing')
         assert excinfo.value.code == -32002  # resource_not_found
         assert excinfo.value.data == {'sessionId': 'missing'}
 
@@ -2391,7 +2788,7 @@ class TestErrors:
         session_id = await _start(adapter, client)
 
         with pytest.raises(RuntimeError, match='tool exploded'):
-            await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+            await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
         # The failed turn is cleared so the session is usable again.
         assert adapter._sessions[session_id].active_turn is None  # pyright: ignore[reportPrivateUsage]
         # The announced tool call was closed out, so the client does not keep rendering it as
@@ -2405,15 +2802,27 @@ class TestUnsupportedMethods:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         assert await adapter.authenticate(method_id='x') is None
         assert await adapter.ext_notification(method='x', params={}) is None
+        assert await adapter.notify_mcp(server_id='s', request_id='r', method='m') is None
 
     async def test_optional_methods_raise_method_not_found(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         calls = [
             adapter.load_session(cwd='.', session_id='s'),
             adapter.list_sessions(),
+            adapter.delete_session(session_id='s'),
+            adapter.archive_session(session_id='s'),
+            adapter.unarchive_session(session_id='s'),
+            adapter.session_status(session_id='s'),
+            adapter.session_options(cwd='.'),
+            adapter.set_session_title(session_id='s', title='t'),
             adapter.fork_session(cwd='.', session_id='s'),
             adapter.resume_session(cwd='.', session_id='s'),
             adapter.set_session_mode(mode_id='m', session_id='s'),
+            adapter.logout(),
+            adapter.auth_status(),
+            adapter.list_providers(),
+            adapter.set_provider(provider_id='p', api_type='openai', base_url='https://example.com'),
+            adapter.disable_provider(provider_id='p'),
             adapter.ext_method(method='x', params={}),
         ]
         for call in calls:
@@ -2424,49 +2833,84 @@ class TestUnsupportedMethods:
 
 class TestEntryPoints:
     async def test_run_acp_stdio_serves_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        served: list[object] = []
-        unstable: list[object] = []
+        served: list[AgentProtocolRouter] = []
 
-        async def fake_run_agent(agent: object, **kwargs: object) -> None:
-            served.append(agent)
-            unstable.append(kwargs.get('use_unstable_protocol'))
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
 
-        monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
-        await run_acp_stdio(Agent(TestModel()))
-        assert isinstance(served[0], PydanticAIACPAgent)
-        # Unstable routing must be on, or `session/close` is rejected by the SDK router before
-        # reaching the adapter.
-        assert unstable == [True]
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(Agent(TestModel()))
+        assert len(served) == 1
+        async with wire_router_v1(served[0]) as (conn1, _client1):
+            init1 = await conn1.initialize(protocol_version=1)
+            assert init1.protocol_version == 1
+        async with wire_router_v2(served[0]) as (conn2, _client2):
+            init2 = await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            assert init2.protocol_version == 2
 
     async def test_run_acp_stdio_forwards_session_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        served: list[PydanticAIACPAgent[_Workspace, str]] = []
+        served: list[AgentProtocolRouter] = []
 
-        async def fake_run_agent(agent: PydanticAIACPAgent[_Workspace, str], **kwargs: object) -> None:
-            served.append(agent)
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
 
-        monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
-        await run_acp_stdio(
-            _workspace_agent(),
-            deps=_Workspace(cwd='/fallback'),
-            session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
-            permission_policy=lambda call: call.tool_name,
-        )
+        seen_v2: list[ACPv2Session] = []
 
-        # The helper handed the workspace factory to the adapter: a run uses the per-session deps.
-        adapter = served[0]
-        client = FakeClient()
-        adapter.on_connect(client)
-        await adapter.initialize(protocol_version=1)
-        session = await adapter.new_session(cwd='/wired')
-        await adapter.prompt(prompt=[acp.text_block('where')], session_id=session.session_id)
+        def v2_cfg(session: ACPv2Session) -> ACPSessionConfig[_Workspace]:
+            seen_v2.append(session)
+            return ACPSessionConfig(deps=_Workspace(cwd=f'v2:{session.cwd}'))
 
-        assert [raw_output for _id, _status, raw_output in client.tool_completions()] == ['/wired']
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(
+                _workspace_agent(),
+                deps=_Workspace(cwd='/fallback'),
+                session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
+                v2_session_config=v2_cfg,
+                permission_policy=lambda call: call.tool_name,
+            )
+
+        # The helper handed both session_config and v2_session_config to the router: wired v1 and v2 runs
+        # each use their respective per-session deps.
+        async with wire_router_v1(served[0]) as (conn, client):
+            await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd='/wired', mcp_servers=[])
+            await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session.session_id
+            )
+
+        assert [
+            u.raw_output for u in client.updates if isinstance(u, schema.ToolCallProgress) and u.status == 'completed'
+        ] == ['/wired']
+
+        async with wire_router_v2(served[0]) as (conn2, client2):
+            await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            session2 = await conn2.new_session(cwd='/wired-v2', mcp_servers=[])
+            await conn2.prompt(
+                prompt=[v2_schema.TextContentBlock(type='text', text='where')], session_id=session2.session_id
+            )
+            idle2 = await client2.wait_for_idle()
+
+        assert idle2.stop_reason == 'end_turn'
+        assert len(seen_v2) == 1
+        assert isinstance(seen_v2[0], ACPv2Session)
+        assert seen_v2[0].cwd == '/wired-v2'
+        assert [
+            u.raw_output
+            for u in client2.updates
+            if isinstance(u, v2_schema.SessionToolCallUpdate) and u.status == 'completed'
+        ] == ['v2:/wired-v2']
 
     async def test_run_acp_stdio_forwards_usage_limits(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        served: list[PydanticAIACPAgent[None, str]] = []
+        served: list[AgentProtocolRouter] = []
 
-        async def fake_run_agent(agent: PydanticAIACPAgent[None, str], **kwargs: object) -> None:
-            served.append(agent)
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[dict[int, DeltaToolCall]]:
             yield {0: DeltaToolCall(name='spin', json_args='{}')}
@@ -2477,20 +2921,32 @@ class TestEntryPoints:
         def spin() -> str:
             return 'again'
 
-        monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
-        await run_acp_stdio(agent, usage_limits=UsageLimits(request_limit=2))
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(agent, usage_limits=UsageLimits(request_limit=2))
 
-        # The helper handed the limits to the adapter: an endlessly tool-calling run is cut off.
-        adapter = served[0]
-        session_id = await _start(adapter, FakeClient())
-        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+        # The helper handed the limits to the router: an endlessly tool-calling run is cut off.
+        async with wire_router_v1(served[0]) as (conn, _client):
+            await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd='/ws', mcp_servers=[])
+            response = await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id, message_id='m1'
+            )
         assert response.stop_reason == 'max_turn_requests'
 
-    async def test_run_acp_stdio_forwards_model_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        served: list[PydanticAIACPAgent[None, str]] = []
+        async with wire_router_v2(served[0]) as (conn2, client2):
+            await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            session2 = await conn2.new_session(cwd='/ws', mcp_servers=[])
+            await conn2.prompt(prompt=[v2_schema.TextContentBlock(text='go')], session_id=session2.session_id)
+            assert (await client2.wait_for_idle()).stop_reason == 'max_turn_requests'
 
-        async def fake_run_agent(agent: PydanticAIACPAgent[None, str], **kwargs: object) -> None:
-            served.append(agent)
+    async def test_run_acp_stdio_forwards_model_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        served: list[AgentProtocolRouter] = []
+
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'resolved model'
@@ -2501,32 +2957,70 @@ class TestEntryPoints:
             seen.append(model_id)
             return FunctionModel(stream_function=stream)
 
-        monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
-        await run_acp_stdio(Agent(TestModel()), models=['test', 'host:custom'], model_resolver=resolve)
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(Agent(TestModel()), models=['test', 'host:custom'], model_resolver=resolve)
 
-        # The helper handed the resolver to the adapter: a selected model id goes through it.
-        adapter = served[0]
-        session_id = await _start(adapter, FakeClient())
-        await adapter.set_config_option(config_id='model', value='host:custom', session_id=session_id)
-        response = await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session_id)
+        # The helper handed the resolver to the router: a selected model id goes through it.
+        async with wire_router_v1(served[0]) as (conn, _client):
+            await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd='/ws', mcp_servers=[])
+            await conn.set_config_option(config_id='model', value='host:custom', session_id=session.session_id)
+            response = await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id
+            )
         assert response.stop_reason == 'end_turn'
         assert seen == ['host:custom']
 
+        async with wire_router_v2(served[0]) as (conn2, client2):
+            await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            session2 = await conn2.new_session(cwd='/ws', mcp_servers=[])
+            await conn2.set_config_option(config_id='model', value='host:custom', session_id=session2.session_id)
+            await conn2.prompt(prompt=[v2_schema.TextContentBlock(text='hi')], session_id=session2.session_id)
+            assert (await client2.wait_for_idle()).stop_reason == 'end_turn'
+        assert seen == ['host:custom', 'host:custom']
+
     def test_run_acp_stdio_sync_serves_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        served: list[object] = []
+        served: list[AgentProtocolRouter] = []
+        seen_v2: list[ACPv2Session] = []
 
-        async def fake_run_agent(agent: object, **kwargs: object) -> None:
-            served.append(agent)
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
 
-        monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
-        run_acp_stdio_sync(Agent(TestModel()))
-        assert isinstance(served[0], PydanticAIACPAgent)
+        def v2_cfg(session: ACPv2Session) -> ACPSessionConfig[None]:
+            seen_v2.append(session)
+            return ACPSessionConfig(deps=None)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            run_acp_stdio_sync(
+                Agent(TestModel()),
+                session_config=lambda _s: ACPSessionConfig(deps=None),
+                v2_session_config=v2_cfg,
+            )
+
+        async def check() -> tuple[int, int]:
+            async with wire_router_v1(served[0]) as (conn, _client):
+                init1 = await conn.initialize(protocol_version=1)
+            async with wire_router_v2(served[0]) as (conn2, _client2):
+                init2 = await conn2.initialize(
+                    protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+                )
+                await conn2.new_session(cwd='/sync-v2', mcp_servers=[])
+            return init1.protocol_version, init2.protocol_version
+
+        assert asyncio.run(check()) == (1, 2)
+        assert len(seen_v2) == 1
+        assert isinstance(seen_v2[0], ACPv2Session)
+        assert seen_v2[0].cwd == '/sync-v2'
 
     def test_run_acp_stdio_sync_forwards_model_resolver_and_usage_limits(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        served: list[PydanticAIACPAgent[None, str]] = []
+        served: list[AgentProtocolRouter] = []
 
-        async def fake_run_agent(agent: PydanticAIACPAgent[None, str], **kwargs: object) -> None:
-            served.append(agent)
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[dict[int, DeltaToolCall]]:
             yield {0: DeltaToolCall(name='spin', json_args='{}')}
@@ -2543,25 +3037,41 @@ class TestEntryPoints:
         def spin() -> str:
             return 'again'
 
-        monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
-        run_acp_stdio_sync(
-            agent,
-            models=['test', 'host:custom'],
-            model_resolver=resolve,
-            usage_limits=UsageLimits(request_limit=2),
-        )
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            run_acp_stdio_sync(
+                agent,
+                models=['test', 'host:custom'],
+                model_resolver=resolve,
+                usage_limits=UsageLimits(request_limit=2),
+            )
 
         # One drive proves both: the selected id goes through the resolver, whose endlessly
         # tool-calling model is then cut off by the forwarded limits.
         async def drive() -> schema.PromptResponse:
-            adapter = served[0]
-            session_id = await _start(adapter, FakeClient())
-            await adapter.set_config_option(config_id='model', value='host:custom', session_id=session_id)
-            return await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+            async with wire_router_v1(served[0]) as (conn, _client):
+                await conn.initialize(protocol_version=1)
+                session = await conn.new_session(cwd='/ws', mcp_servers=[])
+                await conn.set_config_option(config_id='model', value='host:custom', session_id=session.session_id)
+                return await conn.prompt(
+                    prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id
+                )
+
+        async def drive_v2() -> str | None:
+            async with wire_router_v2(served[0]) as (conn, client):
+                await conn.initialize(
+                    protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+                )
+                session = await conn.new_session(cwd='/ws', mcp_servers=[])
+                await conn.set_config_option(config_id='model', value='host:custom', session_id=session.session_id)
+                await conn.prompt(prompt=[v2_schema.TextContentBlock(text='go')], session_id=session.session_id)
+                return (await client.wait_for_idle()).stop_reason
 
         response = asyncio.run(drive())
         assert seen == ['host:custom']
         assert response.stop_reason == 'max_turn_requests'
+        assert asyncio.run(drive_v2()) == 'max_turn_requests'
+        assert seen == ['host:custom', 'host:custom']
 
     @pytest.mark.subprocess(reason='the one test that drives the ACP entry point over real stdio')
     async def test_end_to_end_over_stdio(self) -> None:
@@ -2572,7 +3082,9 @@ class TestEntryPoints:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd='.', mcp_servers=[])
             response = await conn.prompt(
-                session_id=session.session_id, prompt=[acp.text_block('weather?')], message_id=uuid4().hex
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(type='text', text='weather?')],
+                message_id=uuid4().hex,
             )
 
         assert response.stop_reason == 'end_turn'
@@ -2600,7 +3112,9 @@ class TestEntryPoints:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd='.', mcp_servers=[])
             response = await conn.prompt(
-                session_id=session.session_id, prompt=[acp.text_block('delete')], message_id=uuid4().hex
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(type='text', text='delete')],
+                message_id=uuid4().hex,
             )
 
         assert response.stop_reason == 'end_turn'
@@ -2623,7 +3137,11 @@ class TestEntryPoints:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd='.', mcp_servers=[])
             prompt = asyncio.ensure_future(
-                conn.prompt(session_id=session.session_id, prompt=[acp.text_block('go')], message_id=uuid4().hex)
+                conn.prompt(
+                    session_id=session.session_id,
+                    prompt=[schema.TextContentBlock(type='text', text='go')],
+                    message_id=uuid4().hex,
+                )
             )
             await asyncio.wait_for(started.wait(), timeout=10)
             await conn.cancel(session_id=session.session_id)
@@ -2639,7 +3157,11 @@ class TestEntryPoints:
         async with wire_agent(adapter) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd='.', mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('go')], message_id=uuid4().hex)
+            await conn.prompt(
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(type='text', text='go')],
+                message_id=uuid4().hex,
+            )
 
         assert client.texts() == 'x' * 200_000
 
@@ -2686,7 +3208,11 @@ class TestEntryPoints:
         async with wire_agent(adapter, client) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=capabilities)
             session = await conn.new_session(cwd='.', mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('go')], message_id=uuid4().hex)
+            await conn.prompt(
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(type='text', text='go')],
+                message_id=uuid4().hex,
+            )
 
         # The agent's read_file/run_command calls were served by the client over the wire.
         assert ('notes.txt', session.session_id) in client.reads
@@ -2826,7 +3352,7 @@ class TestToolCallPresentationIntegration:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('edit it')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='edit it')], session_id=session_id)
 
         [start] = _starts(client)
         assert getattr(start, 'kind') == 'edit'
@@ -2844,7 +3370,7 @@ class TestToolCallPresentationIntegration:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('weather')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='weather')], session_id=session_id)
 
         [start] = _starts(client)
         # Falls back to generic rendering: title is the tool name, no kind/locations/content.
@@ -2866,7 +3392,7 @@ class TestToolCallPresentationIntegration:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('weather')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='weather')], session_id=session_id)
 
         [start] = _starts(client)
         assert getattr(start, 'kind') == 'fetch'
@@ -2877,7 +3403,7 @@ class TestToolCallPresentationIntegration:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('edit')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='edit')], session_id=session_id)
 
         [request] = client.permission_requests
         assert request.kind == 'edit'
@@ -3066,7 +3592,14 @@ class TestPathAbsolutization:
         assert [loc.path for loc in resolved.locations] == ['/etc/hosts']
 
     def test_non_file_content_is_left_untouched(self) -> None:
-        presentation = ToolCallPresentation(kind='other', content=(acp.tool_content(acp.text_block('note')),))
+        presentation = ToolCallPresentation(
+            kind='other',
+            content=(
+                schema.ContentToolCallContent(
+                    type='content', content=schema.TextContentBlock(type='text', text='note')
+                ),
+            ),
+        )
         resolved = absolutize(presentation, '/work')
         assert resolved.content == presentation.content
 
@@ -3102,7 +3635,9 @@ class TestAbsolutizationIntegration:
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd='/work')
 
-        await adapter.prompt(prompt=[acp.text_block('edit it')], session_id=session.session_id)
+        await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='edit it')], session_id=session.session_id
+        )
 
         [start] = _starts(client)
         assert [loc.path for loc in getattr(start, 'locations')] == ['/work/a']
@@ -3130,7 +3665,9 @@ class TestWorkspaceRooting:
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd=str(tmp_path))
 
-        await adapter.prompt(prompt=[acp.text_block('write the note')], session_id=session.session_id)
+        await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='write the note')], session_id=session.session_id
+        )
 
         # The edit landed in the client's workspace...
         assert (tmp_path / 'note.txt').read_text() == 'hi'
@@ -3167,7 +3704,9 @@ class TestWorkspaceRooting:
         await adapter.initialize(protocol_version=1)
         session = await adapter.new_session(cwd=str(tmp_path))
 
-        await adapter.prompt(prompt=[acp.text_block('write the note')], session_id=session.session_id)
+        await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='write the note')], session_id=session.session_id
+        )
 
         # The event reached a listener at all, which it only can when its emitter has an owner.
         assert [event.path for event in seen] == ['note.txt']
@@ -3193,7 +3732,7 @@ class TestToolInputAndOutputContent:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='run')], session_id=session_id)
 
         [start] = _starts(client)
         assert isinstance(start, schema.ToolCallStart)
@@ -3229,7 +3768,7 @@ class TestToolInputAndOutputContent:
         client = FakeClient(decider=lambda _call: 'allow_once')
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='run')], session_id=session_id)
 
         starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
         perms = {r.tool_call_id: r for r in client.permission_requests}
@@ -3279,7 +3818,7 @@ class TestToolInputAndOutputContent:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
         assert starts['c-none'].raw_input is None
@@ -3296,7 +3835,7 @@ class TestToolInputAndOutputContent:
         dict_adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(dict_agent)
         dict_client = FakeClient()
         dict_session_id = await _start(dict_adapter, dict_client)
-        await dict_adapter.prompt(prompt=[acp.text_block('go')], session_id=dict_session_id)
+        await dict_adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=dict_session_id)
         [dict_start] = _starts(dict_client)
         assert isinstance(dict_start, schema.ToolCallStart)
         assert dict_start.raw_input == {'x': 0}
@@ -3344,7 +3883,7 @@ class TestToolInputAndOutputContent:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
 
         done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
         str_content = done['c-str'].content
@@ -3388,7 +3927,7 @@ class TestToolInputAndOutputContent:
         client = FakeClient()
         session_id = await _start(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('edit')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='edit')], session_id=session_id)
 
         [start] = _starts(client)
         assert isinstance(start, schema.ToolCallStart)
@@ -3456,11 +3995,11 @@ class TestDisplayTerminalOutput:
         client = FakeClient()
         session_id = await self._start_with_terminal_output(adapter, client, cwd='/work')
 
-        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='run')], session_id=session_id)
 
         starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
         assert starts['c-ok'].title == 'echo ok'
-        assert starts['c-ok'].content == [acp.tool_terminal_ref('c-ok')]
+        assert starts['c-ok'].content == [schema.TerminalToolCallContent(type='terminal', terminal_id='c-ok')]
         assert starts['c-ok'].field_meta == {'terminal_info': {'terminal_id': 'c-ok', 'cwd': '/work'}}
         # Non-execute tools do not attach display terminals even when the client supports them.
         assert starts['c-read'].title == 'Read /work/a.py'
@@ -3541,7 +4080,7 @@ class TestDisplayTerminalOutput:
         client = FakeClient()
         session_id = await self._start_with_terminal_output(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('manage')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='manage')], session_id=session_id)
 
         done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
         assert done['c-start'].field_meta == {
@@ -3581,7 +4120,7 @@ class TestDisplayTerminalOutput:
         client = FakeClient(decider=lambda _call: 'reject_once')
         session_id = await self._start_with_terminal_output(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='delete')], session_id=session_id)
 
         # Approval prompt surfaces the full multi-line command while preserving the terminal ref.
         [request] = client.permission_requests
@@ -3590,7 +4129,7 @@ class TestDisplayTerminalOutput:
         assert isinstance(request.content[0], schema.ContentToolCallContent)
         assert isinstance(request.content[0].content, schema.TextContentBlock)
         assert request.content[0].content.text == command
-        assert request.content[1] == acp.tool_terminal_ref('c-deny')
+        assert request.content[1] == schema.TerminalToolCallContent(type='terminal', terminal_id='c-deny')
 
         [done] = [u for u in _tool_progress_updates(client) if u.status == 'failed']
         assert done.field_meta == {
@@ -3650,7 +4189,7 @@ class TestDisplayTerminalOutput:
         client = FakeClient()
         session_id = await self._start_with_terminal_output(adapter, client)
 
-        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='run')], session_id=session_id)
 
         assert all(u.tool_call_id != 'unrelated-id' for u in _tool_progress_updates(client))
         stream_updates = [u for u in _tool_progress_updates(client) if u.tool_call_id == 'c-stream']
@@ -3682,7 +4221,9 @@ class TestDisplayTerminalOutput:
         client = FakeClient()
         session_id = await self._start_with_terminal_output(adapter, client)
 
-        prompt_task = asyncio.create_task(adapter.prompt(prompt=[acp.text_block('wait')], session_id=session_id))
+        prompt_task = asyncio.create_task(
+            adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='wait')], session_id=session_id)
+        )
         await started.wait()
         await adapter.cancel(session_id=session_id)
         response = await prompt_task
@@ -3709,7 +4250,7 @@ class TestDisplayTerminalOutput:
         )
         session = await adapter.new_session(cwd='/work')
 
-        await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id)
 
         [start] = _starts(client)
         assert isinstance(start, schema.ToolCallStart)

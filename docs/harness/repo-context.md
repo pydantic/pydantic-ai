@@ -74,6 +74,8 @@ target, to load it.
 
 `home_dir` also walks up, to that workspace directory inclusive, in place of the stopping point `walk_up` names. For a remote sandbox, use its home (for example `home_dir='/home/user'` on E2B), not the agent host's `Path.home()`. If `home_dir`, with its symlinks followed, is not an ancestor of the working directory, only the working directory is scanned.
 
+`exclude_files` names workspace files, matched after symlinks are followed, that the walk-up and nested traversal skip for the next of `filenames` in that directory, such as a home's `.claude/CLAUDE.md` that you load as a user-global file instead.
+
 Precedence is ancestor-first, workspace-last: broadest context first, most specific last. Files are deduped by content hash, so two ancestors with identical content load once. A file in an ancestor is labeled relative to the working directory, such as `../AGENTS.md`, not by its absolute path.
 
 #### Shared instruction symlinks
@@ -282,6 +284,7 @@ RepoContext(
     walk_up='repo_root',            # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
     home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
+    exclude_files=(),               # files the walk-up and nested traversal skip
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
