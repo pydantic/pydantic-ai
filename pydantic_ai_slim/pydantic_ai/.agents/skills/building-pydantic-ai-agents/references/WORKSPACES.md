@@ -141,11 +141,14 @@ for bad arguments. SDK transient errors propagate unchanged (durable engines ret
 cannot tell a dead environment from a failed operation, probe with `working_dir()` and raise
 `WorkspaceUnavailableError`. `UserError` belongs to the facade and policy wrappers, not backends.
 
-`result.workspace` continues with a live backend; `result.workspace.ref` lets another worker attach.
+Inside `agent.iter()`, `agent_run.workspace` is the run's workspace from before its first request (nothing is
+created until first use), so you can show it or use it while the run goes on; `result.workspace` is the same
+workspace once the run ends. `result.workspace` continues with a live backend; `result.workspace.ref` lets another
+worker attach.
 
 Under `TemporalDurability`, `DBOSDurability` or `PrefectDurability`, attach the workspace capability
 at agent construction and nothing else is needed: in workflow code (hooks, output functions,
-`result.workspace`) every `Workspace` call runs as a durable unit, and inside a unit (a
+`agent_run.workspace`, `result.workspace`) every `Workspace` call runs as a durable unit, and inside a unit (a
 tool) `ctx.workspace` is the plain workspace, rebuilt on Temporal from the serialized ref through the
 same capabilities (policy wrappers included). One `ensure` unit at run start creates or attaches the
 environment and records its ref and working directory, so all units share one environment and

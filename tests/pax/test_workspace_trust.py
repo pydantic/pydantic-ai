@@ -17,14 +17,15 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.commands import config_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
+from pydantic_ai_pax.runtime.process import PaxProcess
+from pydantic_ai_pax.runtime.session import Session, run_folder_authority, workspace_authority
 from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -158,7 +159,7 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
     shell, probe = agent_shell(launch, store, LocalWorkspace(pinned))
     try:
         assert shell.session.trust is None
-        # What Pax derives from the launch directory, such as a `/sandbox` copy of it, keeps your decision there.
+        # What Pax derives from the launch directory, such as a `/workspace` copy of it, keeps your decision there.
         with shell.session.shell_line_scope():
             assert run_folder_authority() == 'none'
         await _decide_trust(shell, console=terminal, ask=never)
@@ -234,7 +235,7 @@ async def test_a_launch_directory_workspace_is_asked_about(
 async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was_imported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`--worktree` or `--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
+    """`--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
     imported, moved = tmp_path / 'imported', tmp_path / 'moved'
     imported.mkdir()
     moved.mkdir()
@@ -269,10 +270,66 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
         await shell.close('exit')
 
 
+async def test_a_workspaceless_pax_agent_is_not_asked_about_the_launch_directory(tmp_path: Path) -> None:
+    """`--agent` with no workspace gets none from Pax: no question or marker; shell lines keep the saved decision."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    shell, _ = agent_shell(tmp_path, store, agent_folder=tmp_path.resolve())
+    try:
+        assert shell.session.trust is None
+        assert 'trusted' not in shell.status.text()
+        with shell.session.shell_line_scope():
+            assert run_folder_authority() == 'none'
+    finally:
+        await shell.close('exit')
+
+
+async def test_an_agent_with_a_supplied_workspace_is_still_asked(tmp_path: Path) -> None:
+    """`--agent` with a plugin that supplies the workspace, such as a sandbox, still gets the question, as on main."""
+
+    class Supplier(AbstractCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return None  # pragma: no cover
+
+    shell, _ = agent_shell(tmp_path, SettingsStore(tmp_path / 'config.db'), Supplier(), agent_folder=tmp_path.resolve())
+    try:
+        assert shell.session.trust is not None
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_the_answer_applies_to_an_agents_own_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pax_agent: bool
+) -> None:
+    """`LocalWorkspace('.')` gets the folder's trust from `--agent` or a `chat()` launcher; its commands get no keys."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    monkeypatch.chdir(tmp_path)
+    for name in ('PAX_TEST_USER_VAR', 'GROQ_API_KEY', 'GITHUB_TOKEN'):
+        monkeypatch.setenv(name, 'secret')
+    envs: list[str] = []
+
+    class EnvProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            result = await ctx.workspace.run('echo "$PAX_TEST_USER_VAR:$GROQ_API_KEY:$GITHUB_TOKEN:$MINE"', shell=True)
+            envs.append(result.stdout.strip())
+
+    workspace = LocalWorkspace[None]('.', env={'MINE': 'kept'})
+    agent_folder = tmp_path.resolve() if pax_agent else None
+    shell, probe = agent_shell(tmp_path, store, workspace, EnvProbe(), agent_folder=agent_folder)
+    try:
+        await shell.session.prompt('go')
+        assert (probe.seen, envs) == (['none'], [':::kept'])
+        assert workspace.authority == 'operator', "the agent's own instance is left alone"
+    finally:
+        await shell.close('exit')
+
+
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
+    """`/cd` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
     imported, destination = tmp_path / 'imported', tmp_path / 'destination'
     imported.mkdir()
     destination.mkdir()
@@ -369,6 +426,7 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     link.symlink_to(launch)
 
     assert needs_folder_trust([], launch), 'no workspace of its own: Pax adds one in the launch directory'
+    assert not needs_folder_trust([], launch, workspaceless=True), '`--agent` gets no workspace from Pax'
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
     # A link the checkout retargets into a folder in it still gets the question; a folder named directly doesn't.
@@ -795,9 +853,16 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
     store = SettingsStore(repository.parent / 'config.db')
     assert (
-        'Found here: CLAUDE.md, .agents/agents (agent folders still reach the model as yours either way, for now).'
+        'Found here: CLAUDE.md, .agents/agents (agent folders are not loaded until you trust the folder).'
         in describe(WorkspaceTrust.saved(store, repository), repository)
     )
+
+
+def test_repository_files_lists_the_instruction_file_that_loads(repository: Path) -> None:
+    """The trust question names the file `repo_context` loads from a folder, not another one beside it."""
+    (repository / 'AGENTS.md').write_text('x')
+    (repository / 'AGENTS.override.md').write_text('x')
+    assert repository_files(repository).trusted == ('AGENTS.override.md',)
 
 
 def test_without_a_home_folder_every_folder_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -835,7 +900,7 @@ async def test_web_launch_names_an_undecided_folder(tmp_path: Path, monkeypatch:
 async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repository: Path, tmp_path: Path) -> None:
     """`/trust` in one session updates every other live session sharing its scope, including repo subfolders and `$HOME`."""
     store = SettingsStore(tmp_path / 'config.db')
-    process: ClaiProcess[None] = ClaiProcess.open(store)
+    process: PaxProcess[None] = PaxProcess.open(store)
     sub = repository / 'sub'
     sub.mkdir()
     probe_root, probe_sub = AuthorityProbe(), AuthorityProbe()
@@ -918,7 +983,7 @@ async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repos
     try:
         await home_a.commands.execute_async('/trust yes')
         assert home_b.session.trust is not None and home_b.session.trust.trusted
-        reloaded: ClaiProcess[None] = ClaiProcess.open(store)
+        reloaded: PaxProcess[None] = PaxProcess.open(store)
         assert reloaded.trust_for(home, initial=home_a.session.trust) is home_a.session.trust
         assert reloaded.trust_for(home) is home_a.session.trust
     finally:
@@ -929,7 +994,7 @@ async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repos
 async def test_concurrent_trust_lookups_and_updates_share_one_instance(tmp_path: Path) -> None:
     """Concurrent `resolve_trust` misses return the same `WorkspaceTrust`, and concurrent updates stay consistent."""
     store = SettingsStore(tmp_path / 'config.db')
-    process: ClaiProcess[None] = ClaiProcess.open(store)
+    process: PaxProcess[None] = PaxProcess.open(store)
     parent = tmp_path / 'shared'
     child = parent / 'nested'
     child.mkdir(parents=True)
@@ -968,22 +1033,22 @@ async def test_concurrent_trust_lookups_and_updates_share_one_instance(tmp_path:
     assert child_resolved[0].trusted is False
 
 
-async def test_folder_authority_is_the_session_folder_s_trust_during_a_run(tmp_path: Path) -> None:
-    """`folder_authority` answers with the session folder's trust inside a run, and `'operator'` elsewhere."""
+async def test_workspace_authority_is_the_session_folder_s_trust_during_a_run(tmp_path: Path) -> None:
+    """`workspace_authority` is the session folder's trust in a run, `'none'` for another folder, `'operator'` outside."""
     (tmp_path / 'sub').mkdir()
     seen: list[Authority] = []
 
     class FolderProbe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.extend([await folder_authority(tmp_path), await folder_authority(tmp_path / 'sub')])
+            seen.extend([await workspace_authority(tmp_path), await workspace_authority(tmp_path / 'sub')])
 
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str)
     session = Session(agent, deps=None, plugins=[FolderProbe()], workspace=tmp_path)
-    session.trust = WorkspaceTrust(scope=trust_scope(tmp_path))
+    session.trust = WorkspaceTrust(scope=trust_scope(tmp_path), trusted=True)
     await session.prompt('go')
 
-    assert seen == ['none', 'operator']
-    assert await folder_authority(tmp_path) == 'operator'
+    assert seen == ['operator', 'none']
+    assert await workspace_authority(tmp_path) == 'operator'
 
 
 def test_repository_git_dirs_verifies_layouts_and_fails_closed(tmp_path: Path) -> None:
@@ -1062,7 +1127,8 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     trust = WorkspaceTrust.saved(store, repository)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
-    # Agent folders still reach the model either way for now, so the prompt must not claim No keeps them untrusted.
+    # Declining leaves the folder's agent folders unloaded, but the detail still names only instruction files and skills:
+    # agent folders stay out of what the prompt counts as found.
     (repository / '.agents' / 'agents').mkdir(parents=True)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
@@ -1186,3 +1252,32 @@ async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monke
     # Rich 15.0.0's `from_ansi` drops a row's text before a `\r`, which the prompt writes after each row:
     # https://github.com/Textualize/rich/issues/4090
     assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue().replace('\r', '')).plain
+
+
+def test_trust_prompt_idle_polls_do_not_repaint(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = Console(file=io.StringIO(), force_terminal=True, width=80, height=24)
+    prompt = TrustPrompt(target='~/src/foo', detail='No keeps this folder untrusted.')
+    frames: list[int] = []
+    frame = prompt.frame
+
+    def counted(*, width: int) -> tuple[str, str]:
+        frames.append(1)
+        return frame(width=width)
+
+    monkeypatch.setattr(prompt, 'frame', counted)
+    assert prompt.run(console=console, key_source=iter(['', '', '', 'y']).__next__) is True
+    assert len(frames) == 1
+
+
+def test_repository_files_lists_a_claude_folders_instruction_file(repository: Path) -> None:
+    (repository / '.claude').mkdir()
+    (repository / '.claude' / 'CLAUDE.md').write_text('x')
+    assert repository_files(repository).trusted == ('.claude/CLAUDE.md',)
+
+
+def test_repository_files_leaves_out_the_global_claude_file() -> None:
+    """In `~`, `.claude/CLAUDE.md` is Claude Code's user-global file, which the walk-up doesn't load."""
+    home = Path.home()
+    (home / '.claude').mkdir(parents=True)
+    (home / '.claude' / 'CLAUDE.md').write_text('x')
+    assert repository_files(home).trusted == ()
