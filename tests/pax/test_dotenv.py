@@ -933,12 +933,45 @@ def test_a_launch_from_the_home_folder_says_how_its_dotenv_can_apply(
     assert launch(monkeypatch, home, tmp_path / 'config.db', *argv) == [None]
     notice = (
         f'Not loading the `.env` at {str(home / ".env")!r}: trust in your home folder or the filesystem root lasts one '
-        'session, so it loads only after a Yes in a `pax` session started there. '
+        'session, so it loads only after a Yes at the trust question of a terminal `pax` session started there. '
         'Set its variables in your environment to have them everywhere.'
     )
     assert capsys.readouterr().err == f'{notice}\n'
     # After a No or a dismissal in that session, too, as neither is saved.
     assert untrusted_notice(home, undecided=False) == notice
+
+
+@pytest.mark.parametrize('answer', [True, False, None], ids=['yes', 'no', 'dismissed'])
+async def test_a_terminal_session_in_the_home_folder_loads_its_dotenv_only_after_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: bool | None
+) -> None:
+    """The trust question in the home folder covers its `.env`: Yes loads it for this session, and nothing is saved."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('USERPROFILE', str(home))
+    (home / '.env').write_text('CLAI_DOTENV_TEST=from dotenv\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    monkeypatch.chdir(home)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    asked: list[str] = []
+
+    async def ask(target: str, details: str) -> bool | None:
+        asked.append(details)
+        return answer
+
+    output = io.StringIO()
+    shell = shell_in(home, store)
+    try:
+        with loading_after_trust(home):
+            await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=ask)
+    finally:
+        await shell.close('exit')
+    assert "Answering Yes loads the folder's `.env` into this session. It sets CLAI_DOTENV_TEST." in asked[0]
+    assert os.environ.get('CLAI_DOTENV_TEST') == ('from dotenv' if answer else None)
+    assert store.workspace_trust(home) is None
+    said = Text.from_ansi(output.getvalue()).plain
+    assert ('trust in your home folder or the filesystem root lasts one session' in said) == (not answer)
 
 
 @pytest.mark.parametrize(
