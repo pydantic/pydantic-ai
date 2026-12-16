@@ -219,12 +219,12 @@ async def _streamed_and_complete(interaction: dict[str, Any]) -> tuple[dict[str,
         warnings.simplefilter('always')
         complete_response = model._process_response(complete, {}, model_request_parameters)  # pyright: ignore[reportPrivateUsage]
     return (
-        {**_comparable(streamed.get()), 'warnings': _warning_kinds(streamed_warnings)},
-        {**_comparable(complete_response), 'warnings': _warning_kinds(complete_warnings)},
+        {**_comparable(streamed.get()), 'warnings': _unhandled_item_warnings(streamed_warnings)},
+        {**_comparable(complete_response), 'warnings': _unhandled_item_warnings(complete_warnings)},
     )
 
 
-def _warning_kinds(caught: list[warnings.WarningMessage]) -> list[str]:
+def _unhandled_item_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
     """The message of each warning about an item that isn't handled yet."""
     return [str(w.message) for w in caught if 'item type is not yet implemented' in str(w.message)]
 

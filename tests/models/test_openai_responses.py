@@ -76,10 +76,7 @@ from pydantic_ai.capabilities import (
     NativeTool,
     ProcessHistory,
 )
-from pydantic_ai.direct import (
-    model_request as direct_model_request,
-    model_request_stream as direct_model_request_stream,
-)
+from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
     ContentFilterError,
     IncompleteToolCall,
@@ -375,11 +372,12 @@ def test_openai_citations_kept_with_logprobs():
     assert part.provider_details.keys() == {'citations', 'logprobs'}
 
 
-@pytest.mark.parametrize('stream', [False, True], ids=['non-streaming', 'streaming'])
-async def test_openai_responses_unsupported_output_item_warns(
-    allow_model_requests: None, openai_api_key: str, stream: bool
-):
-    """An `mcp_approval_request` warns the same way with and without streaming, instead of being dropped silently."""
+async def test_openai_responses_unsupported_output_item_warns(allow_model_requests: None, openai_api_key: str):
+    """An `mcp_approval_request` warns instead of being dropped silently.
+
+    `test_openai_responses_stream_parity.py` replays the `[streaming]` cassette beside this one and checks the
+    streamed response warns the same way.
+    """
     model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
     # The setting's type lists only some tools, but any Responses tool sent through it reaches the API.
     settings = OpenAIResponsesModelSettings(
@@ -397,12 +395,7 @@ async def test_openai_responses_unsupported_output_item_warns(
     ]
 
     with pytest.warns(UserWarning, match=r'Handling of this item type is not yet implemented.*mcp_approval_request'):
-        if stream:
-            async with direct_model_request_stream(model, messages, model_settings=settings) as streamed:
-                async for _ in streamed:
-                    pass
-        else:
-            await direct_model_request(model, messages, model_settings=settings)
+        await direct_model_request(model, messages, model_settings=settings)
 
 
 async def test_openai_response_with_null_text_and_citation(allow_model_requests: None):
