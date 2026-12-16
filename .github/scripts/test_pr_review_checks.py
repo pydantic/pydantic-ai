@@ -47,6 +47,8 @@ def test_content_only_change_selects_nothing() -> None:
         'uv.lock',
         'pydantic_ai_slim/pyproject.toml',
         '.github/scripts/pydantic-ai-runner.lock',
+        '.github/aw/actions-lock.json',
+        '.github/workflows/actions.lock',
         'tests/ui_roundtrip/package-lock.json',
     ],
 )

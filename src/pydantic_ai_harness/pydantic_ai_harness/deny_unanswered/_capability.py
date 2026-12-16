@@ -9,9 +9,7 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     DurableTraits,
     HandleDeferredToolCalls,
-    WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -20,6 +18,7 @@ from pydantic_ai.tools import (
     RunContext,
     ToolDenied,
 )
+from pydantic_ai_harness._run_capability import find_capabilities
 from pydantic_ai_harness.ask_user._toolset import OWNER_METADATA_KEY
 
 __all__ = ['DEFAULT_MESSAGE', 'DEFAULT_QUESTION_MESSAGE', 'DenyUnanswered']
@@ -77,16 +76,4 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
 
 def find_deny_unanswered(ctx: RunContext[AgentDepsT]) -> DenyUnanswered[AgentDepsT] | None:
     """Return the run's `DenyUnanswered`, unwrapped from any `WrapperCapability` chain so a child gets the inner one."""
-    try:
-        capabilities = ctx.capabilities
-    except UserError:
-        # A durable-run context does not carry capabilities across the engine
-        # boundary, so there is nothing to forward inside a durable unit.
-        return None
-    candidate: AbstractCapability[AgentDepsT] | None
-    for candidate in capabilities.values():
-        while candidate is not None:
-            if isinstance(candidate, DenyUnanswered):
-                return candidate
-            candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None
-    return None
+    return next(iter(find_capabilities(ctx, DenyUnanswered)), None)

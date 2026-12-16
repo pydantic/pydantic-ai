@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
 
 import pytest
-from playwright.async_api import Browser, Page, async_playwright
+from playwright.async_api import Browser, Page, async_playwright, expect
 
 from pydantic_ai_pax.builtin_plugins.web.app import create_app
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
@@ -59,3 +59,11 @@ async def page(chromium: Browser) -> AsyncIterator[Page]:
         page = await context.new_page()
         page.set_default_timeout(10_000)
         yield page
+
+
+async def open_session(page: Page, title: str) -> None:
+    """Show the sidebar's session `title`, once it is ready for input."""
+    await page.locator('.sidebar').get_by_text(title, exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text(title)
+    await expect(page.locator('.session[aria-busy="true"]')).to_have_count(0)
+    await expect(page.get_by_role('combobox', name='Message Pax')).to_be_enabled()
