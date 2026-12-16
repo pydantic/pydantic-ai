@@ -107,6 +107,14 @@ def test_reply_refuses_an_empty_file(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert fake.calls == []
 
 
+def test_reply_refuses_a_missing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fake = FakeGh()
+    with pytest.raises(SystemExit) as raised:
+        run(monkeypatch, fake, 'reply', 'PRRT_1', '--body-file', str(tmp_path / 'missing.md'))
+    assert raised.value.code == 2
+    assert fake.calls == []
+
+
 def test_reply_refuses_a_node_that_is_not_a_thread(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     body = tmp_path / 'reply.md'
     body.write_text('text')

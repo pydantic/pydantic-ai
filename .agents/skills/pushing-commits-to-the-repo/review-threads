@@ -168,7 +168,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('--repo must be OWNER/REPO')
     body = ''
     if args.command == 'reply':
-        body = args.body_file.read_text()
+        try:
+            body = args.body_file.read_text()
+        except OSError as error:
+            parser.error(f'cannot read {args.body_file}: {error.strerror}')
         if not body.strip():
             parser.error(f'{args.body_file} is empty')
 
