@@ -21,6 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -77,6 +78,7 @@ from pydantic_ai_harness.tool_output_limits._payload import (
 )
 from pydantic_ai_harness.tool_output_limits._store import _safe_segment  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import try_import
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import agent_run_names
@@ -123,6 +125,8 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
+        # The run's capability state, which the hook keeps its spill names in.
+        _run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
@@ -2127,3 +2131,61 @@ class TestAgentIntegration:
             handles += [p.metadata['overflow_handle'] for p in returns if p.metadata is not None]
         assert len(handles) == 2
         assert [handle.count('/') for handle in handles] == [1, 1]
+
+    async def test_a_reused_tool_call_id_is_tracked_across_a_durable_recovery(self, tmp_path: Path, anyio_backend: str):
+        """A recovery replays the journaled tool calls and spills, and the hook records the replayed spill's name.
+
+        The run is cut off before the second spill is journaled. Its recovery runs the second spill for real, and the
+        spill name the replayed first call recorded is what parks it one level down instead of overwriting the first.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        tool_runs: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('dump', {'tag': 'first'}, tool_call_id='call_0')])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('dump', {'tag': 'second'}, tool_call_id='call_0')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+
+        async def run() -> list[str]:
+            cap: ToolOutputLimits[None] = ToolOutputLimits(
+                bands=[Band(over=100, action=Spill(preview_chars=20))], store=store
+            )
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_spill_names',
+                deps_type=type(None),
+                capabilities=[cap, JournalDurability(journal)],
+            )
+
+            @agent.tool_plain
+            def dump(tag: str) -> str:
+                tool_runs.append(tag)
+                return f'{tag} payload\n' * 100
+
+            result = await agent.run('go', run_id='run-1')
+            returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+            return [p.metadata['overflow_handle'] for p in returns if p.metadata is not None]
+
+        handles = await run()
+        assert handles == ['run-1/call_0.0', 'run-1/2/call_0.0']
+        assert tool_runs == ['first', 'second']
+
+        # Lose everything journaled from the second spill on, as a worker that crashed while writing it would.
+        keys = list(journal)
+        [second_spill] = [key for key in keys if key[0].endswith('.spill') and key[1] == 1]
+        for key in keys[keys.index(second_spill) :]:
+            del journal[key]
+        for path in tmp_path.rglob('*'):
+            if path.is_file() and path.read_bytes().startswith(b'second'):
+                path.unlink()
+
+        tool_runs.clear()
+        assert await run() == handles
+        # The second call's result was journaled before the crash, so the recovery ran no tool.
+        assert tool_runs == []
+        assert await store.read(handles[0]) == b'first payload\n' * 100
+        assert await store.read(handles[1]) == b'second payload\n' * 100
