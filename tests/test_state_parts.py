@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     OperatorSource,
     OperatorText,
@@ -794,7 +795,8 @@ async def test_state_enqueued_by_a_tool_is_recorded_and_deduplicated():
         return 'ok'
 
     result = await agent.run('Go')
-    # Learned three times, the value changed once: the unchanged one is dropped.
+    # Learned three times, the value changed once: the second call enqueues the first call's value before changing it,
+    # so that unchanged statement is dropped.
     assert [
         part.content.value for part in records(result.all_messages()) if isinstance(part.content, StructuredContent)
     ] == [
@@ -1621,7 +1623,7 @@ def _redacted(messages: list[ModelMessage], how: Literal['redact', 'remove']) ->
     redacted: list[ModelMessage] = []
     for message in messages:
         if isinstance(message, ModelRequest):
-            parts: list[Any] = []
+            parts: list[ModelRequestPart] = []
             for part in message.parts:
                 if not (isinstance(part, StatePart) and 'secret' in (part.text or '')):
                     parts.append(part)
@@ -2480,7 +2482,10 @@ print(content.content)
 def _nested_sets_content(hash_seed: int) -> str:
     result = subprocess.run(
         [sys.executable, '-c', _NESTED_SETS_SCRIPT],
-        env={**os.environ, 'PYTHONHASHSEED': str(hash_seed)},
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
+            'PYTHONHASHSEED': str(hash_seed),
+        },
         capture_output=True,
         text=True,
         check=True,
