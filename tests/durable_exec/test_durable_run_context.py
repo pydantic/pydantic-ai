@@ -1109,7 +1109,41 @@ class StrictOrder(BaseModel):
     @computed_field(alias='twice')
     @property
     def doubled(self) -> int:
-        return self.qty * 2
+        return self.qty * 2  # pragma: no cover
+
+
+class StrictTransfer(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    destination: int = Field(0, validation_alias='recipient')
+
+
+class Route(BaseModel):
+    @computed_field
+    @property
+    def destination(self) -> str:
+        return 'home'  # pragma: no cover
+
+
+async def test_without_rejected_computed_fields_keeps_a_field_named_like_a_computed_field():
+    """An extra input named like a computed field elsewhere, but also like an ordinary field, stays rejected.
+
+    Dumped by name, `StrictTransfer.destination` is an extra input to the model that takes it as `recipient`, so
+    leaving it out as `Route`'s computed field would run the tool with the default instead of the value it was
+    called with. Not a VCR test: no model request is involved.
+    """
+
+    def transfer(transfer: StrictTransfer, route: Route) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([transfer])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['transfer']
+
+    dumped = {'transfer': {'destination': 22}, 'route': {'destination': 'home'}}
+    with pytest.raises(ValidationError) as exc_info:
+        revalidate_function_args(toolset, tool, dumped)
+    assert without_rejected_computed_fields(toolset, tool, dumped, exc_info.value) is None
 
 
 async def test_without_rejected_computed_fields_leaves_out_only_those():

@@ -877,22 +877,62 @@ def _removed_at(value: Any, loc: tuple[int | str, ...]) -> bool:
 
 
 def _computed_field_names(arguments: _ArgumentSchemas) -> frozenset[str]:
-    """The name and any alias of each computed field in the schema of a parameter or of `**kwargs`."""
+    """The name and any alias of each computed field in the schema of a parameter or of `**kwargs`.
+
+    A name that is also an ordinary field's name or alias anywhere in those schemas is left out, as an extra input
+    with that name may be that field's, dumped under a name its model doesn't accept, rather than a computed field.
+    """
     names: set[str] = set()
+    field_names: set[str] = set()
 
     def collect(node: dict[str, Any]) -> bool:
-        # Only a model or dataclass schema's list of them: a `fields` mapping can have a field named `computed_fields`.
-        if isinstance(computed_fields := node.get('computed_fields'), list):
-            for computed in cast(list[dict[str, Any]], computed_fields):
-                names.add(computed['property_name'])
-                if (alias := computed.get('alias')) is not None:
-                    names.add(alias)
+        names.update(_own_computed_field_names(node))
+        field_names.update(_own_field_names(node))
         # Never a match, so every schema is visited.
         return False
 
     for schema in (*arguments.parameters.values(), arguments.kwargs):
         arguments.contains(schema, collect)
-    return frozenset(names)
+    return frozenset(names - field_names)
+
+
+def _own_computed_field_names(node: dict[str, Any]) -> set[str]:
+    """The name and any alias of each computed field of a model or dataclass schema."""
+    names: set[str] = set()
+    # Only a model or dataclass schema's list of them: a `fields` mapping can have a field named `computed_fields`.
+    if not isinstance(computed_fields := node.get('computed_fields'), list):
+        return names
+    for computed in cast(list[dict[str, Any]], computed_fields):
+        names.add(computed['property_name'])
+        if (alias := computed.get('alias')) is not None:
+            names.add(alias)
+    return names
+
+
+def _own_field_names(node: dict[str, Any]) -> set[str]:
+    """The name and each alias of each field of a model's, typed dict's or dataclass's fields schema."""
+    names: set[str] = set()
+    if node.get('type') not in ('model-fields', 'typed-dict', 'dataclass-args'):
+        return names
+    fields: list[dict[str, Any]] | dict[str, dict[str, Any]] = node['fields']
+    # A dataclass's arguments are a list of fields with a `name`, the others a mapping by name.
+    named_fields = [(arg['name'], arg) for arg in fields] if isinstance(fields, list) else fields.items()
+    for name, field_schema in named_fields:
+        names.add(name)
+        names.update(_alias_names(field_schema.get('validation_alias')))
+        names.update(_alias_names(field_schema.get('serialization_alias')))
+    return names
+
+
+def _alias_names(alias: Any) -> set[str]:
+    """Each string in a field's alias: a name, an alias path's keys or the keys of each of its alias choices."""
+    if isinstance(alias, str):
+        return {alias}
+    names: set[str] = set()
+    if isinstance(alias, list):
+        for item in cast(list[Any], alias):
+            names |= _alias_names(item)
+    return names
 
 
 def _secret_moving_arguments(arguments: _ArgumentSchemas) -> tuple[frozenset[str], bool]:
