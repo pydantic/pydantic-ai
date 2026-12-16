@@ -209,14 +209,16 @@ Key parameters:
 
 Detectors (`pydantic_ai_harness.guardrails.detectors`), plain functions returning `GuardrailResult`
 (`.action` is `'allow'`, `'block'`, or `'replace'`; `.replacement` holds the redacted text). To block
-where a redactor would redact: `guard=lambda text: redact_secrets(text).action != 'replace'`.
+where a redactor would redact: `guard=lambda text: redact_secrets(text).action == 'allow'`.
 - `redact_secrets` = `secret_data()`: vendor API keys (Anthropic, OpenAI, AWS access key id,
   GitHub, Slack, Stripe, Google), JWTs, private-key blocks. Placeholder `[redacted:{name}]`.
 - `redact_personal_data` = `personal_data()`: `email`, `credit_card` (Luhn), `iban` (mod-97), `us_ssn`.
 - Matching covers the text as written and its NFKC fold with default-ignorable characters removed;
-  overlapping redactions merge into one placeholder named for the earliest match.
-- Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=...)`, same for
-  `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None)`.
+  overlapping redactions merge into one placeholder named for the earliest match. Text NFKC
+  lengthens by over `max_added_chars` (default 1,000,000) is blocked unscanned.
+- Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=..., max_added_chars=...)`, same for
+  `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None,
+  max_added_chars=1_000_000)`.
 - Adapters: `for_text(detector, on_other='raise')` for outputs that may not be `str`;
   `for_tool_result_text(detector, on_other='raise')` for `result_guard` (scans string results and
   `ToolReturn` text; adjacent text parts are scanned joined, so a secret split across them is caught,
@@ -332,7 +334,8 @@ result.flagged, result.summary()  # True, 'injection (ignore_instructions)'
 ```
 
 Threats: `injection`, `role_override`, `exfiltration`, `html_comment`, `invisible_unicode` (plus
-`custom` for `extra_patterns`). With a scanner: `write_memory` refuses flagged text with a
+`custom` for `extra_patterns`, and `oversized` for text NFKC lengthens by over `max_added_chars`,
+default 1,000,000, which is flagged unscanned whatever `threats` says). With a scanner: `write_memory` refuses flagged text with a
 `ToolFailed`-style result (nothing stored); a flagged `MEMORY.md` is replaced by a notice in the
 snapshot; `read_memory` refuses a flagged file; flagged `search_memory` snippets become a notice; a
 flagged skill is skipped with a `UserWarning` and `SkippedSkill(reason='flagged', scan=...)`.
@@ -626,6 +629,9 @@ Gotchas:
   same store object to two `SpendLimits` to share counters. `defer_loading=True` is refused.
 - `SpendLimits` counts every billed response, including one a nested hook rejects, whatever the
   capability order; cached and `SkipModelRequest` responses aren't charged.
+- A local `SubAgents` or `DynamicWorkflow` delegate is charged to the delegating run: it gets each of that
+  run's `SpendLimits`, keyed by the delegating run and conversation, alongside any `SpendLimits` of its own.
+  Not for `id=None`, remote or durable delegates, or delegates started inside a durable workflow.
 - Each response a `FallbackModel` or the `ModelFallback` capability rejected is charged as its own request,
   with its own `SpendRecordedEvent` (`failed_attempt=True`). `Spent.requests` can exceed `RunUsage.requests`.
 - For a `FallbackModel` rejection, `price` receives a `ModelResponse` rebuilt from the attempt's model,
@@ -695,7 +701,8 @@ print(agent.run_sync('Set up storage').output)
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
   and suspended on AWS Lambda durable functions, on Absurd (an Absurd event, resolved with
-  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`) and on Temporal (`TemporalDurability`: the answerer runs in
+  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`), on Azure Durable Task (an external event, resolved with
+  `await pydantic_ai_harness.azure_durable_task.resolve_external_event(client, token, payload)`; the answerer runs in the capability's own activity, so `AskUser` needs its default `id`) and on Temporal (`TemporalDurability`: the answerer runs in
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched

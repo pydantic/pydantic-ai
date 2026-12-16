@@ -18,6 +18,7 @@ import fastmcp.client.transports.stdio as fastmcp_stdio
 import httpx
 import httpx2
 import pytest
+from fastmcp.exceptions import McpError
 from mcp import StdioServerParameters
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
@@ -429,6 +430,23 @@ def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
     assert store.trust_state(mcp_file) == 'changed'
 
 
+def test_a_file_trusted_before_its_run_files_were_hashed_is_untrusted(tmp_path: Path) -> None:
+    """A file accepted with no digest for the script its server runs was never reviewed with it, so it is not `changed`.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': {'command': 'python', 'args': ['server.py']}}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    data = store.load()
+    store.save(data.model_copy(update={'trusted_projects': {str(mcp_file): data.trusted_projects[str(mcp_file)]}}))
+    assert store.trust_state(mcp_file) == 'untrusted' and store.project_servers() == {}
+
+
 def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
     """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted.
 
@@ -686,3 +704,29 @@ async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkey
     with pytest.raises(RuntimeError, match='cannot stop broken'):
         await servers.close()
     assert released == ['broken', 'later', 'fine']
+
+
+@pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
+async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) -> None:
+    """Not a VCR test: local log rotation around a stdio server process, with no model request."""
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))
+    log = servers.log_path('broken')
+    previous = log.with_name('broken.log.1')
+    log.parent.mkdir(parents=True)
+    log.write_text('small\n')
+    previous.write_text('older')
+    await servers.start('broken')
+    assert log.read_text().startswith('small\n'), 'a small log stays'
+    log.write_text('x' * 1_000_001)
+    await servers.start('broken')
+    assert previous.read_text() == 'x' * 1_000_001
+    assert not log.read_text().startswith('x')
+    log.write_text('y' * 1_000_001)
+    await servers.stop('broken')
+    with pytest.raises(McpError, match='Connection closed'):
+        await servers.list_tools('broken')
+    assert previous.read_text().startswith('y' * 1_000_001), '`/mcp tools` starts the server too'
+    await servers.remove('broken')
+    assert not log.exists() and not previous.exists()

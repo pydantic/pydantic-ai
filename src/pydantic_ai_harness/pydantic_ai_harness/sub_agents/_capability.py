@@ -27,6 +27,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -34,7 +35,7 @@ from pydantic_ai_harness._warn import (
     warn_argument_renamed,
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
-from pydantic_ai_harness.permissions._capability import CarriedLayer
+from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -44,11 +45,11 @@ from pydantic_ai_harness.sub_agents._control import (
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
+from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 from pydantic_ai_harness.sub_agents._tasks import (
     RUN_OWNER,
     DelegationTask,
     DelegationTasks,
-    enqueue_while_open,
     isolated,
     run_owned,
 )
@@ -860,29 +861,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             workspace_resolver=self.workspace_resolver,
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,
-            _record_delegation=self._record_delegation
+            _record_delegation=self._delegate
             if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
         )
-
-    async def _record_delegation(
-        self,
-        ctx: RunContext[AgentDepsT],
-        agent_name: str,
-        task: str,
-        model: str | None,
-        spec: DynamicAgentSpec | None,
-        level: int,
-        managed: bool,
-        managed_layer: list[CarriedLayer] | None = None,
-        /,
-    ) -> RecordedDelegation:
-        """Record a delegation; one under a managed layer in a unit of its own, so the plain one's input is unchanged."""
-        if managed_layer:
-            return await self._delegate_with_permissions(
-                ctx, agent_name, task, model, spec, level, managed, managed_layer
-            )
-        return await self._delegate(ctx, agent_name, task, model, spec, level, managed)
 
     @durable_operation('delegate')
     async def _delegate(
@@ -894,39 +876,21 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
+        **overrides: TaskAuthority | list[CarriedLayer],
     ) -> RecordedDelegation:
-        """Run a delegation in a durable unit of its own, so recovery reuses its result."""
-        return await self._run_recorded(ctx, agent_name, task, model, spec, level, managed, ())
+        """Run a delegation in a durable unit of its own, so recovery reuses its result.
 
-    @durable_operation('delegate_with_permissions')
-    async def _delegate_with_permissions(
-        self,
-        ctx: RunContext[AgentDepsT],
-        agent_name: str,
-        task: str,
-        model: str | None,
-        spec: DynamicAgentSpec | None,
-        level: int,
-        managed: bool,
-        managed_layer: list[CarriedLayer],
-    ) -> RecordedDelegation:
-        """Run a delegation under the delegating run's managed layer in a durable unit of its own."""
-        return await self._run_recorded(ctx, agent_name, task, model, spec, level, managed, managed_layer)
-
-    async def _run_recorded(
-        self,
-        ctx: RunContext[AgentDepsT],
-        agent_name: str,
-        task: str,
-        model: str | None,
-        spec: DynamicAgentSpec | None,
-        level: int,
-        managed: bool,
-        managed_layer: Sequence[CarriedLayer],
-    ) -> RecordedDelegation:
+        A `task_authority` a listener set, or the delegating run's managed layer, arrives as an override, so a
+        delegation that sets neither records the same input as before they existed, and an input recorded without
+        one replays without it.
+        """
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
-        return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed, managed_layer)  # pyright: ignore[reportPrivateUsage]
+        authority = overrides.get('task_authority')
+        layer = carried_layers(overrides.get('managed_layer', []))
+        return await toolset._run_recorded(  # pyright: ignore[reportPrivateUsage]
+            ctx, agent_name, task, model, spec, level, managed, authority if isinstance(authority, str) else None, layer
+        )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

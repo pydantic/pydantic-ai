@@ -13,9 +13,8 @@ import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-import anyio
 import pytest
 
 pytest.importorskip('absurd_sdk')
@@ -36,7 +35,14 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Toolset, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    DurableTraits,
+    DynamicCapability,
+    Toolset,
+    durable_operation,
+)
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -67,10 +73,12 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
+from .._tool_calls import StartSecondCallFirst
 from ._task import checkpoints, reenter_running_task, running_task_context, tool_result, wake_sleeping_task
 
 
@@ -154,6 +162,68 @@ def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicTo
     return DynamicToolset(lambda ctx: _greet_toolset(tool_calls), id=id)
 
 
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    # The tests assert it's never entered.
+    async def __aenter__(self) -> Self:  # pragma: no cover
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
+def _billing_connecting_on_second_try() -> Capability[object]:
+    """A deferred `billing` capability whose dynamic toolset fails to connect the first time it's built."""
+    connects = {'attempts': 0}
+
+    def build(ctx: RunContext[object]) -> FunctionToolset[object]:
+        connects['attempts'] += 1
+        if connects['attempts'] == 1:
+            raise ConnectionError('All connection attempts failed')
+        toolset: FunctionToolset[object] = FunctionToolset(id='billing-inner')
+
+        @toolset.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+        return toolset
+
+    return Capability[object](
+        id='billing', description='Billing.', toolsets=[DynamicToolset(build, id='billing-tools')], defer_loading=True
+    )
+
+
+def _load_outcomes(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.outcome
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+    ]
+
+
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with Absurd'
 
 
@@ -165,6 +235,7 @@ class TestDurability:
         """
         spec = AbsurdDurability.engine_spec
         assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+        assert spec._records_unit_failures is False  # pyright: ignore[reportPrivateUsage]
 
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
@@ -511,6 +582,40 @@ class TestDurability:
 
         assert tool_calls['calls'] == 1
         assert replayed.output == first.output == 'done'
+
+    async def test_a_deferred_capability_toolset_loads_and_is_never_entered(self, absurd: AsyncAbsurd) -> None:
+        toolset = _EnterCountingToolset()
+        billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+        loading: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, AbsurdDurability()]
+        )
+
+        async with running_task_context(absurd, 'loading'):
+            assert (await loading.run('Was my invoice paid?')).output == 'Invoice paid.'
+        # Absurd's lifecycle for a function toolset is `enter-never`: the load lists and calls it without entering it.
+        assert toolset.enters == 0
+
+    async def test_a_load_that_fails_to_connect_fails_the_attempt_and_the_retry_loads(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        """Absurd records no failure a retry could fix, so a failed load can't reach the model as a retry.
+
+        Otherwise the task's retry could connect and take the success branch against the model responses recorded
+        for the failure.
+        """
+        billing = _billing_connecting_on_second_try()
+        agent: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, AbsurdDurability()]
+        )
+
+        async with running_task_context(absurd, 'loading') as ctx:
+            with pytest.raises(RuntimeError, match="Couldn't load capability 'billing'"):
+                await agent.run('Was my invoice paid?')
+        async with reenter_running_task(absurd, ctx.task_id):
+            result = await agent.run('Was my invoice paid?')
+
+        assert result.output == 'Invoice paid.'
+        assert _load_outcomes(result.all_messages()) == ['success']
 
     async def test_runtime_external_toolset_allowed(self, absurd: AsyncAbsurd) -> None:
         agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])
@@ -1062,36 +1167,40 @@ class TestStepNames:
 
 
 class TestParallelExecutionMode:
-    async def test_step_slots_follow_scheduling_order_not_completion(self, absurd: AsyncAbsurd) -> None:
-        # Two concurrent calls of the same tool, where the first-scheduled call completes last.
-        # Absurd assigns the `#1`/`#2` slot when the step begins (`begin_step`), before the tool body
-        # runs, so slots follow the model's tool-call order and a replay serves each call its own
-        # result.
+    async def test_concurrent_calls_keep_their_own_steps_whatever_order_they_start_in(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        # Absurd numbers a step name's occurrences as they start. Here `r2` starts its step first, and on replay `r1`
+        # does; each call's steps are named after it, so each still gets its own result
+        # (https://github.com/pydantic/pydantic-ai/issues/14500).
         toolset = FunctionToolset(id='tools')
-        second_done = anyio.Event()
 
         @toolset.tool_plain
         async def record(marker: str) -> str:
-            if marker == 'first':
-                await second_done.wait()
-            else:
-                second_done.set()
             return marker
 
+        order = StartSecondCallFirst()
         agent = Agent(
             _tool_calling_model(
                 ToolCallPart('record', {'marker': 'first'}, 'r1'), ToolCallPart('record', {'marker': 'second'}, 'r2')
             ),
             name='par',
             toolsets=[toolset],
-            capabilities=[AbsurdDurability(parallel_execution_mode='parallel_ordered_events')],
+            capabilities=[order, AbsurdDurability(parallel_execution_mode='parallel_ordered_events')],
         )
         step = 'par__function_toolset__tools.call_tool:record'
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         stored = await checkpoints(absurd, ctx.task_id)
-        assert (tool_result(stored[step]), tool_result(stored[f'{step}#2'])) == ('first', 'second')
+        # Each call's step is named after its own unit, so neither is the other's first occurrence.
+        assert sorted(
+            str(tool_result(state)) for name, state in stored.items() if name.startswith(f'{step}.unit-')
+        ) == [
+            'first',
+            'second',
+        ]
+        order.delay = False
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
@@ -1557,22 +1666,52 @@ async def test_in_flight_is_refused(
 
 
 IN_FLIGHT_REFUSALS = {
-    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
-    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
 }
+
+
+async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(absurd: AsyncAbsurd) -> None:
+    """A parallel input guard's steps are named after its unit, so they're numbered apart from the model request's."""
+
+    async def allow(prompt: str) -> GuardrailResult:
+        return GuardrailResult.allow()
+
+    agent = Agent(
+        _make_model(text='done'),
+        name='guarded',
+        capabilities=[InputGuardrail(guard=allow, parallel=True, id='guard'), AbsurdDurability()],
+    )
+    async with running_task_context(absurd) as ctx:
+        assert (await agent.run('go')).output == 'done'
+    assert any('.unit-' in name for name in await checkpoints(absurd, ctx.task_id))
 
 
 @dataclass
 class _AsksReplayPatch(AbstractCapability[None]):
     """Asks whether the run takes a patched path as it starts, as code that adds steps behind a patch would.
 
-    `asks=False` stands in for the code before the patch, which never asked.
+    `asks=False` stands in for the code before the patch, which never asked. `declared=True` declares the patch in
+    `replay_patches` and asks it in `for_run`, as `Coder`'s bundled `Skills` does.
     """
 
     asks: bool = True
     answers: list[bool] | None = None
+    declared: bool = False
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=('tests:replay_patch',) if self.asks and self.declared else ())
 
     async def before_run(self, ctx: RunContext[None]) -> None:
+        if not self.declared:
+            await self._ask(ctx)
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        if self.declared:
+            await self._ask(ctx)
+        return self
+
+    async def _ask(self, ctx: RunContext[None]) -> None:
         if self.asks:
             assert self.answers is not None
             self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
@@ -1587,17 +1726,20 @@ def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
     )
 
 
+@pytest.mark.parametrize('declared', [False, True], ids=['asked in before_run', 'declared in replay_patches'])
 @pytest.mark.parametrize(
     'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
 )
-async def test_replay_patch_answers_from_a_recorded_marker(absurd: AsyncAbsurd, started_with_patch: bool) -> None:
+async def test_replay_patch_answers_from_a_recorded_marker(
+    absurd: AsyncAbsurd, started_with_patch: bool, declared: bool
+) -> None:
     """A task recorded before the patch replays with `False`; one started with it records `True` and replays it.
 
     The task recorded before the patch has its model request checkpointed ahead of where the replay asks, so the
     replay keeps the old path. Either answer is recorded under the patch's own step name, which shifts no other step.
     """
     answers: list[bool] = []
-    capability = _AsksReplayPatch(asks=started_with_patch, answers=answers)
+    capability = _AsksReplayPatch(asks=started_with_patch, answers=answers, declared=declared)
     agent = _replay_patch_agent(capability)
 
     async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:

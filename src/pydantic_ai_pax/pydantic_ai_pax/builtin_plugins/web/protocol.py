@@ -53,7 +53,7 @@ from pydantic_ai_harness.file_system import (
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._jobs import metadata_exit_code
-from pydantic_ai_harness.sub_agents import DelegationOutcome
+from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
@@ -67,6 +67,7 @@ from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
+from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'
@@ -697,6 +698,9 @@ class SessionsChanged:
     """The saved sessions changed; the sidebar should list them again."""
 
     type: Literal['sessions'] = 'sessions'
+    saved_in: str | None = None
+    """The workspace of the session whose turn was saved, when that is the change, so only pages showing a session
+    there ask for its changes again."""
 
 
 @dataclass(kw_only=True)
@@ -1284,6 +1288,9 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case ParentMessagePart():
+                # A task's message from the agent that delegated it, shown where the prompt it stands for was.
+                history.entries.append(Item(id=f'h{len(history.entries)}', kind='user', text=part.content))
             case ShellOutputPart():
                 history.entries.append(
                     Item(
@@ -1385,14 +1392,14 @@ class EventTranslator:
         self._scope = scope
         self._parts: dict[int, str] = {}
         self._count = 0
-        self._writes: dict[tuple[str | None, str], FileChangeRequestedEvent] = {}
+        self._file_changes = FileChangeTracker()
         self._streamed: set[str] = set()
         """`run_code` cells already shown from their streamed part, so their call event only completes them."""
 
     def reset(self) -> None:
         """Forget the ended turn's parts, pending writes and streamed cells; item IDs stay unique."""
         self._parts.clear()
-        self._writes.clear()
+        self._file_changes.clear()
         self._streamed.clear()
 
     def translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
@@ -1478,13 +1485,12 @@ class EventTranslator:
         if isinstance(event, CommandFinishedEvent) and event.tool_call_id is not None:
             return [ShellDone(id=event.tool_call_id, exit_code=event.exit_code)]
         if isinstance(event, FileChangeRequestedEvent) and event.operation == 'write':
-            self._writes[event.tool_call_id, event.path] = event
+            self._file_changes.record(event)
         elif isinstance(event, FileEditedEvent) and event.tool_call_id is not None:
             diff = Diff(path=event.path, diff=event.diff, truncated=event.truncated)
             return [DiffAdded(id=event.tool_call_id, diff=diff)]
         elif isinstance(event, FileWrittenEvent) and event.tool_call_id is not None:
-            request = self._writes.pop((event.tool_call_id, event.path), None)
-            if request is not None and not request.cancelled:
+            if (request := self._file_changes.take_write(event)) is not None:
                 diff = Diff(path=event.path, diff=request.diff, truncated=request.truncated)
                 return [DiffAdded(id=event.tool_call_id, diff=diff)]
         return []

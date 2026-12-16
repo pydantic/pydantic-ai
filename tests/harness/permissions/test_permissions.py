@@ -3295,7 +3295,7 @@ class TestInheritedBySubAgents:
         )
         assert (await parent.run('go')).output == 'parent done'
         [(name, key)] = [(name, key) for name, key in durability.calls if '.delegate' in name]
-        assert name.endswith('.delegate_with_permissions' if managed else '.delegate')
+        assert name.endswith('.delegate')
         assert ('managed_layer' in str(key[1])) is managed
         assert ("'tools': ['x']" in str(key[1])) is managed
         assert ('managed_layer' in repr(durability.calls)) is managed
