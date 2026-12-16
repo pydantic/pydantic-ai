@@ -322,6 +322,8 @@ class InspectingFunctionToolset(FunctionToolset[None]):
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
+# These tests drive a shared toolset's async context directly to control entry and teardown.
+# A VCR cassette records model requests made inside that context.
 class TrackingToolset(FunctionToolset[None]):
     def __init__(self) -> None:
         super().__init__()
