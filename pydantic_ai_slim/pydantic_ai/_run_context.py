@@ -1329,10 +1329,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability that runs code it doesn't register, like a strategy it delegates to, can use it to attribute what
         that code records to the capability whose hook is running.
 
-        For a capability the run hasn't registered, it's the capability's own `id`, which is `None` if it has none:
-        so on a context [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] a capability in a unit test, or
-        in a capability's [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] before the run has given it
-        an id. Check that the id is in `capabilities` before looking the capability up there.
+        If the run hasn't registered the capability, this property returns the capability's own `id`, which may be
+        `None`. For example, you might call [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] in a unit
+        test or read this property in [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] before the run
+        assigns an id. Check that the id is in `capabilities` before looking the capability up there.
 
         It records provenance, not proof: don't authorize on it.
 
