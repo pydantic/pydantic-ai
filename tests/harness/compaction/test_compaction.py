@@ -7055,7 +7055,9 @@ async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_reque
         )
     )
     agent = Agent(model, capabilities=[state, _RedactDocument(), compactor])
-    await agent.run('Final-marker', message_history=second.all_messages())
+    result = await agent.run('Final-marker', message_history=second.all_messages())
+    latest = StatePart.current(result.all_messages(), 'doc')
+    assert latest is not None and latest.text == 'synthetic-secret' and latest.statement_type == 'baseline'
 
     assert len(sent) == 3
     assert b'Final-marker' in sent[-1]

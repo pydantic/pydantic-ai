@@ -27,6 +27,7 @@ from typing import (
 
 from pydantic_ai._context_size import context_input_tokens, context_tokens
 from pydantic_ai._instructions import instruction_window_start, is_loaded_block, window_boundary_index
+from pydantic_ai._state_parts import record_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -591,6 +592,21 @@ def compaction_input(ctx: RunContext[AgentDepsT], request_context: ModelRequestC
         if isinstance(part, StatePart)
     }
     return [_with_outgoing_state(message, outgoing) for message in ctx.messages]
+
+
+def commit_compaction(ctx: RunContext[AgentDepsT], shown: list[ModelMessage], compacted: list[ModelMessage]) -> None:
+    """Keep request-only edits out of history, including when the edited request was dropped."""
+    originals = {id(view): original for view, original in zip(shown, ctx.messages) if view is not original}
+    if not originals:
+        ctx.messages[:] = compacted
+        return
+    committed = [originals.get(id(message), message) for message in compacted]
+    tail = committed[-1]
+    assert isinstance(tail, ModelRequest)
+    # Recording the original baseline must never mutate a request that's also sent.
+    committed[-1] = tail = replace(tail)
+    record_state(committed, ctx.messages, [tail], (), ())
+    ctx.messages[:] = committed
 
 
 def _with_outgoing_state(message: ModelMessage, outgoing: dict[str, StatePart]) -> ModelMessage:

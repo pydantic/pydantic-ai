@@ -71,6 +71,7 @@ from pydantic_ai_harness.compaction._receipts import (
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
+    commit_compaction,
     compact_if_smaller,
     compact_with_span,
     compaction_input,
@@ -1106,7 +1107,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             compact=lambda: self._compact_if_smaller(messages, request_ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
+        commit_compaction(ctx, messages, compacted)
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),

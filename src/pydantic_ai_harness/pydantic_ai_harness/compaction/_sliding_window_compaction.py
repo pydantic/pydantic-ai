@@ -22,6 +22,7 @@ from pydantic_ai_harness.compaction._receipts import (
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
+    commit_compaction,
     compact_with_span,
     compaction_input,
     context_for_request,
@@ -275,7 +276,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
+        commit_compaction(ctx, messages, compacted)
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),

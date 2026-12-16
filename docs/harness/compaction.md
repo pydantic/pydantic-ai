@@ -59,7 +59,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-Compaction updates persisted history and replaces the request view. Put request-only injectors such as `Memory` after compaction. `SlidingWindowCompaction` and `SummarizingCompaction` take `StatePart` values from the outgoing request by record ID. If an earlier hook redacts or removes a statement, the compacted history and the summarizer use the replacement or omit the statement. Other request-only edits are discarded, even when `ClampOversizedMessages` has nothing to shorten.
+Compaction updates persisted history and replaces the request view. Put request-only injectors such as `Memory` after compaction. `SlidingWindowCompaction` and `SummarizingCompaction` take `StatePart` values from the outgoing request by record ID. If an earlier hook redacts or removes a statement, the model and summarizer see only the replacement or no statement. Persisted history keeps the original baseline. Other request-only edits are discarded, even when `ClampOversizedMessages` has nothing to shorten.
 
 ## Triggers
 

@@ -510,15 +510,16 @@ def record_state_after_compaction(
     statements. `sent` and `committed` are the compacted messages: what the attempt sends and what replaces the history
     once it's kept. Their last requests are where the restatements go, as `record_state` records them for any key out of
     the window: on `sent`'s from `shown`, so a statement the hooks redacted or removed is restated as they left it or not
-    at all, and on `committed`'s, when that's another request, from `history`. A tail request that is the persisted
-    original is changed before the compaction commits; if the attempt is dropped it keeps the restatement, which the
-    next request finds in the window and doesn't repeat.
+    at all, and on `committed`'s from `history`. Separate a shared tail before recording either view when their
+    state differs, so the model never sees the persisted value through an alias.
     """
     # A compacted history ends with the request being answered, and what's sent keeps it.
     sent_tail = sent[-1]
     assert isinstance(sent_tail, ModelRequest)
-    record_state(sent, shown, [sent_tail], (), ())
     committed_tail = committed[-1] if committed else None
+    if committed_tail is sent_tail and _statements_by_record(shown) != _statements_by_record(history):
+        committed[-1] = committed_tail = replace(sent_tail)
+    record_state(sent, shown, [sent_tail], (), ())
     if isinstance(committed_tail, ModelRequest) and committed_tail is not sent_tail:
         if any(message is committed_tail for message in sent):
             # What's sent holds it too, before a request the hooks added, so restating from `history` goes on a copy.
