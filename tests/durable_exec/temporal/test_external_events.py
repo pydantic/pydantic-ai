@@ -21,7 +21,7 @@ import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.ui import NativeEvent
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -209,6 +210,9 @@ class TwoApprovalsWorkflow:
 
 def _logged_delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     _current().log.append('model request')
+    if len(messages) > 1 and not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+        # The turn the run gives the model once the `'drain'` work it waited for at its end has queued its result.
+        return ModelResponse(parts=[TextPart('noted')])
     return _delete_then_report(messages, info)
 
 
@@ -229,7 +233,7 @@ class _StartsWork(AbstractCapability[None]):
             # Workflow state, so a replay reaches it at the same point: the wait cancels this work as it begins.
             await workflow.wait_condition(lambda: cancel_work.state == 'cancelled')
             # A durable timer, which the time-skipping server only fires once the workflow has nothing else to do:
-            # a run that went on past the wait would reach its next model request first.
+            # the run goes on past the wait and reaches its next model request first.
             await workflow.sleep(timedelta(hours=1))
             log.append('drain work finished')
             ctx.enqueue('background result')
@@ -426,6 +430,43 @@ class StreamingApprovalsWorkflow:
             return (await _streaming_approvals_agent.run(prompt)).output
 
 
+def _delete_both_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='call-1'),
+                ToolCallPart('delete', {'path': 'b.txt'}, tool_call_id='call-2'),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_resumed_instrumentation = InstrumentationSettings()
+_resumed_approvals_agent = Agent(
+    FunctionModel(_delete_both_then_report),
+    name='temporal_resumed_approvals',
+    deps_type=type(None),
+    output_type=[str, DeferredToolRequests],
+    capabilities=[
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        Instrumentation(settings=_resumed_instrumentation),
+    ],
+)
+_resumed_approvals_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn
+class ResumedApprovalsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        asked = await _resumed_approvals_agent.run(prompt)
+        result = await _resumed_approvals_agent.run(
+            message_history=asked.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': True, 'call-2': ToolDenied()}),
+        )
+        return str(result.output)
+
+
 @pytest.fixture(scope='module')
 async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_time_skipping(
@@ -446,7 +487,7 @@ def _worker(
     client: Client,
     task_queue: str,
     workflow_class: type,
-    agent: Agent[None, str],
+    agent: Agent[None, object],
     runner: WorkflowRunner | None = None,
     max_cached_workflows: int = 1000,
 ) -> Worker:
@@ -614,10 +655,14 @@ async def test_a_resolution_for_a_wait_that_ended_is_discarded(
     assert records.deleted == ['a.txt', 'b.txt']
 
 
-async def test_the_wait_cancels_cancel_work_and_returns_once_drain_work_has_finished(
+async def test_the_wait_cancels_cancel_work_and_goes_on_without_waiting_for_drain_work(
     temporal_env: WorkflowEnvironment, records: Records
 ) -> None:
-    """In-flight work started in workflow code keeps running across the wait, which applies each piece's `on_end`."""
+    """In-flight work started in workflow code keeps running past the wait, which cancels the `'cancel'` piece.
+
+    The run goes on once the approval arrives, and waits for the `'drain'` piece only at its end, which then gives the
+    model a turn on what it queued.
+    """
     client = temporal_env.client
     task_queue = f'in-flight-approvals-{uuid.uuid4()}'
     async with _worker(client, task_queue, InFlightApprovalsWorkflow, _in_flight_approvals_agent):
@@ -632,6 +677,7 @@ async def test_the_wait_cancels_cancel_work_and_returns_once_drain_work_has_fini
     assert records.log == [
         'model request',
         'cancel work stopped',
+        'model request',
         'drain work finished',
         'model request',
     ]
@@ -909,3 +955,48 @@ async def test_the_wait_is_published_while_the_workflow_waits(
         workflow_runner=UnsandboxedWorkflowRunner(),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
+    temporal_env: WorkflowEnvironment, records: Records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `opentelemetry-sdk` arrives with the `logfire` extra, which the rest of this module doesn't need.
+    pytest.importorskip('opentelemetry.sdk')
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    spans = InMemorySpanExporter()
+    tracer_provider = TracerProvider(shutdown_on_exit=False)
+    tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
+    monkeypatch.setattr(_resumed_instrumentation, 'tracer', tracer_provider.get_tracer('pydantic-ai'))
+    client = temporal_env.client
+    task_queue = f'approvals-{uuid.uuid4()}'
+    # Caching nothing replays the history on every workflow task, so the denial is applied again on replay.
+    async with _worker(client, task_queue, ResumedApprovalsWorkflow, _resumed_approvals_agent, max_cached_workflows=0):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            output = await client.execute_workflow(
+                ResumedApprovalsWorkflow.run, args=['clean up'], id=f'resumed-{uuid.uuid4()}', task_queue=task_queue
+            )
+
+    assert output == 'done'
+    assert records.deleted == ['a.txt']
+    # Sorted by call id: eviction, not the run, decides the order the spans are exported in.
+    assert sorted(
+        (
+            ((span.attributes or {}).get('gen_ai.operation.name'), dict(event.attributes or {}))
+            for span in spans.get_finished_spans()
+            for event in span.events
+            if event.name == 'pydantic_ai.approval.decision'
+        ),
+        key=lambda decision: str(decision[1]['gen_ai.tool.call.id']),
+    ) == [
+        (
+            'execute_tool',
+            {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': True},
+        ),
+        (
+            'invoke_agent',
+            {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': False},
+        ),
+    ]

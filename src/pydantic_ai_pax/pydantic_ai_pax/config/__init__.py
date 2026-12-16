@@ -64,6 +64,13 @@ CodeModeBackend = Literal['monty', 'ipython']
 CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
+"""Per directory, the first that exists: Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory.
+
+https://learn.chatgpt.com/docs/agent-configuration/agents-md and https://code.claude.com/docs/en/memory
+"""
+CLAUDE_GLOBAL_FILE = '~/.claude/CLAUDE.md'
+"""Claude Code's user-global file: only `global_files` loads it, never the walk-up as `~`'s `.claude/CLAUDE.md`."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',
@@ -271,7 +278,7 @@ class Settings(BaseModel):
         default='',
         description=(
             "Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. "
-            '/system_prompt edits them.'
+            '/system-prompt edits them.'
         ),
     )
     repo_context_walk_up_roots: list[_UserPath] = Field(
@@ -315,6 +322,13 @@ class Settings(BaseModel):
         description=(
             'List Claude Code and Codex sessions in the /resume browser next to saved ones. '
             'Off, /resume claude and /resume codex still import them.'
+        ),
+    )
+    session_accept_messages: bool = Field(
+        default=True,
+        description=(
+            'User-only: let other local processes, such as `pax sessions send` or another agent, message your live '
+            "sessions. Their messages reach the model as a named peer's words, never as yours."
         ),
     )
     decision_model: str | None = Field(
@@ -412,6 +426,14 @@ class Settings(BaseModel):
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description=(
+            'Let Coder delegate tasks to itself in pax acp. Delegated tasks cannot ask the ACP client for '
+            'approval, so a delegated file write or command fails instead of running, and named sub-agents '
+            'are refused.'
+        ),
+    )
 
     @field_validator('accounts')
     @classmethod
@@ -505,6 +527,7 @@ SETTING_FIELDS = {
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
     'sessions.import_external': 'session_import_external',
+    'sessions.accept_messages': 'session_accept_messages',
     'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
@@ -517,6 +540,7 @@ SETTING_FIELDS = {
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.sub_agents': 'acp_sub_agents',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -535,6 +559,8 @@ USER_ONLY_SETTINGS = frozenset(
         'workspace_untrusted_paths',
         'worktree_remove_commands',
         'update_channel',
+        'acp_sub_agents',
+        'session_accept_messages',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""

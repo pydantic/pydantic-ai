@@ -136,6 +136,13 @@ ALLOWED: dict[str, Allowed] = {
         tuple(('tools', f'tool:{name}') for name in ('write_note', 'read_note', 'delete_note')),
         providers=('openai-chat',),
     ),
+    'Capability(defer_loading=True)+second-run': Allowed(
+        'docs/capabilities/on-demand.md: Chat Completions has no deferred-tool channel, so a load adds the '
+        "capability's tools to `tools`, like #9405's mid-run newcomers",
+        tuple(('tools', f'tool:{name}') for name in ('write_note', 'read_note', 'delete_note', 'look_up_archive')),
+        max_moves=2,
+        providers=('openai-chat',),
+    ),
     'deferred:loaded_from_code': Allowed(
         'docs/capabilities/on-demand.md: Chat Completions has no deferred-tool channel, so a load adds the '
         "capability's tools to `tools`, like #9405's mid-run newcomers",
@@ -244,7 +251,7 @@ def delete_note() -> str:
 
 def look_up_archive(topic: str) -> str:
     """Look a topic up in the archive."""
-    return 'Nothing archived.'  # pragma: no cover
+    return 'Nothing archived.'
 
 
 VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
@@ -258,6 +265,28 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
             Capability(id='archive', description='The archive.', tools=[look_up_archive], defer_loading=True),
         ],
         Scenario(state_calls=(('load_capability', {'id': 'notes'}), ('write_note', {'content': 'Sports too.'}))),
+    ),
+    # The second run starts from a history that loaded `notes`, so its toolsets are entered at the first step and
+    # listed from the first request, with the tools a second capability reveals mid-run after them.
+    'Capability(defer_loading=True)+second-run': (
+        lambda _: [
+            Capability(
+                id='notes', description='Notes.', tools=[write_note, read_note, delete_note], defer_loading=True
+            ),
+            Capability(id='archive', description='The archive.', tools=[look_up_archive], defer_loading=True),
+        ],
+        Scenario(
+            turns=(
+                Turn(calls=(('load_capability', {'id': 'notes'}),)),
+                Turn(calls=(('write_note', {'content': 'Weather is sunny.'}),)),
+                Turn(text='Noted.'),
+                Turn(calls=(('write_note', {'content': 'Sports too.'}),)),
+                Turn(calls=(('load_capability', {'id': 'archive'}),)),
+                Turn(calls=(('look_up_archive', {'topic': 'sports'}),)),
+                Turn(text='Here is more.'),
+            ),
+            serialize_history=True,
+        ),
     ),
 }
 """Capabilities in a configuration their defaults don't reach, with a scenario that exercises it."""

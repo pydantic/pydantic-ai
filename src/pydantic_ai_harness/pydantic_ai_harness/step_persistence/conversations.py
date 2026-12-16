@@ -29,7 +29,6 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
@@ -144,7 +143,7 @@ def process_running(pid: int, *, since: datetime) -> bool:
         )
         return any(len(row) > 1 and row[1] == str(pid) for row in csv.reader(result.stdout.splitlines()))
     started = _process_started(pid)
-    saved = since if since.tzinfo else since.replace(tzinfo=UTC)
+    saved = _aware(since)
     if started is not None and started > saved + _CLOCK_SLACK:
         return False
     return _posix_process_exists(pid)
@@ -274,7 +273,7 @@ class _Written:
 class SqliteSessionStore:
     """Local conversation heads with atomic compare-and-swap writes.
 
-    Messages share the step store's media format. Deletion removes associated top-level run records and checkpoints but leaves shared blobs; only explicitly catalogued conversations are browsable.
+    Messages share the step store's media format. Deletion removes its runs, delegated ones included, and their checkpoints but leaves shared blobs; only explicitly catalogued conversations are browsable.
     Connections are short-lived and all SQL runs off the caller's event loop.
     """
 
@@ -496,9 +495,7 @@ class SqliteSessionStore:
         """Load exactly one ID, rejecting missing or malformed data."""
         summary, payload = await run_sync(self._get, conversation_id)
         restored = await restore_media(json.loads(payload), media_store=self.media)
-        return SavedConversation(
-            summary=summary, messages=ModelMessagesTypeAdapter.validate_python(restored, context=STORED_HISTORY_CONTEXT)
-        )
+        return SavedConversation(summary=summary, messages=ModelMessagesTypeAdapter.validate_python(restored))
 
     def _get(self, conversation_id: str) -> tuple[ConversationSummary, str]:
         with self._connection() as conn:
@@ -637,17 +634,95 @@ class SqliteSessionStore:
             deleted = conn.execute('DELETE FROM conversations WHERE id=? AND revision=?', (source.id, source.revision))
             if deleted.rowcount != 1:
                 raise SessionConflict('Session changed or was deleted. Refresh the browser.')
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'runs' in tables:
-                for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
-                    if table in tables:
-                        # Fixed internal table names, never user input. Keep the catalog and
-                        # its run data deletion in the same SQLite transaction.
-                        conn.execute(
-                            f'DELETE FROM {table} WHERE run_id IN (SELECT run_id FROM runs WHERE conversation_id=?)',
-                            (source.id,),
-                        )
-                conn.execute('DELETE FROM runs WHERE conversation_id=?', (source.id,))
+            if 'runs' in _tables(conn):
+                # Its runs and the delegated runs below them, which are saved under their task's ID;
+                # not a run below them that another saved conversation owns.
+                runs = conn.execute(
+                    'WITH RECURSIVE tree(run_id) AS (SELECT run_id FROM runs WHERE conversation_id=? '
+                    'UNION SELECT runs.run_id FROM runs JOIN tree ON runs.parent_run_id = tree.run_id '
+                    'WHERE runs.conversation_id IS NULL OR runs.conversation_id NOT IN (SELECT id FROM conversations)) '
+                    'SELECT run_id FROM tree',
+                    (source.id,),
+                ).fetchall()
+                _delete_runs(conn, runs)
+
+    async def prune_runs(self, *, finished_before: datetime) -> int:
+        """Delete the step data of runs, delegated ones included, that finished before `finished_before`.
+
+        Conversation heads are kept, and so are the runs a head may still recover from (its `run_id` while its
+        outcome is `running`, `failed` or `cancelled`) and every run with a kept run below it, so deleting the
+        conversation later still finds them. Runs are deleted in small transactions, so other processes keep writing.
+        A `SnapshotHistorySource` then no longer finds the pruned runs' snapshots, such as messages compaction dropped.
+        A naive `finished_before`, or event timestamp, is taken as UTC. Returns how many runs were deleted.
+        """
+        return await run_sync(self._prune_runs, finished_before)
+
+    def _prune_runs(self, finished_before: datetime) -> int:
+        cutoff = _aware(finished_before)
+        with self._connection() as conn:
+            if not {'runs', 'events'} <= _tables(conn):
+                return 0
+            finished = {
+                run_id
+                for run_id, timestamp in conn.execute(
+                    "SELECT run_id, timestamp FROM events WHERE kind IN ('run_completed', 'run_failed')"
+                )
+                if _aware(datetime.fromisoformat(timestamp)) < cutoff
+            }
+            finished -= {
+                row[0]
+                for row in conn.execute(
+                    "SELECT json_extract(metadata, '$.run_id') FROM conversations "
+                    "WHERE json_extract(metadata, '$.outcome') IN ('running', 'failed', 'cancelled')"
+                )
+            }
+            parents: dict[str, str | None] = dict(conn.execute('SELECT run_id, parent_run_id FROM runs'))
+        for kept in parents.keys() - finished:
+            # A kept run keeps the runs above it, so deleting the conversation later still finds it.
+            above = parents[kept]
+            while above is not None and above in finished:
+                finished.discard(above)
+                above = parents.get(above)
+        # Deepest first, so a prune stopped between batches never leaves a run whose parent is gone.
+        runs = [(run_id,) for run_id in sorted(finished, key=lambda run_id: _depth(parents, run_id), reverse=True)]
+        deleted = 0
+        for start in range(0, len(runs), _PRUNE_BATCH):
+            with self._connection() as conn:
+                deleted += _delete_runs(conn, runs[start : start + _PRUNE_BATCH])
+        return deleted
+
+
+_PRUNE_BATCH = 100
+"""Runs `prune_runs` deletes per transaction."""
+
+
+def _aware(moment: datetime) -> datetime:
+    """`moment`, taken as UTC when naive."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _depth(parents: dict[str, str | None], run_id: str) -> int:
+    """How many runs are above `run_id`; a cycle counts once."""
+    seen = {run_id}
+    above = parents.get(run_id)
+    while above is not None and above not in seen:
+        seen.add(above)
+        above = parents.get(above)
+    return len(seen)
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _delete_runs(conn: sqlite3.Connection, runs: list[tuple[str]]) -> int:
+    """Delete `runs` and their step data in the caller's transaction, returning how many run rows went."""
+    tables = _tables(conn)
+    for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
+        if table in tables:
+            # Fixed internal table names, never user input.
+            conn.executemany(f'DELETE FROM {table} WHERE run_id=?', runs)
+    return conn.executemany('DELETE FROM runs WHERE run_id=?', runs).rowcount
 
 
 if TYPE_CHECKING:
