@@ -58,6 +58,12 @@ saves context. A delegate starts from a fresh context and re-explores the projec
 delegation multiplies tool calls and cost. Sent only to models whose profile sets `delegates_unprompted`: other
 models don't delegate unasked, and keep the `DelegationTasks` guidance as it is."""
 
+_DELEGATION_USER_ONLY = (
+    "Don't spawn sub-agents with `{tool_name}` unless the user asks, whatever other instructions say about delegating."
+)
+"""The same rule for a run below `'operator'` workspace authority, where `RepoContext` withholds `AGENTS.md` or sends
+it as data, so it can't authorize delegation."""
+
 _TARGETS = 'Measure results against any numeric target the task states.'
 """Wherever the agent decides on its own when the work is good enough: `'high'`, `'max'`, and every delegate."""
 
@@ -163,7 +169,7 @@ def _model_specific(
 
 
 def model_specific_instructions(
-    *, autonomy: Autonomy, delegate_tool: str | None
+    *, autonomy: Autonomy, delegate_tool: str | None, user_only: bool = False
 ) -> list[Callable[[RunContext[AgentDepsT]], InstructionPart]]:
     """The blocks of `Coder`'s guidance that only some models get, each empty for the others.
 
@@ -174,14 +180,15 @@ def model_specific_instructions(
     - `runtime_constraints`: at `'max'`, `_RUNTIME_CONSTRAINTS`, for `ignores_stated_runtime_constraints`.
 
     Each rewrites the prefix on a model switch (see `_model_specific`). Below `'max'`, the last three are left out
-    rather than sent empty, so they don't add dynamic parts to an otherwise static instruction list.
+    rather than sent empty, so they don't add dynamic parts to an otherwise static instruction list. With
+    `user_only`, the delegation rule names only the user as able to ask for delegation, not `AGENTS.md`.
     """
     delegation = (
         [
             _model_specific(
                 'delegation',
                 lambda p: p.get('delegates_unprompted', False),
-                flagged=_DELEGATION.format(tool_name=delegate_tool),
+                flagged=(_DELEGATION_USER_ONLY if user_only else _DELEGATION).format(tool_name=delegate_tool),
             )
         ]
         if delegate_tool is not None

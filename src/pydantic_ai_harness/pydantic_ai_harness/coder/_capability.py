@@ -173,6 +173,12 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     For an `'operator'` run whose workspace sets a `path_authority` zone below `'operator'`, which may withhold a
     configured file or send it as data. `None` when the texts carry no such sentence.
     """
+    bare_model_specific: tuple[Callable[[RunContext[AgentDepsT]], InstructionPart], ...] | None = None
+    """The same blocks with the delegation rule naming only the user, for a run below `'operator'` workspace authority.
+
+    There `RepoContext` withholds `AGENTS.md` or sends it as data, so it can't authorize delegation. `None` without
+    `SubAgents`, when there is no delegation rule.
+    """
     delegate: bool = False
 
     def __post_init__(self) -> None:
@@ -188,18 +194,26 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         if self.model_specific and isinstance(ctx.model, FallbackModel):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
+        below_operator = ctx.workspace.authority != 'operator'
         pair = (
             self.bare_guidance
-            if self.bare_guidance is not None and ctx.workspace.authority != 'operator'
+            if self.bare_guidance is not None and below_operator
             else self.withheld_guidance
             if self.withheld_guidance is not None and self._withholds(ctx.workspace)
             else None
         )
+        model_specific = self.bare_model_specific if below_operator else None
         delegate = delegation_depth() > 1
-        if pair is None and not delegate:
+        if pair is None and model_specific is None and not delegate:
             return self
         guidance, delegated_guidance = pair or (self.guidance, self.delegated_guidance)
-        return replace(self, guidance=guidance, delegated_guidance=delegated_guidance, delegate=delegate)
+        return replace(
+            self,
+            guidance=guidance,
+            delegated_guidance=delegated_guidance,
+            model_specific=model_specific or self.model_specific,
+            delegate=delegate,
+        )
 
     def _withholds(self, workspace: Workspace) -> bool:
         """Whether the workspace is configured with a `path_authority` zone below `'operator'`.
@@ -408,6 +422,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         (guidance, delegated_guidance), bare_guidance, withheld_guidance = _guidance(
             autonomy, instructions, bundled_repo_context
         )
+        delegate_tool = delegation.tool_name if delegation is not None else None
         capabilities: list[AbstractCapability[AgentDepsT]] = [
             RequireWorkspace[AgentDepsT]('Coder')
             if working_dir is None
@@ -416,12 +431,13 @@ class Coder(CombinedCapability[AgentDepsT]):
                 guidance,
                 delegated_guidance,
                 bare_guidance,
-                tuple(
-                    model_specific_instructions(
-                        autonomy=autonomy, delegate_tool=delegation.tool_name if delegation is not None else None
-                    )
-                ),
+                tuple(model_specific_instructions(autonomy=autonomy, delegate_tool=delegate_tool)),
                 withheld_guidance=withheld_guidance,
+                bare_model_specific=tuple(
+                    model_specific_instructions(autonomy=autonomy, delegate_tool=delegate_tool, user_only=True)
+                )
+                if delegate_tool is not None
+                else None,
             ),
             _file_system(unrestricted=unrestricted_filesystem, max_image_side=max_image_side),
             Shell[AgentDepsT](

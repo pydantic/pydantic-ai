@@ -239,7 +239,9 @@ gate, guardrail, or audit hook bound next to `Coder`, so those see the commands 
 delegate can delegate in turn, up to three levels counting the top-level run (`SubAgents.max_depth`).
 
 On OpenAI's GPT models, `Coder`'s instructions tell the agent not to spawn sub-agents with `delegate_task`
-unless the user or `AGENTS.md` asks, the rule Codex gives its models for `spawn_agent`. Without it, GPT models delegate
+unless the user or `AGENTS.md` asks, the rule Codex gives its models for `spawn_agent`. Below `'operator'` workspace
+[authority](../workspace-custom.md#workspace-authority), where `RepoContext` withholds `AGENTS.md` or sends it as data,
+the rule names only the user. Without it, GPT models delegate
 work nobody asked for, and Claude, measured the same way, doesn't. The rule goes to models whose profile sets
 `delegates_unprompted`, and follows the model handling each request: after a fallback with the
 [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) capability, or a later run on another
