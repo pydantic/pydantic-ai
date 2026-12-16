@@ -423,7 +423,9 @@ caught: This code already submitted the final output, or had a submission blocke
             submission_reached.set()
             return await input_guardrails_allow(ctx)
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.input_guardrails_allow', allow)
+        # Eager execution waits for the verdict before it feeds the snippet, so the submission is reached there.
+        for module in ('pydantic_ai_harness.code_mode._eager', 'pydantic_ai_harness.code_mode._toolset'):
+            monkeypatch.setattr(f'{module}.input_guardrails_allow', allow)
 
         def record_invoice(order_id: str, total: int) -> Invoice:
             submitted.append(invoice := Invoice(order_id=order_id, total=total))  # pragma: no cover

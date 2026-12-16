@@ -375,7 +375,7 @@ Resource limits still apply, but `max_duration_seconds` and the sleep allowance 
 Limitations:
 
 - Side effects from code that already ran can't be undone.
-- With a [parallel `InputGuardrail`](guardrails.md#parallel-input-guards), nested calls and host module calls from eager statements wait for its verdict, so a blocked prompt runs no tool or module function.
+- With a [parallel `InputGuardrail`](guardrails.md#parallel-input-guards), eager execution starts once the guard allows the prompt, so a blocked prompt runs none of the snippet: no statement, mount write, `os_access` call, tool or module function, and no REPL state is saved.
 - If the model later requests `restart: true`, some work may run again.
 - If the model changes an earlier line while streaming, `CodeMode` resets the REPL and asks it to resend the code.
 - Eager mode trusts the provider to keep the streamed `run_code` part and its tool name; if a provider removes or renames it, work already run can't be undone.

@@ -68,6 +68,7 @@ from pydantic_ai_harness.code_mode._streaming import (
     parse_code,
 )
 from pydantic_ai_harness.code_mode._toolset import RunCodeExecution, global_mode_is_sequential
+from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
 MAX_SPECULATIONS_PER_PART = 32
 """Upper bound on early launches per streamed `run_code` part.
@@ -748,6 +749,16 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             # run over a launch nobody may claim. A cancellation still propagates, so the handle settles
             # as cancelled.
             try:
+                # Nothing launched while the model streams runs before a parallel input guard allowed the prompt,
+                # as eager execution feeds no statement before then.
+                if not await input_guardrails_allow(ctx):
+                    call.outcome = NestedCallOutcome(
+                        error=RuntimeError(
+                            f'Tool {original_name!r} did not run: an input guardrail did not allow the prompt.'
+                        ),
+                        tool_kind=step.wrapped_tools[original_name].tool_def.tool_kind,
+                    )
+                    return
                 call.outcome = await run_nested_call(tool_manager, call_part)
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise

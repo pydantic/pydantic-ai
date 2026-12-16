@@ -1,8 +1,9 @@
 """Streamed `CodeMode` execution composed with `InputGuardrail`.
 
-Eager and speculative execution run nested tool calls while the model is still streaming the
-`run_code` call. A parallel `InputGuardrail` decides during that same stream, so those calls wait
-for its verdict, the way normal tool dispatch waits for the model request to finish.
+Eager and speculative execution run code and nested tool calls while the model is still streaming
+the `run_code` call. A parallel `InputGuardrail` decides during that same stream, so that work waits
+for its verdict before running anything, the way normal tool dispatch waits for the model request
+to finish.
 """
 
 from __future__ import annotations
@@ -11,14 +12,17 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime
+from pathlib import Path
 
 import pytest
-from pydantic_monty import ExternalModule
+from pydantic_monty import ExternalModule, MountDir, OsFunction
 
-from pydantic_ai import Agent, ModelRequestContext, ModelRetry, RunContext
+from pydantic_ai import Agent, ModelRequestContext, ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import AgentCapability, Hooks
 from pydantic_ai.exceptions import SkipModelRequest, UsageLimitExceeded
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -29,10 +33,12 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode, GuardrailResult, InputGuardrail
+from pydantic_ai_harness.code_mode import CodeModeToolset
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
+from .repl_store import MemoryReplStore
 
 CODE = 'a = await ping(n=1)\nb = await ping(n=2)\n[a, b]'
 _ARGS = json.dumps({'code': CODE})
@@ -76,6 +82,22 @@ def guard_deciding_after_a_retried_first_response(
     return InputGuardrail[None](guard=guard, parallel=True), hooks
 
 
+def watch_verdict_wait(monkeypatch: pytest.MonkeyPatch, waiting: asyncio.Event) -> None:
+    """Set `waiting` once streamed Code Mode work waits for the input guardrails' verdict."""
+
+    async def allow(ctx: RunContext[object]) -> bool:
+        waiting.set()
+        return await input_guardrails_allow(ctx)
+
+    for module in (
+        'pydantic_ai_harness._code_tools',
+        'pydantic_ai_harness.code_mode._eager',
+        'pydantic_ai_harness.code_mode._speculation',
+        'pydantic_ai_harness.code_mode._toolset',
+    ):
+        monkeypatch.setattr(f'{module}.input_guardrails_allow', allow)
+
+
 class GuardedRun:
     """A streamed `run_code` call whose last chunk waits for `ping(n=1)` to run.
 
@@ -97,13 +119,12 @@ class GuardedRun:
         self.first_chunk_released.set()
 
     def watch_verdict_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Count a nested call as started once it waits for the input guardrails' verdict, before `ping` runs."""
+        """Count a call as started once it waits for the input guardrails' verdict, before `ping` runs.
 
-        async def allow(ctx: RunContext[object]) -> bool:
-            self.call_started.set()
-            return await input_guardrails_allow(ctx)
-
-        monkeypatch.setattr('pydantic_ai_harness._code_tools.input_guardrails_allow', allow)
+        Eager execution waits before feeding the snippet, a speculative launch before running its call,
+        and a nested tool or module call before dispatching it.
+        """
+        watch_verdict_wait(monkeypatch, self.call_started)
 
     async def ping(self, n: int) -> int:
         self.calls.append(n)
@@ -154,12 +175,7 @@ class TestCodeModeInputGuardrail:
         """A host module function is a side effect too, so an eager call to it waits for the verdict."""
         # The snippet calls the module function where the tool-call tests call the `ping` tool.
         run = GuardedRun(FIRST_CHUNK.replace('a = await ping', 'import hosted\\na = hosted.ping'))
-
-        async def allow(ctx: RunContext[object]) -> bool:
-            run.call_started.set()
-            return await input_guardrails_allow(ctx)
-
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.input_guardrails_allow', allow)
+        run.watch_verdict_wait(monkeypatch)
 
         async def guard(prompt: str) -> GuardrailResult:
             await run.verdict_due.wait()
@@ -439,3 +455,177 @@ class TestCodeModeInputGuardrail:
         result = await agent.run('go')
 
         assert (result.output, run.calls) == (('blocked', []) if blocks else ('done', [1]))
+
+    @pytest.mark.parametrize('blocks', [False, True], ids=['allow', 'block'])
+    async def test_eager_snippet_waits_for_a_parallel_guard_before_running(
+        self, blocks: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Mount writes and `os_access` calls don't go through a tool, so eager execution waits before running any of it."""
+        run = GuardedRun()
+        waiting = asyncio.Event()
+        watch_verdict_wait(monkeypatch, waiting)
+        os_calls: list[OsFunction] = []
+
+        def os_access(*, name: OsFunction, args: tuple[object, ...], kwargs: dict[str, object], **_: object) -> object:
+            os_calls.append(name)
+            return datetime(2026, 1, 15, 12, 0)
+
+        code = (
+            'from pathlib import Path\n'
+            'import datetime\n'
+            "Path('/work/out.txt').write_text('written')\n"
+            'now = datetime.datetime.now()\n'
+            'a = await ping(n=1)\n'
+            'b = a\n'
+            'b'
+        )
+        args = json.dumps({'code': code})
+        # The first chunk closes every statement up to the `ping` call.
+        cut = args.index('\\nb"') + len('\\nb')
+
+        async def guard(prompt: str) -> GuardrailResult:
+            await run.verdict_due.wait()
+            return GuardrailResult.block('blocked') if blocks else GuardrailResult.allow()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            last = messages[-1]
+            if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+                yield 'done'
+                return
+            yield {0: DeltaToolCall(name='run_code', json_args=args[:cut], tool_call_id='run_code_1')}
+            await asyncio.wait_for(waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            run.calls_at_verdict = list(run.calls)
+            os_calls_at_verdict.extend(os_calls)
+            run.verdict_due.set()
+            # A blocking verdict abandons the stream here, before the last chunk.
+            await asyncio.wait_for(run.first_call_ran.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield {0: DeltaToolCall(json_args=args[cut:])}
+
+        os_calls_at_verdict: list[OsFunction] = []
+        store = MemoryReplStore()
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[
+                CodeMode[None](
+                    eager=True,
+                    mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write'),
+                    os_access=os_access,
+                    repl_store=store,
+                ),
+                InputGuardrail[None](guard=guard, parallel=True),
+            ],
+        )
+        agent.tool_plain(run.ping)
+
+        result = await agent.run('go', conversation_id='c1')
+
+        assert (run.calls_at_verdict, os_calls_at_verdict) == ([], [])
+        if blocks:
+            assert result.output == 'blocked'
+            assert (run.calls, os_calls, store.saves) == ([], [], [])
+            assert list(tmp_path.iterdir()) == []
+        else:
+            assert result.output == 'done'
+            assert (run.calls, os_calls, store.saves) == ([1], ['datetime.now'], [('c1', True)])
+            assert (tmp_path / 'out.txt').read_text() == 'written'
+
+    @pytest.mark.parametrize('blocks', [False, True], ids=['allow', 'block'])
+    async def test_speculative_launch_waits_for_a_parallel_guard_before_running(
+        self, blocks: bool, monkeypatch: pytest.MonkeyPatch
+    ):
+        run = GuardedRun()
+        run.watch_verdict_wait(monkeypatch)
+        code_mode = CodeMode[None](speculate=['ping'])
+
+        async def guard(prompt: str) -> GuardrailResult:
+            await run.verdict_due.wait()
+            return GuardrailResult.block('blocked') if blocks else GuardrailResult.allow()
+
+        result = await run.agent(code_mode, InputGuardrail(guard=guard, parallel=True)).run('go')
+
+        assert run.calls_at_verdict == []
+        assert code_mode.speculation_stats.launched == 2
+        if blocks:
+            assert (result.output, run.calls, code_mode.speculation_stats.adopted) == ('blocked', [], 0)
+        else:
+            assert (result.output, sorted(run.calls), code_mode.speculation_stats.adopted) == ('done', [1, 2], 2)
+
+    @pytest.mark.parametrize(
+        ('code', 'refusal'),
+        [
+            pytest.param('await ping(n=1)', "Tool 'ping' did not run", id='tool'),
+            pytest.param('import hosted\nhosted.ping(1)', "'hosted.ping' did not run", id='module'),
+            pytest.param("submit(answer='x')", "Output 'submit' was not submitted", id='output'),
+        ],
+    )
+    async def test_snippet_run_during_the_stream_waits_per_call(
+        self, code: str, refusal: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Each tool, module and output call still waits for the verdict on its own.
+
+        Eager and speculative execution wait before running anything, so this runs a snippet through the
+        toolset directly while the model streams, to reach the check each call makes.
+        """
+        waiting = asyncio.Event()
+        watch_verdict_wait(monkeypatch, waiting)
+        snippet_done = asyncio.Event()
+        snippet: list[asyncio.Task[ModelRetry]] = []
+
+        # The blocked prompt must never reach these.
+        async def ping(n: int) -> int:  # pragma: no cover
+            raise AssertionError('ran')
+
+        def hosted_ping(n: int) -> int:  # pragma: no cover
+            raise AssertionError('ran')
+
+        def submit(answer: str) -> str:  # pragma: no cover
+            raise AssertionError('ran')
+
+        hooks = Hooks[None]()
+
+        @hooks.on.event
+        async def run_snippet(ctx: RunContext[None], event: AgentStreamEvent) -> AgentStreamEvent:
+            toolset = CodeModeToolset[None].from_run_context(ctx)
+            if not snippet and toolset is not None:
+                tools = await toolset.get_tools(ctx)
+
+                async def run() -> ModelRetry:
+                    try:
+                        with pytest.raises(ModelRetry) as exc_info:
+                            await toolset.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
+                        return exc_info.value
+                    finally:
+                        snippet_done.set()
+
+                snippet.append(asyncio.create_task(run()))
+            return event
+
+        async def guard(prompt: str) -> GuardrailResult:
+            await waiting.wait()
+            return GuardrailResult.block('blocked')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'thinking'
+            # A blocking verdict abandons the stream here.
+            await asyncio.wait_for(snippet_done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield ' done'  # pragma: no cover
+
+        hosted = ExternalModule({'ping': hosted_ping}, stubs='def ping(n: int) -> int: ...')
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            output_type=[ToolOutput(submit, name='submit'), str],
+            capabilities=[
+                CodeMode[None](allow_final_output=True, external_modules={'hosted': hosted}),
+                InputGuardrail[None](guard=guard, parallel=True),
+                hooks,
+            ],
+        )
+        agent.tool_plain(ping)
+
+        result = await agent.run('go')
+
+        assert result.output == 'blocked'
+        retry = await snippet[0]
+        assert f'{refusal}: an input guardrail did not allow the prompt.' in str(retry)

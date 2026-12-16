@@ -459,8 +459,9 @@ Memory is shared by the session.
 Limitations:
 
 - Side effects from code that already ran can't be undone.
-- With a parallel `InputGuardrail`, nested calls and host module calls
-  from eager statements wait for its verdict, so a blocked prompt runs no tool or module function.
+- With a parallel `InputGuardrail`, eager execution starts once the guard allows the prompt, so a
+  blocked prompt runs none of the snippet: no statement, mount write, `os_access` call, tool or
+  module function, and no REPL state is saved.
 - If the model later requests `restart: true`, some work may run again.
 - If the model changes an earlier line while streaming, `CodeMode` resets the REPL and asks it to
   resend the code.
