@@ -11,7 +11,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "1429"
+      - "1229"
       content-type:
       - application/json
       host:
@@ -57,17 +57,6 @@ interactions:
             type: object
             properties: {}
           defer_loading: true
-        - name: lookup_refund_policy
-          description: ""
-          input_schema:
-            additionalProperties: false
-            properties:
-              order_id:
-                type: string
-            required:
-            - order_id
-            type: object
-          defer_loading: true
   response:
     status: 200
     headers:
@@ -82,11 +71,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=82
+      - x-originResponse;dur=80
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-4447e3fb3165ebb108cdbacab558b91b-fc10e110b803113c-01
+      - 00-4e04ea83ec1a6e6523ac79cab8f14186-e2944c367c088bcb-01
       transfer-encoding:
       - chunked
       vary:
@@ -95,36 +84,36 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011Chh3CghTbz1hWrsTq6eJH","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":711,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":22,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}             }
+        data: {"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011ChnYj4VMmcSVATYdsXdna","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":711,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":22,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null} }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01FrpDMGaNj88bt3tN1ezMiQ","name":"load_capability","input":{},"caller":{"type":"direct"}} }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01NWskBhDRXtxUJuSQiWRuYp","name":"load_capability","input":{},"caller":{"type":"direct"}}               }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}            }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}             }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\": "}           }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\": "}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"refund"}        }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"refund"}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"s\"}"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"s\"}"}      }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0          }
+        data: {"type":"content_block_stop","index":0       }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":711,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":55}          }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":711,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":55}               }
 
         event: message_stop
-        data: {"type":"message_stop"         }
+        data: {"type":"message_stop"    }
 
-  recorded_at: 2026-12-04T16:56:59.451161+00:00
+  recorded_at: 2026-12-07T14:47:07.612619+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -152,14 +141,14 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01FrpDMGaNj88bt3tN1ezMiQ
+          - id: toolu_01NWskBhDRXtxUJuSQiWRuYp
             type: tool_use
             name: load_capability
             input:
               id: refunds
         - role: user
           content:
-          - tool_use_id: toolu_01FrpDMGaNj88bt3tN1ezMiQ
+          - tool_use_id: toolu_01NWskBhDRXtxUJuSQiWRuYp
             type: tool_result
             content:
             - text: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
@@ -238,11 +227,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=93
+      - x-originResponse;dur=85
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-20cf1c9a08c876d8aaa48e6a1ad41b63-bb899ec7ffdf94c7-01
+      - 00-9d3c27e017253bb4a40de778a58e7f9e-9ee6577b04d7ab77-01
       transfer-encoding:
       - chunked
       vary:
@@ -251,30 +240,30 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011Chh3Cjxu9ZZYEqCQLno1F","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":1,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}    }
+        data: {"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011ChnYj7ski5XEdb7zgpVmr","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":1,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}       }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}           }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}        }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}  }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}    }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}   }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}    }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0  }
+        data: {"type":"content_block_stop","index":0        }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}          }
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}  }
 
         event: message_stop
-        data: {"type":"message_stop"    }
+        data: {"type":"message_stop"      }
 
-  recorded_at: 2026-12-04T16:56:59.901826+00:00
+  recorded_at: 2026-12-07T14:47:08.064421+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -302,14 +291,14 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01FrpDMGaNj88bt3tN1ezMiQ
+          - id: toolu_01NWskBhDRXtxUJuSQiWRuYp
             type: tool_use
             name: load_capability
             input:
               id: refunds
         - role: user
           content:
-          - tool_use_id: toolu_01FrpDMGaNj88bt3tN1ezMiQ
+          - tool_use_id: toolu_01NWskBhDRXtxUJuSQiWRuYp
             type: tool_result
             content:
             - text: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
@@ -396,11 +385,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=87
+      - x-originResponse;dur=88
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-e13f0371752d38a03f315ce087f5a06c-b79956e0f780263c-01
+      - 00-63aeac3ba7cba560e1a458478ba3a690-ef1228302199f771-01
       transfer-encoding:
       - chunked
       vary:
@@ -409,27 +398,27 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011Chh3CmqGvYbbTb6fiTvxi","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":950,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":1,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}       }
+        data: {"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011ChnYj9kccF99CGqA36EjJ","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":950,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":1,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}  }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}            }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}              }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Again"}  }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Again"}               }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}               }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}    }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0         }
+        data: {"type":"content_block_stop","index":0          }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":950,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}            }
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":950,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}           }
 
         event: message_stop
-        data: {"type":"message_stop"  }
+        data: {"type":"message_stop"        }
 
-  recorded_at: 2026-12-04T16:57:00.374467+00:00
+  recorded_at: 2026-12-07T14:47:08.521843+00:00

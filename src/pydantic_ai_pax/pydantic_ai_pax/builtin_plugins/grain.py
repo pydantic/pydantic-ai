@@ -21,14 +21,13 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.grain import Grain
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row, sign_in_if_needed
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    is_signed_in,
-    sign_in_now,
     sign_in_subcommands,
     sign_out_now,
     status as sign_in_status,
@@ -52,12 +51,6 @@ KEY_ACCOUNT = 'grain'
 _KEY_SLOT = builtin_key_slot(
     KEY_ACCOUNT, default_name=KEY_NAME, service='Grain', setup='Choose a key again with /grain key.'
 )
-
-
-class KeyChoice(BaseModel):
-    """Kept for backwards compatibility; Grain now stores key references through `KeySlot`."""
-
-    token: KeyReference
 
 
 def saved_key() -> KeyReference | None:
@@ -116,7 +109,7 @@ class GrainConnection:
         if not self.settings.model_fields_set:
             self.host.save_settings(GrainSettings.model_validate(self.settings.model_dump()))
 
-    async def capability(self, _ctx: RunContext[None]) -> Grain[None] | None:
+    async def capability(self, ctx: RunContext[None]) -> Grain[None] | None:
         """The `Grain` for this run, or nothing while the browser sign-in is not done.
 
         A token source's `Grain` is rebuilt only when the source or a setting changed. The browser sign-in's is
@@ -125,11 +118,11 @@ class GrainConnection:
         source = self.source
         read_only, instructions = self.settings.read_only, self.settings.include_instructions
         if isinstance(source, OAuthSignIn):
-            if not await is_signed_in(source):
-                return None
-            return Grain[None](
-                defer_loading=True, client=source.client(), read_only=read_only, include_instructions=instructions
-            )
+            return await source.for_run(
+                lambda client: Grain[None](
+                    defer_loading=True, client=client, read_only=read_only, include_instructions=instructions
+                )
+            )(ctx)
         identity = (source.name if isinstance(source, KeyReference) else None, self.settings)
         if self._built is None or self._built[0] != identity:
             if source is None:
@@ -147,6 +140,8 @@ class GrainConnection:
 
 class GrainPlugin(Plugin[GrainSettings]):
     """`Grain`, authenticated by `GRAIN_ACCESS_TOKEN`, a named `/keys` entry, or a browser sign-in."""
+
+    credentials = (_KEY_SLOT, SIGN_IN)
 
     def __init__(self, host: PluginHost[None], settings: GrainSettings) -> None:
         super().__init__(host, settings)
@@ -167,11 +162,6 @@ class GrainPlugin(Plugin[GrainSettings]):
 
     async def prepare(self) -> None:
         self.connection.key = await to_thread.run_sync(saved_key)
-
-    @property
-    def command(self) -> Command:
-        """The `/grain` command registered by this plugin."""
-        return self._command
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (self.connection.capability,)
@@ -208,11 +198,6 @@ class GrainPlugin(Plugin[GrainSettings]):
 def _resolve(reference: KeyReference, _ctx: RunContext[None]) -> str:
     # Per run, so a key replaced in /keys applies and a deleted one fails closed.
     return resolve_key(token=reference)
-
-
-async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
-    """Report the token source, choose a `/keys` token, sign in, or sign out."""
-    return await plugin.command.run(args)
 
 
 async def _grain_key(*, plugin: GrainPlugin) -> str:
@@ -277,14 +262,10 @@ async def _use_sign_in(dialogs: Dialogs, *, connection: GrainConnection) -> list
     await to_thread.run_sync(_KEY_SLOT.clear)
     connection.key = None
     await to_thread.run_sync(connection.mark_configured)
-    chosen = 'Grain uses no /keys entry, so it uses the browser sign-in.'
-    if await is_signed_in(SIGN_IN):
-        return [chosen]
-    return [chosen, await sign_in_now(SIGN_IN, dialogs)]
+    return ['Grain uses no /keys entry, so it uses the browser sign-in.', *await sign_in_if_needed(SIGN_IN, dialogs)]
 
 
 TOKEN_ROW = 'token'
-_BOOLEANS = ('true', 'false')
 _ROWS = (
     FieldRow(
         key=TOKEN_ROW,
@@ -296,24 +277,13 @@ _ROWS = (
         ),
         default='browser sign-in',
     ),
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only offers only the tools Grain marks read-only. All tools also lets the agent create '
-        'clips and tag meetings.',
-        default='true',
-        choices=_BOOLEANS,
-        choice_labels={'true': 'read-only', 'false': 'all tools'},
-        allow_custom=False,
+    read_only_row(
+        'Read-only offers only the tools Grain marks read-only. All tools also lets the agent create clips and tag '
+        'meetings.',
+        labels=('read-only', 'all tools'),
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Pass Grain's own instructions for its tools to the agent.",
-        default='true',
-        choices=_BOOLEANS,
-        choice_labels={'true': 'included', 'false': 'left out'},
-        allow_custom=False,
+    server_instructions_row(
+        "Pass Grain's own instructions for its tools to the agent.", labels=('included', 'left out')
     ),
 )
 

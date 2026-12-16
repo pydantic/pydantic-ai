@@ -165,6 +165,16 @@ class DurabilityEngineSpec:
     stop in-flight work too (#14493).
     """
 
+    _records_unit_failures: bool = False
+    """Private: whether a durable unit that fails, once the engine has stopped retrying it, is recorded, so a replay
+    raises the recorded failure instead of running the unit again.
+
+    Code in the durable container that turns a unit's failure into something the model sees, such as a deferred
+    capability's failed load, relies on it: without it, a replay could run the unit again, have it succeed, and take
+    the other branch against the model responses recorded for the failure. Set on Temporal, DBOS, Hatchet, Azure
+    Durable Task and AWS Lambda. Absurd and pgtask don't record a failure that a retry of the task could fix.
+    """
+
     _suspends_by_ending_run: bool = False
     """Private: whether the engine parks a run, for a durable sleep or a wait for an external event, by ending it.
 

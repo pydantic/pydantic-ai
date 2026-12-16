@@ -5,8 +5,8 @@ Claude Code and Codex sessions.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -297,6 +297,35 @@ class Sessions(Generic[DepsT, OutputT]):
         if notice or session_id is not None:
             self.launched = self.session.conversation_id
         return notice
+
+    @asynccontextmanager
+    async def launching(
+        self,
+        *,
+        resume: str | None,
+        resume_from: ImportSource | None = None,
+        session_id: str | None = None,
+        fork: bool = False,
+        unattended: bool = False,
+    ) -> AsyncGenerator[str]:
+        """Apply the launch options, yield their notice while the caller loads plugins, then `finish_start`.
+
+        `resume=''`, the browser, is left to the caller. Restoring first lets plugins start with the conversation
+        the launch names; if the body raises, `finish_start` is skipped.
+        """
+        notice = ''
+        if resume != '' and (resume is not None or session_id is not None):
+            notice = await self.start(
+                resume=resume,
+                resume_from=resume_from,
+                session_id=session_id,
+                fork=fork,
+                defer_notify=True,
+                unattended=unattended,
+            )
+        yield notice
+        # Now that observability has subscribed and plugins have loaded.
+        await self.finish_start()
 
     async def finish_start(self) -> None:
         """Complete a startup `start()` once plugins have loaded: record any resume and clear any explicit ID."""
