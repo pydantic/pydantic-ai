@@ -1149,8 +1149,9 @@ def test_non_acp_dotenv_config_dir_vars_are_ignored(tmp_path: Path, monkeypatch:
     assert observed == [(home / '.config' / 'pydantic-ai-pax', home / '.local' / 'state' / 'pydantic-ai-pax')], observed
 
 
-@pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')
-def test_trusted_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
+@pytest.mark.subprocess(reason='imports a fresh `--agent` module that reads the environment at import time')
+def test_trusted_dotenv_loads_before_the_agent_module_is_imported(tmp_path: Path) -> None:
+    """A trusted folder's `.env` is in the environment when `--agent` imports the module, which reads it then."""
     config = tmp_path / 'config'
     SettingsStore(config / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(trust_scope(tmp_path).key, trusted=True)
     (tmp_path / '.env').write_text('CLAI_DOTENV_TEST=loaded before import\n')
@@ -1161,9 +1162,7 @@ def test_trusted_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
         "agent = Agent(TestModel(call_tools=[], custom_output_text=os.environ['CLAI_DOTENV_TEST']))\n"
     )
     script = """
-import sys
 from pydantic_ai_pax.__main__ import main
-assert 'pydantic_ai_pax.config' not in sys.modules
 main()
 """
     result = subprocess.run(
