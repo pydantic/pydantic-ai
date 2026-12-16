@@ -14,6 +14,7 @@ import pydantic_ai_harness
 from pydantic_ai import Agent, ToolReturn
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
+    Authority,
     CapabilityPart,
     ImageUrl,
     ModelMessage,
@@ -55,12 +56,12 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-def _agent(requests: list[list[ModelMessage]]) -> Agent[None, str]:
+def _agent(requests: list[list[ModelMessage]], authority: Authority = 'none') -> Agent[None, str]:
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         requests.append(list(messages))
         return _model(messages, info)
 
-    plugin = Capability[None](id='plugin', tools=[fetch_page]).with_authority('none')
+    plugin = Capability[None](id='plugin', tools=[fetch_page]).with_authority(authority)
     return Agent(
         FunctionModel(model),
         deps_type=type(None),
@@ -216,3 +217,25 @@ class TestCodeMode:
                 for item in (part.content if isinstance(part.content, list) else [part.content])
             ]
             assert items.count(TextContent(content='page text')) == 1
+
+    async def test_operator_capability_content_stays_plain_user_content(self) -> None:
+        """An `'operator'` capability's tool called in `run_code` sends its content as plain user content, unframed.
+
+        History stores it in a user prompt part, with no capability part, so a JSON round trip of history and sending
+        it again send the same plain content once.
+        """
+        requests: list[list[ModelMessage]] = []
+        agent = _agent(requests, 'operator')
+        result = await agent.run('Fetch the page')
+        assert _user_contents(_tool_result_request(requests[-1])) == [['page text'], 'outer text']
+
+        request = _tool_result_request(result.all_messages())
+        assert [part.part_kind for part in request.parts] == snapshot(
+            ['tool-return', 'tool-return', 'user-prompt', 'user-prompt']
+        )
+        assert _capability_parts(result.all_messages()) == []
+
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        assert _user_contents(_tool_result_request(loaded)) == [['page text'], 'outer text']
+        await agent.run('Again', message_history=loaded)
+        assert _user_contents(_tool_result_request(requests[-1])) == [['page text'], 'outer text']

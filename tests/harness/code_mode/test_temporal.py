@@ -77,6 +77,7 @@ from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
 from pydantic_ai.capabilities import Capability, DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    Authority,
     ImageUrl,
     ModelRequest,
     ModelResponse,
@@ -872,20 +873,23 @@ def _framing_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo
     return ModelResponse(parts=[TextPart(to_json(seen).decode())])
 
 
-def _framing_agent(*durability: TemporalDurability) -> Agent[object, str]:
-    """An agent whose snippet calls a tool of a capability at `'none'`, so that tool's content is framed as data."""
+def _framing_agent(authority: Authority, *durability: TemporalDurability) -> Agent[object, str]:
+    """An agent whose snippet calls a tool of a capability at `authority`, which decides how that tool's content is framed."""
     return Agent(
         FunctionModel(_framing_model),
-        name='code_mode_temporal_framing_agent',
+        name=f'code_mode_temporal_framing_agent_{authority}',
         capabilities=[
-            Capability[object](id='plugin', tools=[fetch_page]).with_authority('none'),
+            Capability[object](id='plugin', tools=[fetch_page]).with_authority(authority),
             CodeMode(id='code', tools=['fetch_page']),
             *durability,
         ],
     )
 
 
-framing_agent = _framing_agent(TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG))
+framing_agents: dict[str, Agent[object, str]] = {
+    authority: _framing_agent(authority, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG))
+    for authority in ('none', 'operator')
+}
 
 AGENTS = {
     agent.name: agent
@@ -900,7 +904,7 @@ AGENTS = {
         *module_agents.values(),
         approval_code_mode_agent,
         plan_mode_code_mode_agent,
-        framing_agent,
+        *framing_agents.values(),
     ]
 }
 """The agents `AgentWorkflow` runs, by name. Built at import, so the workflow sandbox's own import of this module
@@ -1941,29 +1945,43 @@ async def test_remote_turns_carry_values_as_a_live_session_does(
     assert 'monty_turn' in _activity_types(history)
 
 
-async def test_nested_tool_content_is_framed_as_it_is_in_process(client: Client, workflow_id: str) -> None:
-    """A snippet's call to a tool of a capability at `'none'` reaches the model framed as data, as it does in-process.
+@pytest.mark.parametrize(
+    ('authority', 'expected'),
+    [
+        pytest.param(
+            'none',
+            [
+                ['tool-return', 'ok'],
+                [
+                    'user-prompt',
+                    '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                ],
+                [
+                    'user-prompt',
+                    [
+                        {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
+                        {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
+                        {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+                    ],
+                ],
+            ],
+            id='none_is_data',
+        ),
+        pytest.param('operator', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='operator_is_plain'),
+    ],
+)
+async def test_nested_tool_content_is_framed_as_it_is_in_process(
+    client: Client, workflow_id: str, authority: Authority, expected: list[object]
+) -> None:
+    """A snippet's call to a capability's tool reaches the model framed as it does in-process: as data at `'none'`.
 
     Temporal runs the tool in an activity, but `run_code` gathers its content in the workflow, so the capability it
-    came from never crosses an activity boundary, where it would be lost and the content sent in the user's voice.
+    came from never crosses an activity boundary, where it would be lost and a `'none'` capability's content sent in
+    the user's voice. At `'operator'` it stays plain user content, unframed.
     """
-    in_process = await _framing_agent().run('Fetch the page')
-    durable = await _run(client, workflow_id, framing_agent, 'Fetch the page')
+    in_process = await _framing_agent(authority).run('Fetch the page')
+    durable = await _run(client, workflow_id, framing_agents[authority], 'Fetch the page')
 
     assert durable == in_process.output
     await _history(client, workflow_id)
-    assert json.loads(durable) == [
-        ['tool-return', 'ok'],
-        [
-            'user-prompt',
-            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-        ],
-        [
-            'user-prompt',
-            [
-                {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
-                {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
-                {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
-            ],
-        ],
-    ]
+    assert json.loads(durable) == expected
