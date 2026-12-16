@@ -5568,7 +5568,7 @@ async def test_stream_output_fenced_partial_arrives_before_closing_fence():
 
 
 async def test_run_truncated_fenced_output_is_validated_unstripped():
-    """Only streaming partial validation strips an open fence: a finished truncated response is validated as received."""
+    """Only streaming partial validation strips an open fence; a finished truncated response is validated as is."""
 
     class CityLocation(BaseModel):
         city: str
