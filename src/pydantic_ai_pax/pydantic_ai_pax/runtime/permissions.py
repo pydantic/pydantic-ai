@@ -439,11 +439,12 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
 
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
-    """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
+    """The action label for the web UI approval card: `'tool'` for a tool-call hold, else `request.action`.
 
+    A plain call `Permissions` holds for a person only is a tool call too, so its card names the tool.
     Internal to built-ins, not part of the `pydantic_ai_pax.plugins` contract.
     """
-    return 'tool' if isinstance(request, _ToolCallRequest) else request.action
+    return 'tool' if isinstance(request, (_ToolCallRequest, PlainRequest)) else request.action
 
 
 def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:
