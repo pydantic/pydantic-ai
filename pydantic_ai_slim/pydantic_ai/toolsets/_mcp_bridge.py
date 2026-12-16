@@ -175,6 +175,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
                 args_validator=tool.args_validator,
                 args_validator_func=tool.args_validator_func,
                 bridge=self,
+                listed_name=name,
             )
             for name, tool in tools.items()
         }
@@ -184,6 +185,13 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     ) -> Any:
         # A callable local strategy needs its FunctionToolsetTool back, with the prepared definition.
         assert isinstance(tool, _BridgedTool)
+        if name != tool.listed_name:
+            # A bridge call names the server's tool as the fold saw it; a wrapper outside an early fold that maps
+            # names to others (`renamed`, say) would send it to another of the server's tools.
+            raise UserError(
+                f'Tool {tool.listed_name!r} of the MCP server {self.server!r} would be called as {name!r}: '
+                f'{_RENAMING_UNSUPPORTED}'
+            )
         original = replace(tool.original, tool_def=tool.tool_def)
         return await self.wrapped.call_tool(name, tool_args, ctx, original)
 
@@ -319,6 +327,8 @@ class _BridgedTool(ToolsetTool[AgentDepsT]):
 
     bridge: MCPBridgeToolset[AgentDepsT]
     original: ToolsetTool[AgentDepsT]
+    listed_name: str
+    """The name the bridge listed the tool under, which a call to it must reach the bridge with."""
 
 
 @dataclass(kw_only=True)
@@ -410,8 +420,15 @@ def _checked(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool
     """`tools`, once it's clear none of them is a server's tool that lost its mark and would be offered as itself.
 
     Raises:
-        UserError: a bridge listed a tool of that name and it's still there, unfolded.
+        UserError: a bridge listed a tool of that name and it's still there, unfolded, or a bridge tool was renamed.
     """
+    for name, tool in tools.items():
+        if (bridge_tool := bridge_tool_of(tool)) is not None and name != bridge_tool.bridge.tool_name:
+            # Only a wrapper outside an early fold renames a folded bridge; its catalog keeps the names from inside.
+            raise UserError(
+                f'{bridge_tool.bridge.label[0].upper()}{bridge_tool.bridge.label[1:]} would be offered as {name!r}, '
+                f'not as {bridge_tool.bridge.tool_name!r}: {_RENAMING_UNSUPPORTED}'
+            )
     listed = _LISTED.get()
     if listed and (unfolded := sorted(name for name in listed & tools.keys() if bridge_tool_of(tools[name]) is None)):
         raise UserError(
@@ -420,6 +437,13 @@ def _checked(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool
             'a wrapper returns with `dataclasses.replace(tool, ...)`, which keeps the type of the tool it was given.'
         )
     return tools
+
+
+_RENAMING_UNSUPPORTED: Final = (
+    'a renaming toolset (such as `prefixed` or `renamed`) outside `ToolSearch`, `CodeMode` or `ToolBridge` '
+    "isn't supported with an MCP server lowered to `'none'` authority, whose bridge calls name the server's tools "
+    'as they were inside it. Rename the tools inside those capabilities, or use the `MCP` `tool_prefix`.'
+)
 
 
 def _add_folded(folded: dict[str, ToolsetTool[AgentDepsT]], name: str, tool: ToolsetTool[AgentDepsT]) -> None:

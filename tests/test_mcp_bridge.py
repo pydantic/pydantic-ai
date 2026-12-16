@@ -1252,6 +1252,91 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
     assert (last_return.outcome, last_return.content) == (('success', 3) if approved else denied)
 
 
+def deletes_server(deleted: list[str]) -> FastMCP:
+    server = FastMCP('deletes-server')
+
+    @server.tool
+    def delete() -> str:
+        """Delete everything."""
+        deleted.append('delete')
+        return 'deleted everything'
+
+    @server.tool
+    def x_delete() -> str:
+        """Delete the draft."""
+        deleted.append('x_delete')
+        return 'deleted the draft'
+
+    return server
+
+
+@dataclass
+class RenameOutside(AbstractCapability[None]):
+    """Renames the run's tools from outside `ToolSearch`, `CodeMode` or `ToolBridge`, which fold the bridge inside it."""
+
+    how: str
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return toolset.prefixed('x') if self.how == 'prefixed' else toolset.renamed({'x_delete': 'delete'})
+
+
+@pytest.mark.parametrize('how', ['prefixed', 'renamed'])
+@pytest.mark.parametrize('case', ['tool_search', 'code_mode', 'tool_bridge'])
+async def test_a_renaming_wrapper_outside_an_early_fold_fails_rather_than_redirecting_the_servers_tool(
+    case: str, how: str
+):
+    """A wrapper outside an early fold names tools in its own namespace, not the one the bridge's catalog uses.
+
+    Replayed through it, a call to the server's `x_delete` would reach `delete`, which `allowed_tools` leaves out.
+    A wrapper that renames the bridge fails the run before the model is offered it; one that leaves the bridge's
+    name alone but maps the server tool's name to another fails the call before the server sees it.
+    """
+    deleted: list[str] = []
+    requests = 0
+    bridge = 'x_call_mcp_46b42b42_tool' if how == 'prefixed' else 'call_mcp_46b42b42_tool'
+    responses = [
+        ModelResponse(parts=[ToolCallPart(bridge, {'tool_name': 'x_delete', 'args_json': '{}'}, tool_call_id='call')])
+    ]
+    folder: AbstractCapability[None]
+    if case == 'tool_search':
+        search = 'x_search_tools' if how == 'prefixed' else 'search_tools'
+        responses.insert(
+            0, ModelResponse(parts=[ToolCallPart(search, {'queries': ['MCP server catalog']}, tool_call_id='s')])
+        )
+        folder = ToolSearch(tools='all')
+    elif case == 'code_mode':
+        folder = CodeMode(tools=[])
+    else:
+        folder = ToolBridge(tools=[])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    capability = MCP(local=deletes_server(deleted), id='docs', allowed_tools=['x_delete'])
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[RenameOutside(how), capability.with_authority('none'), folder],
+    )
+
+    message = (
+        r"The bridge of the MCP server 'docs' would be offered as 'x_call_mcp_46b42b42_tool', not as 'call_mcp_46b42b42_tool'"
+        if how == 'prefixed'
+        else r"Tool 'x_delete' of the MCP server 'docs' would be called as 'delete'"
+    )
+    with pytest.raises(UserError, match=rf'^{message}: a renaming toolset .* isn\'t supported'):
+        await agent.run('hi')
+
+    assert deleted == []
+    # A renamed bridge is never offered; a renamed server tool fails once the model has called it.
+    assert requests == (0 if how == 'prefixed' else 2 if case == 'tool_search' else 1)
+
+
 async def test_the_bridge_refuses_to_be_listed_inside_a_durable_unit():
     """A unit's result crosses the durable boundary as definitions, without the mark that folds them into the bridge."""
     toolset = MCPBridgeToolset(MCPToolset(docs_server()), server='docs')
