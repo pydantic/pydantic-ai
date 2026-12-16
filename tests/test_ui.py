@@ -1903,6 +1903,7 @@ async def test_run_stream_native_metadata_forwarded():
 
 
 async def test_run_stream_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     agent = Agent(model=TestModel(custom_output_text='explicit name'), name='explicit')
     request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
     adapter = DummyUIAdapter(agent, request)
@@ -1914,6 +1915,7 @@ async def test_run_stream_explicit_name_not_overwritten():
 
 
 async def test_run_stream_native_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream_native`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     agent = Agent(model=TestModel(custom_output_text='explicit native name'), name='explicit')
     adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
 

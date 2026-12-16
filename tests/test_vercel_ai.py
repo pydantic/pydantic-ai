@@ -5549,7 +5549,7 @@ def _hello_request() -> SubmitMessage:
 
 
 async def test_run_stream_infers_agent_name_from_caller():
-    """The name comes from the caller's variable, not from the adapter's own frames, where the agent is `self.agent`."""
+    """The name comes from the caller's variable, not from the adapter's own frames, where the agent is `self.agent`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     served = Agent(model=TestModel())
     adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
 
@@ -5560,6 +5560,7 @@ async def test_run_stream_infers_agent_name_from_caller():
 
 
 async def test_run_stream_native_infers_agent_name_from_caller():
+    """`run_stream_native` names the agent after the caller's variable. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     served = Agent(model=TestModel())
     adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
 
@@ -5570,7 +5571,7 @@ async def test_run_stream_native_infers_agent_name_from_caller():
 
 
 async def test_dispatch_request_infers_agent_name_from_caller():
-    """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter."""
+    """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     served = Agent(model=TestModel())
     body = _hello_request().model_dump_json().encode('utf-8')
 
@@ -5589,6 +5590,7 @@ async def test_dispatch_request_infers_agent_name_from_caller():
 
 
 async def test_run_stream_infer_name_false_leaves_agent_unnamed():
+    """`infer_name=False` leaves the agent unnamed. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     served = Agent(model=TestModel())
     adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
 
@@ -5624,7 +5626,7 @@ def _starlette_hello_request() -> Request:
 
 
 async def test_run_stream_override_does_not_name_agent_after_its_own_local():
-    """A subclass's `run_stream` that calls `super()` is skipped: the name comes from its caller, or stays unset."""
+    """A subclass's `run_stream` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     served = Agent(model=TestModel())
     chunks = [chunk async for chunk in _OverridingAdapter(agent=served, run_input=_hello_request()).run_stream()]
     assert isinstance(chunks[-1], DoneChunk)
@@ -5643,7 +5645,9 @@ class _UnrelatedOwner:
 
 
 async def test_run_stream_leaves_agent_unnamed_when_caller_receiver_is_unrelated():
-    async def start(request: Any, *, adapter: VercelAIAdapter[Any, Any]) -> None:
+    """A caller whose first parameter is not this adapter or its class is not skipped, so no name is inferred. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+
+    async def start(request: object, *, adapter: VercelAIAdapter[Any, Any]) -> None:
         [chunk async for chunk in adapter.run_stream()]
 
     served = Agent(model=TestModel())
@@ -5656,6 +5660,7 @@ async def test_run_stream_leaves_agent_unnamed_when_caller_receiver_is_unrelated
 
 
 async def test_dispatch_request_override_does_not_name_agent_after_its_parameter():
+    """A subclass's `dispatch_request` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     served = Agent(model=TestModel())
     response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=served)
     assert isinstance(response, StreamingResponse)
