@@ -429,6 +429,30 @@ class TestMCPToolsetConstruction:
         assert authorization_headers == ['Basic b3ZlcnJpZGU6YXV0aA==', None]
         await client.aclose()
 
+    async def test_connect_error_status_is_cut_to_the_url_origin(self):
+        """A connect error answered with an HTTP status names only the status and the URL's origin.
+
+        Goes through `MCPToolset`'s SSE transport, which raises the status error on every supported fastmcp
+        (Streamable HTTP does only on fastmcp 3): a `MockTransport` answers each request with a 401. The
+        transport's own error text names the whole URL, so a test double for the status error would not show
+        that the toolset cuts it.
+        """
+        httpx_module = cast(Any, httpx2 if MCP_SDK_V2 else httpx)
+
+        def handle_request(request: Any) -> Any:
+            return httpx_module.Response(401, request=request)
+
+        client = httpx_module.AsyncClient(transport=httpx_module.MockTransport(handle_request))
+        toolset = MCPToolset('https://user:pass@example.com:8443/sse?api_key=SECRET', http_client=client)
+        with pytest.raises(httpx_module.HTTPStatusError) as exc_info:
+            async with toolset:
+                pass  # pragma: no cover
+        assert str(exc_info.value) == 'HTTP status 401 from https://example.com:8443'
+        assert exc_info.value.response.status_code == 401
+        assert isinstance(exc_info.value.__cause__, httpx_module.HTTPStatusError)
+        assert 'SECRET' in str(exc_info.value.__cause__)
+        await client.aclose()
+
     def test_http_kwargs_with_non_url_input_raises(self):
         """HTTP-only kwargs (headers/auth/verify/http_client) must error out when the connection
         target isn't an HTTP URL — otherwise the kwargs are silently dropped on stdio / Path /
