@@ -3684,6 +3684,24 @@ class TestSummarizingCompactionModel:
         assert MockAgent.call_args.args[0] is rc.model
         assert mock_agent_instance.run.call_args.kwargs['event_stream_handler'] is None
 
+    async def test_nested_summary_inherits_the_request_step_usage_limits(self):
+        """Inside the request step core's ledger already covers the parent's request, so the summary run gets the limits as they are."""
+        comp = SummarizingCompaction(keep_messages=1)
+        messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
+        ctx = _make_ctx(messages, usage_limits=UsageLimits(request_limit=5, tool_calls_limit=2))
+
+        mock_result = AsyncMock()
+        mock_result.output = 'Bounded summary.'
+        with patch('pydantic_ai.Agent') as MockAgent:
+            mock_agent_instance = AsyncMock()
+            mock_agent_instance.run.return_value = mock_result
+            MockAgent.return_value = mock_agent_instance
+            await _handle(comp, ctx, _make_request_context(messages))
+
+        assert mock_agent_instance.run.call_args.kwargs['usage_limits'] == UsageLimits(
+            request_limit=5, tool_calls_limit=2
+        )
+
     async def test_summarizer_agent_gets_the_default_instructions(self):
         comp = SummarizingCompaction(keep_messages=1)
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
