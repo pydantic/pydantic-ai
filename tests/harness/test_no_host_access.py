@@ -212,6 +212,7 @@ class TestNoHostAccess:
 
         returns = _tool_returns(seen[-1])
         assert 'Workspace notes.' in returns[0]
+        assert all(name in returns[1] for name in ('AGENTS.md', 'notes.txt', 'skills'))
         assert 'Host' not in ''.join(returns)
         assert workspace.files['/workspace/out.txt'] == b'written'
         assert not (Path.cwd() / 'out.txt').exists()
