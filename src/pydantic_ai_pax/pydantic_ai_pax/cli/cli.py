@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import difflib
 import gc
+import json
 import os
 import re
 import sys
@@ -18,12 +19,14 @@ from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Generator, Sequence
+
+    from pydantic import JsonValue
 
     from pydantic_ai.agent import AbstractAgent
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
-    from pydantic_ai_pax.config import Settings, UpdateChannel
-    from pydantic_ai_pax.config.project_settings import ProjectSettings
+    from pydantic_ai_pax.config import UpdateChannel
+    from pydantic_ai_pax.config.managed import LaunchSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.imported_sessions import ImportSource
     from pydantic_ai_pax.runtime.worktrees import Worktree
@@ -41,6 +44,8 @@ _LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 _RELAUNCH_ONLY = 'PAX_RELAUNCH_ONLY'
 _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` or `--agent -x` launch may load, one per line, with those enabled since."""
+_RELAUNCH_DATABASE_AS_TYPED = 'PAX_RELAUNCH_DATABASE_AS_TYPED'
+"""Carries across `/update` the `--database` path as typed, only to keep it protected: `--database` stays the resolved path."""
 _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 """The directory Pax was launched in, kept when `/update` restarts it in another one."""
 
@@ -323,6 +328,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
+    parser.set_defaults(database_as_typed=())
     parser.add_argument(
         'command',
         nargs='?',
@@ -422,7 +428,7 @@ def _launch(
     worktree = launched = launch_folder = None
     resumable: list[tuple[str, Path]] = []
     try:
-        store = SettingsStore(args.database)
+        store = SettingsStore(args.database, typed_paths=args.database_as_typed)
         store.path = store.path.resolve()
         if _ran_without_a_session(args, store):
             return
@@ -628,9 +634,25 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
 
 def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
+    relaunched_as_typed = os.environ.pop(_RELAUNCH_DATABASE_AS_TYPED, '')
     if args.database is not None:
+        from pydantic import TypeAdapter, ValidationError
+
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
-        args.database = args.database.resolve()
+        resolved = args.database.resolve()
+        # `abspath` drops `..`, as the paths of a command are normalized. A spelling handed over by `/update` counts
+        # only when it names the database being opened, and beside the one typed now, so a value loaded from a dotenv
+        # file can add a protected spelling but never replace the typed one.
+        try:
+            handed = [Path(spelling) for spelling in TypeAdapter(list[str]).validate_json(relaunched_as_typed or '[]')]
+        except ValidationError:
+            handed = []
+        args.database_as_typed = tuple(
+            dict.fromkeys(
+                [Path(os.path.abspath(args.database)), *(path for path in handed if path.resolve() == resolved)]
+            )
+        )
+        args.database = resolved
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
     if args.agent is not None:
@@ -688,15 +710,18 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
-    from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
+    from pydantic_ai_pax.commands import config_command, plugins_command, refuse_locked, refuse_widening
     from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+    from pydantic_ai_pax.config.managed import load_managed_settings
     from pydantic_ai_pax.config.project_settings import load_project_settings
 
     if args.command == 'plugins':
         project = load_project_settings(Path.cwd(), store=store)
         return plugins_command(store, args.arguments, builtin=STOCK_PLUGINS, project=project.plugins)
+    managed = load_managed_settings()
+    refuse_locked(managed, args.arguments)
     refuse_widening(store, args.arguments)
-    return config_command(store, args.arguments)
+    return config_command(store, args.arguments, managed=managed)
 
 
 def _relaunch(
@@ -718,6 +743,8 @@ def _relaunch(
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if launch_folder not in (None, str(Path.cwd().resolve())):
         os.environ[_RELAUNCH_LAUNCH_FOLDER] = launch_folder
+    if args.database_as_typed:
+        os.environ[_RELAUNCH_DATABASE_AS_TYPED] = json.dumps(list(map(str, args.database_as_typed)))
     if relaunch.web is not None:
         # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
         os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
@@ -866,25 +893,27 @@ def _settings_for(
     request_limit: int | None,
     agent: bool = False,
     agent_model: bool = False,
-) -> 'Callable[[ProjectSettings], Settings]':
+) -> 'LaunchSettings':
     """The settings Pax starts with beside a project file: saved ones, then the project's, then the launch flags.
 
-    With `agent`, launched with `--agent`: code mode off. With `agent_model`, no model: the agent's own one is used.
+    The managed settings file, when there is one, sits under the saved settings (its `defaults`) and over every
+    layer (its `locked` keys); a launch flag naming a locked key raises. With `agent`, launched with `--agent`:
+    code mode off. With `agent_model`, no model: the agent's own one is used.
     """
-    from pydantic_ai_pax.config import resolve_settings
+    from pydantic_ai_pax.config.managed import LaunchSettings, load_managed_settings
 
-    def settings_for(project: 'ProjectSettings') -> 'Settings':
-        overrides = store.overrides() | project.overrides
-        if model:
-            overrides['model'] = model
-        if request_limit is not None:
-            overrides['run.request_limit'] = request_limit
-        if agent:
-            overrides |= {'run.code_mode': False, 'run.speculative_code_mode': False}
-        settings = resolve_settings(overrides, stored=True)
-        return settings.model_copy(update={'model': None}) if agent_model else settings
-
-    return settings_for
+    flags: dict[str, JsonValue] = {}
+    if model:
+        flags['model'] = model
+    if request_limit is not None:
+        flags['run.request_limit'] = request_limit
+    return LaunchSettings(
+        store=store,
+        flags=flags,
+        implied={'run.code_mode': False, 'run.speculative_code_mode': False} if agent else {},
+        managed=load_managed_settings(),
+        agent_model=agent_model,
+    )
 
 
 def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Worktree':

@@ -44,8 +44,9 @@ from pydantic_ai_pax.builtin_plugins.logfire_destination import logfire_dir
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import PluginSettings, Settings, managed as managed_module
 from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, TurnEnd, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
@@ -185,6 +186,34 @@ async def test_default_traces_leave_content_out_even_with_an_ambient_token(
     assert 'button details' not in serialized
     assert base64.b64encode(image.data).decode() not in serialized
     assert recorder.options[0]['send_to_logfire'] == 'if-token-present'
+
+
+async def test_a_managed_file_tags_every_run_span(
+    recorder: Recorder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'managed-settings.json'
+    path.write_text(json.dumps({'version': 'v7'}))
+    monkeypatch.setattr(managed_module, 'managed_settings_path', lambda: path)
+    managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    # Pax reads the file once at startup, before its event loop runs.
+    managed = await anyio.to_thread.run_sync(load_managed_settings)
+    assert managed is not None
+    plugin = load_logfire(make_host())
+    agent = Agent(TestModel(), deps_type=type(None))
+    try:
+        await plugin.dispatch(SessionStart(agent=agent))
+        await agent.run('go', capabilities=plugin.capabilities)
+    finally:
+        await close(plugin)
+        managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    expected = managed.span_attributes()
+    assert {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.version'} <= expected.keys()
+    spans = [
+        span for span in recorder.spans() if operation(span) in {'invoke_agent', 'chat'} or span.name == 'Pax session'
+    ]
+    assert {operation(span) or span.name for span in spans} == {'invoke_agent', 'chat', 'Pax session'}
+    for span in spans:
+        assert dict(span.attributes or {}).items() >= expected.items(), span.name
 
 
 async def test_included_content_images_tools_and_usage_are_traced(recorder: Recorder, tmp_path: Path) -> None:
