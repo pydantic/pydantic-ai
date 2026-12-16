@@ -869,17 +869,15 @@ messages, is held in memory only and isn't stored, also when the result is pickl
 [storing the full conversation](capabilities/compaction.md#storing-the-full-conversation). Run-local state used only
 while the agent is executing is not stored.
 
-A [`StreamedRunResult`][pydantic_ai.result.StreamedRunResult] reads its values off the stream that is
-producing them, so it lasts only as long as that stream. Once the stream has finished, take
-[`StreamedRunResult.result`][pydantic_ai.result.StreamedRunResult.result] to get the same run in settled
-form and store that:
+After the stream context exits successfully, use
+[`StreamedRunResult.result`][pydantic_ai.result.StreamedRunResult.result] to get and store the settled run:
 
 ```python {title="store a streamed run" test="skip - fragment: awaits at the top level, inside your own handler" lint="skip"}
 async with agent.run_stream('Tell me a joke.') as streamed:
     async for text in streamed.stream_text():
         print(text)
 
-    stored_json = StoredRun(result=streamed.result).model_dump_json()
+stored_json = StoredRun(result=streamed.result).model_dump_json()
 ```
 
 ### Loading untrusted history

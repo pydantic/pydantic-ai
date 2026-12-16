@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Self, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, cast, overload
 
 import anyio
 from pydantic import ValidationError
@@ -100,6 +100,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _reattempts: bool = field(default=True, repr=False)
     """Whether the consumer takes another attempt's stream after a rejected response. `run_stream()` doesn't: it hands
     out its result at the first attempt's final result."""
+    _terminally_rejected: bool = field(default=False, init=False, repr=False)
+    """Whether a hook rejected the response that `run_stream()` handed over."""
     _next_stream: NextOpenedStream | None = field(default=None, repr=False)
     """Awaited once a rejection of the finished model stream's response was reported, for the stream of the attempt
     the request step makes instead, which this stream then reads."""
@@ -661,6 +663,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             self._model_stream_finished = True
             if not (rejected := await self._rejected(self.response, cut_short=False)):
                 return
+            self._terminally_rejected = not self._reattempts
             yield rejected
             # Set along with `_rejection`, which reported the rejection this follows.
             assert self._next_stream is not None
@@ -810,43 +813,47 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         A settled result is for handing the run to code that outlives the stream, which is exactly
         when the span has closed and the ambient trace context is gone, so it cannot be read lazily.
         """
-        self._completion_raised = False
-        """Whether finishing the run raised or was cancelled after the stream was received in full.
-
-        `is_complete` is already `True` by then, and the output can't tell either: a validated output
-        can be `None`, and a tool call can fail after the output was validated.
-        """
+        self._completion_state: Literal['pending', 'failed'] | None = None
+        """The state of an unfinished completion callback. `is_complete` is already true while it runs."""
 
     @property
     def result(self) -> AgentRunResult[OutputDataT]:
         """This run as an [`AgentRunResult`][pydantic_ai.run.AgentRunResult], once the stream has finished.
 
-        A `StreamedRunResult` reads its values off the stream that is producing them, so it lives only as
-        long as that stream does. `AgentRunResult` is the settled form of the same run — the same output,
-        messages, usage and IDs — and it has a
-        [serialized shape](../message-history.md#storing-complete-run-results) you can store and load. Reach
-        for this to hand the run to code that outlives the stream.
+        `AgentRunResult` is the settled form of the streamed run and holds its output, messages, usage and IDs.
+        You can [store and load it](../message-history.md#storing-complete-run-results) for use after the stream.
+
+        A model request wrapper can still reject the response as the stream context exits. Read this property after
+        a successful exit when you need the wrapper's final verdict before using the result.
 
         Raises:
-            UserError: If the stream hasn't finished, was cancelled before producing an output, or the run
-                stopped before it finished, so the run has no settled output to settle on.
+            UserError: If the stream is still running or finishing, was cancelled before producing an output,
+                failed while finishing, or a model request hook rejected the streamed response.
         """
         from ._agent_graph import GraphAgentState
         from .run import AgentRunResult
 
-        if (run_result := self._run_result or self._settled) is not None:
-            return run_result
+        if self._run_result is not None:
+            return self._run_result
         elif self._stream_response is not None:
             if not self.is_complete:
                 raise exceptions.UserError(
                     'The run is still streaming, so it has no settled result yet. Await `stream_output()`, '
                     '`stream_text()`, `stream_response()` or `get_output()` first.'
                 )
-            elif self._completion_raised:
+            elif self._completion_state == 'pending':
+                raise exceptions.UserError('The run is still finishing, so it has no settled result yet.')
+            elif self._completion_state == 'failed':
                 raise exceptions.UserError(
                     'The run stopped before it finished, so this run has no settled result. The messages recorded '
                     'until it stopped are still available from `all_messages()`.'
                 )
+            elif self._stream_response._terminally_rejected:  # pyright: ignore[reportPrivateUsage]
+                raise exceptions.UserError(
+                    'A model request hook rejected the streamed response, so it has no settled result.'
+                )
+            elif self._settled is not None:
+                return self._settled
             output, output_tool_name = self._stream_response._settled_output()  # pyright: ignore[reportPrivateUsage]
             state, start = self._settled_from or (GraphAgentState(), 0)
             result = AgentRunResult(
@@ -1179,12 +1186,15 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         if message is not None:
             self._record_response(message)
         if self._on_complete is not None:
+            self._completion_state = 'pending'
             try:
                 await self._on_complete()
             # `BaseException`, as a run cancelled while it finishes didn't finish either.
             except BaseException:
-                self._completion_raised = True
+                self._completion_state = 'failed'
                 raise
+            else:
+                self._completion_state = None
 
     async def cancel(self) -> None:
         """Cancel local stream consumption and request provider shutdown.

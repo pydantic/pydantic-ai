@@ -19,6 +19,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
     ModelRetry,
+    OutputRetriesExceeded,
     RequestUsage,
     RunCancelled,
     RunContext,
@@ -28,10 +29,11 @@ from pydantic_ai import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, WrapModelRequestHandler
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import ModelRequest, TextPart, UserPromptPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.result import StreamedRunResult
@@ -359,16 +361,64 @@ async def test_settling_a_run_whose_tool_call_failed_after_the_output_is_refused
     )
 
     @agent.tool_plain
-    def record_answer() -> str:
+    async def record_answer() -> str:
+        assert streamed.is_complete
+        with pytest.raises(UserError, match='still finishing'):
+            streamed.result
         raise RuntimeError('Storage is down.')
 
     async with agent.run_stream('Answer') as streamed:
         with pytest.raises(RuntimeError, match='Storage is down'):
             await streamed.get_output()
 
-        assert streamed.is_complete
-        with pytest.raises(UserError, match='stopped before it finished'):
-            streamed.result
+    assert streamed.is_complete
+    with pytest.raises(UserError, match='stopped before it finished'):
+        streamed.result
+
+
+@pytest.mark.parametrize(
+    'late, retries',
+    [(False, 1), (True, 1), (True, 0)],
+    ids=['at-eof', 'at-context-exit', 'at-context-exit-with-no-retry-budget'],
+)
+async def test_settling_a_run_after_model_request_rejection_is_refused(late: bool, retries: int) -> None:
+    class RejectAtEOF(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            raise ModelRetry('Reject the response at EOF.')
+
+    class RejectAtContextExit(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            await handler(request_context)
+            raise ModelRetry('Reject the response at context exit.')
+
+    agent = Agent(
+        TestModel(custom_output_text='streamed'),
+        deps_type=type(None),
+        capabilities=[RejectAtContextExit() if late else RejectAtEOF()],
+        retries=retries,
+    )
+    streams: list[StreamedRunResult[None, str]] = []
+    error = UnexpectedModelBehavior if retries else OutputRetriesExceeded
+    match = 'hook rejected the streamed response' if retries else 'maximum output retries'
+    with pytest.raises(error, match=match):
+        async with agent.run_stream('Stream this') as streamed:
+            streams.append(streamed)
+            assert await streamed.get_output() == 'streamed'
+            assert streamed.is_complete
+            if late:
+                assert streamed.result.output == 'streamed'
+            else:
+                with pytest.raises(UserError, match='rejected'):
+                    streamed.result
+
+    [streamed] = streams
+    assert streamed.is_complete
+    with pytest.raises(UserError, match='rejected'):
+        streamed.result
 
 
 async def test_settling_a_run_cancelled_while_it_finishes_is_refused() -> None:
