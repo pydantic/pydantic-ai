@@ -726,20 +726,19 @@ class GoogleInteractionsModel(Model[Client]):
         The API takes the step only directly before a `user_input` step, and
         `Model.prepare_messages` leaves a system prompt in that position only (see the profile's
         `supports_system_prompts_before_user_turn`); it renders every other one as a `<system>` block. This never
-        renders a block itself.
+        renders a block itself: a request with no `user_input` step, which only messages `prepare_messages` didn't
+        place can have, sends its system prompts in `system_instruction` instead, as on models without the step.
         """
-        texts = [text for text in context.system_input if text]
-        context.system_input = []
+        prompts, context.system_input = context.system_input, []
+        texts = [text for text in prompts if text]
         if not texts:
             return
         at = next(
             (i for i in range(request_start, len(context.steps)) if context.steps[i].get('type') == 'user_input'), None
         )
         if at is None:
-            raise UserError(
-                'A mid-conversation system prompt needs a user prompt after it in its request. '
-                'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
-            )
+            context.instructions.extend(prompts)
+            return
         step: dict[str, JsonValue] = {'type': 'system_input', 'content': [{'type': 'text', 'text': '\n\n'.join(texts)}]}
         context.steps.insert(at, step)
 
@@ -748,7 +747,8 @@ class GoogleInteractionsModel(Model[Client]):
             raise _unprepared_part_error(part)
         match part:
             case SystemPromptPart():
-                (context.instructions if context.in_standing_prompt else context.system_input).append(part.content)
+                native = self._sends_system_prompts_before_user_turn and not context.in_standing_prompt
+                (context.system_input if native else context.instructions).append(part.content)
             case UserPromptPart():
                 if content := await self._map_user_prompt(part, context):
                     context.steps.append({'type': 'user_input', 'content': content})

@@ -14,7 +14,6 @@ from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
@@ -467,20 +466,56 @@ async def test_system_prompt_with_no_user_turn_is_a_system_block(
     assert 'system_input' not in [step['type'] for step in steps]
 
 
-async def test_unprepared_system_prompt_without_a_user_turn_is_refused(
-    allow_model_requests: None, hydrogen_model: GoogleInteractionsModel
+async def test_unprepared_system_prompt_without_a_user_turn_joins_the_system_instruction(
+    allow_model_requests: None, mock_google: MockGoogle, hydrogen_model: GoogleInteractionsModel
 ):
-    """The adapter never renders a `<system>` block itself, so a system prompt `prepare_messages` didn't place is an error.
+    """A system prompt `prepare_messages` didn't place has no `user_input` step to go before, so `system_instruction` carries it.
 
-    Not recorded: the error is raised before any request is sent, so there is no response to record.
+    The adapter never renders a `<system>` block itself, and the API takes a `system_input` step only right before a
+    `user_input` step. Not recorded: the claim is about the request we send.
     """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hi')]),
         ModelResponse(parts=[TextPart('Hello!')]),
         ModelRequest(parts=[SystemPromptPart('Be brief.')]),
     ]
-    with pytest.raises(UserError, match='needs a user prompt after it'):
-        await model_request(hydrogen_model, messages)
+    await model_request(hydrogen_model, messages)
+
+    body = mock_google.requests[-1]
+    assert body['system_instruction'] == snapshot('Be brief.')
+    steps = TypeAdapter(list[dict[str, JsonValue]]).validate_python(body['input'])
+    assert 'system_input' not in [step['type'] for step in steps]
+
+
+async def test_model_without_system_input_steps_keeps_system_prompts_in_the_system_instruction(
+    allow_model_requests: None, mock_google: MockGoogle
+):
+    """On a model whose profile doesn't take `system_input` steps, a later request's system prompt joins `system_instruction`.
+
+    `model_request` sends these messages unprepared, so the adapter itself must not send a `system_input` step.
+    Not recorded: the claim is about the request we send.
+    """
+    model = GoogleInteractionsModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle))
+        ),
+    )
+    await model_request(model, system_input_conversation())
+
+    body = mock_google.requests[-1]
+    assert body['system_instruction'] == snapshot("""\
+You are a support bot.
+
+Answer in French from now on.\
+""")
+    assert body['input'] == snapshot(
+        [
+            {'type': 'user_input', 'content': [{'type': 'text', 'text': 'Hi'}]},
+            {'type': 'model_output', 'content': [{'type': 'text', 'text': 'Hello!'}]},
+            {'type': 'user_input', 'content': [{'type': 'text', 'text': 'And now?'}]},
+        ]
+    )
 
 
 @pytest.mark.parametrize(
