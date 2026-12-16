@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -70,6 +71,7 @@ from .._adapter import (
     capability_load_delta_payload,
     compaction_part_from_payload,
     compaction_payload,
+    infer_name_from_caller,
     is_request_compaction_part,
     model_settings_delta_from_payload,
     model_settings_delta_payload,
@@ -321,6 +323,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         `preserve_file_data` is a deprecated alias for `allow_uploaded_files`.
         """
         allow_uploaded_files = resolve_allow_uploaded_files(allow_uploaded_files, preserve_file_data)
+        infer_name_from_caller(agent, infer_name, inspect.currentframe())
         return await super().dispatch_request(
             request,
             agent=agent,
@@ -338,7 +341,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             usage_limits=usage_limits,
             usage=usage,
             metadata=metadata,
-            infer_name=infer_name,
+            infer_name=False,
             toolsets=toolsets,
             capabilities=capabilities,
             on_complete=on_complete,

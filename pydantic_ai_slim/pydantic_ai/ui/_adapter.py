@@ -76,6 +76,8 @@ from ._messages_builder import MessagesBuilder
 from ._utils import get_ui_message_id, set_ui_message_id, without_ui_message_id
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from starlette.requests import Request
     from starlette.responses import Response, StreamingResponse
 
@@ -231,6 +233,16 @@ def resolve_allow_uploaded_files(
         stacklevel=stacklevel,
     )
     return preserve_file_data
+
+
+def infer_name_from_caller(agent: AbstractAgent[Any, Any], infer_name: bool, frame: FrameType | None) -> None:
+    """Infer `agent`'s name against the caller of the function whose `inspect.currentframe()` is `frame`.
+
+    A wrapper around `Agent.run*` calls this and then forwards `infer_name=False`: the agent run would
+    otherwise look the agent up in the wrapper's own frame instead of the application's.
+    """
+    if infer_name and agent.name is None:
+        agent._infer_name(frame)  # pyright: ignore[reportPrivateUsage]
 
 
 _COMPACTION_PART_ADAPTER = TypeAdapter(CompactionPart)
@@ -1534,12 +1546,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
             workspace: Optional [workspace](../../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
         """
-        # `run_stream_events` infers the agent name against its own caller, which is this method
-        # instead of the user's adapter call site, so resolve the name here and stop the inner call
-        # from re-inferring.
-        if infer_name and self.agent.name is None:
-            self.agent._infer_name(inspect.currentframe())  # pyright: ignore[reportPrivateUsage]
-            infer_name = False
+        infer_name_from_caller(self.agent, infer_name, inspect.currentframe())
         if conversation_id is None:
             conversation_id = self.conversation_id
         self._check_conversation_store_run(message_history, conversation_id, usage)
@@ -1612,7 +1619,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 usage_limits=usage_limits,
                 usage=usage,
                 metadata=metadata,
-                infer_name=infer_name,
+                infer_name=False,
                 toolsets=toolsets,
                 capabilities=run_capabilities,
                 workspace=workspace,
@@ -1678,11 +1685,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             on_cancel: Optional callback function called when the agent run ends in first-party cancellation.
                 The callback receives the [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] and can optionally yield additional protocol-specific events.
         """
-        # See `run_stream_native`: resolve the name against this method's caller and stop the inner
-        # calls from re-inferring against an adapter-internal frame.
-        if infer_name and self.agent.name is None:
-            self.agent._infer_name(inspect.currentframe())  # pyright: ignore[reportPrivateUsage]
-            infer_name = False
+        infer_name_from_caller(self.agent, infer_name, inspect.currentframe())
         return self.transform_stream(
             self.run_stream_native(
                 output_type=output_type,
@@ -1699,7 +1702,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 usage_limits=usage_limits,
                 usage=usage,
                 metadata=metadata,
-                infer_name=infer_name,
+                infer_name=False,
                 toolsets=toolsets,
                 capabilities=capabilities,
                 workspace=workspace,
@@ -1814,6 +1817,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 'you can use the `ui` optional group — `pip install "pydantic-ai-slim[ui]"`'
             ) from e
 
+        infer_name_from_caller(agent, infer_name, inspect.currentframe())
+
         try:
             # The DepsT and OutputDataT come from `agent`, not from `cls`; the cast is necessary to explain this to pyright
             adapter = cast(
@@ -1859,7 +1864,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 usage_limits=usage_limits,
                 usage=usage,
                 metadata=metadata,
-                infer_name=infer_name,
+                infer_name=False,
                 toolsets=toolsets,
                 capabilities=capabilities,
                 workspace=workspace,

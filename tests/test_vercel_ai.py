@@ -174,6 +174,7 @@ with try_import() as starlette_import_successful:
     from pydantic_ai.ui.vercel_ai.response_types import (
         BaseChunk,
         DataChunk,
+        DoneChunk,
         ErrorChunk,
         FileChunk,
         SourceDocumentChunk,
@@ -4901,6 +4902,53 @@ async def test_run_stream_with_explicit_deferred_tool_results():
 
 
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
+def _hello_request() -> SubmitMessage:
+    return SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+
+
+async def test_run_stream_infers_agent_name_from_caller():
+    """The name comes from the caller's variable, not from the adapter's own frames, where the agent is `self.agent`."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream()]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+
+async def test_run_stream_native_infers_agent_name_from_caller():
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert isinstance(events[-1], AgentRunResultEvent)
+    assert served.name == 'served'
+
+
+async def test_dispatch_request_infers_agent_name_from_caller():
+    """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter."""
+    served = Agent(model=TestModel())
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=served)
+
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+
 async def test_adapter_dispatch_request():
     agent = Agent(model=TestModel())
     request = SubmitMessage(
