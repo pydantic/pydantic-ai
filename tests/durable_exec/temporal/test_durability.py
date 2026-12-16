@@ -4092,6 +4092,90 @@ async def test_durability_per_step_drop_deactivates_at_the_same_step_when_the_wo
     assert _per_step_hook_calls == first
 
 
+_group_hooks: list[tuple[int, str, str]] = []
+
+
+class _GroupChild(AbstractCapability[None]):
+    def __init__(self, label: str) -> None:
+        self.id = self.label = label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _group_hooks.append((ctx.run_step, 'activate', self.label))
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _group_hooks.append((ctx.run_step, 'deactivate', self.label))
+
+
+_wrapped_group = WrapperCapability[None](
+    wrapped=CombinedCapability[None](
+        [_GroupChild('one'), _GroupChild('two')], id='group', description='A group.', defer_loading=True
+    )
+)
+
+
+def _reload_group_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) in (1, 5):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    if len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_reload_group_agent = Agent(
+    FunctionModel(_reload_group_model),
+    name='reload_group_agent',
+    capabilities=[
+        DynamicCapability[None](
+            lambda ctx: None if ctx.run_step == 2 else _wrapped_group, per_run_step=True, id='per_step'
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+    tools=[checkpoint],
+    deps_type=type(None),
+)
+
+
+@workflow.defn
+class ReloadGroupWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _reload_group_agent.run(prompt)).output
+
+
+@pytest.mark.moves_cache_prefix(reason='the loaded group leaves at step two and returns at step three')
+async def test_wrapped_group_drop_and_reload_replay_each_child_once_per_activation(client: Client):
+    _group_hooks.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ReloadGroupWorkflow],
+        plugins=[AgentPlugin(_reload_group_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            ReloadGroupWorkflow.run, args=['hi'], id=f'reload-group-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    first = list(_group_hooks)
+    assert first == [
+        (1, 'activate', 'one'),
+        (1, 'activate', 'two'),
+        (2, 'deactivate', 'two'),
+        (2, 'deactivate', 'one'),
+        (3, 'activate', 'one'),
+        (3, 'activate', 'two'),
+        (4, 'deactivate', 'two'),
+        (4, 'deactivate', 'one'),
+    ]
+    _group_hooks.clear()
+    history = await handle.fetch_history()
+    replay = await Replayer(
+        workflows=[ReloadGroupWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _group_hooks == first
+
+
 # --- A durable hook behind a `WrapperCapability` ---
 
 _WRAPPED_HOOKS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
