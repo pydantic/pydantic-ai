@@ -149,7 +149,7 @@ A delegation counts once it reaches the delegate tool, after every capability's 
 
 A delegation over budget gets the budget-exhausted message as its result, as when the delegate tool returns it: every capability's tool hooks see it, and the run's usage counts the call. New durable runs skip the delegate tool's durable unit for these calls.
 
-Durable runs recorded before this change keep running the delegate tool's durable unit for over-budget calls, and the call is refused inside it. If you customize Temporal's `run_context_type`, keep every field `super().serialize_run_context(ctx)` returns and delegate deserialization to `super()`: `TemporalDurability` raises a `UserError` before dispatching a refused delegation whose refusal doesn't survive serialization.
+A durable run recorded by an earlier release, which ran the delegate tool's durable unit for over-budget calls, keeps running it for them after you upgrade, and the call is refused inside it. If you customize Temporal's `run_context_type`, keep every field `super().serialize_run_context(ctx)` returns and delegate deserialization to `super()`: `TemporalDurability` raises a `UserError` before dispatching a refused delegation whose refusal doesn't survive serialization.
 
 ## Per-delegation model selection
 
