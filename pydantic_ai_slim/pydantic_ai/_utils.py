@@ -1202,8 +1202,6 @@ def _unique_def_name(name: str, schema: dict[str, Any], all_defs: dict[str, dict
     if title := schema.get('title'):
         new_name = f'{title}_{name}'
 
-    # The name is written into a `$ref`, which resolving percent-decodes, so it holds no `%` (a `title` can).
-    new_name = new_name.replace('%', '_')
     i = 1
     original_new_name = new_name
     new_name = f'{new_name}_{i}'
