@@ -1,6 +1,5 @@
 """Pax lists its docs as one deferred capability, then reads them only on demand."""
 
-import inspect
 from collections.abc import AsyncIterator
 from importlib.resources import files
 from io import StringIO
@@ -31,6 +30,7 @@ from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_agent
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.customization import customization_guide
 from pydantic_ai_pax.pax_docs import CAPABILITY_ID, PaxDocs
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
@@ -43,6 +43,7 @@ CATALOG_LINE = f'- {CAPABILITY_ID}: Use when asked to customize Pax itself'
 async def test_workspace_defaults_follow_platform_support(supported: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.runtime.session.sys.platform', 'linux' if supported else 'win32')
     monkeypatch.setenv('OPENAI_API_KEY', 'held-back')
+    monkeypatch.setenv('DEEPINFRA_API_KEY', 'held-back')
     monkeypatch.setenv('CLAI_USER_VARIABLE', 'forwarded')
     agent = Agent(TestModel(custom_output_text='hello'), deps_type=type(None))
     session = Session(agent, deps=None)
@@ -61,17 +62,18 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
     assert workspace.env is not None
     assert workspace.env['CLAI_USER_VARIABLE'] == 'forwarded'
     assert 'OPENAI_API_KEY' not in workspace.env
+    assert 'DEEPINFRA_API_KEY' not in workspace.env
 
     loaded = load_plugin(RepoContextPlugin, PluginHost[None](name='repo_context', console=Console(), settings={}))
     if not supported:
         assert loaded.capabilities == ()
         return
-    # A plain capability function: core asks the workspace it might supply before any `for_run`.
-    [factory] = loaded.capabilities
-    assert not isinstance(factory, AbstractCapability)
-    capability = factory(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
-    assert inspect.isawaitable(capability)
-    assert isinstance(await capability, RepoContext)
+    per_run, _sentences = loaded.capabilities
+    assert isinstance(per_run, AbstractCapability)
+    run = await cast('AbstractCapability[None]', per_run).for_run(
+        RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    )
+    assert isinstance(run, RepoContext)
 
 
 def tool_returns(messages: list[ModelMessage]) -> list[object]:
@@ -228,6 +230,14 @@ async def test_loading_docs_does_not_read_docs_or_inject_the_guide(monkeypatch: 
     assert loaded.content is not None
     assert 'search_pax_docs' in loaded.content and 'read_pax_docs' in loaded.content
     assert '# Customizing Pax' not in loaded.content
+
+
+def test_guide_names_the_built_in_coder_as_it_ships() -> None:
+    """Guards the shipped guide's text against the built-in declaration; no model is called, so not a VCR test."""
+    guide = files('pydantic_ai_pax').joinpath('customization.md').read_text(encoding='utf-8')
+    [coder] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    assert f'{coder.factory} (built-in)' in guide
+    assert '/plugins add coder pydantic_ai_harness' not in guide
 
 
 async def test_guide_concise_example_reads_through_the_workspace(tmp_path: Path) -> None:

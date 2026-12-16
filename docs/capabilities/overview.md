@@ -20,7 +20,7 @@ Capabilities can be always-on or [loaded by the model on demand](on-demand.md): 
 
 ## Available capabilities
 
-Capabilities come from two packages, and they compose with each other and with capabilities you define. Core (`pydantic-ai`) ships the capabilities that require model or framework support: provider-native tools, provider APIs, and deep loop integration. **[Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/)**, the official capability library and harness for Pydantic AI, ships everything else, from single capabilities to [complete agents](https://pydantic.dev/docs/ai/harness/coder/). The **Package** column says which; every entry links to its documentation.
+Capabilities come from two packages, and they compose with each other and with capabilities you define. Core (`pydantic-ai`) ships the capabilities that require model or framework support: provider-native tools, provider APIs, and deep loop integration. **[Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/)**, the official capability SDK and harness for Pydantic AI, ships everything else, from single capabilities to [complete agents](https://pydantic.dev/docs/ai/harness/coder/). The **Package** column says which; every entry links to its documentation.
 
 ### Harnesses
 
@@ -48,9 +48,10 @@ Where the agent runs commands and keeps files: this machine, a container, or a s
 | [Modal Sandbox](https://pydantic.dev/docs/ai/harness/modal-sandbox/) | Harness | Commands and files in an isolated [Modal](https://modal.com) cloud sandbox |
 | [E2B Sandbox](https://pydantic.dev/docs/ai/harness/e2b-sandbox/) | Harness | Commands and files in an isolated [E2B](https://e2b.dev) cloud sandbox |
 | [Daytona Sandbox](https://pydantic.dev/docs/ai/harness/daytona-sandbox/) | Harness | Commands and files in an isolated [Daytona](https://www.daytona.io) cloud sandbox |
-| [Render Sandbox](https://pydantic.dev/docs/ai/harness/render-sandbox/) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
+| [Render Sandboxes](https://pydantic.dev/docs/ai/harness/render-sandboxes/) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
 | [Sprites Sandbox](https://pydantic.dev/docs/ai/harness/sprites-sandbox/) | Harness | Commands and files in a persistent [Fly.io Sprite](https://sprites.dev) |
 | [boxd Sandbox](https://pydantic.dev/docs/ai/harness/boxd-sandbox/) | Harness | Commands and files in an isolated [boxd](https://boxd.sh) cloud machine |
+| [Bedrock AgentCore Sandbox](https://pydantic.dev/docs/ai/harness/bedrock-agentcore-sandbox/) | Harness | Commands and files in an [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) Code Interpreter session in your AWS account |
 | [SSH Workspace](https://pydantic.dev/docs/ai/harness/ssh-workspace/) | Harness | Commands and files on a remote host over your `ssh` client, as your SSH user; not sandboxed there |
 | [Bubblewrapped Workspace](https://pydantic.dev/docs/ai/harness/bubblewrap-sandbox/) | Harness | Wraps another workspace capability so its commands run in a Linux [bubblewrap](https://github.com/containers/bubblewrap) wrapper on that workspace's host (best-effort convenience, not a security boundary) |
 
@@ -110,6 +111,7 @@ Finding and reading things on the open web.
 | [Exa Agent](https://pydantic.dev/docs/ai/harness/exa-search/) | Harness | Delegate open-ended research to the Exa Agent API |
 | [You.com Search](https://pydantic.dev/docs/ai/harness/youdotcom/) | Harness | Web search and page reads via [You.com](https://you.com): query-relevant excerpts or full-page markdown |
 | [You.com Research](https://pydantic.dev/docs/ai/harness/youdotcom/) | Harness | Cited answers and multi-step research via the You.com Answer, Research, and Finance Research APIs |
+| [Firecrawl Search](../harness/firecrawl-search.md) | Harness | Web research via [Firecrawl](https://www.firecrawl.dev): search with query-relevant highlights or full-page markdown, and page scraping |
 | [Keenable Search](../harness/keenable-search.md) | Harness | Web research via [Keenable](https://keenable.ai): excerpted search and full-page reads, keyless and with no extra to install |
 | [Browser Use](https://pydantic.dev/docs/ai/harness/browser-use/) | Harness | Hand web tasks to an autonomous [browser-use](https://github.com/browser-use/browser-use) agent driving a real browser |
 | [CDP Browser](https://pydantic.dev/docs/ai/harness/cdp-browser/) | Harness | Drive a throwaway Chrome tab with raw DevTools Protocol commands, best from Code Mode |
@@ -123,8 +125,9 @@ How the agent thinks and divides the work.
 | Capability | Package | What it does |
 |---|---|---|
 | [Thinking](thinking.md) | Core | Provider-adaptive extended thinking at configurable effort |
+| [Adaptive Reasoning](https://pydantic.dev/docs/ai/harness/adaptive-reasoning/) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](https://pydantic.dev/docs/ai/harness/planning/) | Harness | Model-owned task plans with a cache-safe live reminder |
-| [Subagents](https://pydantic.dev/docs/ai/harness/subagents/) | Harness | Delegate self-contained tasks to named child agents |
+| [Sub-agents](https://pydantic.dev/docs/ai/harness/subagents/) | Harness | Delegate self-contained tasks to named child agents |
 | [Dynamic Workflow](https://pydantic.dev/docs/ai/harness/dynamic-workflow/) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](https://pydantic.dev/docs/ai/harness/advisor/) | Harness | Let an executor consult a stronger model mid-run |
 | [Background Tools](https://pydantic.dev/docs/ai/harness/background-tools/) | Harness | Run selected tools concurrently; results arrive as follow-up messages |
@@ -220,6 +223,7 @@ Core also ships capabilities for customizing the agent loop itself, mostly for p
 | [Select Model](select-model.md) | Core | Select a static or per-step model with a callable |
 | [Model Instructions](model-instructions.md) | Core | Add instructions per model, matched by name or with a callable |
 | [Model Fallback](model-fallback.md) | Core | Attempt other models when a request fails or its response is rejected |
+| [Model From Credentials](model-from-credentials.md) | Core | Pick the model from the provider credentials set when a run starts, falling back across them |
 | [Retry On Model Errors](retry-on-model-errors.md) | Core | Attempt the same model again when a request fails with a transient error |
 | [Resolve Model ID](resolve-model-id.md) | Core | Resolve custom, application-specific model IDs with a callable |
 | [Prepare Tools / Prepare Output Tools](prepare-tools.md) | Core | Filter or modify function and [output tool][pydantic_ai.output.ToolOutput] definitions per step |
@@ -317,7 +321,7 @@ Keep the namespace in a module-level constant and give it the capability's name 
 
 A capability publishes capability events specifically, and emitting an application [`CustomEvent`][pydantic_ai.messages.CustomEvent] from one raises a [`UserError`][pydantic_ai.exceptions.UserError]; see [Which event type do I use?](../agent.md#which-event-type) for the split. The payload cannot use the field names the envelope needs for itself: `data`, `capability_id`, `tool_call_id`, `tool_name`, and `event_kind` are rejected when the class is defined.
 
-Pydantic AI stamps the emitting capability's run id as `capability_id`. For a capability you gave an `id`, that is the `id`. For one you did not, it is a handle the framework mints for that run — `'<file_reader:4f3a9c>'` — which differs every run and must not be matched on; give the capability an explicit `id` if a subscriber needs to recognize it. Events emitted by its tools also receive `tool_call_id` and `tool_name`. They surface on the [agent run event stream](../agent.md#streaming-all-events) but are internal coordination signals, so UI adapters do not forward them by default. A protocol adapter can override [`handle_capability_event()`][pydantic_ai.ui.UIEventStream.handle_capability_event] to map one onto its own protocol, building the payload itself as `CapabilityEvent` has no `to_payload()`. An application that wants to expose one to a frontend can instead listen for it with [`@agent.on_event`][pydantic_ai.agent.Agent.on_event] and emit an application `CustomEvent` carrying the public payload:
+When `capability_id` is unset, Pydantic AI stamps it with the emitting capability's run id. For a capability you gave an `id`, that is the `id`. For one you did not, it is a handle the framework mints for that run — `'<file_reader:4f3a9c>'` — which differs every run and must not be matched on; give the capability an explicit `id` if a subscriber needs to recognize the capability an event is attributed to. A capability can set `capability_id` itself to emit on another's behalf, so it records attribution, not a verified emitter: don't use it to decide what an event is allowed to do. Events emitted by its tools also receive `tool_call_id` and `tool_name`. They surface on the [agent run event stream](../agent.md#streaming-all-events) but are internal coordination signals, so UI adapters do not forward them by default. A protocol adapter can override [`handle_capability_event()`][pydantic_ai.ui.UIEventStream.handle_capability_event] to map one onto its own protocol, building the payload itself as `CapabilityEvent` has no `to_payload()`. An application that wants to expose one to a frontend can instead listen for it with [`@agent.on_event`][pydantic_ai.agent.Agent.on_event] and emit an application `CustomEvent` carrying the public payload:
 
 ```python {title="republish_capability_event.py"}
 from dataclasses import dataclass
@@ -474,7 +478,7 @@ Configure each side via the `native=` and `local=` kwargs. `native=` accepts `Tr
 !!! note "`None` on a capability with a `fallback_subagent_model`"
     [`XSearch`][pydantic_ai.capabilities.XSearch] and [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration] route unsupported models to a subagent instead of a local tool. Once a `fallback_subagent_model` is set, a factory returning `None` no longer omits anything: the subagent tool stays offered to the model, even one that supports the native tool, and calling it raises [`UserError`][pydantic_ai.exceptions.UserError] — see [X Search](x-search.md) and [Image Generation](image-generation.md).
 
-```python {title="provider_adaptive_tools.py" test="skip" lint="skip"}
+```python {title="provider_adaptive_tools.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import MCP, ImageGeneration, WebFetch, WebSearch, XSearch
 
@@ -504,7 +508,9 @@ agent = Agent(
 
 Some constraint fields require the native tool (the bundled local fallback can't enforce them) — passing them locks the capability to the native path. If the model doesn't support the native tool, or its native tool can't apply the constraint (see [restricting parameters](../native-tools.md#restricting-parameters)), the capability raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
-```python {title="constraints.py" test="skip" lint="skip"}
+```python {title="constraints.py" lint="skip"}
+from pydantic_ai.capabilities import WebFetch, WebSearch
+
 # Limit to 5 searches per run — requires native (the local fallback can't track call count)
 WebSearch(max_uses=5)
 
@@ -532,7 +538,7 @@ WebFetch(
 
 All five capabilities are subclasses of [`NativeOrLocalTool`][pydantic_ai.capabilities.NativeOrLocalTool], which you can use directly or subclass to build your own provider-adaptive tools. For example, to pair [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool] with a local fallback:
 
-```python {title="custom_native_or_local.py" test="skip" lint="skip"}
+```python {title="custom_native_or_local.py" test="skip - fragment: my_local_executor is a placeholder" lint="skip"}
 from pydantic_ai.native_tools import CodeExecutionTool
 from pydantic_ai.capabilities import NativeOrLocalTool
 

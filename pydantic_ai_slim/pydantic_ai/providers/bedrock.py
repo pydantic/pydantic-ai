@@ -760,8 +760,10 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         # Converse rejects `temperature`, `top_p` and `top_k` for these. Reasoning effort takes the Responses API
         # shape, `{'reasoning': {'effort': ...}}`: Converse rejects the flat `reasoning_effort` that gpt-oss takes as an
         # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra, GPT-6.1 Sol
-        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests).
-        return BedrockModelProfile(
+        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests). Converse has no
+        # mid-conversation system role, so the `<system>` blocks follow the OpenAI profile too: sealed on GPT-6.1 Sol.
+        openai_profile = openai_model_profile(model_name)
+        profile = BedrockModelProfile(
             # All ten accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra (at low and high
             # reasoning effort) and GPT-6 Luna (at low effort) answer wrong more often, and GPT-5.6 Luna take extra
             # requests to finish runs with both function tools and an output tool, so those three don't force tool
@@ -771,8 +773,15 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
             bedrock_supports_stop_sequences=False,
             bedrock_thinking_variant='openai_responses',
             supports_thinking=True,
-            thinking_always_enabled=openai_model_profile(model_name).get('thinking_always_enabled', False),
+            thinking_always_enabled=openai_profile.get('thinking_always_enabled', False),
+            # Their model cards say Converse rejects `document` blocks and an `image` inside a `toolResult` for these,
+            # so a tool's image goes in the following user content and a tool's document becomes a note.
+            bedrock_supported_media_kinds_in_tool_returns=frozenset(),
+            supports_document_input=False,
         )
+        if openai_profile.get('needs_sealed_system_blocks', False):
+            profile['needs_sealed_system_blocks'] = True
+        return profile
     # Keep other proprietary GPT models gated until their Converse support is confirmed.
     if not model_name.startswith('gpt-oss'):
         return BedrockModelProfile(bedrock_supported_on_converse=False)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -19,7 +19,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
-from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
+from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -35,6 +35,7 @@ from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
+from ._deactivation import raise_deactivation_errors
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -48,6 +49,8 @@ from .abstract import (
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
 )
 from .wrapper import WrapperCapability
 
@@ -304,9 +307,48 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for capability in self._dispatch
         )
 
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        return any(
+            capability._has_compact_history
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compaction_for(cap_ctx, scope)
+            for capability in self._dispatch
+        )
+
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return any(
+            (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_deferred_tool_calls(cap_ctx)
+            for capability in self._dispatch
+        )
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._hands_streamed_deferred_calls_to_handlers(ctx):
+                return False
+        return True
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_output_while_pending(ctx):
+                return False
+        return True
+
     @property
     def _can_supply_model(self) -> bool:
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
+
+    @property
+    def _can_wrap_model(self) -> bool:
+        return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
+            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+        )
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
+            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
@@ -343,7 +385,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return self._rebound(new_caps)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        return await self._resolve_children(ctx)
+
+    async def _resolve_children(
+        self, ctx: RunContext[AgentDepsT], retained: set[int] | None = None
+    ) -> AbstractCapability[AgentDepsT]:
         new_caps = await gather(*(c._for_run_keeping_authority(ctx) for c in self.capabilities))
+        # Track retained override children before rebinding flattens and sorts their replacements.
+        if retained is not None:
+            retained.update(
+                id(leaf)
+                for old, new in zip(self.capabilities, new_caps)
+                if id(old) in retained
+                for leaf in leaf_capabilities(new)
+            )
         if all(new is old for new, old in zip(new_caps, self.capabilities)):
             return self
         return self._rebound(new_caps)
@@ -424,8 +479,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
@@ -588,9 +649,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
+        # A group that wasn't loaded forwards its inactive context here: its members stay inactive too.
+        enclosing_inactive = ctx.capability_active is False
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                if enclosing_inactive:
+                    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
                 tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
+            else:
+                tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
     async def prepare_output_tools(
@@ -653,11 +720,21 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         If a child's `on_activate` raises, the children this call activated before it are deactivated again, so
         a failed activation leaves nothing of it behind.
         """
+        await self._activate(ctx)
+
+    async def _activate(self, ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
+        """Do what `on_activate` does, returning the children this call activated, in order."""
         activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
         newly_activated: list[AbstractCapability[AgentDepsT]] = []
         try:
             for capability in self._dispatch:
-                if id(capability) in activated or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                    continue
+                if id(capability) in activated:
+                    # Already active, but a combination it passes `on_activate` straight on to, like a per-step
+                    # `DynamicCapability`'s, can hold a deferred capability loaded since: activate that one now.
+                    if (inner := _activation_combination(capability)) is not None:
+                        newly_activated.extend(await inner._activate(cap_ctx))
                     continue
                 await capability.on_activate(cap_ctx)
                 activated[id(capability)] = capability
@@ -673,6 +750,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
                 ) from None
             raise
+        return newly_activated
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Deactivate every child the run activated, in reverse order of activation, then raise what failed.
@@ -685,10 +763,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         errors = await _deactivate_in_order(
             [capability for key, capability in reversed(activated.items()) if key in mine], ctx
         )
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise ExceptionGroup('`on_deactivate` failed for several capabilities', errors)
+        raise_deactivation_errors(errors)
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         for capability in self._dispatch:
@@ -946,6 +1021,31 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 result := await capability.compact_history(cap_ctx, request)
             ) is not None:
                 return result
+        return None
+
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+
+        Core calls it on the agent's root capability. A child that is, wraps or is part of one of those capabilities
+        compacts whole, and the others only on a fallback, after them.
+        """
+        if (scope := request.capabilities) is None:
+            return await self.compact_history(ctx, request)
+        # The scoped capabilities first, in dispatch order, then, on a fallback, the others, in dispatch order too.
+        others: list[tuple[AbstractCapability[AgentDepsT], RunContext[AgentDepsT]]] = []
+        for capability in self._dispatch:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                continue
+            if not _serves_compaction_for(capability, scope):
+                others.append((capability, cap_ctx))
+            elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
+                return result
+        if request.fallback:
+            for capability, cap_ctx in others:
+                if (result := await capability.compact_history(cap_ctx, request)) is not None:
+                    return result
         return None
 
     # --- Tool validate lifecycle hooks ---
@@ -1439,6 +1539,44 @@ def _settings_entry(
     return cap_settings
 
 
+def _activation_combination(capability: AbstractCapability[AgentDepsT]) -> CombinedCapability[AgentDepsT] | None:
+    """The combination that `capability`'s `on_activate` only passes on to, through wrappers that don't override it.
+
+    Activating that combination again activates only what in it isn't active yet, so it's safe for a recorded one.
+    """
+    while isinstance(capability, WrapperCapability) and type(capability).on_activate is WrapperCapability.on_activate:
+        capability = capability.wrapped
+    return capability if isinstance(capability, CombinedCapability) else None
+
+
+def _dispatch_tree(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
+    """`capability` and every capability it dispatches its hooks to, through wrappers and combinations."""
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _dispatch_tree(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability._dispatch:  # pyright: ignore[reportPrivateUsage]
+            yield from _dispatch_tree(child)
+
+
+async def deactivate_departed(ctx: RunContext[AgentDepsT]) -> None:
+    """Deactivate each activated capability the run no longer has, as a per-step `DynamicCapability` drops one.
+
+    In reverse order of activation and shielded from cancellation, each dropped from the run's activation record, so
+    loading it again activates it again. Every one is deactivated, and what their `on_deactivate` raised is raised
+    afterwards, as at the end of the run.
+    """
+    activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    root = ctx.root_capability
+    assert root is not None, 'a run step has its root capability'
+    present = {id(capability) for capability in _dispatch_tree(root)}
+    departed = [capability for key, capability in reversed(activated.items()) if key not in present]
+    errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        errors = await _deactivate_in_order(departed, ctx)
+    raise_deactivation_errors(errors)
+
+
 async def _deactivate_in_order(
     capabilities: Iterable[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT]
 ) -> list[Exception]:
@@ -1448,7 +1586,9 @@ async def _deactivate_in_order(
     """
     errors: list[Exception] = []
     for capability in list(capabilities):
-        ctx._activated_capabilities.pop(id(capability), None)  # pyright: ignore[reportPrivateUsage]
+        # An earlier wrapper may already have deactivated this child through its group.
+        if ctx._activated_capabilities.pop(id(capability), None) is None:  # pyright: ignore[reportPrivateUsage]
+            continue
         try:
             await capability.on_deactivate(_ctx_for_cap(capability, ctx))
         except Exception as error:
@@ -1469,6 +1609,34 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+async def _prepare_unloaded_capability_tools(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """Run an unloaded deferred capability's `prepare_tools` over the tools listed before the load that claim it.
+
+    Its own toolsets aren't listed until it's active, so these are tools listed outside it whose `capability_id` is
+    the capability's. They're offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once
+    loaded: a tool it hides isn't offered and a description it rewrites is the one sent. It sees only those tools,
+    inactive: it governs the others only once it's loaded.
+    """
+    own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
+    if own_position is None:
+        return tool_defs
+    others = [d for d in tool_defs if d.capability_id != capability.id]
+    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
+    own = [d for d in tool_defs if d.capability_id == capability.id]
+    prepared = await capability.prepare_tools(cap_ctx, own)
+    # It sees only its own tools, so it can't bring back one a permission filter removed ahead of it.
+    if unknown := {d.name for d in prepared} - {d.name for d in own}:
+        raise UserError(
+            f'Capability {capability.id!r} returned tools it was not given from `prepare_tools` before it was loaded: '
+            f'{sorted(unknown)}. Before the load it can only hide or rewrite its own tools.'
+        )
+    # Whatever it returns stays gated by the capability until it's loaded, and out of the provider's search corpus.
+    prepared = [replace(d, capability_id=capability.id, defer_loading=True, with_native=None) for d in prepared]
+    return [*others[:own_position], *prepared, *others[own_position:]]
 
 
 def _replace_capability_context(

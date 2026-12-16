@@ -53,6 +53,10 @@ The line asks the workspace for its directory with `working_dir()`. A sandbox th
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/announce_working_directory/).
 
+## Telemetry
+
+`AnnounceWorkingDirectory` emits no spans, events, or callbacks. It adds one line to the model's instructions, which the `chat` span records. To state the directory it asks the workspace, which starts a sandbox that isn't running yet (see [Starting a sandbox](#starting-a-sandbox)); that work happens before the first request, outside any tool call.
+
 ## API reference
 
 ::: pydantic_ai_harness.AnnounceWorkingDirectory

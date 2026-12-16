@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 
-const source = fs.readFileSync(path.join(__dirname, '../workflows/shared/engine-zai.md'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../workflows/shared/engine-refuseless.md'), 'utf8');
 const body = source.split('      script: |\n')[1].split('\nsafe-outputs:')[0]
   .split('\n').map(line => line.replace(/^ {8}/, '')).join('\n');
 const execute = new (Object.getPrototypeOf(async function () {}).constructor)('require', 'process', 'fetch', 'core', body);
