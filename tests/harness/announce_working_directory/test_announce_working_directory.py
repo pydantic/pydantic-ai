@@ -41,8 +41,8 @@ def _lines(model: TestModel) -> list[str]:
 _LINE = re.compile(r'The working directory is `[^`]+`\.')
 
 
-def _load_then_finish(stated: list[list[str]]) -> FunctionModel:
-    """A model that loads the `shell` capability on a run's first request, recording the working-directory lines it was sent.
+def _load_then_finish(stated: list[list[str]], capability_id: str) -> FunctionModel:
+    """A model that loads `capability_id` on a run's first request, recording the working-directory lines it was sent.
 
     It answers once the load is answered, so every run takes two requests, a continued one too: its load finds the
     capability already active.
@@ -68,7 +68,7 @@ def _load_then_finish(stated: list[list[str]]) -> FunctionModel:
         last = messages[-1]
         if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
             return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'shell'})])
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': capability_id})])
 
     return FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))
 
@@ -103,7 +103,7 @@ class TestAnnounceWorkingDirectory:
         'capability',
         [
             pytest.param(lambda: Shell[None](id='shell', defer_loading=True), id='shell'),
-            pytest.param(lambda: FileSystem[None](id='shell', defer_loading=True), id='file-system'),
+            pytest.param(lambda: FileSystem[None](id='file_system', defer_loading=True), id='file-system'),
         ],
     )
     async def test_a_deferred_capability_starts_the_workspace_at_the_load(
@@ -118,7 +118,9 @@ class TestAnnounceWorkingDirectory:
                 asked.append(len(stated))
                 return await super().working_dir()
 
-        agent = Agent(_load_then_finish(stated), deps_type=type(None), capabilities=[capability()])
+        deferred = capability()
+        assert deferred.id is not None
+        agent = Agent(_load_then_finish(stated, deferred.id), deps_type=type(None), capabilities=[deferred])
         result = await agent.run('go', workspace=Counting(tmp_path))
         line = f'The working directory is `{tmp_path.resolve()}`.'
         # The request that loads it has seen no line and the workspace hasn't started; the next one has the line.
@@ -131,7 +133,7 @@ class TestAnnounceWorkingDirectory:
             for part in message.parts
             if isinstance(part, InstructionDeltaPart)
         ]
-        assert delta.id == InstructionId(CapabilityInstructionSource('shell'))
+        assert delta.id == InstructionId(CapabilityInstructionSource(deferred.id))
 
         # A later run with the load in its history carries the same block on each of its requests. The capability is
         # active from the start, so the workspace is asked once, at the run's start, and not again for the next request.
@@ -151,13 +153,14 @@ class TestAnnounceWorkingDirectory:
             'file-system': FileSystem[None](id='eager_file_system'),
         }
         deferred = (
-            FileSystem[None](id='shell', defer_loading=True)
+            FileSystem[None](id='file_system', defer_loading=True)
             if always_on == 'shell'
             else Shell[None](id='shell', defer_loading=True)
         )
+        assert deferred.id is not None
         stated: list[list[str]] = []
         agent = Agent(
-            _load_then_finish(stated),
+            _load_then_finish(stated, deferred.id),
             deps_type=type(None),
             capabilities=[capabilities[always_on], deferred],
         )
@@ -168,7 +171,7 @@ class TestAnnounceWorkingDirectory:
     async def test_a_deferred_capability_whose_workspace_is_gone_leaves_the_line_out(self, tmp_path: Path) -> None:
         stated: list[list[str]] = []
         agent = Agent(
-            _load_then_finish(stated),
+            _load_then_finish(stated, 'shell'),
             deps_type=type(None),
             capabilities=[Shell[None](id='shell', defer_loading=True)],
         )
@@ -184,7 +187,7 @@ class TestAnnounceWorkingDirectory:
 
         stated: list[list[str]] = []
         agent = Agent(
-            _load_then_finish(stated),
+            _load_then_finish(stated, 'shell'),
             deps_type=type(None),
             capabilities=[Shell[None](id='shell', defer_loading=True)],
         )
