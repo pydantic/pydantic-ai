@@ -1473,6 +1473,10 @@ def test_strip_markdown_fences():
     assert strip_markdown_fences('```json\r\n{"foo": "ba', partial=True) == '{"foo": "ba'
     assert strip_markdown_fences('```json\n{"foo": "ba') == '```json\n{"foo": "ba'
     assert (
+        strip_markdown_fences('```json\n{"a": 1\n```json\n{"b": 2', partial=True)
+        == '```json\n{"a": 1\n```json\n{"b": 2'
+    )
+    assert (
         strip_markdown_fences('{"foo": "```json\\n{"foo": "bar"}\\n```"}')
         == '{"foo": "```json\\n{"foo": "bar"}\\n```"}'
     )
