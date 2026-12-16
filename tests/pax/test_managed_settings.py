@@ -188,7 +188,8 @@ def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
     assert managed.span_attributes() == {
         'pax.managed.source': f'file:{path}',
         'pax.managed.fingerprint': managed.fingerprint,
-        'pax.managed.locked_ok': str(managed.locked_down).lower(),
+        # Left out on Windows, where Pax can't tell whether the file is locked down.
+        **({} if managed.locked_down is None else {'pax.managed.locked_ok': str(managed.locked_down).lower()}),
         'pax.managed.version': 'v1',
     }
     assert managed.listing() == [
@@ -484,7 +485,8 @@ def test_pax_config_reads_the_managed_file(run_cli: CliRunner, point_at: PointAt
 def test_config_show_lists_managed_keys_first_and_warns_when_not_locked_down(
     tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000, raising=False)
     monkeypatch.setattr(os, 'access', answers(True))
     managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'auto'}})
     shown = config_command(store, ['show'], managed=managed)
@@ -868,7 +870,11 @@ async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path
         assert dict(span.attributes or {}).items() >= attributes.items(), span.name
 
 
-def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(tmp_path: Path) -> None:
+def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000, raising=False)
     attributes = loaded(tmp_path, {}).span_attributes()
     assert set(attributes) == {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.locked_ok'}
     assert attributes['pax.managed.locked_ok'] in {'true', 'false'}
