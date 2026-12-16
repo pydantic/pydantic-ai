@@ -3068,6 +3068,26 @@ class TestAtomicFileWrites:
         await store.register_run(record)
         assert await store.get_run(run_id='r1') == record
 
+    async def test_duplicate_registration_still_fails_if_the_run_record_is_removed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = FileStepStore(tmp_path)
+        register = store.register_run
+
+        async def register_and_remove_winner(record: RunRecord) -> None:
+            await FileStepStore(tmp_path).register_run(RunRecord(run_id=record.run_id, conversation_id='winner'))
+            try:
+                await register(record)
+            except ValueError:
+                await anyio.to_thread.run_sync((tmp_path / record.run_id / 'run.json').unlink)
+                raise
+
+        monkeypatch.setattr(store, 'register_run', register_and_remove_winner)
+        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
+        with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
+            await agent.run('register a run')
+        assert await store.get_run(run_id='r1') is None
+
     async def test_writes_leave_no_temporary_residue(self, tmp_path: Path) -> None:
         store = FileStepStore(tmp_path, media_store=None)
         await store.register_run(RunRecord(run_id='r1', conversation_id='conv'))
