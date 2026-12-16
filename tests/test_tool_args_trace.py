@@ -431,9 +431,9 @@ def test_a_bytes_argument_is_never_encoded_while_tracing(monkeypatch: pytest.Mon
     """A large payload costs milliseconds to encode, and a call is snapshotted several times."""
     encoded: list[object] = []
 
-    def encode(value: Any, *, warnings: bool = True) -> str:
+    def encode(value: Any) -> str:
         encoded.append(value)
-        return serialize_any(value, warnings=warnings)
+        return serialize_any(value)
 
     monkeypatch.setattr(_tool_args_trace, 'serialize_any', encode)
     payload = b'\xff' * 1024

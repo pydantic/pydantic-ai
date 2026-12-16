@@ -104,7 +104,7 @@ def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
     if issubclass(cls, Iterator):
         # Serializing a one-shot iterator, such as pydantic's `Iterable[int]` argument, would drain it before the tool runs.
         return _Opaque(value, '[iterator]')
-    return _Opaque(value, serialize_any(value, warnings=False))
+    return _Opaque(value, serialize_any(value))
 
 
 def _subclass_items(value: Any) -> dict[str, Any] | None:
@@ -137,7 +137,7 @@ def _snapshot(args: Mapping[str, Any] | None) -> _Comparable:
 
 def _json_snapshot(args: Mapping[str, Any] | None) -> JsonValue:
     """The arguments as JSON values, with a string a JSON encoder cannot take left as it is."""
-    return {str(key): serialize_any(value, warnings=False) for key, value in (args or {}).items()}
+    return {str(key): serialize_any(value) for key, value in (args or {}).items()}
 
 
 def _model_json(call: ToolCallPart) -> JsonValue:
