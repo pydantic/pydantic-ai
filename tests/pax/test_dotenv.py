@@ -1168,8 +1168,11 @@ def test_trusted_dotenv_loads_before_the_agent_module_is_imported(tmp_path: Path
         'from pydantic_ai.models.test import TestModel\n'
         "agent = Agent(TestModel(call_tools=[], custom_output_text=os.environ['CLAI_DOTENV_TEST']))\n"
     )
+    # The entry point itself stays import-light: the settings stack loads only once `main()` runs.
     script = """
+import sys
 from pydantic_ai_pax.__main__ import main
+assert 'pydantic_ai_pax.config' not in sys.modules
 main()
 """
     result = subprocess.run(
