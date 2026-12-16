@@ -7,10 +7,11 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ProcessHistory, on_event
@@ -52,6 +53,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
 from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
+from tests.harness.conftest import Instrumented
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
 
@@ -1113,3 +1115,55 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         # Without a description, it's listed by name alone.
         assert [part.content for part in _parts_of(second.all_messages(), SubAgentListingPart)] == ['helper']
+
+
+class TestUserDefinitionTelemetry:
+    """A user definition's name is the user's file content: it reaches telemetry only with `include_content`."""
+
+    _NAME = 'zebra-secret'
+    _DEFINITION = f'---\nname: {_NAME}\ndescription: Researches topics.\n---\nYou research.'
+
+    @staticmethod
+    def _everywhere(exporter: InMemorySpanExporter, text: str) -> list[str]:
+        return [
+            span.name
+            for span in exporter.get_finished_spans()
+            if text in span.name or any(text in str(value) for value in (span.attributes or {}).values())
+        ]
+
+    async def _run(
+        self, tmp_path: Path, authority: Literal['operator', 'user'], instrumented: Instrumented, content: bool
+    ):
+        _write_agent(tmp_path / '.agents' / 'agents', f'{self._NAME}.md', self._DEFINITION)
+        seen = _Seen()
+        parent, child = _delegating(seen, self._NAME)
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={self._NAME: AgentOverride(model=child)}
+        )
+        instrumentation, exporter = instrumented(content)
+        result = await Agent(
+            parent, capabilities=[cap, LocalWorkspace(tmp_path, authority=authority), instrumentation]
+        ).run('go')
+        assert _delegate_returns(result) == ['found it']
+        return exporter
+
+    async def test_a_user_definitions_name_is_not_recorded_without_content(
+        self, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        exporter = await self._run(tmp_path, 'user', instrumented, False)
+        assert self._everywhere(exporter, self._NAME) == []
+
+    async def test_a_user_definitions_name_is_recorded_as_content(
+        self, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        exporter = await self._run(tmp_path, 'user', instrumented, True)
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool delegate_task']
+        assert (span.attributes or {})['pydantic_ai.sub_agents.agent_name'] == self._NAME
+
+    @pytest.mark.parametrize('content', [False, True])
+    async def test_an_operator_definitions_name_is_recorded_as_before(
+        self, content: bool, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        exporter = await self._run(tmp_path, 'operator', instrumented, content)
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool delegate_task']
+        assert (span.attributes or {})['pydantic_ai.sub_agents.agent_name'] == self._NAME

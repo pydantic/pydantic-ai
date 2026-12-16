@@ -401,6 +401,11 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
     or `None` when its agent has them as its own (`DynamicAgents.instructions_authority='operator'`)."""
 
 
+@dataclass(frozen=True)
+class _UserSubAgent(SubAgent[AgentDepsT]):
+    """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
+
+
 @dataclass
 class RecordedDelegation:
     """A delegation's result as a durable engine records it, with a `ModelRetry` carried as data."""
@@ -1430,7 +1435,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _telemetry(self, ctx: RunContext[AgentDepsT]) -> TaskTelemetry:
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
-        configured = {*self._agents, *self._remote, *([SELF_AGENT_NAME] if self._include_self else [])}
+        # A user definition's name came from a file the user controls, so it is content like a created agent's.
+        configured = {
+            *(name for name, sub_agent in self._agents.items() if not isinstance(sub_agent, _UserSubAgent)),
+            *self._remote,
+            *([SELF_AGENT_NAME] if self._include_self else []),
+        }
         if (owner := DelegationTasks.current()) is not None:
             # The application gave a bound owner its agents, which resolve before this toolset's.
             configured.update(owner.agents)

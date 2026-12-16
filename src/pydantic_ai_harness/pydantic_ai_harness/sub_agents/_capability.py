@@ -64,6 +64,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
+    _UserSubAgent,  # pyright: ignore[reportPrivateUsage]
     at_max_depth,
 )
 
@@ -584,14 +585,16 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         agent = Agent(
             model,
             deps_type=object,
-            name=name,
+            # A user definition's name is its file's content: the agent keeps no name of its own, so tracing never
+            # records it, and `SubAgent` carries the name it's delegated to by.
+            name=name if source is None else None,
             description=parsed.description if source is None else None,
             instructions=(parsed.body or None) if source is None else None,
             model_settings=ModelSettings(thinking=effort) if effort is not None else None,
             toolsets=toolsets,
             capabilities=capabilities or None,
         )
-        return SubAgent(agent)
+        return SubAgent(agent) if source is None else _UserSubAgent(agent, name=name)
 
     def _disk_toolsets(
         self, name: str, tool_names: Sequence[str], *, user_level: bool
