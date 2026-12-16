@@ -87,6 +87,28 @@ class TestConcurrencyLimiter:
         limiter.release()
         assert limiter.running_count == 0
 
+    @pytest.mark.parametrize('max_queued', [0, 1])
+    async def test_cancelled_acquire_does_not_enter_queue(self, max_queued: int):
+        """Deliver pending cancellation before local queue admission, without a provider request."""
+        limiter = ConcurrencyLimiter(max_running=1, max_queued=max_queued)
+        started = anyio.Event()
+
+        async def cancelled():
+            with anyio.CancelScope() as scope:
+                started.set()
+                scope.cancel()
+                await limiter.acquire('cancelled caller')
+            assert scope.cancelled_caught
+
+        async with get_concurrency_context(limiter, 'holder'):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(cancelled)
+                await started.wait()
+                assert limiter.waiting_count == 0
+
+        assert limiter.available_count == 1
+        assert limiter.waiting_count == 0
+
     @pytest.mark.parametrize('anyio_backend', ['asyncio'])
     async def test_cancel_after_slot_handoff(self, anyio_backend: str):
         """Cancelling a queued task after a slot is handed to it gives the slot back."""

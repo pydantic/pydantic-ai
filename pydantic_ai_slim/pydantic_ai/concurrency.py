@@ -205,6 +205,10 @@ class ConcurrencyLimiter(AbstractConcurrencyLimiter):
         """
         from .exceptions import ConcurrencyLimitExceeded
 
+        # Deliver pending cancellation before admission when no slot is available.
+        if self._limiter.value == 0 and anyio.get_current_task().has_pending_cancellation():
+            await anyio.lowlevel.checkpoint()
+
         # Try to acquire immediately without blocking
         try:
             self._limiter.acquire_nowait()
