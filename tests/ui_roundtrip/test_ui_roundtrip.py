@@ -399,8 +399,6 @@ class Scenario:
     prompts: tuple[str, ...] = ('Question 1', 'Question 2')
     canonical_system: str | None = None
     """The `canonical_system` the script's streamed responses carry, as a provider model's do."""
-    server_held_warnings: tuple[str, ...] = ()
-    """`filterwarnings` specs for warnings a server-held run of the scenario emits, each with its reason beside it."""
     gaps: dict[GapKey, str] = field(default_factory=dict[GapKey, str])
     """Known round-trip losses, as `(property, path, protocol)` -> a reason naming the issue or PR.
 
@@ -935,9 +933,6 @@ SCENARIOS = [
         script=_skipped_calls_script,
         setup=_get_weather,
         agent_kwargs={'output_type': ToolOutput(str), 'end_strategy': 'early'},
-        # The stored history ends with the output tool's returns, which the client sends back too, and the
-        # server-held turn warns that it dropped them, though the provider requests match: #14738.
-        server_held_warnings=('ignore:3 client-submitted tool result:UserWarning',),
     ),
     Scenario(
         id='output_validation_feedback',
@@ -1334,12 +1329,7 @@ def _params(prop: Property) -> list[Any]:
                         gap = scenario.gaps.get((prop, path, protocol, provider), gap)
                     key = '-'.join([scenario.id, path, protocol, *([provider] if provider else [])])
                     values = (scenario, path, protocol) if provider is None else (scenario, path, protocol, provider)
-                    marks = (
-                        [pytest.mark.filterwarnings(spec) for spec in scenario.server_held_warnings]
-                        if prop == 'server_wire'
-                        else []
-                    )
-                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key, marks=marks))
+                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key))
     return params
 
 
