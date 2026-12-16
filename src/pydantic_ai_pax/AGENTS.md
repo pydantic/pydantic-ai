@@ -286,7 +286,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   can run `pax` from its shell. For the same reason `pax config` refuses a
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
-  Pax's own settings ask; extend them when Pax keeps settings somewhere new. Unapproved `instructions` go to the model as
+  Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
   Default-on CLI `.env` loading is a deliberate exception to this repository-content
   trust rule: it assumes trusted launch and parent directories, without plugin
