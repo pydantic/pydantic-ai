@@ -219,10 +219,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
         Each is stated in history as data at that authority, never in the prefix: the model reads the tools' names,
         descriptions and input schemas from it, and not from tool definitions. As the step's tool collection found
-        them when this step already collected them.
+        them: every caller reads them from the toolset of a `ToolManager` prepared for `ctx`'s step, which collected
+        them.
         """
-        if self._groups_step != ctx.run_step:
-            await self.get_tools(ctx)
+        assert self._groups_step == ctx.run_step, 'The gate is read before its tools were collected for this step.'
         return [(group, *_catalog_of(group)) for group in self._groups.values()]
 
     @property

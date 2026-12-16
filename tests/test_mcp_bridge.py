@@ -1068,7 +1068,8 @@ async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools():
 
     @server.tool
     def add(a: int, b: int) -> int:
-        return a + b
+        # Only listed: the model calls `delete`, which the allowlist leaves out.
+        return a + b  # pragma: no cover
 
     @server.tool
     def delete(name: str) -> str:
@@ -1214,10 +1215,6 @@ async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_ser
     assert 'Add two numbers' not in sent
 
     assert seen_together and all({'add', 'add_checked'} <= names for names in seen_together)
-
-
-def run_code_call(code: str) -> ModelResponse:
-    return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='code')])
 
 
 @pytest.mark.parametrize('denied', [False, True])
@@ -1455,7 +1452,8 @@ async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_c
 
     assert deleted == ([] if how == 'prefixed' else ['x_delete'])
     if how == 'renamed':
-        outcome = ('success', 'deleted the draft')
+        # Reached once the `RenamedToolset` xfail is fixed: until then, the assertion on `deleted` above fails.
+        outcome = ('success', 'deleted the draft')  # pragma: no cover
     elif case == 'tool_search':
         # Search, inside the prefix, reveals `x_delete`, not `x_x_delete`, so the gate tool is never offered.
         outcome = ('retried', "Unknown tool name: 'call_mcp_46b42b42_tool'. Available tools: 'x_search_tools'")

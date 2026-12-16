@@ -601,7 +601,8 @@ async def test_a_tool_that_became_available_after_the_gate_was_prepared_is_not_c
 
     def secret() -> str:
         """A tool offered only once the deps say so."""
-        return 'secret'
+        # Never runs: the gate refuses the call, as it was prepared before `unlock` offered the tool.
+        return 'secret'  # pragma: no cover
 
     toolset.add_function(public)
     toolset.add_function(secret)
