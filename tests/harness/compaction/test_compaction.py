@@ -3684,23 +3684,39 @@ class TestSummarizingCompactionModel:
         assert MockAgent.call_args.args[0] is rc.model
         assert mock_agent_instance.run.call_args.kwargs['event_stream_handler'] is None
 
-    async def test_nested_summary_inherits_the_request_step_usage_limits(self):
-        """Inside the request step core's ledger already covers the parent's request, so the summary run gets the limits as they are."""
-        comp = SummarizingCompaction(keep_messages=1)
-        messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
-        ctx = _make_ctx(messages, usage_limits=UsageLimits(request_limit=5, tool_calls_limit=2))
+    async def test_nested_summary_leaves_the_parents_pending_request(self):
+        """Compaction runs in the request step, so the summary run's limits hold back the parent's pending request."""
 
-        mock_result = AsyncMock()
-        mock_result.output = 'Bounded summary.'
-        with patch('pydantic_ai.Agent') as MockAgent:
-            mock_agent_instance = AsyncMock()
-            mock_agent_instance.run.return_value = mock_result
-            MockAgent.return_value = mock_agent_instance
-            await _handle(comp, ctx, _make_request_context(messages))
+        @dataclasses.dataclass
+        class RecordLimits(AbstractCapability[None]):
+            limits: list[UsageLimits | None] = dataclasses.field(default_factory=list[UsageLimits | None])
 
-        assert mock_agent_instance.run.call_args.kwargs['usage_limits'] == UsageLimits(
-            request_limit=5, tool_calls_limit=2
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                self.limits.append(ctx.usage_limits)
+                return request_context
+
+        summary = RecordLimits()
+        history: list[ModelMessage] = []
+        for i in range(5):
+            history += [_user(f'q{i}'), _assistant(f'a{i}')]
+        agent = Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(
+                    FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')])),
+                    keep_messages=1,
+                    summarization_capabilities=[summary],
+                ),
+            ],
         )
+
+        await agent.run('next', message_history=history, usage_limits=UsageLimits(request_limit=5, tool_calls_limit=2))
+
+        assert summary.limits == [UsageLimits(request_limit=4, tool_calls_limit=2)]
 
     async def test_summarizer_agent_gets_the_default_instructions(self):
         comp = SummarizingCompaction(keep_messages=1)
