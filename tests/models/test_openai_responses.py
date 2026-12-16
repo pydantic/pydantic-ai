@@ -113,6 +113,7 @@ from pydantic_ai.profiles import CompactionInstructionsMode, ModelProfile, merge
 from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
 from pydantic_ai.settings import ThinkingLevel, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -1094,6 +1095,79 @@ async def test_azure_responses_reasoning_context_default_wire_contract(
     # A successful answer proves Azure accepted the request we built.
     assert 'Paris' in result.output
     assert single_request_body(vcr)['reasoning'] == {'context': 'all_turns'}
+
+
+async def test_azure_responses_sends_deferred_tool_with_tool_search(allow_model_requests: None) -> None:
+    """Not a VCR test: exact request kwargs prove `tool_search` is never sent without a `defer_loading` tool.
+
+    The Azure profile lacked `tool_deferral_mode`, so the deferred tool was withheld while `tool_search`
+    was still sent, and Azure answered every request with a 400 (#18216).
+    """
+    c = response_message(
+        [
+            ResponseOutputMessage(
+                id='output-1',
+                content=cast(list[Content], [ResponseOutputText(text='done', type='output_text', annotations=[])]),
+                role='assistant',
+                status='completed',
+                type='message',
+            )
+        ]
+    )
+    mock_client = MockOpenAIResponses.create_mock(c)
+    model = OpenAIResponsesModel('gpt-5.6', provider=AzureProvider(openai_client=cast(AsyncAzureOpenAI, mock_client)))
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def moo() -> str:
+        """Return a cheerful cow sound."""
+        return 'Moo!'  # pragma: no cover
+
+    await Agent(model, toolsets=[toolset.defer_loading()]).run('Make a cow sound.')
+
+    assert get_mock_responses_kwargs(mock_client)[0]['tools'] == snapshot(
+        [
+            {'type': 'tool_search'},
+            {
+                'name': 'moo',
+                'parameters': {'additionalProperties': False, 'properties': {}, 'type': 'object'},
+                'type': 'function',
+                'description': 'Return a cheerful cow sound.',
+                'strict': False,
+                'defer_loading': True,
+            },
+        ]
+    )
+
+
+async def test_azure_responses_deferred_tool_search(
+    allow_model_requests: None, azure_api_key: str, request_capture: RequestCapture
+):
+    """VCR test: an Azure gpt-5.6 deployment finds a deferred tool through native tool search, then calls it."""
+    provider = AzureProvider(
+        azure_endpoint='https://pydantic-ai-realtime-dev.openai.azure.com/openai/v1/',
+        api_key=azure_api_key,
+        http_client=request_capture.client,
+    )
+    toolset = FunctionToolset()
+    calls: list[str] = []
+
+    @toolset.tool_plain
+    def moo() -> str:
+        """Return a cheerful cow sound."""
+        calls.append('moo')
+        return 'Moo!'
+
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.6', provider=provider),
+        toolsets=[toolset.defer_loading()],
+        instructions='Find a tool that makes a cow sound, call it exactly once, then reply with its result verbatim and nothing else.',
+    )
+
+    output = (await agent.run('Make a cow sound.')).output
+
+    assert {'output': output, 'tool_calls': calls} == snapshot()
+    assert request_capture.bodies('/responses')[0]['tools'] == snapshot()
 
 
 async def test_openai_responses_reasoning_mode_pro(allow_model_requests: None, openai_api_key: str, vcr: Cassette):
