@@ -2141,6 +2141,10 @@ async def test_renamed_toolset_name_collision():
     with pytest.raises(UserError, match=re.escape("Tool 'b' conflicts with the rename of 'a' to 'b'.")):
         await toolset.filtered(lambda ctx, td: td.name != 'a').renamed({'b': 'a'}).get_tools(ctx)
 
+    # `a` is listed as `c` only, so `b` is again listed under a name the map sends to `a`.
+    with pytest.raises(UserError, match=re.escape("Tool 'b' conflicts with the rename of 'a' to 'b'.")):
+        await toolset.renamed({'b': 'a', 'c': 'a'}).get_tools(ctx)
+
 
 @pytest.mark.skipif(not has_mcp, reason='mcp is not installed')
 async def test_renamed_toolset_unrenamed_tool_under_mapped_name():
