@@ -3,31 +3,29 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING
+from dataclasses import KW_ONLY, dataclass
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._handler import (
+    TRIGGER_FIELDS,
+    handler_result,
+    latest_compaction,
+    reject_trigger_fields,
+    traced_compaction,
+    with_cleared_note,
+)
 from pydantic_ai_harness.compaction._shared import (
     PartPosition,
-    compact_with_span,
-    context_for_request,
-    estimate_token_count,
-    exceeds,
+    cleared_count,
     iter_tool_pairs,
     rebuild_with_cleared,
-    record_compaction_reclaim,
-    resolve_token_trigger,
-    validate_token_trigger,
 )
 
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
 
-
+@reject_trigger_fields(*TRIGGER_FIELDS)
 @positional_args_deprecated('file_key', 'placeholder', 'max_messages', 'max_tokens', 'tokenizer')
 @dataclass
 class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
@@ -35,7 +33,8 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
 
     When the same file is read more than once, only the latest read keeps its content;
     earlier reads are blanked with a placeholder.  Tool-call pairing is preserved.  No LLM
-    calls are made.
+    calls are made. It decides what to clear, not when: add `CompactionThreshold` to compact as the
+    conversation grows. A note in a `CompactionPart` says how many reads were cleared.
 
     File identity is supplied by the `file_key` seam -- given a `ToolCallPart` it returns
     a stable key for the file being read, or `None` if the call is not a file read.  There
@@ -45,6 +44,7 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai.messages import ToolCallPart
         from pydantic_ai_harness.compaction import DeduplicateFileReads
 
@@ -54,7 +54,10 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
             args = call.args_as_dict()
             return args.get('path')
 
-        agent = Agent('openai:gpt-4o', capabilities=[DeduplicateFileReads(file_key=file_key)])
+        agent = Agent(
+            'openai:gpt-4o',
+            capabilities=[CompactionThreshold(fraction=0.8), DeduplicateFileReads(file_key=file_key)],
+        )
         ```
     """
 
@@ -67,32 +70,6 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     placeholder: str = '[superseded file read]'
     """Replacement content for a superseded file read."""
 
-    max_messages: int | None = None
-    """Optional message-count trigger. When both triggers are `None`, runs whenever invoked."""
-
-    max_tokens: int | None = None
-    """Optional token-count trigger. When both triggers are `None`, runs whenever invoked."""
-
-    max_fraction: float | None = field(default=None, kw_only=True)
-    """Trigger when estimated tokens exceed this fraction of the model's context window.
-
-    Resolved per request from the request's model, so one setting behaves correctly on any
-    model. Mutually exclusive with `max_tokens`."""
-
-    context_window: int | None = field(default=None, kw_only=True)
-    """Window override in tokens. `None` resolves it from the request's model.
-
-    Unlike `fallback_context_window`, this applies whether or not resolution succeeds. Reach
-    for it when the registry is confidently wrong: a beta- or tier-gated window it records as
-    the maximum, or a self-hosted endpoint whose model id describes someone else's
-    deployment. Only consulted alongside `max_fraction`."""
-
-    fallback_context_window: int = field(default=DEFAULT_CONTEXT_WINDOW, kw_only=True)
-    """Window assumed when the request's model is not in the pricing registry.
-
-    Only consulted alongside `max_fraction`. Supply the real number for a deployment the
-    registry cannot resolve."""
-
     tokenizer: Callable[[str], int] | None = None
     """Optional tokenizer for accurate token counting.
 
@@ -101,17 +78,28 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     scripts, base64 and compact JSON higher than prose.
     """
 
-    def __post_init__(self) -> None:
-        if self.max_messages is not None and self.max_messages < 1:
-            raise ValueError('max_messages must be positive.')
-        validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """Blank every file read a newer read of the same file supersedes, with a note. A `focus` is ignored.
 
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]:
-        """Blank every file read that is later superseded by a newer read of the same file."""
+        Returns `None` when no read is superseded.
+        """
+        return await traced_compaction(
+            ctx,
+            strategy=self.strategy_id,
+            request=request,
+            compact=lambda: self._compact(request),
+            tokenizer=self.tokenizer,
+        )
+
+    async def _compact(self, request: CompactionRequest) -> CompactionResult | None:
+        messages = request.messages
+        latest = latest_compaction(messages)
+        if latest is not None and isinstance(messages[latest[0]], ModelResponse):
+            # Every model is sent the history from a request-side note on, so one after a provider's compaction would
+            # hide it.
+            return None
+        # What's before the latest compaction isn't sent, so there's nothing to reclaim there.
+        start = -1 if latest is None else latest[0]
         pairs = iter_tool_pairs(messages)
         keys: list[str | None] = []
         latest_order: dict[str, int] = {}
@@ -123,48 +111,12 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
 
         clear_return_positions: set[PartPosition] = set()
         for pair, key in zip(pairs, keys):
-            if key is not None and latest_order[key] != pair.order:
+            if key is not None and latest_order[key] != pair.order and pair.call_position[0] > start:
                 clear_return_positions.add(pair.return_position)
 
-        if not clear_return_positions:
-            return messages
-        return rebuild_with_cleared(messages, clear_return_positions, set(), self.placeholder)
-
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Deduplicate file reads, optionally gated on a size threshold."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        if self.max_messages is not None or self.max_tokens is not None or self.max_fraction is not None:
-            token_trigger = resolve_token_trigger(
-                self.max_tokens,
-                self.max_fraction,
-                request_ctx.model,
-                self.fallback_context_window,
-                self.context_window,
-            )
-            if not exceeds(
-                messages,
-                self.max_messages,
-                token_trigger,
-                self.tokenizer,
-                model_request_parameters=request_context.model_request_parameters,
-            ):
-                return request_context
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy=self.strategy_id,
-            messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
-            tokenizer=self.tokenizer,
-        )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+        cleared = rebuild_with_cleared(messages, clear_return_positions, set(), self.placeholder)
+        count = cleared_count(messages, cleared)
+        if not count:
+            return None
+        compacted, part = with_cleared_note(cleared, count)
+        return handler_result(self.strategy_id, request, compacted, part)

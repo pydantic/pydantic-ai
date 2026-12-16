@@ -89,9 +89,31 @@ With this question, a call like `find . -name '*.py' | wc -l` is expected to be 
 
 The reviewing model returns only the literal `yes`, `no`, or `unsure`, not a free-text explanation. Where a provider reports its own answer confidence in response metadata, it is read from there.
 
+## Choosing the reviewer model
+
+Without a `model`, the reviewer runs on a small model from the same provider as the run's model, which keeps the review cheap and fast. It reuses the run's provider instance, so credentials and a gateway route (`gateway/anthropic:`) carry over.
+
+```python
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
+
+reviewer = ApprovalReviewer(question='Could this command delete or overwrite data?')
+```
+
+The small model comes from one table, keyed by the provider:
+
+| Run's provider | Reviewer model |
+| --- | --- |
+| Anthropic | `anthropic:claude-haiku-5-5` |
+| OpenAI | `openai:gpt-6-luna` |
+| Google (Gemini API) | `google:gemini-3.1-flash-lite` |
+
+The small model keeps the run model's provider and gateway route, and the review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does; settings tuned for the larger model, such as `max_tokens` or reasoning, don't carry over. A run on any other provider or server, such as Bedrock, Vertex AI, Foundry, Azure OpenAI or an OpenAI-compatible server, on a `FallbackModel`, or behind a wrapper such as `ConcurrencyLimitedModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself; a durable run or a realtime session needs one.
+
+The table is the public `pydantic_ai_harness.cheap_model.CHEAP_MODELS`, and `cheap_model(ctx)` builds the sibling of `ctx.model`, so a capability that makes its own model calls can use the same default. It looks through `InstrumentedModel` and returns a model of the same class on the same provider.
+
 ## Which calls are reviewed
 
-Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_call_judge/) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too. A call [`Permissions`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/permissions/#protected-paths) holds for one of its `protected_paths` or `protected_commands` is left for the person too, whatever the selector. In a run with such a `Permissions`, the reviewer marks the calls it approves with `{'approval_reviewer': {'approved': True}}` in their `tool_call_metadata`, so `Permissions` still asks a person about such a call that turns out to be protected when it resumes.
+Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_call_judge/) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too. A call [`Permissions`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/permissions/#protected-paths) holds for a person only (`person_only`: a protected path or command, a managed rule or `max_mode`) is left for the person too, whatever the selector. Every approval the reviewer gives is [recorded as an agent's](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/permissions/#who-approved), `approval_metadata('agent')` in its `tool_call_metadata`, so `approved_by(ctx.tool_call_metadata) == 'agent'` reads it, and `Permissions` still asks a person about such a call that turns out to be `person_only` when it resumes.
 
 `tools` narrows that further. It is a [`ToolSelector`](https://pydantic.dev/docs/ai/api/pydantic-ai/tools/#pydantic_ai.tools.ToolSelector), the same selector the other tool-scoped capabilities take:
 
@@ -111,9 +133,11 @@ Approval requests for tools the selector does not match go to the person unrevie
 | `no` | the call is approved and runs in the same run step |
 | `yes` | the call is left for the person |
 | `unsure` | the call is left for the person |
-| the model raised, failed validation, or the run's usage limits could not fit the review | the call is left for the person |
+| the model raised, failed validation, passed `timeout`, or the run's usage limits could not fit the review | the call is left for the person |
 
 There is no setting for the failure case, because leaving a call for the person is what happens without a reviewer: a reviewer that is down, overloaded, or out of budget makes the run ask, and never makes it approve.
+
+`timeout` is the number of seconds the whole review may take, the reviewer's own retries included. It is `None` by default, which sets no deadline. A request timeout in the reviewer model's settings bounds each request instead, so retries multiply it. A review that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and the call is left for the person.
 
 A call left for the person goes where it would have gone without the reviewer. If the agent has a [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/) handler, the handler receives only the requests the reviewer left; the reviewer is ordered ahead of it whichever order you list them in. That includes a handler that takes a resume token, which waits for the person inside the run. Otherwise the requests end the run as [`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) output, so include `DeferredToolRequests` in the agent's output type, and resume with `DeferredToolResults` once the person decides. A call the person decides is not reviewed again.
 
@@ -198,9 +222,9 @@ By default, one review is a fresh internal-agent run whose entire input is:
 
 The outer agent's conversation, instructions, and tool results are not forwarded. That keeps each review small and cheap, and it keeps the reviewer away from text the agent read from pages, files, and other tool results.
 
-Set `include_conversation=True` when the question needs the conversation that led to the call, such as "does this go beyond what the user asked for?". The reviewer then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results, clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out.
+Set `include_conversation=True` when the question needs the conversation that led to the call, such as "does this go beyond what the user asked for?". The reviewer then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results, with a sub-agent's task and the delegating agent's messages as `delegating agent:` lines rather than `user:` ones, clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out.
 
-Turning it on widens the reviewer's own prompt-injection surface, because the transcript includes third-party content, and a reviewer that is talked into answering `no` approves the call. The instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. That reduces the risk rather than removing it.
+Turning it on widens the reviewer's own prompt-injection surface, because the transcript includes third-party content, and a reviewer that is talked into answering `no` approves the call. The instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk rather than removing it.
 
 Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the reviewer to a provider you already trust with that data.
 
@@ -296,6 +320,8 @@ Each review's model usage is added to the outer run's usage and respects its usa
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once.
 
+A review that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the review with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
+
 `on_review` is not part of the durable operation, so a replay calls it again with the recorded review. Deduplicate on `ApprovalReview.tool_call_id` when the callback writes to an external system.
 
 A durable operation is addressed by the capability's `id`, and `ApprovalReviewer` has no default one, because several reviewers on one agent is a normal shape. So a reviewer on a durable-capable agent needs an explicit `id`, distinct per reviewer:
@@ -347,8 +373,8 @@ An exception raised by `on_review` is not caught: it ends the run, and approvals
 
 ## Safety boundary
 
-An approval a model gives is a model's decision, on input the agent partly controls. `ApprovalReviewer` is a filter that decides which requests a person no longer sees, not a security boundary. Keep authentication, authorization, argument validation, least privilege, sandboxing, and recovery controls inside or below any tool that destroys data, spends money, exposes secrets, or cannot be undone, and scope `tools` to the calls where an automatic approval is acceptable.
+An approval a model gives is a model's decision, on input the agent partly controls. `ApprovalReviewer` is a filter that decides which requests a person no longer sees, not a security boundary. Keep authentication, authorization, argument validation, least privilege, sandboxing, and recovery controls inside or below any tool that destroys data, spends money, exposes secrets, or cannot be undone, and scope `tools` to the calls where an automatic approval is acceptable. The reviewer's own output is only a verdict, so no text the reviewer model wrote reaches the agent.
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for an optional string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `timeout`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.

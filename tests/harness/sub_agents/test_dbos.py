@@ -8,19 +8,39 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import SetToolMetadata
+from pydantic_ai import Agent, Tool
+from pydantic_ai.capabilities import (
+    DynamicCapability,
+    PrefixTools,
+    SetToolMetadata,
+)
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
-from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
+from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
-from tests.harness.sub_agents._delegation import delegate_each, worker
+from tests.harness.sub_agents._delegation import (
+    PARENT_LIMITS,
+    budgeted_children,
+    delegate_each,
+    delegate_in_parallel,
+    worker,
+)
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 
 with try_import() as imports_successful:
@@ -156,7 +176,7 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(
 
 
 async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos: DBOS) -> None:
-    """DBOS has no `ctx.in_flight` until #14500, so nothing would wait for a background task."""
+    """DBOS has no `ctx.in_flight` (see #16537), so nothing would wait for a background task."""
     events = EventKinds()
     calls: list[str] = []
 
@@ -194,6 +214,34 @@ async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos
         [recovered] = await handle.get_result(polling_interval_sec=0.01)
     assert recovered.endswith('(ok):\nfrom the worker')
     assert calls == ['worker'], 'recovery ran the task again'
+
+
+async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight(dbos: DBOS) -> None:
+    """Each managed child's budget starts after the delegations in flight at launch, also on recovery."""
+    works: list[str] = []
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_budgeted_children',
+        deps_type=type(None),
+        capabilities=[budgeted_children(works), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_budgeted_children')
+    async def workflow() -> str:
+        return (await agent.run('go', usage_limits=PARENT_LIMITS)).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        output = await workflow()
+    assert output.count('worked') == 2
+    assert works == ['work', 'work']
+
+    # Re-execute the workflow function from its last step, the way recovery does.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    recovered = await handle.get_result(polling_interval_sec=0.01)
+    assert recovered.count('worked') == 2
+    assert works == ['work', 'work'], 'recovery ran the children again'
 
 
 async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(dbos: DBOS) -> None:
@@ -256,3 +304,269 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
     assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker, from the child'
     assert calls == [], 'recovery ran the delegated agents again'
+
+
+async def test_the_parents_managed_permissions_reach_a_durable_child_in_the_workflow(dbos: DBOS) -> None:
+    """A delegate bound to `DBOSDurability` is held to the parent's managed rules without `shared_capabilities`."""
+    observed: list[str] = []
+
+    def run_command(command: str) -> str:
+        raise AssertionError('the denied command must not run')  # pragma: no cover
+
+    child_agent = Agent(
+        call_then_echo('run_command', {'command': 'rm -rf doomed'}, 'c1', 'child done', observed),
+        name='managed_child',
+        tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        capabilities=[DBOSDurability[object]()],
+    )
+    parent = Agent(
+        call_then_echo('delegate_task', {'agent_name': 'managed_child', 'task': 'clean up'}, 'd1', 'parent done'),
+        name='managed_parent',
+        capabilities=[
+            Permissions[object](managed_rules=[PermissionRule('deny', command='rm')]),
+            SubAgents[object](agents=[SubAgent(child_agent)]),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name='managed_parent_workflow')
+    async def workflow() -> str:
+        return (await parent.run('delegate')).output
+
+    assert await workflow() == 'parent done'
+    assert observed == ['A managed permission rule denied this command, so it did not run. Do not retry it.']
+
+
+def _team_delegator(agent_name: str) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('parent done')])
+        name = next(tool.name for tool in info.function_tools if tool.name.endswith(('delegate_task', 'hand_off')))
+        return ModelResponse(parts=[ToolCallPart(name, {'agent_name': agent_name, 'task': 'clean up'})])
+
+    return FunctionModel(respond)
+
+
+@pytest.mark.parametrize('shape', ['capability', 'renamed', 'wrapped', 'dynamic_capability'])
+@pytest.mark.parametrize('per_run', [False, True], ids=['agent', 'per_run'])
+async def test_the_managed_layer_reaches_a_child_workflow_delegate(dbos: DBOS, per_run: bool, shape: str) -> None:
+    """The layer is carried with the delegate tool's call into its child workflow or step."""
+    observed: list[str] = []
+
+    def run_command(command: str) -> str:
+        raise AssertionError('the denied command must not run')  # pragma: no cover
+
+    child_agent = Agent(
+        call_then_echo('run_command', {'command': 'rm -rf doomed'}, 'c1', 'child done', observed),
+        name=f'carried_child_{per_run}_{shape}',
+        tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        capabilities=[DBOSDurability[object]()],
+    )
+    managed = Permissions[object](managed_rules=[PermissionRule('deny', command='rm')])
+    sub_agents = SubAgents[object](agents=[SubAgent(child_agent)])
+    owner = {
+        'capability': sub_agents,
+        # Recognized by its configured tool name, not the default one.
+        'renamed': SubAgents[object](agents=[SubAgent(child_agent)], tool_name='hand_off'),
+        'wrapped': PrefixTools[object](wrapped=sub_agents, prefix='team', id='team'),
+        'dynamic_capability': DynamicCapability[object](lambda ctx: sub_agents, id='team'),
+    }[shape]
+    parent = Agent(
+        _team_delegator(str(child_agent.name)),
+        name=f'carried_parent_{per_run}_{shape}',
+        capabilities=[
+            *([] if per_run else [managed]),
+            owner,
+            SetToolMetadata(dbos={'child_workflow': {}}),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name=f'carried_parent_workflow_{per_run}_{shape}')
+    async def workflow() -> str:
+        return (await parent.run('delegate', capabilities=[managed] if per_run else None)).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == 'parent done'
+    assert observed == ['A managed permission rule denied this command, so it did not run. Do not retry it.']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    # DBOS runs a `DynamicCapability`'s tool in a step, whose arguments carry the layer the same way.
+    assert any(step['child_workflow_id'] for step in steps) is (shape != 'dynamic_capability')
+
+
+def _forging(forged: object, seen: list[str]) -> FunctionModel:
+    """Delegates once with a `managed_layer` argument, then finishes with the retry prompt it got."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        retries = [
+            part for part in messages[-1].parts if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        if retries:
+            seen.append(retries[0].model_response_str())
+            return ModelResponse(parts=[TextPart('parent done')])
+        args = {'agent_name': 'dbos_worker', 'task': 'go', 'managed_layer': forged}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id='d1')])
+
+    return FunctionModel(respond)
+
+
+async def test_a_layer_the_model_writes_into_the_delegate_call_is_refused(dbos: DBOS) -> None:
+    """The layer travels with the call's context, not its arguments, so one the model writes is just an unknown argument."""
+    seen: list[str] = []
+    parent = Agent(
+        _forging([{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['(']}], seen),
+        name='forging_parent',
+        capabilities=[
+            SubAgents[object](agents=[SubAgent(dbos_worker)]),
+            SetToolMetadata(tools=['delegate_task'], dbos={'child_workflow': {}}),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name='forging_parent_workflow')
+    async def workflow() -> str:
+        return (await parent.run('delegate')).output
+
+    assert await workflow() == 'parent done'
+    assert seen and 'Extra inputs are not permitted' in seen[0]
+
+
+@pytest.mark.parametrize('layer', ['max_mode', 'ask_commands'])
+async def test_a_carried_ceiling_holds_a_child_workflow_delegate(dbos: DBOS, layer: str) -> None:
+    """`max_mode` and `ask_commands` cross the child workflow too, not just `managed_rules`: the delegate's `touch` is
+    held for a person, whom this child run has no handler for; without the carried layer it would run."""
+
+    def run_command(command: str) -> str:
+        raise AssertionError('a held command must not run')  # pragma: no cover
+
+    child_agent = Agent(
+        call_then_echo('run_command', {'command': 'touch made'}, 'c1', 'child done'),
+        name=f'ceiling_child_{layer}',
+        tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        capabilities=[DBOSDurability[object]()],
+    )
+    managed = (
+        Permissions[object](max_mode='read-only')
+        if layer == 'max_mode'
+        else Permissions[object](max_mode='auto', ask_commands=['touch'])
+    )
+    parent = Agent(
+        call_then_echo('delegate_task', {'agent_name': child_agent.name, 'task': 'make it'}, 'd1', 'parent done'),
+        name=f'ceiling_parent_{layer}',
+        capabilities=[
+            SubAgents[object](agents=[SubAgent(child_agent)]),
+            SetToolMetadata(tools=['delegate_task'], dbos={'child_workflow': {}}),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name=f'ceiling_parent_workflow_{layer}')
+    async def workflow() -> str:
+        return (await parent.run('delegate', capabilities=[managed])).output
+
+    with pytest.raises(UserError, match='A deferred tool call was present'):
+        await workflow()
+
+
+@pytest.mark.parametrize('shape', ['capability', 'wrapped', 'toolset', 'dynamic_capability', 'dynamic_toolset'])
+async def test_a_durable_delegate_passes_the_managed_layer_on_to_its_own_delegates(dbos: DBOS, shape: str) -> None:
+    """The layer a delegate inherited reaches its own delegations' durable units, as the parent's reached its own."""
+    observed: list[str] = []
+
+    def run_command(command: str) -> str:
+        raise AssertionError('the denied command must not run')  # pragma: no cover
+
+    grandchild = Agent(
+        call_then_echo('run_command', {'command': 'rm -rf doomed'}, 'g1', 'grandchild done', observed),
+        name=f'passing_grandchild_{shape}',
+        tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        capabilities=[DBOSDurability[object]()],
+    )
+    sub_agents = SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')])
+    toolset = SubAgentToolset[object](
+        agents={'grandchild': SubAgent(grandchild)},
+        forward_usage=True,
+        inherit_tools=False,
+        shared_capabilities=[],
+        event_stream_handler=None,
+        tool_name='delegate_task',
+        tool_retries=1,
+        contain_errors=False,
+        call_counts={},
+    )
+    child_agent = Agent(
+        _team_delegator('grandchild'),
+        name=f'passing_child_{shape}',
+        toolsets=[
+            *([toolset] if shape == 'toolset' else []),
+            *([DynamicToolset[object](lambda ctx: toolset, id='team_tools')] if shape == 'dynamic_toolset' else []),
+        ],
+        capabilities=[
+            *([PrefixTools[object](wrapped=sub_agents, prefix='team')] if shape == 'wrapped' else []),
+            *([DynamicCapability[object](lambda ctx: sub_agents, id='team')] if shape == 'dynamic_capability' else []),
+            *([sub_agents] if shape == 'capability' else []),
+            # A child workflow needs a toolset with an `id`; the other shapes run the delegation in a step.
+            *([SetToolMetadata(dbos={'child_workflow': {}})] if shape in ('capability', 'wrapped') else []),
+            DBOSDurability[object](),
+        ],
+    )
+    parent = Agent(
+        call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+        name=f'passing_parent_{shape}',
+        capabilities=[
+            Permissions[object](managed_rules=[PermissionRule('deny', command='rm')]),
+            SubAgents[object](agents=[SubAgent(child_agent, name='child')]),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name=f'passing_parent_{shape}_workflow')
+    async def workflow() -> str:
+        return (await parent.run('delegate')).output
+
+    assert await workflow() == 'parent done'
+    assert observed == ['A managed permission rule denied this command, so it did not run. Do not retry it.']
+
+
+def _delegates_to_self_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[-1].model_response_str())])
+    first = messages[0].parts[-1]
+    if isinstance(first, UserPromptPart) and first.content == 'Delegate it':
+        return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'Work on it'})])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
+def _never_runs(command: str) -> str:
+    raise AssertionError('the denied command must not run')  # pragma: no cover
+
+
+def _full_mode(ctx: RunContext[object]) -> PermissionMode:
+    return 'full'
+
+
+@pytest.mark.parametrize('max_mode', ['full', _full_mode], ids=['string', 'function'])
+async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
+    dbos: DBOS, max_mode: PermissionMode | Callable[[RunContext[object]], PermissionMode]
+) -> None:
+    """The delegate holds the managed `Permissions` itself, so its child workflows read the layer."""
+    agent = Agent(
+        FunctionModel(_delegates_to_self_once),
+        name=f'dbos_self_managed_{callable(max_mode)}',
+        tools=[
+            Tool(_never_runs, name='run_command', metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})
+        ],
+        capabilities=[
+            Permissions[object](max_mode=max_mode, managed_rules=[PermissionRule('deny', command='rm')]),
+            SubAgents[object](include_self=True),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name=f'dbos_self_managed_{callable(max_mode)}_workflow')
+    async def workflow() -> str:
+        return (await agent.run('Delegate it')).output
+
+    assert await workflow() == 'A managed permission rule denied this command, so it did not run. Do not retry it.'

@@ -23,9 +23,17 @@ Verify that the PR links an issue.
 - The implementation uses Pydantic AI hooks/toolsets instead of duplicating core
   runtime behavior.
 - The change states what it emits to OpenTelemetry. A decision point an operator
-  needs (a refusal, a budget stop, a rewritten history) carries a span on
-  `ctx.tracer`; emitting nothing is documented with its reason. See
+  needs (a refusal, a budget stop, a rewritten history) carries a span from
+  `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
+  `ctx.tracer` directly; emitting nothing is documented with its reason. See
   `capability-authoring.md` "Telemetry".
+- The capability's README and its `docs/harness/` page each have a `## Telemetry`
+  section that lists its spans, span attributes (and which are recorded only with
+  `include_content`), decisions, `execute_tool` attributes, events and callbacks,
+  and extra model or network calls, or says that it adds nothing and why. The
+  section matches the code on `main`: it does not promise signals that do not
+  exist. `tests/harness/test_docs_parity.py` fails a capability without the
+  heading.
 - Capability ordering is justified when present.
 - Dependency changes are required, linked to an issue, and made through `uv`.
 - A capability that adds heavy CI machinery (a Docker image, an external service

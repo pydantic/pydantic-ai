@@ -44,7 +44,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_deferred_control
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
     RecordedVerdict,
@@ -280,6 +280,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         tool would stay visible with no error. `tools='delete_all'` fails the
         other way, matching any tool whose name is a substring of it.
         """
+        warn_deferred_control('ToolGuardrail', self.defer_loading)
         for field_name, value in (('tools', self.tools), ('hidden', self.hidden)):
             if isinstance(value, str):
                 raise UserError(

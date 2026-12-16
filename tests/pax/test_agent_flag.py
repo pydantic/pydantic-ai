@@ -381,7 +381,7 @@ def test_agent_folder_is_where_the_agent_was_imported_before_pax_moves(
     target: str,
     flags: list[str],
 ) -> None:
-    """`--worktree` or `--resume` changes directory after `--agent` is imported; the folder Pax compares with is the import's."""
+    """`--resume` changes directory after `--agent` is imported; the folder Pax compares with is the import's."""
     moved = tmp_path_factory.mktemp('moved')
 
     def enter(*_: object, **__: object) -> None:

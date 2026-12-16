@@ -90,6 +90,28 @@ The sandbox is created the first time the run uses it:
 The sandbox keeps running after the run until you delete it or its provider stops it. [Cleaning
 up](#cleaning-up) shows how to handle that.
 
+## Why the workspace is a separate capability {#why-the-workspace-is-a-separate-capability}
+
+Capabilities either provide `ctx.workspace` or use it. A workspace capability, such as `LocalWorkspace` or a
+sandbox, provides it. [`FileSystem`](harness/filesystem.md), [`Shell`](harness/shell.md),
+[`RepoContext`](harness/repo-context.md), [`Skills`](harness/skills.md) and your own tools use it, and none
+of them chooses a machine of its own. So where the agent works, its working directory and limits such as
+`read_only` are set in one place, and every capability that uses the workspace follows them. Moving the agent
+from your machine to a sandbox changes that one capability.
+
+Nothing falls back to your machine. A run without a workspace capability has no workspace: `FileSystem` and
+`Shell` fail at the run's start, and your own tools get `WorkspaceUnavailableError`. Many apps serve many
+users from one server, where the server's own filesystem is off limits. There, adding a capability must not
+start reading the server's files or give the model a way to run code on it, so a run reaches your machine
+only when you say so.
+
+To say so, add `LocalWorkspace`, or pass `working_dir=` to `FileSystem`, `Shell` or
+[`Coder`](harness/coder.md): `FileSystem(working_dir='./workspace')` is shorthand for adding
+`LocalWorkspace('./workspace')` (`WindowsWorkspace` on Windows) next to `FileSystem()`. It is still the
+run's one workspace, and every capability reaches it through `ctx.workspace`, so a run that has another
+workspace as well fails at its start. A capability you write follows the
+[same rule](capabilities/custom.md#files-and-commands-go-through-the-workspace).
+
 ## Supported workspaces {#supported-workspaces}
 
 `LocalWorkspace` and `WindowsWorkspace` come with `pydantic-ai`. The rest come with
@@ -107,7 +129,7 @@ up](#cleaning-up) shows how to handle that.
 | [Modal Sandbox](harness/modal-sandbox.md) | A Modal cloud sandbox | Yes | A Modal account |
 | [E2B Sandbox](harness/e2b-sandbox.md) | An E2B cloud sandbox | Yes | An E2B account |
 | [Daytona Sandbox](harness/daytona-sandbox.md) | A Daytona cloud sandbox | Yes | A Daytona account |
-| [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
+| [Render Sandboxes](harness/render-sandboxes.md) | A Render sandbox | Yes | A Render workspace |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
 | [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
@@ -375,6 +397,11 @@ A run uses the first of these that applies:
 - A live workspace, such as `result.workspace` or `ctx.workspace`, or a
   [backend](workspace-custom.md#writing-a-backend), used as is.
 
+The run chooses its workspace before its first model request. Inside
+[`agent.iter()`][pydantic_ai.agent.Agent.iter], [`agent_run.workspace`][pydantic_ai.agent.AgentRun.workspace]
+is that workspace from the start, the one tools use through `ctx.workspace`, so you can show it in a UI or
+work in it while the run goes on. Choosing it creates nothing: the environment is created on its first use.
+
 To move to a new directory or provider without breaking old conversations, list both capabilities. They are
 asked in order, and only the one that recognizes a reference attaches to it. New conversations use the
 first. Conversations that started in the second continue there.
@@ -447,8 +474,11 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 - A durable run creates or attaches its environment when it starts, even if no tool uses it. Retries,
   replays and recovery reattach to it.
-- If a worker dies after creating a sandbox but before that is recorded, the retry can create a second one.
-  Delete the first with the provider's tools.
+- If a worker dies after creating a sandbox but before that is recorded, the retry on Temporal, DBOS or
+  Prefect finds that sandbox when its backend names what it creates, as `ModalSandbox` and `DaytonaSandbox`
+  do. On the other engines, and for a Temporal or DBOS run that started on an earlier release, the retry can
+  create a second one ([#16980](https://github.com/pydantic/pydantic-ai/issues/16980)). Delete the first with
+  the provider's tools.
 - Without an explicit `run_id`, a durable run takes its ID from the Temporal run ID, DBOS workflow ID or
   Prefect flow run ID, so workspace state such as a sticky `cd` or a background job survives a worker
   restart.

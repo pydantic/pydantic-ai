@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +35,7 @@ from .abstract import (
     AgentModel,
     AgentNode,
     CapabilityDescription,
+    DurableTraits,
     NodeResult,
     RawOutput,
     RawToolArgs,
@@ -252,6 +253,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
 
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_output_while_pending(ctx)
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
@@ -292,7 +296,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if new_wrapped is self.wrapped:
             return self
         new_self = replace_no_init(self, wrapped=new_wrapped)
-        new_self.__adopt_wrapped_identity()
+        new_self.__readopt_wrapped_identity()
         return new_self
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
@@ -323,7 +327,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
 
+    def durable_traits(self) -> DurableTraits:
+        # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
+        return replace(self.wrapped.durable_traits(), safe_at_runtime=False)
+
     # --- Get methods ---
+
+    def is_bundled_default(self) -> bool:
+        return self.wrapped.is_bundled_default()
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
@@ -387,6 +398,17 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def get_wrapper_model(self, model: Model) -> Model | None:
         return self.wrapped.get_wrapper_model(model)
+
+    @property
+    def _can_wrap_model(self) -> bool:
+        return type(self).get_wrapper_model is not WrapperCapability.get_wrapper_model or self.wrapped._can_wrap_model
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        return (
+            type(self).get_wrapper_toolset is not WrapperCapability.get_wrapper_toolset
+            or self.wrapped._can_wrap_toolset
+        )
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # Every hook here delegates to `wrapped`, which the session asks for itself.

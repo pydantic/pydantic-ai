@@ -2,7 +2,7 @@
 
 import io
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import acp
@@ -11,22 +11,23 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace
 from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import AuthorityWorkspace
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
-from pydantic_ai_pax.cli.acp import open_acp_agent
+from pydantic_ai_pax import Session
+from pydantic_ai_pax.cli.acp import open_acp_router
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace_path_authority
+from pydantic_ai_pax.runtime.session import agent_workspace, untrusted_paths_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_router_v1
 from tests.pax.test_acp import ApprovingClient
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
@@ -103,6 +104,151 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
         await shell.close('exit')
 
 
+async def test_a_fork_keeps_the_foregrounds_lowered_paths_global_files_and_project_instructions(tmp_path: Path) -> None:
+    probe = AuthorityProbe()
+    shell = _shell(tmp_path, probe, trusted=True)
+    try:
+        await shell.commands.execute_async('/set workspace.untrusted_paths \'["extra"]\'')
+        fork = await shell.fork_session(None, [])
+        await fork.prompt('one')
+        assert probe.seen['extra/AGENTS.md'] == 'none'
+        assert fork.global_instruction_files is shell.session.global_instruction_files
+        assert fork.project_instructions is shell.session.project_instructions
+    finally:
+        await shell.close('exit')
+
+
+def _agent_shell(
+    folder: Path,
+    store: SettingsStore,
+    *capabilities: AbstractCapability[None],
+    plugins: Sequence[AbstractCapability[None]] = (),
+) -> SessionRuntime[None, str]:
+    return create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=list(capabilities)),
+        deps=None,
+        plugins=plugins,
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=folder,
+    )
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_path: Path, pax_agent: bool) -> None:
+    """An agent's `LocalWorkspace` at the folder lowers the same paths; a `path_authority` entry it sets wins."""
+    folder, store = _folder(tmp_path, trusted=True)
+    probe = AuthorityProbe()
+    shell = _agent_shell(
+        folder, store, LocalWorkspace[None](folder, path_authority={'vendor/x': 'user'}), plugins=(probe,)
+    )
+    shell.session.agent_folder = folder.resolve() if pax_agent else None
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen['libs/sub/AGENTS.md'] == probe.seen['node_modules/pkg/SKILL.md'] == 'none'
+        assert probe.seen['vendor/x/AGENTS.md'] == 'user'
+        assert probe.seen['AGENTS.md'] == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+async def test_an_agents_own_workspace_gets_its_folders_paths_after_the_session_moves(tmp_path: Path) -> None:
+    """Under `--agent`, a session moved elsewhere still lowers the untrusted paths of the agent's folder."""
+    folder, store = _folder(tmp_path, trusted=True)
+    moved = tmp_path / 'moved'
+    moved.mkdir()
+    store.set_workspace_trust(trust_scope(moved).key, trusted=True)
+    probe = AuthorityProbe()
+    shell = _agent_shell(moved, store, LocalWorkspace[None](folder), plugins=(probe,))
+    shell.session.agent_folder = folder.resolve()
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen['libs/sub/AGENTS.md'] == 'none'
+        assert probe.seen['AGENTS.md'] == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> None:
+    """Unit-tested: a session can't place a Pax grant inside a directory the agent lowered.
+
+    A file Pax grants there keeps the agent's level, not the longer match.
+    """
+    own = LocalWorkspace[None](tmp_path, path_authority={'x': 'none', 'y': 'user'})
+    grants: dict[str, Authority] = {'x/AGENTS.md': 'operator', 'y/AGENTS.md': 'none', 'z/AGENTS.md': 'operator'}
+    set_up = agent_workspace([own], tmp_path, path_authority=grants)
+    assert isinstance(set_up, LocalWorkspace)
+    assert set_up.path_authority == {
+        str(tmp_path / 'x'): 'none',
+        str(tmp_path / 'y'): 'user',
+        str(tmp_path / 'x/AGENTS.md'): 'none',
+        str(tmp_path / 'y/AGENTS.md'): 'none',
+        str(tmp_path / 'z/AGENTS.md'): 'operator',
+    }
+
+
+def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked_root(tmp_path: Path) -> None:
+    """Unit-tested: a session can't place a Pax grant under the resolved spelling of a symlinked root."""
+    real = tmp_path / 'real'
+    (real / 'x').mkdir(parents=True)
+    link = tmp_path / 'link'
+    link.symlink_to(real)
+    own = LocalWorkspace[None](link, path_authority={'x': 'none'})
+    set_up = agent_workspace([own], link, path_authority={str(real / 'x/AGENTS.md'): 'operator'})
+    assert isinstance(set_up, LocalWorkspace)
+    assert set_up.path_authority is not None
+    assert set_up.path_authority[str(real / 'x/AGENTS.md')] == 'none'
+
+
+def test_an_agents_workspace_at_its_own_authority_is_left_as_is(tmp_path: Path) -> None:
+    """Unit-tested: Pax sets up only a workspace left at the default authority."""
+    assert agent_workspace([LocalWorkspace[None](tmp_path, authority='user')], tmp_path) is None
+
+
+def test_an_agents_lowered_workspace_keeps_its_authority_ceiling(tmp_path: Path) -> None:
+    """Unit-tested: a session's probe can't see the ceiling `with_authority` puts on what the workspace enqueues."""
+    own = LocalWorkspace[None](tmp_path).with_authority('none')
+    set_up = agent_workspace([own], tmp_path, path_authority={'AGENTS.md': 'operator'})
+    assert set_up == LocalWorkspace[None](
+        tmp_path, path_authority={str(tmp_path / 'AGENTS.md'): 'operator'}
+    ).with_authority('none')
+
+
+async def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
+    folder, store = _folder(tmp_path, trusted=True)
+    probe = AuthorityProbe()
+    paths: dict[str, Authority] = {'extra': 'none', str(folder / 'extra'): 'operator'}
+    shell = _agent_shell(folder, store, LocalWorkspace[None](folder, path_authority=paths), plugins=(probe,))
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen['extra/AGENTS.md'] == 'none'
+    finally:
+        await shell.close('exit')
+
+
+async def test_a_group_that_supplies_the_workspace_is_left_whole(tmp_path: Path) -> None:
+    """Pax adds no replacement beside a sole group sandbox, which core would flatten, dropping its workspace.
+
+    A bare `Session`: a shell's delegation reports already sit beside the group.
+    """
+
+    class Sandbox(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return LocalWorkspaceBackend(str(tmp_path))
+
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace[None](folder)])
+    session = Session(agent, deps=None, plugins=[Sandbox([AbstractCapability[None]()])], workspace=folder)
+    result = await session.prompt('one')
+    assert result.response.workspace_ref == WorkspaceRef(provider='local', id=str(tmp_path))
+
+
 async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
     folder, store = _folder(tmp_path, trusted=True)
     (folder / 'AGENTS.md').write_text('Root rule.\n')
@@ -112,17 +258,20 @@ async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
         seen.append(info.instructions or '')
         yield 'done'
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             untrusted_lists: list[JsonValue] = [[], ['AGENTS.md']]
             for untrusted in untrusted_lists:
                 # A session's instructions are fixed at its first prompt, so each change gets a new session.
                 store.set('workspace.untrusted_paths', untrusted)
                 session = await conn.new_session(cwd=str(folder), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+                await conn.prompt(
+                    session_id=session.session_id,
+                    prompt=[acp.schema.TextContentBlock(type='text', text='hello')],
+                )
     assert ['Root rule.' in instructions for instructions in seen] == [True, False]
 
 
