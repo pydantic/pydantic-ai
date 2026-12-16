@@ -180,6 +180,10 @@ class TestConcurrencyLimiter:
 
     @pytest.mark.parametrize('anyio_backend', ['asyncio'])
     async def test_backpressure_checks_capacity_before_yielding(self, anyio_backend: str):
+        """Reject the second contender while both running slots and the queue are full.
+
+        This test exercises asyncio scheduling directly and has no provider traffic to record.
+        """
         assert anyio_backend == 'asyncio'
         limiter = ConcurrencyLimiter(max_running=2, max_queued=1)
         await limiter.acquire('first holder')
