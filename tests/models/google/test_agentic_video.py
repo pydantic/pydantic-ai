@@ -358,6 +358,18 @@ async def test_signed_unsupported_parts_keep_the_unsupported_error(stream: bool)
             _process_response([part], grounding={})
 
 
+@pytest.mark.parametrize('stream', [False, True], ids=['non-streaming', 'streaming'])
+async def test_function_call_without_name_is_unsupported(stream: bool) -> None:
+    """Unit test: no recorded model sends a nameless function call, so this pins that both paths reject one."""
+    part: dict[str, object] = {'function_call': {'args': {'a': 1}}}
+
+    with pytest.raises(UnexpectedModelBehavior, match='Unsupported response from Gemini'):
+        if stream:
+            await _stream_response_parts([[part]])
+        else:
+            _process_response([part], grounding={})
+
+
 @pytest.mark.parametrize(
     ('call', 'tool_response', 'expected_id'),
     [
