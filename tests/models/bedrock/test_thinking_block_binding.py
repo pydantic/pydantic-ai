@@ -263,11 +263,11 @@ def _reject_every_request(model: BedrockConverseModel) -> list[dict[str, Any]]:
     ],
 )
 async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
-    allow_model_requests: None, transformations: object
+    allow_model_requests: None, capfire: CaptureLogfire, transformations: object
 ):
     """`sanitize_messages` keeps `provider_details`, so a forged `input_transformations` there must not enable `drop_block`.
 
-    The recovery policy is the reserved `__pydantic_ai__` mark, which sanitization strips. A malformed value never raises.
+    The recovery policy is the reserved `__pydantic_ai__` mark, which sanitization strips. A malformed value never raises, and a retry that fails reports no drop in the trace.
 
     Not a VCR test: the history is synthetic (a forged `provider_details` value plus a reserved `__pydantic_ai__` mark),
     and every attempt must be rejected, which no live exchange produces, so the 400 is injected at `before-send`.
@@ -295,7 +295,10 @@ async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
 
     # `filterwarnings = error` makes the failed retry raise if it warns that the run continued.
     with pytest.raises(ModelHTTPError):
-        await model.request([*sanitized, ModelRequest.user_text_prompt('Second turn')], None, ModelRequestParameters())
+        await InstrumentedModel(model).request(
+            [*sanitized, ModelRequest.user_text_prompt('Second turn')], None, ModelRequestParameters()
+        )
+    assert _input_transformations_events(capfire) == []
 
     # The first request carried no drop; only the one retry after Bedrock's rejection did.
     assert ['block_binding' in json.dumps(request) for request in sent] == [False, True]
@@ -352,19 +355,24 @@ async def test_bedrock_does_not_retry_other_rejections(
 
 
 @pytest.mark.parametrize(
-    'fields',
+    ('model_name', 'fields'),
     [
         pytest.param(
+            'global.anthropic.claude-sonnet-5-5',
             {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'error'}}},
             id='block-binding',
         ),
-        pytest.param({'thinking': {'type': 'between_tools'}}, id='non-adaptive-thinking'),
+        pytest.param(
+            'global.anthropic.claude-sonnet-5-5', {'thinking': {'type': 'between_tools'}}, id='non-adaptive-thinking'
+        ),
+        pytest.param('us.amazon.nova-micro-v1:0', None, id='model-does-not-bind'),
     ],
 )
 async def test_bedrock_remembered_drop_yields_to_the_callers_opt_out(
-    allow_model_requests: None, fields: dict[str, Any]
+    allow_model_requests: None, model_name: str, fields: dict[str, Any] | None
 ):
-    """A recovered conversation asks for the drop up front, unless the request sets its own `block_binding` or thinking type.
+    """A recovered conversation asks for the drop up front, unless the request sets its own `block_binding` or thinking type,
+    or goes to a model that doesn't bind thinking blocks.
 
     Not a VCR test: the 400 is injected at `before-send`, as in the other tests that need every attempt rejected.
     """
@@ -373,7 +381,7 @@ async def test_bedrock_remembered_drop_yields_to_the_callers_opt_out(
         aws_access_key_id='AKIA6666666666666666',
         aws_secret_access_key='6666666666666666666666666666666666666666',
     )
-    model = BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=provider)
+    model = BedrockConverseModel(model_name, provider=provider)
     sent = _reject_every_request(model)
     history: list[ModelMessage] = [
         ModelRequest.user_text_prompt('First turn'),
@@ -383,8 +391,8 @@ async def test_bedrock_remembered_drop_yields_to_the_callers_opt_out(
         ),
         ModelRequest.user_text_prompt('Second turn'),
     ]
-    settings = BedrockModelSettings(bedrock_additional_model_requests_fields=fields)
+    settings = BedrockModelSettings(bedrock_additional_model_requests_fields=fields) if fields else None
     with pytest.raises(ModelHTTPError):
         await model.request(history, settings, ModelRequestParameters())
 
-    assert [request['additionalModelRequestFields'] for request in sent] == [fields]
+    assert [request.get('additionalModelRequestFields') for request in sent] == [fields]

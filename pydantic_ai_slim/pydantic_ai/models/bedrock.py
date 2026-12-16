@@ -412,15 +412,12 @@ _BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY = 'bedrock_dropped_stale_thi
 def _is_stale_thinking_block_error(profile: ModelProfile, error: ModelHTTPError) -> bool:
     """Whether Bedrock rejected a replayed thinking block, from a model that binds them, as bound to another prefix."""
     body = error.body
-    message = (
-        cast('Mapping[str, Any]', cast('Mapping[str, Any]', body).get('Error') or {}).get('Message')
-        if isinstance(body, Mapping)
-        else None
-    )
     return (
         error.status_code == 400
         and profile.get('anthropic_binds_thinking_blocks', False)
-        and isinstance(message, str)
+        and _utils.is_str_dict(body)
+        and _utils.is_str_dict(details := body.get('Error'))
+        and isinstance(message := details.get('Message'), str)
         and STALE_THINKING_BLOCK_MARKER in message
     )
 
