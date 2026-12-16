@@ -3723,6 +3723,8 @@ async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restar
     partial = session.messages[-1]
     assert isinstance(partial, ModelResponse)
     assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
+    # The partial reply records no trust, so only the level saved before the run keeps it at none.
+    assert SANDBOX_AUTHORITY not in (partial.metadata or {})
     assert await _trusted_run(checkout, session.messages, database) == ['none']
 
 
