@@ -14,13 +14,9 @@ from typing import Literal, Protocol, cast
 import anyio
 from typing_extensions import get_protocol_members
 
+from pydantic_ai._media_types import media_type_for_file_name
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import (
-    Authority,
-    BinaryContent,
-    FileCitationSource,
-    _media_type_from_file_name,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.messages import Authority, BinaryContent, FileCitationSource
 
 from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
 from .protocol import (
@@ -1068,7 +1064,7 @@ class Workspace(WorkspaceBackend):
         else:
             name = target = path
         data = await self.read_bytes(target)
-        media_type = _media_type_from_file_name(self.paths.basename(name))
+        media_type = media_type_for_file_name(self.paths.basename(name))
         return BinaryContent.narrow_type(BinaryContent(data=data, media_type=media_type))
 
     async def in_working_dir(self, path: str) -> bool:

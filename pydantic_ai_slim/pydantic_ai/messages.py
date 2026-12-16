@@ -78,7 +78,7 @@ from ._framing import (
     model_visible_name_error,
 )
 from ._instrumentation import serialize_any, tool_result_otel_value
-from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type
+from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type, media_type_for_file_name
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -96,11 +96,6 @@ if TYPE_CHECKING:
 # value recommended by the Anthropic docs for this situation:
 # https://docs.anthropic.com/en/docs/build-with-claude/tool-use/overview#handling-tool-use-errors
 INVALID_JSON_KEY = 'INVALID_JSON'
-
-
-def _media_type_from_file_name(file_name: str | PathLike[str]) -> str:
-    """The media type for a file name's extension, or `application/octet-stream` when the table has none."""
-    return guess_media_type(file_name) or 'application/octet-stream'
 
 
 AudioMediaType: TypeAlias = Literal['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'audio/aiff', 'audio/aac']
@@ -867,7 +862,7 @@ class BinaryContent:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f'File not found: {path}')
-        return cls.narrow_type(cls(data=path.read_bytes(), media_type=_media_type_from_file_name(path)))
+        return cls.narrow_type(cls(data=path.read_bytes(), media_type=media_type_for_file_name(path)))
 
     @pydantic.computed_field
     @property
