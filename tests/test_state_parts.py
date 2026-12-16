@@ -1922,6 +1922,25 @@ async def test_workspace_text_in_state_keeps_the_workspaces_authority(tmp_path: 
     assert not any('pyai:context' in text for text in received.texts(0))
 
 
+async def test_two_context_states_with_the_same_key_state_one_stream_and_the_later_one_wins():
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[
+            ContextState(key='cart', value=lambda ctx: 'first cart', authority='user'),
+            ContextState(key='cart', value=lambda ctx: 'second cart', authority='user'),
+        ],
+    )
+    result = await agent.run('Hi')
+    (record,) = records(result.all_messages())
+    assert record.content == 'second cart'
+    sent = [text for text in received.texts(0) if text.startswith('<state ')]
+    assert sent == ['<state key="cart">second cart</state>']
+
+
 async def test_a_state_part_subclass_and_the_core_kind_have_their_own_ids_in_the_applications_voice():
     @dataclass
     class TwoKinds(AbstractCapability[Deps]):
