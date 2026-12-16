@@ -782,13 +782,16 @@ def _select_pre_run_workspace(
 ) -> tuple[Workspace | None, AbstractCapability[AgentDepsT]]:
     """Select the run's workspace before `for_run`, so `for_run` can use it, setting it on `initial_ctx`.
 
+    Sets the run's root capability before `for_run` on `initial_ctx` too, whether or not a workspace is selected,
+    so a `for_run` can inspect its siblings.
+
     Returns the selected workspace, if any, and the root capability it was selected from.
     """
-    pre_run_root: AbstractCapability[AgentDepsT] = base_capability
+    # Composed like the run's tree, so a run's workspace capability overrides the agent's namesake.
+    _, pre_run_layer, pre_run_root = _compose_run_capabilities([base_capability], extra_capabilities)
+    initial_ctx.root_capability = pre_run_root
     selected = None
     if workspace is not None or any(cap._has_get_workspace for cap in (base_capability, *extra_capabilities)):  # pyright: ignore[reportPrivateUsage]
-        # Composed like the run's tree, so a run's workspace capability overrides the agent's namesake.
-        _, pre_run_layer, pre_run_root = _compose_run_capabilities([base_capability], extra_capabilities)
         if explicit is not None:
             selected = explicit if isinstance(explicit, Workspace) else Workspace(explicit)
         else:
@@ -797,7 +800,6 @@ def _select_pre_run_workspace(
             initial_ctx.workspace = pre_run_root._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
                 replace(initial_ctx, root_capability=pre_run_root), selected, explicit=explicit is not None
             )
-        initial_ctx.root_capability = pre_run_root
     return selected, pre_run_root
 
 
