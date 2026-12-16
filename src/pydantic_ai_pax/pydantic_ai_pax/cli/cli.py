@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import difflib
 import gc
+import json
 import os
 import re
 import sys
@@ -43,6 +44,8 @@ _LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 _RELAUNCH_ONLY = 'PAX_RELAUNCH_ONLY'
 _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` or `--agent -x` launch may load, one per line, with those enabled since."""
+_RELAUNCH_DATABASE_AS_TYPED = 'PAX_RELAUNCH_DATABASE_AS_TYPED'
+"""Carries across `/update` the `--database` path as typed, only to keep it protected: `--database` stays the resolved path."""
 _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 """The directory Pax was launched in, kept when `/update` restarts it in another one."""
 
@@ -170,6 +173,37 @@ def _send_to_live_session(arguments: list[str]) -> None:
         raise SystemExit(terminal_text(str(exc), keep='')) from exc
 
 
+def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
+    """`pax sessions prune --older-than DAYS`: delete the step data of runs that finished more than DAYS ago.
+
+    The sessions are the ones beside the `settings` database, where Pax opens them.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+    from pydantic_ai_pax.config.settings_store import SettingsStore
+
+    parser = argparse.ArgumentParser(
+        prog='pax sessions prune',
+        description='Delete the step checkpoints, events and tool effects of runs, delegated ones included, '
+        'that finished more than DAYS ago. Saved conversations stay resumable, but conversation search no longer '
+        'finds messages compaction dropped from those runs, or their mid-run steps.',
+    )
+    parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
+    parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
+    args = parser.parse_args(arguments)
+    store = SqliteSessionStore(database=SettingsStore(args.database).path.with_name('sessions.db'))
+    pruned = asyncio.run(store.prune_runs(finished_before=datetime.now(UTC) - timedelta(days=args.older_than)))
+    runs = 'run' if pruned == 1 else 'runs'
+    print(f'Deleted the step data of {pruned} finished {runs}. Run `VACUUM` with every Pax closed to shrink the file.')
+
+
+def _days(value: str) -> int:
+    if not value.isdigit() or int(value) > 36500:
+        raise argparse.ArgumentTypeError('DAYS is a whole number of days, from 0 to 36500')
+    return int(value)
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -294,6 +328,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
+    parser.set_defaults(database_as_typed=())
     parser.add_argument(
         'command',
         nargs='?',
@@ -310,7 +345,9 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
-        if args.arguments:
+        if args.arguments[:1] == ['prune']:
+            _prune_sessions(args.arguments[1:], settings=args.database)
+        elif args.arguments:
             _send_to_live_session(args.arguments[1:])
         else:
             _list_live_sessions()
@@ -391,7 +428,7 @@ def _launch(
     worktree = launched = launch_folder = None
     resumable: list[tuple[str, Path]] = []
     try:
-        store = SettingsStore(args.database)
+        store = SettingsStore(args.database, typed_paths=args.database_as_typed)
         store.path = store.path.resolve()
         if _ran_without_a_session(args, store):
             return
@@ -597,9 +634,25 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
 
 def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
+    relaunched_as_typed = os.environ.pop(_RELAUNCH_DATABASE_AS_TYPED, '')
     if args.database is not None:
+        from pydantic import TypeAdapter, ValidationError
+
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
-        args.database = args.database.resolve()
+        resolved = args.database.resolve()
+        # `abspath` drops `..`, as the paths of a command are normalized. A spelling handed over by `/update` counts
+        # only when it names the database being opened, and beside the one typed now, so a value loaded from a dotenv
+        # file can add a protected spelling but never replace the typed one.
+        try:
+            handed = [Path(spelling) for spelling in TypeAdapter(list[str]).validate_json(relaunched_as_typed or '[]')]
+        except ValidationError:
+            handed = []
+        args.database_as_typed = tuple(
+            dict.fromkeys(
+                [Path(os.path.abspath(args.database)), *(path for path in handed if path.resolve() == resolved)]
+            )
+        )
+        args.database = resolved
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
     if args.agent is not None:
@@ -690,6 +743,8 @@ def _relaunch(
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if launch_folder not in (None, str(Path.cwd().resolve())):
         os.environ[_RELAUNCH_LAUNCH_FOLDER] = launch_folder
+    if args.database_as_typed:
+        os.environ[_RELAUNCH_DATABASE_AS_TYPED] = json.dumps(list(map(str, args.database_as_typed)))
     if relaunch.web is not None:
         # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
         os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
@@ -1086,112 +1141,87 @@ def _resume_source(args: argparse.Namespace) -> None:
             args.resume_from, args.resume = source, session_id
 
 
-def _validate_session_listing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if args.command == 'sessions' and (
-        args.arguments[:1] not in ([], ['send'])
-        or args.model is not None
-        or args.prompt is not None
-        or args.request_limit is not None
-        or args.database is not None
-        or args.web
-        or args.port is not None
-        or args.token_file is not None
-    ):
-        parser.error('`sessions` takes only `send` and no chat or settings options')
+_SESSION_FLAGS = ('resume', 'continue_session', 'session_id', 'fork_session', 'worktree', 'agent', 'minimal')
+"""The options that choose the session a chat starts in, or the agent and plugins it runs."""
+_LOGIN_ALONE = (
+    '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+    ' --database: it signs in and exits'
+)
+_SESSIONS_ALONE = '`sessions` takes only `send`, or `prune` with `--database`, and no chat or settings options'
+_UPDATE_ALONE = (
+    '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
+    '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
+)
 
 
-def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`pax acp` takes the model, request limit, settings database, `--plugin`, and `--stock`."""
-    if args.stock and args.command != 'acp':
-        parser.error('--stock can only be combined with acp')
-    if args.command == 'acp' and (
-        args.prompt is not None
-        or args.web
-        or args.update
-        or args.resume is not None
-        or args.continue_session
-        or args.session_id is not None
-        or args.fork_session
-        or args.worktree is not None
-        or args.agent is not None
-        or args.minimal
-    ):
-        parser.error(
+def _given(args: argparse.Namespace, names: 'Sequence[str]') -> bool:
+    """Whether any of the options `names` was given: set (even to 0), switched on, or repeated at least once."""
+    return any((value := getattr(args, name)) is not None and value is not False and value != [] for name in names)
+
+
+def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]]':
+    """Each mode and the options it refuses (none: the mode alone is refused), in the order their errors win."""
+    acp = args.command == 'acp'
+    prune = args.arguments[:1] == ['prune']
+    return [
+        # `--login` alone, or after `acp`, whose options it ignores, as a client may append it.
+        (
+            args.login is not None and (args.command not in (None, 'acp') or (bool(args.plugin) and not acp)),
+            (),
+            _LOGIN_ALONE,
+        ),
+        (args.login is not None, ('prompt', 'web', 'update', *_SESSION_FLAGS), _LOGIN_ALONE),
+        (args.stock and not acp, (), '--stock can only be combined with acp'),
+        (
+            acp,
+            ('prompt', 'web', 'update', *_SESSION_FLAGS),
             '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
-            '--fork-session, --worktree, --agent, or --minimal'
-        )
-    if args.stock and args.plugin:
-        parser.error('--plugin cannot be combined with --stock')
-
-
-def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--login` alone, or after `acp`, whose options it ignores, as a client may append it."""
-    if args.login is not None and (
-        args.command not in (None, 'acp')
-        or args.prompt is not None
-        or args.web
-        or args.update
-        or args.resume is not None
-        or args.continue_session
-        or args.session_id is not None
-        or args.fork_session
-        or args.worktree is not None
-        or args.agent is not None
-        or (args.plugin and args.command != 'acp')
-        or args.minimal
-    ):
-        parser.error(
-            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
-            ' --database: it signs in and exits'
-        )
-
-
-def _validate_plugin_options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--minimal` chooses the stock agent's plugins, so it does not go with `--agent` or `--update`."""
-    if args.minimal and (args.agent is not None or args.update):
-        parser.error('--minimal cannot be combined with --agent or --update')
+            '--fork-session, --worktree, --agent, or --minimal',
+        ),
+        (args.stock, ('plugin',), '--plugin cannot be combined with --stock'),
+        (args.command == 'sessions' and args.arguments[:1] not in ([], ['send'], ['prune']), (), _SESSIONS_ALONE),
+        (
+            args.command == 'sessions',
+            ('model', 'prompt', 'request_limit', *(() if prune else ('database',)), 'web', 'port', 'token_file'),
+            _SESSIONS_ALONE,
+        ),
+        (
+            bool(args.command) and not acp,
+            (*_SESSION_FLAGS, 'plugin'),
+            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'
+            ' combined with config, plugins, or sessions',
+        ),
+        (args.minimal, ('agent', 'update'), '--minimal cannot be combined with --agent or --update'),
+        (args.update and bool(args.command), (), _UPDATE_ALONE),
+        (
+            args.update,
+            (
+                'prompt',
+                'web',
+                'resume',
+                'continue_session',
+                'session_id',
+                'agent',
+                'worktree',
+                'model',
+                'request_limit',
+                'plugin',
+            ),
+            _UPDATE_ALONE,
+        ),
+    ]
 
 
 def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    _validate_login_args(args, parser)
-    _validate_acp_args(args, parser)
-    _validate_session_listing(args, parser)
-    if (
-        args.command
-        and args.command != 'acp'
-        and (
-            args.resume is not None
-            or args.continue_session
-            or args.worktree is not None
-            or args.agent is not None
-            or args.session_id is not None
-            or args.fork_session
-            or args.minimal
-            or args.plugin
-        )
-    ):
-        parser.error(
-            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'
-            ' combined with config, plugins, or sessions'
-        )
-    _validate_plugin_options(args, parser)
-    if args.update and (
-        args.command
-        or args.prompt is not None
-        or args.web
-        or args.resume is not None
-        or args.continue_session
-        or args.session_id is not None
-        or args.agent is not None
-        or args.worktree is not None
-        or args.model is not None
-        or args.request_limit is not None
-        or args.plugin
-    ):
-        parser.error(
-            '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
-            '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
-        )
+    for mode, refused, message in _refusals(args):
+        if mode and (not refused or _given(args, refused)):
+            parser.error(message)
+    _validate_session_args(args, parser)
+    _validate_web_args(args, parser)
+    _validate_prompt_args(args, parser)
+
+
+def _validate_session_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     # `--continue` resumes the session it finds at startup, so it is checked as a `--resume` would be.
     resume = '' if args.continue_session else args.resume
     if args.continue_session and args.session_id is not None and not args.fork_session:
@@ -1207,8 +1237,6 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     if args.worktree is not None and args.agent is not None:
         # The agent's `LocalWorkspace('.')` stays where Pax was launched, out of the worktree.
         parser.error('--worktree cannot be combined with --agent; start Pax inside the worktree instead')
-    _validate_web_args(args, parser)
-    _validate_prompt_args(args, parser)
 
 
 def _validate_web_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

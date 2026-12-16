@@ -100,6 +100,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
+| `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -683,6 +684,11 @@ queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
 `/cd DIR`, `/trust yes`, `/project approve`, `/workspace ...`,
 `/auto-compact VALUE`, and `/NAME login|logout`).
 
+`/plugins remove NAME` on a built-in, on a plugin added as a module (loaded or not), or on a loaded Git or
+project plugin also signs out of its services and forgets which `/keys` entries it uses (the keys stay). A
+drop-in file is only disabled, so it keeps them. `/plugins disable NAME` keeps both, so turning it on again
+needs no new sign-in.
+
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
 Commands, status segments, and model providers change at once. The running turn
@@ -803,7 +809,9 @@ listed as the project plugin `project_hooks` and is off until
 the table, or to a file inside the project that a command runs, such as
 `["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
 turns it off until you enable it again (Pax checks such a file each time it
-starts the command), and removing the table stops
+starts the command; a command that sets `"pin": true` runs its program or
+script from a copy of the bytes checked, see
+[lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings)), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user
@@ -814,7 +822,7 @@ origin. Pax prints the file it found when it starts.
 
 The built-in `repo_context` plugin (harness `RepoContext`), which is separate
 from the project file, reads instruction files automatically: one per directory,
-the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`
+the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, and `.claude/CLAUDE.md`
 (what Codex and Claude Code read), from the launch directory and the directories above
 it. Under your home the walk-up stops at `~`;
 elsewhere it stops at the repository root (see
@@ -857,6 +865,7 @@ shared directory.
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
 As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
 list you save.
+`~/.claude/CLAUDE.md` loads only from this list, never as `~`'s own `.claude/CLAUDE.md`.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
@@ -989,6 +998,10 @@ The currently configured model is kept in the list when upgrading.
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
 
+Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
+provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
+press Enter again to select.
+
 If `NAME` is neither saved nor the configured decision model, `/model settings NAME`
 asks **Create model** or **Cancel**. Creating it saves it to your model list and
 opens its settings without changing the active model. **Cancel** or Esc leaves the
@@ -1015,7 +1028,7 @@ filtered to providers Pydantic AI can run, plus core's own model list, plus
 whatever you have set now. Cloudflare suggestions use a representative verified set of native
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
-prices, and any settings you have saved for that model. Type to filter. Enter
+prices, and any settings you have saved for that model. Enter
 saves it in your model list and makes it the model for the next prompt. `Tab` opens that model's settings:
 the model-aware request and thinking controls described below. They are
 saved per model and passed to every run with that model. Unsupported settings
@@ -1569,7 +1582,9 @@ Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Co
 
 An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
 
-`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
+An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile](https://ai.pydantic.dev/models/compatible-apis/#other-endpoints), picked from the model name.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`. A `vllm:` model keeps vLLM's model profile, which sends no file content parts and sends `include_reasoning: false` when thinking summaries are off.
 
 ### openrouter connection
 
@@ -2227,6 +2242,13 @@ Tool and argument names are pink; argument values and bullet markers are muted g
 Successful file writes and edits also show their diffs, even with `display.tool_output` off.
 A finished shell command always adds one result row under its header, such as
 `⎿ exit 0 · 23 lines`, or `⎿ running in background · log PATH` for a background command.
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model to read the output through
+its normal tools (`check_command` or the job's log file). Watches and pending notices stay
+keyed by conversation across `/new` and `/resume` in the same process; restarting Pax or
+running `/reload` drops in-memory watches, after which the model inspects surviving jobs
+itself.
 A nonzero exit is red. The row shows the path of the command's log when the command keeps
 running or its output was cut. A call of any tool that fails or is refused gets a red row with
 the first line of the reason; a file change you refuse says `refused` and why, and a call whose
@@ -2966,10 +2988,10 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, and `pax sessions send`, which can start a turn in another session; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -3128,7 +3150,7 @@ On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure
 models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
 compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
 the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
-`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, with background compaction, or
+`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
@@ -3194,10 +3216,8 @@ You can also redeclare the plugin with your own settings;
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
-| `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
-| `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
-| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; off while `background_compaction` is on, and `/compact` with a focus still summarizes |
+| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -3237,7 +3257,7 @@ whether or not `compaction` is on; a task this session is still running logs in 
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
-`protected_tokens`, `summarization_model`, `background_compaction` and `run.decision_model` don't apply to
+`protected_tokens`, `summarization_model` and `run.decision_model` don't apply to
 `reset`. A Pax build without `reset` ignores a saved `reset` and summarizes. The search of saved steps
 [below](#searching-what-compaction-dropped) is available with `reset` too, and still finds the messages a reset
 cleared, beside the work log's tool calls.
@@ -3271,29 +3291,6 @@ conversation has compacted yet, so turning `search_history` on or off changes th
 follow (while `coder`'s `conversation_search` is on, toggling `search_history` leaves requests unchanged).
 It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
 so what that turn said in earlier steps and then compacted within the same turn may not be found.
-
-#### Background compaction (experimental)
-
-With `background_compaction` set to `true` (in `/plugins configure compaction`), Pax starts the
-summary early instead of waiting for the trigger. Once a request, or the end of a turn, passes
-`background_start` of the trigger (by default 85% of 85%, about 72% of the window; with
-`threshold_tokens`, 85% of that count), the summary is
-written in the background. The turn keeps running, and the summary can finish while you read. A
-turn that ends already over the threshold starts none; the next request compacts as usual.
-
-The summary is held, not applied, so nothing changes until compaction is due. Then the held summary
-replaces the messages it was written from, and everything that came after it is kept word for word,
-with no wait for a model call. When the summary is still being written, compaction waits for it.
-`/compact` without a focus uses a held summary the same way; with a focus, it drops it and writes a
-new one.
-
-Pax drops the held summary and compacts as usual when it no longer fits: the history was changed
-(`/compact`, a rewind), you switched model, the summary failed or was cancelled, or so much arrived
-since it started that the result would still be over the threshold. Leaving the conversation
-(`/new`, `/resume`), exiting Pax, or reloading the plugin cancels it; a delegated task's is dropped
-at the end of the first turn after the task finishes. A summary that is never used still costs its tokens. Like any other summary call,
-it counts toward the usage of the turn that started it, even when it finishes after that turn. It
-only applies with the `summarization` strategy.
 
 ### Loop detection
 
@@ -3772,9 +3769,19 @@ an open question or approval, or carry your approvals. It prints how the session
   messages, as closing the session does, which lists them.
 - `steered`: with `--steer`, the running turn reads it at its next model request.
 
+The transcript shows each message as a muted `message from NAME: ...` row when the session
+takes it, and again after `/resume`.
+
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
+
+`pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
+delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
+database (`--database`, before or after `prune`, picks another). Every saved conversation stays resumable: it keeps conversation
+heads, runs with no recorded end, and the run an interrupted or failed session recovers from. Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps. Outside
+`full`, the agent asks before running it from its shell. The file shrinks only after `VACUUM`; see
+[Storage and recovery limits](#storage-and-recovery-limits).
 
 ### Saved sessions and `/resume`
 
@@ -3799,6 +3806,14 @@ Pax saves accepted prompts before the first model request and saves the retained
 history after successful, failed, and cancelled turns. `/compact` commits its
 replacement immediately, even if you exit before another prompt. `/new` switches
 to a fresh session ID; it does not delete the previous session.
+
+Once a tool call's arguments or a reply pass 1,048,576 characters, each long string in
+them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
+joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
+each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
+server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
+rejects any longer string, so one left in the history would fail every later turn of the
+session.
 
 ```bash
 pax --resume                 # browse saved sessions
@@ -4115,11 +4130,14 @@ undo later file writes or commands. There is no automatic tool replay,
 side-effect deduplication, workspace rollback, or restoration of arbitrary
 plugin state.
 
-Deletion removes the conversation and associated run records in the same SQLite
+Deletion removes the conversation and its run records, delegated tasks' included, in the same SQLite
 transaction. Shared content-addressed media is retained; deletion is not secure
 erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
-latest settled recovery point when needed. There is no whole-session TTL or media
-garbage collection.
+latest settled recovery point when needed. Nothing is deleted by age on its own:
+`pax sessions prune --older-than DAYS` deletes the checkpoints, events and tool effects of runs that
+finished more than DAYS ago, delegated ones included, and keeps every saved conversation resumable.
+Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps.
+There is no media garbage collection.
 
 Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
 it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
@@ -4363,6 +4381,9 @@ Additional keys: **Tab** switches between the file list and diff pane, **Up**/**
 **Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
 and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
+The note and search inputs edit like the prompt (see [Word deletion](#word-deletion) and
+[Undo and redo](#undo-and-redo)), except that **Up**/**Down** and **Ctrl+R** stay the browser's.
+
 ### Sandboxes: `/workspace`
 
 <span id="sandboxes-sandbox"></span>
@@ -4546,9 +4567,9 @@ build that predates it ignores it.
   may use it.
 - **Turning it off**: `/computer-use off` removes the `computer` tool from the next turn. The sandbox
   keeps running until `/workspace delete`.
-- **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
-  change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
-  Leaving `full` while a turn runs keeps the tool declared for that turn but refuses its calls.
+- **Permissions**: the `computer` tool works only under `/permissions full`, since the screen can change
+  anything. Under another mode the tool stays declared, so the prompt cache holds, but its calls are refused; the
+  model is told the desktop needs `/permissions full`, and `/computer-use` says so too.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
   or Linux), so not on Windows. `opensandbox` has no desktop.
 
@@ -4843,7 +4864,7 @@ permission mode, since a page can send an uploaded file to any site it may reach
 files, not the sandbox's.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
-`repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`)
+`repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
 repo_context` turns that off.
@@ -4907,7 +4928,7 @@ budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and show
 budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
 memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
 `month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
-task is not charged to the budget of the prompt that started it; see
+task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
 `web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
@@ -5471,7 +5492,7 @@ The agent has the `coder`, `repo_context`, and `compaction` built-ins,
 configured as in `pax`, except that `coder`'s `task_control` is off: pass
 `plugin_settings={'coder': {'task_control': True}}` to give the model the task
 tools and background delegation. The file and shell tools work in `workspace`,
-and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of `workspace` and its
+and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of `workspace` and its
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
@@ -5505,7 +5526,8 @@ failed tool result instead, pass harness
 
 `pax acp` serves Pax to an [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
-over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
+over stdin and stdout. It negotiates ACP v1 or ACP v2 on the same endpoint (`AgentProtocolRouter`),
+matching the version the client requests. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
 install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
 
 ```json

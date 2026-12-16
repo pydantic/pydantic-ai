@@ -23,14 +23,12 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    is_signed_in,
-    sign_in_now,
     sign_in_subcommands,
     sign_out_now,
     status as sign_in_status,
@@ -71,18 +69,10 @@ class NotionSettings(BaseModel):
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
 
 
-def selected_key() -> KeyReference | None:
-    """The key chosen in the settings menu, or `None`. Only the name is stored."""
-    return _KEY_SLOT.load()
-
-
-def select_key(reference: KeyReference) -> None:
-    """Remember `reference` as Notion's key, under the `/keys` lock so it cannot race a rename."""
-    _KEY_SLOT.save(reference)
-
-
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
+
+    credentials = (_KEY_SLOT, SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
@@ -121,7 +111,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
             await warn_if_signed_out(SIGN_IN, self.host.console)
             return
         try:
-            reference = await anyio.to_thread.run_sync(selected_key, abandon_on_cancel=True)
+            reference = await anyio.to_thread.run_sync(_KEY_SLOT.load, abandon_on_cancel=True)
         except UserError:
             return  # Each run reports the invalid selection.
         if reference is None:
@@ -145,7 +135,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
 
     async def _status(self) -> str:
         if self.settings.auth == 'key':
-            reference = await anyio.to_thread.run_sync(selected_key, abandon_on_cancel=True)
+            reference = await anyio.to_thread.run_sync(_KEY_SLOT.load, abandon_on_cancel=True)
             if reference is None:
                 return f'No Notion key is selected. {SETUP}'
             return f'Notion connects with {reference.name} from /keys.'
@@ -176,25 +166,10 @@ _AUTH = FieldRow(
 _ROWS = (
     _KEY,
     _AUTH,
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only keeps only the tools the Notion server marks as read-only, so the agent cannot '
-        'change pages.',
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
+    read_only_row(
+        'Read-only keeps only the tools the Notion server marks as read-only, so the agent cannot change pages.'
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the Notion server's own instructions reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
+    server_instructions_row("Whether the Notion server's own instructions reach the agent."),
 )
 
 
@@ -210,11 +185,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
         if row.key == 'key':
-            try:
-                reference = selected_key()
-            except UserError:
-                return '(invalid; choose again)'
-            return reference.name if reference else row.default
+            return _KEY_SLOT.display(unset=row.default)
         return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
@@ -240,17 +211,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
 
     async def pick_auth(self, dialogs: Dialogs) -> list[str]:
         """The Sign-in row: choosing the browser signs in now when not signed in yet."""
-        picked = await dialogs.choose(
-            title=f'Choose {_AUTH.label}',
-            options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-            current=await anyio.to_thread.run_sync(self.current, _AUTH),
-        )
-        if picked is None:
-            return []
-        saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
-        if picked != 'oauth' or await is_signed_in(SIGN_IN):
-            return [saved]
-        return [saved, await sign_in_now(SIGN_IN, dialogs)]
+        return await choose_sign_in(dialogs, self, _AUTH, lambda picked: SIGN_IN if picked == 'oauth' else None)
 
     def _uses_key(self) -> bool:
         return self.settings.auth == 'key'

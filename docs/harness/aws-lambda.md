@@ -319,6 +319,12 @@ with extra steps; deploy under a new published version and let in-flight executi
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
 
+With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+streamed response the handlers reject now makes another attempt instead of being accepted, which
+adds steps to the run. An execution already in flight that streams with such a `ModelFallback` can
+therefore resume with extra steps; deploy under a new published version and let in-flight
+executions drain on the previous one.
+
 Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
 requires approval or is external to a capability that resolves deferred tool calls, such as
 `HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended

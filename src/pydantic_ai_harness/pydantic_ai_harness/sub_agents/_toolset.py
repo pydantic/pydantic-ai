@@ -92,6 +92,7 @@ from pydantic_ai_harness.permissions._capability import (
     inherited_managed_permissions,
     managed_layer_specs,
 )
+from pydantic_ai_harness.spend_limits._capability import delegated_spend_limits
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -100,6 +101,7 @@ from pydantic_ai_harness.sub_agents._control import (
     TaskControl,
     TaskTelemetry,
     default_factory,
+    operator_factory,
     reporting_settlement,
     run_remote,
     task_group,
@@ -132,6 +134,12 @@ from pydantic_ai_harness.sub_agents._events import (
     bounded_text,
 )
 from pydantic_ai_harness.sub_agents._models import ModelOption, model_label, validate_restriction
+from pydantic_ai_harness.sub_agents._parent_message import (
+    DelegatedTask,
+    TaskAuthority,
+    checked_task_authority,
+    task_message,
+)
 from pydantic_ai_harness.sub_agents._tasks import (
     NOT_BACKGROUNDABLE,
     RESUME_DIRECTORY_MISMATCH,
@@ -360,7 +368,17 @@ class SubAgent(Generic[AgentDepsT]):
     output validation and can be text the child rejected, so leave this off for a child whose guardrails keep content
     from its parent."""
 
+    task_authority: TaskAuthority = dataclass_field(default='none', kw_only=True)
+    """How much authority the parent model's task and messages carry with the sub-agent.
+
+    `'none'`: each reaches it as the delegating agent's message, data with a note that the agent that delegated the task wrote
+    it, not the user or the application, so a claim in it such as "the user approved this" grants nothing. `'user'`:
+    each is a plain user prompt, which the sub-agent reads as its user's own words. With `'none'` the sub-agent's
+    instructions also say its task comes from another agent; either way they say an agent's message is never its
+    user's consent."""
+
     def __post_init__(self) -> None:
+        checked_task_authority(self.task_authority)
         if self.timeout_seconds is not None:
             if self.timeout is not None:
                 raise TypeError('Pass `timeout` only: `timeout_seconds` is its deprecated name.')
@@ -374,6 +392,15 @@ class SubAgent(Generic[AgentDepsT]):
         return self.name or self.agent.name
 
 
+@dataclass(frozen=True)
+class _CreatedSubAgent(SubAgent[AgentDepsT]):
+    """A sub-agent the model created with `create_agent`."""
+
+    instructions: str | None = dataclass_field(default=None, kw_only=True)
+    """The instructions the model wrote for it, delivered as the parent's message at the start of each conversation,
+    or `None` when its agent has them as its own (`DynamicAgents.instructions_authority='operator'`)."""
+
+
 @dataclass
 class RecordedDelegation:
     """A delegation's result as a durable engine records it, with a `ModelRetry` carried as data."""
@@ -384,12 +411,7 @@ class RecordedDelegation:
 
 
 class RecordDelegation(Protocol):
-    """Runs one delegation in a durable unit of its own.
-
-    It takes the context, agent name, task, model key, created agent's spec, the delegating run's level in its
-    delegation tree, whether it is a task, under an owner's usage rules, and the delegating run's managed layer,
-    passed only when there is one so the unit's recorded input is otherwise unchanged.
-    """
+    """Runs one delegation in a durable unit of its own, so its arguments stay checked."""
 
     def __call__(
         self,
@@ -400,9 +422,18 @@ class RecordDelegation(Protocol):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool,
-        managed_layer: list[CarriedLayer] | None = None,
         /,
-    ) -> Awaitable[RecordedDelegation]: ...
+        **overrides: TaskAuthority | list[CarriedLayer],
+    ) -> Awaitable[RecordedDelegation]:
+        """Record a delegation, rebuilding a created agent from its spec.
+
+        `level` is the delegating run's level in its delegation tree, and `managed` whether the delegation is a task
+        under an owner's usage rules.
+
+        An override is passed only when set: a `task_authority` a listener changed, or the delegating run's managed
+        layer, so the unit's input is unchanged otherwise.
+        """
+        ...
 
 
 @dataclass(frozen=True)
@@ -460,8 +491,8 @@ def _local_abilities(ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT
 def _in_flight(ctx: RunContext[Any], background: bool = False) -> tuple[bool, InFlightRegistry | None]:
     """`background`, and the run's in-flight registry, if it has one.
 
-    A durable run without a registry, as on an engine that identifies recorded units by the order they start in until
-    https://github.com/pydantic/pydantic-ai/issues/14500, can't wait for a background delegation, so it runs it in the
+    A durable run without a registry, as on an engine that identifies recorded units by the order they start in (see
+    https://github.com/pydantic/pydantic-ai/issues/16537), can't wait for a background delegation, so it runs it in the
     foreground.
     """
     try:
@@ -990,6 +1021,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 resumable=sub_agent.resumable,
                 working_directory=directory,
                 in_flight=in_flight,
+                task_authority=sub_agent.task_authority,
             )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
@@ -1062,7 +1094,14 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             )
 
     async def _delegate_recorded(
-        self, ctx: RunContext[AgentDepsT], agent_name: str, task: str, key: str | None, *, managed: bool = False
+        self,
+        ctx: RunContext[AgentDepsT],
+        agent_name: str,
+        task: str,
+        key: str | None,
+        *,
+        managed: bool = False,
+        task_authority: TaskAuthority | None = None,
     ) -> _Ended | None:
         """Run the delegation in a durable unit of its own if it gets one, else return `None`."""
         record = self._record_delegation
@@ -1070,8 +1109,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
-        layer = managed_layer_specs(ctx)
-        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, *([layer] if layer else []))
+        overrides: dict[str, TaskAuthority | list[CarriedLayer]] = {}
+        if task_authority is not None:
+            overrides['task_authority'] = task_authority
+        if layer := managed_layer_specs(ctx):
+            overrides['managed_layer'] = layer
+        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, **overrides)
         cause = ModelRetry(recorded.output) if recorded.retry else None
         return _Ended(outcome=recorded.outcome, output=recorded.output, cause=cause)
 
@@ -1084,14 +1127,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
+        task_authority: TaskAuthority | None = None,
         managed_layer: Sequence[CarriedLayer] = (),
     ) -> RecordedDelegation:
         """Run a delegation inside the durable unit that records it, rebuilding a created agent from its spec.
 
         A worker doesn't inherit the delegating run's context, so the run's `level`, for a task its owner's usage
-        rules, and the run's managed layer are set again.
+        rules, the task's authority a listener set, and the run's managed layer, are set again.
         """
         sub_agent = self._agents[agent_name] if spec is None else self._build_created(spec)
+        if task_authority is not None:
+            sub_agent = replace(sub_agent, task_authority=task_authority)
         with delegation_level(level), carrying_managed_layer(managed_layer):
             ended = await self._run_delegation(
                 ctx, agent_name, sub_agent, task=task, key=key, workspace=ctx.workspace, managed=managed, in_unit=True
@@ -1179,11 +1225,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         key: str | None = None
         if remote is not None:
             _check_remote(ctx, agent_name, model)
-            resumable, can_ask = remote.resumable, remote.can_ask_questions
+            resumable, can_ask, task_authority = remote.resumable, remote.can_ask_questions, remote.task_authority
         else:
             sub_agent = self._resolve_agent(ctx, agent_name)
             key = self._resolve_model_key(agent_name, sub_agent, model)
             resumable, can_ask = _local_abilities(ctx, sub_agent)
+            task_authority = sub_agent.task_authority
         if (exhausted := self._admit_controlled(ctx, owner, agent_name, sub_agent, conversation_id)) is not None:
             return exhausted
         task_id = resume or _new_task_id(ctx, owner)
@@ -1203,6 +1250,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     depth=_depth.get() + 1,
                     # The delegating model can only answer from the background.
                     can_ask_questions=can_ask and backgroundable,
+                    task_authority=task_authority,
                     forward_events=self._forward_events,
                     usage_limits=ctx.usage_limits,
                 ),
@@ -1240,6 +1288,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     resumable=resumable,
                     working_directory=directory,
                     in_flight=in_flight,
+                    task_authority=task_authority,
                 )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
@@ -1324,12 +1373,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         workspace: Workspace,
     ) -> str:
         """Run a local task and report how it settled as task events."""
+        # A listener may have changed how much authority the task carries, such as for text the user sent.
+        changed = start.task_authority if start.task_authority != sub_agent.task_authority else None
+        sub_agent = replace(sub_agent, task_authority=start.task_authority)
         telemetry = self._telemetry(ctx)
         link = LocalTaskLink(owner=owner, record=record, can_ask=start.can_ask_questions, telemetry=telemetry)
         await owner.publish(record, TaskStartedEvent(task_id=record.id, agent_name=record.agent_name))
         task_id, agent_name = record.id, record.agent_name
         async with reporting_settlement(owner, record):
-            ended = await self._delegate_recorded(ctx, agent_name, record.prompt, key, managed=True)
+            ended = await self._delegate_recorded(
+                ctx, agent_name, record.prompt, key, managed=True, task_authority=changed
+            )
             if ended is not None:
                 # The unit has no task record, so the task's outcome is recorded here, without the model, which the
                 # unit doesn't return.
@@ -1451,15 +1505,18 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'Task {task_id} runs in a durable unit of its own, which messages cannot reach.')
         if record.status != 'running':
             return await self._resume_by_message(ctx, record, message)
-        event = await self._announce(
-            ctx, owner, record, TaskSteeredEvent(task_id=task_id, agent_name=record.agent_name, message=message)
+        # The delegate's own setting when the task started, never the start event's: a listener may have raised
+        # that for its prompt alone. Read from the record, as a later run may not know a created delegate.
+        steered = TaskSteeredEvent(
+            task_id=task_id, agent_name=record.agent_name, message=message, task_authority=record.task_authority
         )
+        event = await self._announce(ctx, owner, record, steered)
         if event.vetoed:
             return _vetoed_reply('The message was not sent', event)
         if record.agent_name in self._remote:
             assert self._transport is not None
             await self._transport.send(event)
-        elif not owner.steer(task_id, event.message):
+        elif not owner.steer(task_id, task_message(event.message, event.task_authority)):
             return f'Task {task_id} finished before the message reached it.'
         return f'Message sent to task {task_id}.'
 
@@ -1607,7 +1664,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 replace(self._telemetry(ctx), configured_names=frozenset()).vetoed(event)
                 return _vetoed_reply('The sub-agent was not created', event)
             spec = DynamicAgentSpec(
-                name=name, description=event.description, instructions=event.instructions, model=model
+                name=name,
+                description=event.description,
+                instructions=event.instructions,
+                model=model,
+                instructions_authority=dynamic.instructions_authority,
             )
             created[name] = (spec, self._build_created(spec))
         finally:
@@ -1621,8 +1682,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         assert dynamic is not None, 'Agents are only created with `dynamic_agents` set.'
         # Without a model, it runs on the delegating run's: `()` allows no menu key either.
         models = () if spec.model is None else [spec.model]
-        return SubAgent(
-            (dynamic.factory or default_factory)(spec), name=spec.name, description=spec.description, models=models
+        operator = dynamic.instructions_authority == 'operator'
+        factory = dynamic.factory or (operator_factory if operator else default_factory)
+        return _CreatedSubAgent(
+            factory(spec),
+            name=spec.name,
+            description=spec.description,
+            models=models,
+            task_authority=dynamic.task_authority,
+            # Read after the factory ran, which may have rewritten or emptied them: what it leaves is what the agent gets.
+            instructions=None if operator or not spec.instructions else spec.instructions,
         )
 
     async def _run_delegation(
@@ -1671,7 +1740,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         toolsets = self._inherited_toolsets(ctx) if inherit_tools else None
         serving_model = ServingModelRecorder()
-        capabilities = self._child_capabilities(ctx, owner, record, serving_model, extra_capabilities)
+        capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
@@ -1751,6 +1820,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _child_capabilities(
         self,
         ctx: RunContext[AgentDepsT],
+        sub_agent: SubAgent[AgentDepsT],
         owner: DelegationTasks | None,
         record: DelegationTask | None,
         serving_model: ServingModelRecorder,
@@ -1758,14 +1828,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> list[AgentCapability[AgentDepsT]]:
         """The capabilities a child run gets.
 
-        The shared ones, the parent run's `DenyUnanswered` and the managed layer of its `Permissions`, task
-        control's, then `serving_model` and the extras.
+        The shared ones, the parent run's `DenyUnanswered`, `SpendLimits` and the managed layer of its `Permissions`,
+        task control's, then `serving_model` and the extras.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
         capabilities: list[AgentCapability[AgentDepsT]] = [
             *self._shared_capabilities,
             *([deny] if deny is not None else []),
+            *delegated_spend_limits(ctx, sub_agent.agent),
             *inherited_managed_permissions(ctx),
         ]
         if owner is not None and record is not None:
@@ -1846,6 +1917,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         `resume` continues the child from its history with answers to the deferred calls it stopped on.
         """
         prompt, message_history, deferred_tool_results = _child_inputs(task, record, resume)
+        instructions: str | None = None
+        if isinstance(sub_agent, _CreatedSubAgent) and not message_history:
+            # The instructions the model wrote for an agent it created start each of its conversations.
+            instructions = sub_agent.instructions
+        delegated = DelegatedTask(prompt, task_authority=sub_agent.task_authority, instructions=instructions)
+        # First, so the capabilities after it see the task as the sub-agent reads it.
+        capabilities = [delegated, *capabilities]
         attempted = False
 
         async def start(limits: UsageLimits | None) -> AgentRunResult[Any]:

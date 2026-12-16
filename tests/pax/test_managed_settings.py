@@ -31,7 +31,7 @@ from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
-from pydantic_ai_pax.cli.acp import open_acp_agent
+from pydantic_ai_pax.cli.acp import open_acp_router
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import config_command, refuse_locked
 from pydantic_ai_pax.config import Settings, managed as managed_module
@@ -62,7 +62,7 @@ from pydantic_ai_pax.runtime.permissions import (
     session_permissions,
 )
 from pydantic_ai_pax.ui.rendering.status import Status
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_router_v1
 from tests.pax.cli_runner import CliRunner
 from tests.pax.test_acp import (  # noqa: F401 -- `served` and `models` are fixtures
     ApprovingClient,
@@ -701,14 +701,14 @@ async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: Poi
             return
         yield {0: DeltaToolCall(name='read_file', json_args=json.dumps({'path': '.env'}), tool_call_id='r1')}
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace,
         model=FunctionModel(stream_function=stream),
         store=store,
         usage_limits=UsageLimits(),
         stock=stock,
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('read it')])
