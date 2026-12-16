@@ -76,7 +76,7 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import StreamCountingModel, no_leaked_tasks
-from tests.harness.conftest import Instrumented, IsDatetime
+from tests.harness.conftest import IsDatetime
 
 TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
 TASK_QUESTION_ORIGIN = 'pydantic-ai-harness.subagents.question.v1'
@@ -141,11 +141,6 @@ def _recording_model() -> tuple[list[object], FunctionModel]:
         return ModelResponse(parts=[TextPart(content='ok')])
 
     return seen, FunctionModel(respond)
-
-
-def _hook_ctx(capability: AbstractCapability[object], ctx: RunContext[object]) -> RunContext[object]:
-    """`ctx` as `capability`'s own, as the agent passes it to the capability's hooks, so its decisions are attributed to it."""
-    return ctx.attributed_to(capability)
 
 
 def _build_ctx_and_req(
@@ -525,7 +520,7 @@ class TestInputGuardrailRedaction:
             return sentinel
 
         ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))
-        out = await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
 
         assert out is sentinel
         assert seen == ['[redacted]']
@@ -972,7 +967,9 @@ class TestInputGuardrailRedaction:
 
         ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))
         with pytest.raises(UserError, match='could not find a user prompt'):
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=_unreachable_handler)
+            await ig.wrap_model_request(
+                run_ctx.attributed_to(ig), request_context=req_ctx, handler=_unreachable_handler
+            )
 
     async def test_replace_rewrites_the_prompt_not_a_part_added_for_this_request(self):
         """A part an outer capability appends is skipped: the prompt is redacted and the part survives."""
@@ -1260,7 +1257,7 @@ class TestInputGuardrailSequential:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=False)
-        out = await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert calls == ['hello world']
 
@@ -1277,7 +1274,7 @@ class TestInputGuardrailSequential:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=False)
-        out = await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1294,7 +1291,7 @@ class TestInputGuardrailSequential:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=False)
-        out = await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1333,7 +1330,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=guard, parallel=True)
         with pytest.raises(SkipModelRequest) as exc_info:
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=slow_handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
         assert exc_info.value.response.parts[0] == TextPart(content='blocked!')
         await asyncio.sleep(0)
@@ -1351,7 +1348,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=guard, parallel=True)
         with pytest.raises(InputBlocked, match='hard policy failure'):
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=slow_handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
     async def test_handler_finishes_before_guard(self):
         """Handler completes first; guard still has to be awaited for a verdict."""
@@ -1368,7 +1365,7 @@ class TestInputGuardrailParallel:
 
         async def runner() -> ModelResponse:
             ig = InputGuardrail(guard=slow_guard, parallel=True)
-            return await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=fast_handler)
+            return await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=fast_handler)
 
         task = asyncio.create_task(runner())
         for _ in range(3):
@@ -1390,7 +1387,7 @@ class TestInputGuardrailParallel:
 
         async def runner() -> ModelResponse:
             ig = InputGuardrail(guard=slow_guard, parallel=True)
-            return await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=fast_handler)
+            return await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=fast_handler)
 
         task = asyncio.create_task(runner())
         for _ in range(3):
@@ -1427,7 +1424,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=slow_guard, parallel=True)
         with pytest.raises(raised):
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=failing_handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=failing_handler)
         assert decided == [True]
 
     async def test_block_after_a_retried_first_request_blocks_the_run(self):
@@ -1470,7 +1467,7 @@ class TestInputGuardrailParallel:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=True)
-        out = await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1487,7 +1484,7 @@ class TestInputGuardrailParallel:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=True)
-        out = await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1499,7 +1496,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'), parallel=True)
         with pytest.raises(UserError, match=r'incompatible with GuardrailResult.replace'):
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
 
     async def test_no_dangling_tasks_when_guard_blocks(self):
         """`finally` must cancel and drain the handler a block interrupts so it doesn't outlive the call."""
@@ -1518,7 +1515,7 @@ class TestInputGuardrailParallel:
         with no_leaked_tasks():
             ig = InputGuardrail(guard=guard, parallel=True)
             with pytest.raises(SkipModelRequest):
-                await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=slow_handler)
+                await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
     async def test_no_dangling_tasks_on_outer_cancellation(self):
         """If the caller cancels the run mid-flight, the `finally` block must still drain
@@ -1544,7 +1541,7 @@ class TestInputGuardrailParallel:
 
             async def runner() -> ModelResponse:
                 return await ig.wrap_model_request(
-                    _hook_ctx(ig, run_ctx), request_context=req_ctx, handler=slow_handler
+                    run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler
                 )
 
             runner_task = asyncio.create_task(runner())
@@ -1593,7 +1590,7 @@ class TestInputGuardrailParallel:
 
         async def runner() -> None:
             with scope:
-                await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=slow_handler)
+                await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
         task = asyncio.create_task(runner())
         await started.wait()
@@ -1669,7 +1666,9 @@ class TestInputGuardrailTracing:
 
         ig = InputGuardrail(guard=_refuse_nope)
         with pytest.raises(SkipModelRequest):
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=_unreachable_handler)
+            await ig.wrap_model_request(
+                run_ctx.attributed_to(ig), request_context=req_ctx, handler=_unreachable_handler
+            )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked input'
@@ -1689,7 +1688,9 @@ class TestInputGuardrailTracing:
 
         ig = InputGuardrail(guard=_refuse_nope)
         with pytest.raises(SkipModelRequest):
-            await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=_unreachable_handler)
+            await ig.wrap_model_request(
+                run_ctx.attributed_to(ig), request_context=req_ctx, handler=_unreachable_handler
+            )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked input'
@@ -1706,7 +1707,7 @@ class TestInputGuardrailTracing:
         run_ctx, req_ctx = _build_ctx_and_req(tracer=tracer, trace_include_content=True)
 
         ig = InputGuardrail(guard=_redact_all)
-        await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=_sentinel_handler)
+        await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=_sentinel_handler)
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted input'
@@ -1717,10 +1718,13 @@ class TestInputGuardrailTracing:
             'pydantic_ai.guardrail.replacement': '[redacted]',
         }
 
-    async def test_redacted_prompt_reaches_no_span_when_content_is_traced(self, instrumented: Instrumented):
+    async def test_redacted_prompt_reaches_no_span_when_content_is_traced(self):
         """With content capture on, every span holds the redacted prompt and none the original."""
-        tracing, exporter = instrumented(True)
-        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=redact_secrets), tracing])
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=redact_secrets)])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=True)
 
         await agent.run(f'my key is {_SECRET}')
 
@@ -1735,7 +1739,7 @@ class TestInputGuardrailTracing:
         run_ctx, req_ctx = _build_ctx_and_req(tracer=tracer)
 
         ig = InputGuardrail(guard=_redact_all)
-        await ig.wrap_model_request(_hook_ctx(ig, run_ctx), request_context=req_ctx, handler=_sentinel_handler)
+        await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=_sentinel_handler)
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted input'

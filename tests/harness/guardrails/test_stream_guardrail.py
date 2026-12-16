@@ -15,7 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import BaseModel, field_validator
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelResponseRejectedEvent, ModelRetry, NativeOutput
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, ProcessEventStream
+from pydantic_ai.capabilities import CapabilityOrdering, Instrumentation, ProcessEventStream
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -89,11 +89,6 @@ def _describe(event: AgentStreamEvent | AgentRunResultEvent[str]) -> str:
     if isinstance(event, PartDeltaEvent):
         return f'PartDeltaEvent {event.index}'
     return type(event).__name__
-
-
-def _hook_ctx(capability: AbstractCapability[object], ctx: RunContext[object]) -> RunContext[object]:
-    """`ctx` as `capability`'s own, as the agent passes it to the capability's hooks, so its decisions are attributed to it."""
-    return ctx.attributed_to(capability)
 
 
 class _RealtimeModel(RealtimeModel):
@@ -342,7 +337,7 @@ class TestStreamGuardrail:
         guardrail = StreamGuardrail(guard=guard)
 
         with pytest.raises(OutputBlocked):
-            async for _ in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events()):
+            async for _ in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events()):
                 pass
 
         content = {'pydantic_ai.guardrail.replacement': str(TextPart(content='[redacted]'))} if include_content else {}
@@ -406,7 +401,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=_redact_ssn)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert [_describe(event) for event in released] == snapshot(
@@ -435,7 +430,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=_redact_ssn)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert [_describe(event) for event in released] == snapshot(
@@ -461,7 +456,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=guard)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert [_describe(event) for event in released] == snapshot(
@@ -500,7 +495,7 @@ class TestStreamGuardrail:
         guardrail = StreamGuardrail(guard=refuse)
 
         with pytest.raises(OutputBlocked):
-            async for _ in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events()):
+            async for _ in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events()):
                 pass  # pragma: no cover
 
         assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == [
@@ -618,7 +613,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=_redact_ssn)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert [event.response for event in released if isinstance(event, ModelResponseRejectedEvent)] == [
@@ -648,7 +643,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=_redact_ssn)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert released == [
@@ -662,7 +657,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=lambda part: False)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert [_describe(event) for event in released] == ['PartStartEvent 0 builtin-tool-call None']
@@ -723,7 +718,7 @@ class TestStreamGuardrail:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=guard)
         released = [
-            event async for event in guardrail.wrap_run_event_stream(_hook_ctx(guardrail, ctx), stream=events())
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
         ]
 
         assert [_describe(event) for event in released] == [

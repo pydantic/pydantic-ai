@@ -1213,7 +1213,7 @@ class TestTracing:
 
     async def test_redaction_span_carries_only_the_replacement_when_content_is_included(self):
         tracer, exporter = _recording_tracer()
-        guard = ToolGuardrail[object](result_guard=lambda _: GuardrailResult.replace('clean'))
+        guard = ToolGuardrail[object](result_guard=lambda info: GuardrailResult.replace('clean'))
 
         await _guard_result(guard, 'dirty', ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer))
 
