@@ -45,7 +45,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     queue_index,
     requeue_index,
 )
-from pydantic_ai_pax.ui.prompt.prompt_queue_actions import PromptDeliveryChoice, PromptQueuePanel
+from pydantic_ai_pax.ui.prompt.prompt_queue_actions import PromptQueuePanel
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
 from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
@@ -70,6 +70,9 @@ ANIMATED_REPAINT = 0.1
 
 AFTER_RUN = 'Run was ending; queued to run after it.'
 """The notice for a next-checkpoint draft that came after the run's last checkpoint, until the turn is over."""
+
+NOT_ACCEPTING = 'Run not accepting steering; queued after this turn.'
+"""The notice for a next-checkpoint draft the active run refused, queued as a follow-up instead."""
 
 
 class PromptRewind(Exception):
@@ -171,16 +174,6 @@ class LivePrompt:
             paste=self.paste,
             set_notice=self._set_notice,
             on_toggle=self._clear_question_focus,
-        )
-        self.delivery = PromptDeliveryChoice(
-            busy_delivery=lambda: self.busy_delivery(),
-            steer=self._checkpoint_steer,
-            finish_steering=self.finish_steering,
-            keep_position=lambda: self.accept(follow_up=True, keep_position=True),
-            after_run=self._after_run,
-            paste=self.paste,
-            set_notice=self._set_notice,
-            on_open=self.queue_panel.close,
         )
         self.queue_in_toolbar = queue_in_toolbar
         self.ctrl_enter_steers = ctrl_enter_steers()
@@ -384,7 +377,6 @@ class LivePrompt:
         self._recall_queue, self._recall_target, self._search_target = [], None, None
         self.notice, self._chord_prefix, self._last_escape = '', '', None
         self.queue_panel.close()
-        self.delivery.close()
         self.dismiss_completions()
         self.calibration.end()
         if queued:
@@ -411,7 +403,6 @@ class LivePrompt:
         Dropping the one being edited ends the edit: the draft stays, and Enter queues it as a new prompt.
         """
         if entry is self._editing:
-            self.delivery.close()
             self._keep_edit_as_draft()
         else:
             self._discard(entry)
@@ -446,14 +437,12 @@ class LivePrompt:
     async def read(self) -> str:
         """Consume queued submissions in order, first showing the status the shell set up for this read.
 
-        With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now, unless an
-        explicit delivery choice still holds it.
+        With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now.
         """
-        # The turn that queued a draft for after its run is over, so the footer shows status again.
-        if self.notice == AFTER_RUN:
+        # The turn that queued a draft for after it is over, so the footer shows status again.
+        if self.notice in (AFTER_RUN, NOT_ACCEPTING):
             self.notice = ''
-        # Keep the reserved edit while a delivery choice spans completion of the surrounding queue.
-        if not self._submissions and not self.delivery.active:
+        if not self._submissions:
             self._keep_edit_as_draft()
         self.paint()
         while not self._submissions and not self._wake_pending:
@@ -463,8 +452,7 @@ class LivePrompt:
         self._animated_at = self.clock()
         self._animate.set()
         if not self._submissions:
-            if not self.delivery.active:
-                self._keep_edit_as_draft()
+            self._keep_edit_as_draft()
             self._wake_pending = False
             self._submitted.clear()
             raise PromptWakeup
@@ -514,7 +502,6 @@ class LivePrompt:
             self.interrupts.active
             and self._editing is None
             and self.calibration.test is None
-            and not self.delivery.active
             and not self.queue_panel.open
             and not (self.questions.focused or self.questions.routing)
             and all(_edits_draft(held) for held, _ in self._pasted_keys or ())
@@ -545,9 +532,6 @@ class LivePrompt:
                 self.notice = 'Copied the selection to the clipboard.'
                 self.selected(self.output.selected_spans)
                 self.paint()
-            return
-        if self.delivery.feed(key, data, draft=self.buffer):
-            self.paint()
             return
         bindings = self.bindings()
         if self.queue_panel.feed(key, data, draft=self.buffer, bindings=bindings):
@@ -665,26 +649,28 @@ class LivePrompt:
         )
 
     def send_route(self) -> SendRoute:
-        """Whether Send saves, answers, or delivers this draft, and when."""
+        """Whether Send saves, answers, or delivers this draft, and when.
+
+        A held edit keeps its queue slot; older queued entries never change when a new draft is delivered.
+        """
         if self._editing is not None:
-            return (
-                'choose-save'
-                if self.busy_delivery() == 'next-checkpoint' and can_steer(expand_bare_command(self.buffer.text))
-                else 'save'
-            )
+            return 'save'
         if self.questions.menu is not None:
             return 'question'
-        if (
-            self._submissions
-            and self.busy_delivery() == 'next-checkpoint'
-            and can_steer(expand_bare_command(self.buffer.text))
-        ):
-            return 'choose'
         if not self.interrupts.active:
             return 'send'
         if not can_steer(expand_bare_command(self.buffer.text)):
             return 'after-turn'
         return self.busy_delivery()
+
+    def _steers_on_send(self, text: str) -> bool:
+        """Whether Send hands this new draft to the active run's next checkpoint rather than queueing it."""
+        return (
+            self.busy_delivery() == 'next-checkpoint'
+            and self.interrupts.active
+            and self._editing is None
+            and can_steer(expand_bare_command(text))
+        )
 
     def _route(self, key: str, data: str) -> None:
         cycles = key in ('up', 'down') and self._arrows_cycle_completions()
@@ -854,7 +840,7 @@ class LivePrompt:
         return False
 
     def accept(self, *, follow_up: bool = False, keep_position: bool = False) -> None:
-        """Accept a completion, route a pending question, or choose delivery for the nonempty draft."""
+        """Accept a completion, route a pending question, or steer or queue the nonempty draft."""
         if self._selection >= 0:
             item = self._completions[self._selection]
             if self.buffer.text[self._completion_start(item) : self.buffer.cursor] != item.text:
@@ -870,17 +856,8 @@ class LivePrompt:
         ):
             return
         text = self.buffer.text.strip()
-        if (
-            not keep_position
-            and text
-            and self.delivery.checkpoint(
-                expand_bare_command(text),
-                draft=self.buffer,
-                active_turn=self.interrupts.active,
-                editing=self._editing is not None,
-                has_queued=bool(self._submissions),
-            )
-        ):
+        if not keep_position and text and self._steers_on_send(text):
+            self._steer_or_queue(text)
             return
         # The prompt being edited is out of the queue: each outcome below returns it or leaves it out.
         target, self._editing = self._editing, None
@@ -958,46 +935,40 @@ class LivePrompt:
             self.output.view.follow()
         return steered
 
-    def _checkpoint_steer(self, text: str) -> bool:
-        if not text.strip() or not can_steer(expand_bare_command(text)):
-            self.notice = 'Commands, shell or blank: not sent.'
-        elif not self.interrupts.active:
-            self.notice = 'No active turn; nothing was sent.'
-        elif self.steer is None:
-            self.notice = 'No steering handler; nothing was sent.'
-        elif self._steered(text):
-            return True
-        else:
-            self.notice = 'Run not accepting; nothing was sent.'
-        return False
-
     def steer_draft(self) -> None:
-        """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
-        text = self.buffer.text.strip()
-        if self.busy_delivery() == 'next-checkpoint' and can_steer(expand_bare_command(text)):
-            if not self._checkpoint_steer(text):
-                if not self._after_run():
-                    self.delivery.choose()
-                return
-        elif not self._steered(text):
-            self.accept()
-            return
-        self.finish_steering(text)
+        """Deliver the draft with the other timing than Send: after the turn where Send steers, else to the active run.
 
-    def _after_run(self) -> bool:
-        """Queue the draft to run after the turn when the active run has ended, as it has no checkpoint left.
-
-        That is the earliest delivery left, so a sender that cannot answer the delivery choice is not left waiting.
+        A draft that cannot steer is taken as Send would take it; one the active run refuses is queued after the turn.
         """
-        if not (self.interrupts.active and self.run_ending()):
-            return False
+        text = self.buffer.text.strip()
+        if self._steers_on_send(text):
+            # Send steers this draft, so this key is the explicit follow-up after the turn.
+            self.accept(follow_up=True, keep_position=True)
+        elif self._steered(text):
+            self.finish_steering(text)
+        elif self.interrupts.active and can_steer(expand_bare_command(text)):
+            self._queue_refused()
+        else:
+            self.accept()
+
+    def _steer_or_queue(self, text: str) -> None:
+        """Hand the draft to the active run's next checkpoint, or queue it after the turn when the run refuses it."""
+        if self._steered(text):
+            self.finish_steering(text)
+        else:
+            self._queue_refused()
+
+    def _queue_refused(self) -> None:
+        """Queue a draft the active run did not take as a follow-up after the turn, saying why until the turn ends.
+
+        That is the earliest delivery left; the draft is never held for a choice or dropped. A held edit keeps its slot.
+        """
+        notice = AFTER_RUN if self.run_ending() else NOT_ACCEPTING
         self.accept(follow_up=True, keep_position=True)
-        self.notice = AFTER_RUN
-        return True
+        self.notice = notice
 
     def finish_steering(self, text: str) -> None:
         """Consume a draft only after native steering accepted it, restoring any earlier composer."""
-        self.delivery.close()
         # The steered text may be an edit of a queued prompt, which then no longer waits for its own turn.
         edited = self._editing is not None
         self._drop_editing()
@@ -1129,12 +1100,6 @@ class LivePrompt:
     def input_control_frame(self, *, width: int, height: int) -> tuple[str, ...] | None:
         """Render explicit key testing or queue actions without a second input owner."""
         if (rows := self.calibration.frame(width=width, height=height)) is not None:
-            return rows
-        if (
-            rows := self.delivery.frame(
-                draft=self.buffer, width=width, height=height, active_turn=self.interrupts.active, notice=self.notice
-            )
-        ) is not None:
             return rows
         if self.questions.focused or self.questions.routing:
             rows = self.questions.rows(
@@ -1272,13 +1237,12 @@ class LivePrompt:
     def working_keys(self) -> list[str]:
         """The working title's keys: queue edits and question routing come before generic sending.
 
-        After-turn delivery keeps "Enter to queue"; only opt-in delivery names its timing.
+        After-turn delivery keeps "Enter to queue"; otherwise Send and the steer key name their timing.
         """
         send = self.key_label('send')
         if self._editing is not None:
-            save = 'choose delivery' if self.send_route() == 'choose-save' else 'save'
             return [
-                f'{send} to {save}',
+                f'{send} to save',
                 self.control_hints().hint('stop-editing').render(separator=' to '),
                 'Clear it to remove',
             ]
@@ -1288,14 +1252,11 @@ class LivePrompt:
             )
         if not (self.queued_messages or self.buffer.text.strip()):
             return []
-        route = self.send_route()
-        if self.busy_delivery() == 'after-turn':
-            action = 'queue'
-        elif route == 'choose':
-            action = 'choose delivery'
-        else:
-            action = 'send at next checkpoint' if route == 'next-checkpoint' else 'queue after turn'
-        return [f'{send} to {action}', f'{self.key_label("steer")} to steer']
+        steer = self.key_label('steer')
+        if self.send_route() == 'next-checkpoint':
+            return [f'{send} to send at next checkpoint', f'{steer} to queue after turn']
+        action = 'queue' if self.busy_delivery() == 'after-turn' else 'queue after turn'
+        return [f'{send} to {action}', f'{steer} to steer']
 
     def input_hint(self, *, width: int | None = None) -> str:
         """Keep effective controls discoverable without truncating notices or model status."""
@@ -1303,9 +1264,8 @@ class LivePrompt:
         hints: list[str]
         if self._editing is not None:
             steer = self.key_label('steer')
-            action = 'Choose delivery' if self.send_route() == 'choose-save' else 'Save/requeue'
             stop = self.control_hints().hint('stop-editing', 'Stop editing').render(separator=': ')
-            hints = [f'{send}: {action}', stop, f'{steer}: Steer/send', 'Clear to remove']
+            hints = [f'{send}: Save/requeue', stop, f'{steer}: Steer/send', 'Clear to remove']
         elif self.questions.menu is not None:
             hints = self.questions.hints(
                 send_label=send, newline_label=newline, question_label=self.key_label('question')

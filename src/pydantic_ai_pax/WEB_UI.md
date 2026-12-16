@@ -69,7 +69,7 @@ session removes the saved copy. Pasted images stay in memory for the open page o
 untouched for 30 days are dropped, and those saved under an earlier port stay in the browser
 profile until you clear that address's site data.
 
-While a turn runs, the composer works as the terminal's prompt does. Enter queues your message for
+While a turn runs, the composer works as the terminal's prompt does with `input.busy_delivery=after-turn`. Enter queues your message for
 after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Send, steers the running
 turn instead: its model reads the message at its next request, and the transcript shows it then.
 Commands are never steered, a message with images attached is queued as Enter queues it, and a

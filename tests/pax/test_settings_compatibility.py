@@ -2572,10 +2572,10 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     previous = store.overrides()
     assert previous == {'display.thinking': False}
     assert store.load().input_bindings == InputBindings()
-    assert store.load().busy_delivery == 'after-turn'
+    assert store.load().busy_delivery == 'next-checkpoint', 'busy prompts steer by default'
     assert store.load().question_placement == 'picker'
     assert store.load().keyboard_labels == 'neutral', 'a store saved before input settings existed loads'
-    store.set('input.busy_delivery', 'next-checkpoint')
+    store.set('input.busy_delivery', 'after-turn')
     store.set('input.questions', 'composer')
     store.set('input.keyboard_labels', 'mac')
     store.set('input.question_submit', 'answer')
@@ -2583,7 +2583,7 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     reopened = SettingsStore(store.path)
     assert reopened.load().keyboard_labels == 'mac'
     assert reopened.load().question_submit == 'answer'
-    assert reopened.load().busy_delivery == 'next-checkpoint'
+    assert reopened.load().busy_delivery == 'after-turn', 'a saved after-turn outlives the new default'
     assert reopened.load().question_placement == 'composer'
     assert reopened.load().input_bindings == InputBindings(
         send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='f4'

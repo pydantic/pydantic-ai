@@ -1,14 +1,13 @@
-"""F4 queue panel and explicit mixed-queue delivery choice on the composer's sole key reader."""
+"""F4 queue panel on the composer's sole key reader."""
 
 import asyncio
 from collections.abc import Callable
 
 from termflow.tui.layout import truncate
 
-from pydantic_ai_pax.commands import expand_bare_command
 from pydantic_ai_pax.config.input_bindings import BusyDelivery, InputBindings
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
-from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt, can_steer
+from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
@@ -133,109 +132,3 @@ class PromptQueuePanel:
             truncate(preview, width),
             *draft.rows(width=width, limit=max(1, height - 6)),
         )
-
-
-class PromptDeliveryChoice:
-    """Explicit mixed-queue delivery timing choice on the composer's sole key reader."""
-
-    def __init__(
-        self,
-        *,
-        busy_delivery: Callable[[], BusyDelivery],
-        steer: Callable[[str], bool],
-        finish_steering: Callable[[str], None],
-        keep_position: Callable[[], None],
-        after_run: Callable[[], bool],
-        paste: Callable[[str], None],
-        set_notice: Callable[[str], None],
-        on_open: Callable[[], None],
-    ) -> None:
-        """`after_run` queues the draft as the next prompt once the run has no checkpoint left, returning whether it did."""
-        self.busy_delivery = busy_delivery
-        self.steer = steer
-        self.finish_steering = finish_steering
-        self.keep_position = keep_position
-        self.after_run = after_run
-        self.paste = paste
-        self.set_notice = set_notice
-        self.on_open = on_open
-        self.active = False
-        self._armed = False
-
-    def close(self) -> None:
-        """Leave the delivery choice without altering the draft or queue."""
-        self.active = False
-
-    def arm(self) -> None:
-        """Only fresh input after opening the choice can activate its actions."""
-        self._armed = True
-
-    def choose(self) -> None:
-        """Hold the entire draft/edit unchanged while the user chooses actual delivery timing."""
-        self.active = True
-        self.on_open()
-        self._armed = False
-        asyncio.get_running_loop().call_soon(self.arm)
-
-    def checkpoint(
-        self, command: str, *, draft: PromptBuffer, active_turn: bool, editing: bool, has_queued: bool
-    ) -> bool:
-        """Use native delivery only when unambiguous; otherwise keep the draft for an explicit choice."""
-        if self.busy_delivery() != 'next-checkpoint' or not can_steer(command):
-            return False
-        if not active_turn and not editing and not has_queued:
-            return False
-        if editing:
-            self.choose()
-        elif not has_queued and self.steer(command):
-            self.finish_steering(draft.text.strip())
-        elif not self.after_run():
-            self.choose()
-        return True
-
-    def feed(self, key: str, data: str, *, draft: PromptBuffer) -> bool:
-        """Require fresh, explicit intent before changing a mixed queue's delivery order."""
-        if not self.active:
-            return False
-        if key == 'paste':
-            self.paste(data)
-        elif not self._armed:
-            if len(key) == 1 and key.isprintable():
-                draft.insert(key)
-        elif key in ('escape', 'ctrl-c'):
-            self.active = False
-            self.set_notice('')
-        elif key == 'q':
-            self.active = False
-            self.set_notice('')
-            self.keep_position()
-        elif key == 's':
-            text = draft.text.strip()
-            if self.steer(text):
-                self.active = False
-                self.finish_steering(text)
-
-        return True
-
-    def frame(
-        self, *, draft: PromptBuffer, width: int, height: int, active_turn: bool, notice: str
-    ) -> tuple[str, ...] | None:
-        """Show actual timing and failed steering alongside explicit delivery choices."""
-        if not self.active:
-            return None
-        timing = 'after turn' if active_turn else 'separate turn'
-        steer = (
-            's Steer/promote: next checkpoint'
-            if draft.text.strip() and can_steer(expand_bare_command(draft.text))
-            else 'Steer unavailable: commands/shell/blank'
-        )
-        notice_rows = (truncate(' '.join(terminal_text(notice).split()), width),) if notice else ()
-        return (
-            truncate('Delivery: next checkpoint requested', width),
-            truncate(steer if active_turn else 's Retry when a turn is active', width),
-            truncate(f'q Keep queue position: {timing}', width),
-            truncate('Esc cancel: keep draft/edit', width),
-            *notice_rows,
-            truncate('s goes ahead of any queued entries', width),
-            *draft.rows(width=width, limit=max(1, height - 8 - len(notice_rows))),
-        )[: max(1, height - 2)]

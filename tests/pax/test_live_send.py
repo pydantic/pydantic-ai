@@ -126,8 +126,12 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
             monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--steer', '--as', 'bob', home.id, 'now'])
             await anyio.to_thread.run_sync(cli.run)
             assert capsys.readouterr().out == 'steered\n'
+            # Steering is the default for a busy target; `--steer` only says so explicitly.
+            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--as', 'bob', home.id, 'by default'])
+            await anyio.to_thread.run_sync(cli.run)
+            assert capsys.readouterr().out == 'steered\n'
             finished = home.wait_for_user('a question')
-            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--as', 'bob', home.id, 'also'])
+            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--when-idle', '--as', 'bob', home.id, 'also'])
             await anyio.to_thread.run_sync(cli.run)
             assert capsys.readouterr().out == 'queued, waiting for a question\n'
             waiting = await request(path, SendRequest(session=home.id, text='more', sender='bob'))
@@ -138,7 +142,13 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
             await until(fleet.live, lambda: len(seen) == 2 and fleet.runtimes[home.id].idle)
             history = fleet.runtimes[home.id].session.messages
     assert prompts(history) == ['go']
-    assert peer_parts(history) == [('bob', 'now'), ('bob', 'later'), ('bob', 'also'), ('bob', 'more')], 'steering first'
+    assert peer_parts(history) == [
+        ('bob', 'now'),
+        ('bob', 'by default'),
+        ('bob', 'later'),
+        ('bob', 'also'),
+        ('bob', 'more'),
+    ], 'steering first'
 
 
 @pytest.mark.parametrize(

@@ -1566,14 +1566,14 @@ async def test_showing_another_session_leaves_none_of_the_hidden_sessions_editor
         editor.submit(KeyboardInterrupt())
         editor.wake()
         editor.feed('ctrl-x')
-        editor.queue_panel.open, editor.delivery.active, editor.notice = True, True, 'notice'
+        editor.queue_panel.open, editor.notice = True, 'notice'
         editor._recall_queue, editor._recall_target = [entry], entry  # pyright: ignore[reportPrivateUsage]
         editor._completions, editor._last_escape = [Completion('x')], 0.0  # pyright: ignore[reportPrivateUsage]
         editor.calibration.start()
         history = editor.buffer.history
         terminal.attach(other)
         assert editor.drafts == ('',) and editor.buffer.search is None and editor.buffer.history is history
-        assert not (editor.queue_panel.open or editor.delivery.active or editor.calibration.test or editor.notice)
+        assert not (editor.queue_panel.open or editor.calibration.test or editor.notice)
         assert not (
             editor._chord_prefix  # pyright: ignore[reportPrivateUsage]
             or editor._submissions  # pyright: ignore[reportPrivateUsage]

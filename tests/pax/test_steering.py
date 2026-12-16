@@ -48,7 +48,11 @@ def _headless_shell(
     )
 
 
-async def test_checkpoint_refusal_survives_teardown_until_explicit_retry() -> None:
+async def test_checkpoint_refusal_queues_the_draft_once_after_the_turn() -> None:
+    """A draft the run refuses is queued once after older entries, with a notice that the next key clears (#18334).
+
+    No delivery choice opens and nothing is dropped; the queued draft runs as its own turn later.
+    """
     started, release = anyio.Event(), anyio.Event()
     agent = Agent(TestModel())
 
@@ -64,23 +68,24 @@ async def test_checkpoint_refusal_survives_teardown_until_explicit_retry() -> No
         live.steer = session.steer
         async with running(live):
             # The editor can still be busy after the session stops accepting.
+            live.submit('older')
             live.buffer.replace('correction')
             live.feed('enter')
-            assert 'Run not accepting' in live.notice
-            await anyio.lowlevel.checkpoint()
-            live.feed('escape')
-            assert live.buffer.text == 'correction' and not live.queued_messages
-            live.feed('enter')
-            await anyio.lowlevel.checkpoint()
+            assert live.notice == 'Run not accepting steering; queued after this turn.'
+            assert live.buffer.text == '' and live.queued_messages == ('older', 'correction')
+            assert Text.from_ansi(live.frame()[-1]).plain.startswith('Run not accepting')
+            # The notice is not sticky: the next key brings the model/status footer back.
+            live.feed('x')
+            assert live.notice == '' and Text.from_ansi(live.frame()[-1]).plain.startswith('ready')
+            live.buffer.replace('')
             live.interrupts.cancel()
-        live.feed('s')
-        assert 'No active turn' in live.notice
-        assert live.buffer.text == 'correction' and not live.queued_messages
+        assert [await live.read(), await live.read()] == ['older', 'correction']
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(session.prompt, 'next')
             await started.wait()
             async with running(live):
-                live.feed('s')
+                live.buffer.replace('steer me')
+                live.feed('enter')
                 assert live.buffer.text == '' and not live.queued_messages
                 assert session.steering_status() == 'Checkpoint queued: 1'
                 release.set()
@@ -1301,6 +1306,32 @@ async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Pa
     assert transcript.getvalue().count('[image]') == 1
 
 
+async def test_unread_steering_is_reported_before_the_next_turn_replaces_it(tmp_path: Path) -> None:
+    """A prompt that starts the next turn at once resets the unread list, so the turn end reports it first (#16824)."""
+    reached = anyio.Event()
+
+    async def hold_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        if not reached.is_set():
+            reached.set()
+            await anyio.sleep_forever()
+        return messages
+
+    transcript = StringIO()
+    shell = _headless_shell(
+        Agent(TestModel(), capabilities=[ProcessHistory(hold_first)]), tmp_path, transcript, width=200
+    )
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        assert shell.steer('unread')
+        tasks.cancel_scope.cancel()
+    await shell.session.prompt('next')
+    assert shell.session.unread_steering == []
+    await shell.close('exit')
+    assert transcript.getvalue().count('Steering not delivered: unread') == 1
+    assert 'unread (steering)' not in transcript.getvalue()
+
+
 @pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])
 async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path, switch: str) -> None:
     transcript = StringIO()
@@ -1408,8 +1439,9 @@ async def test_a_checkpoint_draft_after_the_run_ended_runs_next(
                         live.submit('older')
                     live.buffer.replace('late correction')
                     live.feed(key)
-                    assert live.notice == 'Run was ending; queued to run after it.'
-                    assert not live.delivery.active and live.buffer.text == ''
+                    # The steer key is the explicit follow-up after the turn, so it has nothing to explain.
+                    assert live.notice == ('Run was ending; queued to run after it.' if key == 'enter' else '')
+                    assert live.buffer.text == ''
                     assert live.queued_messages == (*(['older'] if older else []), 'late correction')
                 finally:
                     release.set()

@@ -46,7 +46,6 @@ from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
@@ -290,7 +289,7 @@ async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_t
         'input.keyboard_labels': 'mac',
         'input.question_submit': 'answer',
         'input.questions': 'composer',
-        'input.busy_delivery': 'next-checkpoint',
+        'input.busy_delivery': 'after-turn',
     }
     for key, value in chosen.items():
         runtime.context.set_setting([key, value])
@@ -304,7 +303,7 @@ async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_t
         settings.question_submit,
         settings.question_placement,
         settings.busy_delivery,
-    ) == (InputBindings(), 'neutral', 'ask', 'picker', 'after-turn')
+    ) == (InputBindings(), 'neutral', 'ask', 'picker', 'next-checkpoint')
     with pytest.raises(ValueError, match=r'^Usage: /input \[test\|reset\]$'):
         await runtime.commands.execute_async('/input reset now')
     with pytest.raises(ValueError, match='Key testing needs the terminal composer'):
@@ -897,25 +896,26 @@ async def test_delivery_mode_is_persistent_and_reachable_without_queued_messages
         live.feed('f4')
         await anyio.lowlevel.checkpoint()
         frame = '\n'.join(live.frame())
-        assert 'New busy: after turn - m change - Esc close' in frame and 'e Edit' not in frame
+        assert 'New busy: next checkpoint - m change - Esc close' in frame and 'e Edit' not in frame
         live.feed('e')  # Nothing is queued to edit, so the key closes the panel and types into the draft.
         assert live.buffer.text == 'e' and 'm change' not in '\n'.join(live.frame())
         live.feed('f4')
         await anyio.lowlevel.checkpoint()
         live.feed('m')
-        assert context.settings.busy_delivery == 'next-checkpoint'
-        assert SettingsStore(store.path).load().busy_delivery == 'next-checkpoint'
+        assert context.settings.busy_delivery == 'after-turn'
+        # An explicitly saved `after-turn` is a preference the new default does not override.
+        assert SettingsStore(store.path).load().busy_delivery == 'after-turn'
         live.console.size = (40, 12)
-        assert 'New busy: next checkpoint - m change' in '\n'.join(live.frame())
+        assert 'New busy: after turn - m change' in '\n'.join(live.frame())
         live.feed('escape')
         menu = input_menu(context, start_test=lambda: None)
         row = next(row for row in menu.source.rows() if row.key == 'input.busy_delivery')
         assert row.choices == ('after-turn', 'next-checkpoint')
         menu.source.reset(row)
-        assert context.settings.busy_delivery == 'after-turn'
+        assert context.settings.busy_delivery == 'next-checkpoint'
         with pytest.raises(ValidationError):
             store.set('input.busy_delivery', 'interrupt')
-        assert store.load().busy_delivery == 'after-turn'
+        assert store.load().busy_delivery == 'next-checkpoint'
 
 
 @pytest.mark.parametrize('older_entries', [False, True])
@@ -994,12 +994,8 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
             older = ('older',) if older_entries else ()
             assert live.queued_messages == (older if mode == 'next-checkpoint' else (*older, 'new direction'))
             if mode == 'next-checkpoint':
-                if older_entries:
-                    assert live.buffer.text == 'new direction'
-                    assert 's Steer/promote: next checkpoint' in '\n'.join(live.frame())
-                    await anyio.lowlevel.checkpoint()
-                    live.feed('s')
-                    live.feed('x')  # Also cover starting a new draft before delivery.
+                # Older entries keep their own timing and never hold the new draft back.
+                assert live.buffer.text == ''
                 check_checkpoint('Checkpoint queued: 1')
                 assert delivered == [] and len(seen) == 1
             release.set()
@@ -1025,7 +1021,7 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
             live.paint()
             check_checkpoint('Delivered to history: 1')
             assert 'Checkpoint queued' not in '\n'.join(live.frame())
-            assert live.buffer.text == ('x' if older_entries else '')
+            assert live.buffer.text == ''
         assert 'older' not in prompts
         assert any(
             isinstance(part, ToolReturnPart) and part.content == 'tool completed'
@@ -1062,7 +1058,8 @@ async def test_checkpoint_mode_never_smuggles_commands_or_shell_lines(text: str)
         assert await live.read() == ('/clear' if text == 'clear' else text)
 
 
-async def test_checkpoint_mode_never_leapfrogs_queue_or_steers_a_saved_edit() -> None:
+async def test_checkpoint_mode_steers_past_older_entries_and_saves_a_held_edit_in_place() -> None:
+    """Enter steers a new draft while older entries keep their after-turn timing; a held edit keeps its slot (#18334)."""
     async with editor() as (live, _, _):
         live.busy_delivery = lambda: 'next-checkpoint'
         live.steer = steered = Steered()
@@ -1076,57 +1073,80 @@ async def test_checkpoint_mode_never_leapfrogs_queue_or_steers_a_saved_edit() ->
             tasks.start_soon(live.interrupts.run, work())
             await started.wait()
             live.submit('/help')
-            live.feed('paste', 'behind command')
+            live.submit('older')
+            live.feed('paste', 'new direction')
             live.feed('enter')
-            assert steered == [] and live.queued_messages == ('/help',)
-            assert live.buffer.text == 'behind command'
-            assert 's Steer/promote: next checkpoint' in '\n'.join(live.frame())
-            assert 'q Keep queue position: after turn' in '\n'.join(live.frame())
-            await anyio.lowlevel.checkpoint()
-            live.feed('q')
+            assert steered == ['new direction'] and live.queued_messages == ('/help', 'older')
+            assert live.buffer.text == '' and live.notice == ''
             entry = live.queued_prompts()[1]
             live.edit_queue_entry(entry)
             live.buffer.replace('saved edit')
             live.feed('enter')
-            assert steered == [] and [entry.text for entry in live.runnable_prompts()] == ['/help']
-            assert live.buffer.text == 'saved edit'
-            assert 'q Keep queue position: after turn' in '\n'.join(live.frame())
-            await anyio.lowlevel.checkpoint()
-            live.feed('q')
+            assert steered == ['new direction'] and live.queued_messages == ('/help', 'saved edit')
             assert live.queued_prompts()[1].id == entry.id
-            assert live.queued_messages == ('/help', 'saved edit')
             release.set()
         assert await live.read() == '/help'
         assert await live.read() == 'saved edit'
 
 
 @pytest.mark.parametrize('submit', ['enter', 'alt-enter'])
-async def test_unavailable_checkpoint_requires_explicit_queue_choice(submit: str) -> None:
+async def test_unavailable_checkpoint_queues_the_draft_after_the_turn(submit: str) -> None:
+    """A refused draft is queued once after older entries, never held for a choice; the steer key asks for that.
+
+    Enter explains the refusal in the footer; the steer key is the explicit follow-up and never tries the run.
+    """
     async with editor() as (live, _, _):
         live.busy_delivery = lambda: 'next-checkpoint'
+        tried: list[str] = []
 
         def unavailable(text: str) -> bool:
+            tried.append(text)
             return False
 
         live.steer = unavailable
         async with running(live):
+            live.submit('older')
             live.feed('paste', 'during teardown')
+            assert 'Alt+Enter to queue after turn' in Text.from_ansi('\n'.join(live.frame())).plain
             live.feed(submit)
-            assert live.queued_messages == () and live.buffer.text == 'during teardown'
-            live.console.size = (40, 12)
-            assert 'Delivery: next checkpoint requested' in '\n'.join(live.frame())
-            assert 'Run not accepting; nothing was sent.' in '\n'.join(live.frame())
-            await anyio.lowlevel.checkpoint()
-            live.feed('s')
-            assert live.queued_messages == () and live.buffer.text == 'during teardown'
-            assert 'nothing was sent' in live.notice
-            live.feed('q')
-            assert live.queued_messages == ('during teardown',)
-            assert 'Follow-up (after turn): during teardown' in '\n'.join(live.frame())
-            assert 'nothing was sent' not in '\n'.join(live.frame())
+            assert live.queued_messages == ('older', 'during teardown') and live.buffer.text == ''
+            assert tried == (['during teardown'] if submit == 'enter' else [])
+            expected = 'Run not accepting steering; queued after this turn.' if submit == 'enter' else ''
+            assert live.notice == expected
+            assert 'Follow-up (after turn): during teardown' in Text.from_ansi('\n'.join(live.frame())).plain
             live.feed('escape')
-        # The interrupt leaves the queued entry to run next.
-        assert live.queued_messages == ('during teardown',) and live.buffer.text == ''
+        # The interrupt leaves the queued entries to run next, each once.
+        assert live.queued_messages == ('older', 'during teardown') and live.buffer.text == ''
+
+
+@pytest.mark.parametrize('mode', ['next-checkpoint', 'after-turn'])
+async def test_the_steer_key_does_what_send_does_not(mode: BusyDelivery) -> None:
+    """The steer key is the explicit other timing: a follow-up after the turn where Send steers, else steering (#18334).
+
+    With after-turn delivery a draft the run refuses is still queued once, saying why, rather than held.
+    """
+    async with editor() as (live, _, _):
+        live.busy_delivery = lambda: mode
+        accepting = mode == 'next-checkpoint'
+        tried: list[str] = []
+
+        def steer(text: str) -> bool:
+            tried.append(text)
+            return accepting
+
+        live.steer = steer
+        async with running(live):
+            live.submit('older')
+            live.feed('paste', 'follow up')
+            live.feed('alt-enter')
+            assert live.buffer.text == '' and live.queued_messages == ('older', 'follow up')
+            if accepting:
+                assert tried == [] and live.notice == ''
+            else:
+                assert tried == ['follow up']
+                assert live.notice == 'Run not accepting steering; queued after this turn.'
+            live.feed('escape')
+        assert [await live.read(), await live.read()] == ['older', 'follow up']
 
 
 @pytest.mark.parametrize('older_entries', [False, True])
@@ -1151,10 +1171,6 @@ async def test_checkpoint_delivery_and_remembered_answer_never_approve_waiting_t
                         live.submit('/help')
                     live.feed('paste', 'Approve')
                     live.feed('enter')
-                    if older_entries:
-                        assert steered == [] and not responses
-                        await anyio.lowlevel.checkpoint()
-                        live.feed('s')
                     assert steered == ['Approve'] and not responses
                     assert not live.questions.focused
                     assert live.queued_messages == (('/help',) if older_entries else ())
@@ -1165,140 +1181,31 @@ async def test_checkpoint_delivery_and_remembered_answer_never_approve_waiting_t
                 live.feed('escape')
 
 
-@pytest.mark.parametrize('editing', [False, True])
-@pytest.mark.parametrize('choice', ['s', 'q', 'escape', 'ctrl-c'])
-async def test_mixed_checkpoint_delivery_needs_explicit_choice_without_losing_state(editing: bool, choice: str) -> None:
+@pytest.mark.parametrize('key', ['enter', 'alt-enter'])
+async def test_a_held_edit_keeps_its_slot_on_send_and_steers_on_the_steer_key(key: str) -> None:
+    """Send saves a held edit where it was; the steer key steers it, restoring the composer set aside (#18334)."""
     async with editor() as (live, _, _):
         live.busy_delivery = lambda: 'next-checkpoint'
         live.steer = steered = Steered()
-        live.submit('first')
-        live.submit('second')
-        live.submit('third')
+        for text in ('first', 'second', 'third'):
+            live.submit(text)
         first, second, third = live.queued_prompts()
-        image = BinaryContent(data=b'earlier image', media_type='image/png')
-        marker = live.images.attach([image])
-        live.buffer.insert('earlier ' + marker)
+        live.buffer.insert('earlier')
         live.buffer.cursor = 3
         earlier = live.buffer
-        if editing:
-            live.edit_queue_entry(second)
+        live.edit_queue_entry(second)
         live.buffer.replace('direction')
-        draft = live.buffer
         async with running(live):
-            live.feed('enter')
-            assert steered == []
-            assert live.buffer is draft and draft.text == 'direction'
-            live.console.size = (40, 12)
-            assert live.runnable_prompts() == ([first, third] if editing else [first, second, third])
-            assert 's Steer/promote: next checkpoint' in '\n'.join(live.frame())
-            assert 'q Keep queue position: after turn' in '\n'.join(live.frame())
-            live.console.size = (80, 24)
-            live.images.retain(live.drafts)
-            if editing:
-                assert live.images.resolve(earlier.text)[1] == [image]
-            await anyio.lowlevel.checkpoint()
-            live.feed(choice)
-            assert steered == (['direction'] if choice == 's' else [])
-            if choice in ('escape', 'ctrl-c'):
-                assert live.buffer is draft and draft.text == 'direction'
-                assert 'Delivery: next checkpoint requested' not in '\n'.join(live.frame())
-                if editing:
-                    live.feed('escape')  # Cancel the edit separately, restoring its original entry.
-                    assert live.buffer is earlier and live.buffer.cursor == 3
-                else:
-                    assert live.queued_prompts() == [first, second, third]
-            elif choice == 's':
-                assert live.runnable_prompts() == ([first, third] if editing else [first, second, third])
-                if editing:
-                    assert live.buffer is earlier and live.buffer.cursor == 3
-                    assert live.images.resolve(live.buffer.text)[1] == [image]
-                else:
-                    assert live.buffer.text == ''
-                assert live.history.get_strings().count('direction') == 1
+            live.feed(key)
+            assert live.buffer is earlier and live.buffer.cursor == 3
+            if key == 'enter':
+                assert steered == [] and live.queued_messages == ('first', 'direction', 'third')
+                assert live.queued_prompts()[1].id == second.id
             else:
-                assert steered == []
-                assert live.queued_messages == (
-                    ('first', 'direction', 'third') if editing else ('first', 'second', 'third', 'direction')
-                )
-                if editing:
-                    assert live.queued_prompts()[1].id == second.id
-                    assert live.buffer is earlier and live.buffer.cursor == 3
-                assert 'Follow-up (after turn): direction' in Text.from_ansi('\n'.join(live.frame())).plain
+                assert steered == ['direction'] and live.queued_prompts() == [first, third]
             pending = live.queued_messages
             live.feed('escape')  # Stop the test's active work; the queue runs next, as after any interrupt.
         assert live.queued_messages == pending
-
-
-async def test_delivery_choice_cannot_consume_paste_or_same_batch_typeahead() -> None:
-    async with editor() as (live, _, _):
-        live.busy_delivery = lambda: 'next-checkpoint'
-        live.steer = steered = Steered()
-        live.submit('older')
-        async with running(live):
-            live.feed('paste', 'draft')
-            live.feed('enter')
-            live.feed('s')  # Same decoder batch as Send: typeahead, not an action.
-            live.feed('enter')
-            assert live.buffer.text == 'drafts' and steered == []
-            await anyio.lowlevel.checkpoint()
-            live.feed('paste', 'q\ns\n')
-            assert live.buffer.text == 'draftsq\ns\n' and steered == []
-            live.feed('escape')
-            assert live.buffer.text == 'draftsq\ns\n'
-            assert live.queued_messages == ('older',)
-            live.feed('escape')
-
-
-async def test_held_edit_delivery_choice_survives_finish_and_restores_reserved_id() -> None:
-    with no_leaked_tasks():
-        async with editor() as (live, _, _):
-            live.busy_delivery = lambda: 'next-checkpoint'
-            live.submit('older')
-            live.submit('edit me')
-            _, held = live.queued_prompts()
-            live.buffer.insert('earlier draft')
-            earlier = live.buffer
-            live.edit_queue_entry(held)
-            live.buffer.replace('edited')
-            live.feed('enter')  # A held edit still requires the delivery choice even if work just ended.
-            assert [entry.text for entry in live.runnable_prompts()] == ['older']
-            assert await live.read() == 'older'
-            received: list[str] = []
-
-            async def read_next() -> None:
-                received.append(await live.read())
-
-            async with anyio.create_task_group() as tasks:
-                tasks.start_soon(read_next)
-                await anyio.wait_all_tasks_blocked()
-                assert received == [] and live.runnable_prompts() == []
-                assert 'q Keep queue position: separate turn' in '\n'.join(live.frame())
-                live.feed('s')  # No active run: must not silently enqueue or lose the edit.
-                assert received == [] and live.buffer.text == 'edited'
-                assert 'No active turn; nothing was sent.' in '\n'.join(live.frame())
-                live.feed('q')
-                assert live.queued_prompts()[0].id == held.id
-                assert live.buffer is earlier and live.buffer.text == 'earlier draft'
-                assert 'nothing was sent' not in '\n'.join(live.frame())
-            assert received == ['edited'] and live.queued_messages == ()
-
-
-async def test_delivery_choice_rechecks_eligibility_after_draft_changes() -> None:
-    async with editor() as (live, _, _):
-        live.busy_delivery = lambda: 'next-checkpoint'
-        live.steer = steered = Steered()
-        live.submit('older')
-        async with running(live):
-            live.feed('paste', 'eligible')
-            live.feed('enter')
-            await anyio.lowlevel.checkpoint()
-            live.buffer.replace('/help')
-            assert 'Steer unavailable: commands/shell/blank' in '\n'.join(live.frame())
-            live.feed('s')
-            assert steered == [] and live.buffer.text == '/help'
-            live.feed('q')
-            assert live.queued_messages == ('older', '/help')
-            live.feed('escape')
 
 
 @pytest.mark.parametrize('finish', ['enter', 'escape'])
@@ -1440,17 +1347,15 @@ async def test_input_hints_fit_without_displacing_pinned_status_or_pending_work(
             assert live.input_hint() not in frame
 
 
-async def test_mixed_checkpoint_choice_remains_explicit_between_turns() -> None:
+async def test_an_idle_send_with_queued_entries_just_sends() -> None:
+    """With no active run there is nothing to steer into or choose between: the draft is sent after the queue."""
     async with editor() as (live, _, _):
         live.busy_delivery = lambda: 'next-checkpoint'
+        live.steer = steered = Steered()
         live.submit('older')
         live.buffer.insert('new direction')
         live.feed('enter')
-        assert live.queued_messages == ('older',) and live.buffer.text == 'new direction'
-        assert 'q Keep queue position: separate turn' in '\n'.join(live.frame())
-        await anyio.lowlevel.checkpoint()
-        live.feed('q')
-        assert live.queued_messages == ('older', 'new direction')
+        assert steered == [] and live.queued_messages == ('older', 'new direction') and live.notice == ''
         assert await live.read() == 'older'
         assert await live.read() == 'new direction'
 
@@ -1646,9 +1551,9 @@ async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_comman
         await anyio.lowlevel.checkpoint()
         # Armed `m` toggles back and forth; Up wraps to the last entry; Ctrl+C closes the panel.
         live.feed('m')
-        assert context.settings.busy_delivery == 'next-checkpoint'
-        live.feed('m')
         assert context.settings.busy_delivery == 'after-turn'
+        live.feed('m')
+        assert context.settings.busy_delivery == 'next-checkpoint'
         live.feed('up')
         assert 'second' in '\n'.join(live.frame())
         live.feed('down')
@@ -1668,44 +1573,6 @@ async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_comman
         live.feed('d')
         assert live.notice == 'That message is no longer queued.'
         assert live.queued_messages == ('second',)
-
-
-async def test_delivery_choice_pins_unhandled_keys_discard_and_wake() -> None:
-    """Pin delivery choice on idle submit, unhandled keys, discard, and wake (not a VCR test: pure key/state machine)."""
-    async with editor() as (live, _, _):
-        live.busy_delivery = lambda: 'next-checkpoint'
-        # Idle composer with empty queue submits directly without opening the delivery choice.
-        live.buffer.replace('idle prompt')
-        live.feed('enter')
-        assert await live.read() == 'idle prompt'
-        live.submit('older')
-        live.submit('held')
-        _, held = live.queued_prompts()
-        live.edit_queue_entry(held)
-        live.buffer.replace('edited')
-        live.feed('enter')
-        await anyio.lowlevel.checkpoint()
-        # Unhandled keys stay in the delivery choice without mutating the draft.
-        live.feed('x')
-        assert live.buffer.text == 'edited'
-        assert 'Delivery: next checkpoint requested' in '\n'.join(live.frame())
-        # Discarding the held entry closes delivery choice and leaves the draft editable.
-        live.discard(held)
-        assert 'Delivery: next checkpoint requested' not in '\n'.join(live.frame())
-        assert live.buffer.text == 'edited'
-        # A wakeup while delivery choice holds an edit does not collapse the edit into the draft.
-        live.submit('still-held')
-        live.edit_queue_entry(live.queued_prompts()[-1])
-        live.buffer.replace('keep-held')
-        live.feed('enter')
-        assert await live.read() == 'older'
-        live.wake()
-        with pytest.raises(PromptWakeup):
-            await live.read()
-        assert 'Delivery: next checkpoint requested' in '\n'.join(live.frame())
-        await anyio.lowlevel.checkpoint()
-        live.feed('escape')
-        assert 'Delivery: next checkpoint requested' not in '\n'.join(live.frame())
 
 
 async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_path: Path) -> None:
@@ -1740,7 +1607,7 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
         assert 'action: delete.' in report_for('ctrl-d')
         assert 'action: send.' in report_for('alt-enter')
 
-        # Active turn routes: after-turn, next-checkpoint, choose, and active steer/interrupt/escape.
+        # Active turn routes: after-turn, next-checkpoint, and active steer/interrupt/escape.
         async with running(live):
             assert 'action: after turn.' in report_for('enter')
             assert 'action: steer.' in report_for('alt-enter')
@@ -1748,15 +1615,17 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
             assert 'action: interrupt.' in report_for('escape')
             live.busy_delivery = lambda: 'next-checkpoint'
             assert 'action: next checkpoint.' in report_for('enter')
+            assert 'action: queue after turn.' in report_for('alt-enter')
             live.submit('queued')
-            assert 'action: choose delivery.' in report_for('enter')
+            assert 'action: next checkpoint.' in report_for('enter')
             live.buffer.replace('')
             assert 'action: steer oldest queued.' in report_for('alt-enter')
             live.buffer.replace('prompt')
 
-            # Editing a queued entry: choose-save and save, plus Escape -> stop editing.
+            # Editing a queued entry: save, the steer key steers it, plus Escape -> stop editing.
             live.edit_queue_entry(live.queued_prompts()[0])
-            assert 'action: choose save delivery.' in report_for('enter')
+            assert 'action: save queued edit.' in report_for('enter')
+            assert 'action: steer.' in report_for('alt-enter')
             assert 'action: stop editing.' in report_for('escape')
             live.busy_delivery = lambda: 'after-turn'
             assert 'action: save queued edit.' in report_for('enter')
