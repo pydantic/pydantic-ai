@@ -468,7 +468,13 @@ class ModelProfile(TypedDict, total=False):
     """
 
     thinking_tags: tuple[str, str]
-    """The tags used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS]."""
+    """The `(start_tag, end_tag)` pair used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS].
+
+    When `start_tag` is `''`, thinking starts immediately from the beginning of the response and runs until the
+    first `end_tag`; everything after that `end_tag` is plain text. `end_tag` must not be empty. When `end_tag`
+    never appears, non-streaming returns the content as plain text (`TextPart`) while streaming keeps the
+    already-started `ThinkingPart` (consistent with an unclosed non-empty `start_tag`).
+    """
 
     may_tokenize_special_tokens_in_content: bool
     """Whether this route may encode chat-template special tokens found in message content as real control tokens. Default: `False`.
@@ -625,6 +631,19 @@ class ModelProfile(TypedDict, total=False):
     calls, their results and the `<pyai:tool_result>` tags that reference them keep pairing up, and since the
     replacement depends only on the history, the same history is sent as the same bytes on every request.
     Only the outgoing copy changes: stored message history keeps the original IDs.
+    """
+
+    restricts_tool_call_id_characters: bool
+    """Whether the model only accepts tool call IDs made of `a-z`, `A-Z`, `0-9`, `_` and `-`. Default: `False`.
+
+    Such a model rejects a history whose IDs came from a provider that puts other characters in them, like the
+    Gemini IDs an OpenAI-compatible gateway returns with a base64 thought signature (`+`, `/`, `=`) in them. When set,
+    `Model.prepare_messages` replaces every function tool call ID with another character in it with a hash of it
+    made of those characters, and leaves the other IDs unchanged. The calls and their results keep pairing up, the
+    same history is sent as the same bytes on every request, and stored message history keeps the original IDs, as
+    with [`tool_call_id_length`][pydantic_ai.profiles.ModelProfile.tool_call_id_length], which takes precedence when
+    both are set. Set by [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the plain
+    `AsyncAnthropic` client. See [Tool call IDs](../models/anthropic.md#tool-call-ids).
     """
 
     tool_call_ids_are_response_scoped: bool
@@ -797,8 +816,10 @@ DEFAULT_PROFILE: ModelProfile = {
     'tool_deferral_mode': None,
     'tool_addition_mode': None,
 }
-"""Default `ModelProfile`, with a value for every key except the image, audio and video media-type sets, which are
-unset unless a profile knows them. Used as the base layer when resolving a model's effective profile."""
+"""Default `ModelProfile`, used as the base layer when resolving a model's effective profile.
+
+A key it leaves out, such as the image, audio and video media-type sets, stays unset unless a later layer sets it.
+"""
 
 
 ModelProfileSpec: TypeAlias = ModelProfile | Callable[['ModelProfile'], 'ModelProfile']

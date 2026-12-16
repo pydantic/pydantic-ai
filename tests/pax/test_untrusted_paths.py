@@ -19,7 +19,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.cli.acp import open_acp_agent
+from pydantic_ai_pax.cli.acp import open_acp_router
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -27,7 +27,7 @@ from pydantic_ai_pax.runtime.session import agent_workspace, untrusted_paths_aut
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_router_v1
 from tests.pax.test_acp import ApprovingClient
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
@@ -100,6 +100,20 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
         assert probe.seen['extra/AGENTS.md'] == probe.seen['missing/AGENTS.md'] == 'none'
         assert probe.seen['vendor/x/AGENTS.md'] == 'none', 'your entries add to the defaults'
         assert probe.seen['AGENTS.md'] == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+async def test_a_fork_keeps_the_foregrounds_lowered_paths_global_files_and_project_instructions(tmp_path: Path) -> None:
+    probe = AuthorityProbe()
+    shell = _shell(tmp_path, probe, trusted=True)
+    try:
+        await shell.commands.execute_async('/set workspace.untrusted_paths \'["extra"]\'')
+        fork = await shell.fork_session(None, [])
+        await fork.prompt('one')
+        assert probe.seen['extra/AGENTS.md'] == 'none'
+        assert fork.global_instruction_files is shell.session.global_instruction_files
+        assert fork.project_instructions is shell.session.project_instructions
     finally:
         await shell.close('exit')
 
@@ -244,17 +258,20 @@ async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
         seen.append(info.instructions or '')
         yield 'done'
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             untrusted_lists: list[JsonValue] = [[], ['AGENTS.md']]
             for untrusted in untrusted_lists:
                 # A session's instructions are fixed at its first prompt, so each change gets a new session.
                 store.set('workspace.untrusted_paths', untrusted)
                 session = await conn.new_session(cwd=str(folder), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+                await conn.prompt(
+                    session_id=session.session_id,
+                    prompt=[acp.schema.TextContentBlock(type='text', text='hello')],
+                )
     assert ['Root rule.' in instructions for instructions in seen] == [True, False]
 
 

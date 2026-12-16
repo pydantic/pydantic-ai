@@ -8,7 +8,7 @@ import { PermissionsChip } from './components/PermissionsChip'
 import { Switches } from './components/Switches'
 import { Transcript, type Rewind } from './components/Transcript'
 import { TurnMeter } from './components/TurnMeter'
-import { compact } from './format'
+import { basename, compact, errorMessage, tilde } from './format'
 import { CommandMenu } from './components/CommandMenu'
 import { CommandPalette } from './components/CommandPalette'
 import { SettingsWindow, commandSection, linkedSection, type SettingsSection } from './components/SettingsWindow'
@@ -72,7 +72,7 @@ const SessionTranscript = memo(function SessionTranscript({
       session.rewind(runId, text).then(
         () => true,
         (error: unknown) => {
-          onError(error instanceof Error ? error.message : String(error))
+          onError(errorMessage(error))
           return false
         },
       ),
@@ -104,7 +104,7 @@ function useRising(count: number, ms: number): number {
 }
 
 function initialTheme(): Theme {
-  const saved = localStorage.getItem('clai-theme')
+  const saved = localStorage.getItem('pax-theme')
   if (saved === 'dark' || saved === 'light') return saved
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
@@ -119,15 +119,15 @@ export function App() {
   const session = useMemo(() => sessionApi(shown), [shown])
   const [orchestration, dispatchOrchestrator] = useReducer(reduceOrchestrator, initialOrchestrator)
   const [pane, setPane] = useState<Pane>(() =>
-    localStorage.getItem('clai-pane') === 'orchestrator' ? 'orchestrator' : 'session',
+    localStorage.getItem('pax-pane') === 'orchestrator' ? 'orchestrator' : 'session',
   )
   const [connection, setConnection] = useState<Connection>('connecting')
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const [sidebar, setSidebar] = useState(true)
   // Monty, the Changes panel, and a plugin's side panel share the right-hand column: opening one closes the others.
-  const [changes, setChanges] = useState(() => localStorage.getItem('clai-changes') === 'open')
+  const [changes, setChanges] = useState(() => localStorage.getItem('pax-changes') === 'open')
   const [monty, setMonty] = useState(
-    () => localStorage.getItem('clai-monty') === 'open' && !changes && !localStorage.getItem('clai-side-panel'),
+    () => localStorage.getItem('pax-monty') === 'open' && !changes && !localStorage.getItem('pax-side-panel'),
   )
   const [preview, setPreview] = useState<Saved | null>(null)
   // The session the user picked, until it shows: Pax makes it live, then its snapshot comes.
@@ -167,19 +167,22 @@ export function App() {
   const [choosing, setChoosing] = useState(false)
   const [panels, setPanels] = useState<PanelInfo[]>([])
   // Which plugin side panel is open, and how wide, as this browser last left them.
-  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('clai-side-panel'))
-  const [panelWidth, setPanelWidth] = useState(() => Number(localStorage.getItem('clai-side-panel-width')) || 440)
+  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('pax-side-panel'))
+  const [panelWidth, setPanelWidth] = useState(() => Number(localStorage.getItem('pax-side-panel-width')) || 440)
   // The command palette, with every command the registry offers.
   const [commandPalette, setCommandPalette] = useState(false)
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
-  const draftRevisions = useRef(new Map<string, number>())
+  const [orchestratorDraft, setOrchestratorDraft] = useState('')
+  // A draft's revision while a send of it is pending, so an edit meanwhile keeps the send from restoring or clearing it.
+  const draftRevisions = useRef(new Map<string, { revision: number; sends: number }>())
   const draftKey = shown ?? ''
   const draft = drafts.get(draftKey) ?? ''
   const setDraft = useCallback(
     (text: string) => {
-      draftRevisions.current.set(draftKey, (draftRevisions.current.get(draftKey) ?? 0) + 1)
+      const pending = draftRevisions.current.get(draftKey)
+      if (pending) pending.revision += 1
       setDrafts((all) => setSessionDraft(all, draftKey, text))
       if (shown !== null) saveSessionDraft(shown, text)
     },
@@ -189,21 +192,25 @@ export function App() {
     async (submitted: string, enter: () => Promise<void>) => {
       const id = shown
       const key = draftKey
-      const revision = (draftRevisions.current.get(key) ?? 0) + 1
-      draftRevisions.current.set(key, revision)
+      const pending = draftRevisions.current.get(key) ?? { revision: 0, sends: 0 }
+      draftRevisions.current.set(key, pending)
+      const revision = ++pending.revision
+      pending.sends += 1
       const stored = id === null ? null : storedDraft(id)
       // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
       setDrafts((all) => setSessionDraft(all, key, ''))
       try {
         await enter()
-        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
+        if (pending.revision === revision && id !== null) saveSessionDraft(id, '')
       } catch (error) {
-        if (draftRevisions.current.get(key) === revision) {
+        if (pending.revision === revision) {
           setDrafts((all) => setSessionDraft(all, key, submitted))
           // Another tab may have changed or cleared the stored draft meanwhile; keep its choice.
           if (id !== null && storedDraft(id) === stored) saveSessionDraft(id, submitted)
         }
         throw error
+      } finally {
+        if (--pending.sends === 0) draftRevisions.current.delete(key)
       }
     },
     [draftKey, shown],
@@ -216,6 +223,13 @@ export function App() {
       setAttached((all) => ({ ...all, [shown ?? '']: update(all[shown ?? ''] ?? NO_ATTACHMENTS) })),
     [shown],
   )
+  /** Drop a deleted session's draft and images, saved or not. */
+  const forgetSession = useCallback((id: string) => {
+    saveSessionDraft(id, '')
+    draftRevisions.current.delete(id)
+    setDrafts((all) => setSessionDraft(all, id, ''))
+    setAttached(({ [id]: _, ...rest }) => rest)
+  }, [])
   const composer = useRef<ComposerHandle>(null)
   // A file dropped beside the composer must not open in the tab, losing every session's draft.
   useEffect(() => {
@@ -258,6 +272,14 @@ export function App() {
       if (document.hidden) timer = window.setTimeout(flush, 50)
       else frame = requestAnimationFrame(flush)
     }
+    // A tab hidden while a frame is awaited gets none until it shows again: flush on a timer instead.
+    const hidden = () => {
+      if (!scheduled || !document.hidden) return
+      cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
+      timer = window.setTimeout(flush, 50)
+    }
+    document.addEventListener('visibilitychange', hidden)
     // A reconnect watches the shown session again, in order with the messages, so the default session's snapshot
     // that every connection starts with waits aside.
     const rewatch = (id: string) => queue({ type: 'show', id, reconnect: true })
@@ -266,6 +288,7 @@ export function App() {
     return () => {
       socket.current = null
       opened.close()
+      document.removeEventListener('visibilitychange', hidden)
       cancelAnimationFrame(frame)
       window.clearTimeout(timer)
     }
@@ -291,9 +314,9 @@ export function App() {
     return () => window.clearTimeout(timer)
   }, [awaiting])
 
-  useEffect(() => localStorage.setItem('clai-monty', monty ? 'open' : 'closed'), [monty])
-  useEffect(() => localStorage.setItem('clai-changes', changes ? 'open' : 'closed'), [changes])
-  useEffect(() => localStorage.setItem('clai-pane', pane), [pane])
+  useEffect(() => localStorage.setItem('pax-monty', monty ? 'open' : 'closed'), [monty])
+  useEffect(() => localStorage.setItem('pax-changes', changes ? 'open' : 'closed'), [changes])
+  useEffect(() => localStorage.setItem('pax-pane', pane), [pane])
 
   // A command or the plugins panel may have turned `workspaces` on or off, which the orchestrator needs, or
   // saved another default model, which it runs on.
@@ -307,8 +330,8 @@ export function App() {
       .catch(() => undefined)
   }, [pluginsVersion, settingsVersion])
   useEffect(() => {
-    if (sidePanel) localStorage.setItem('clai-side-panel', sidePanel)
-    else localStorage.removeItem('clai-side-panel')
+    if (sidePanel) localStorage.setItem('pax-side-panel', sidePanel)
+    else localStorage.removeItem('pax-side-panel')
   }, [sidePanel])
 
   // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, once the
@@ -322,7 +345,7 @@ export function App() {
     const request = ++panelRequest.current
     panelsLoading.current = true
     try {
-      const found = await api.panels()
+      const found = await session.panels()
       if (request === panelRequest.current)
         setPanels((current) => (JSON.stringify(current) === JSON.stringify(found) ? current : found))
     } catch {
@@ -330,7 +353,7 @@ export function App() {
     } finally {
       if (request === panelRequest.current) panelsLoading.current = false
     }
-  }, [])
+  }, [session])
   const shownPanel = panels.find((panel) => panelKey(panel) === sidePanel) ?? null
   const firstPanel = panels[0]
   useEffect(() => {
@@ -384,7 +407,7 @@ export function App() {
     shown ?? '',
     changesActive,
     false,
-    state.sessionsVersion,
+    state.savedVersion,
     edits,
   ).changes
   const changed = (sessionChanges?.files.length ?? 0) + (sessionChanges?.omitted ?? 0)
@@ -394,7 +417,7 @@ export function App() {
   const painted = useRef<string[]>([])
   useEffect(() => {
     const root = document.documentElement
-    localStorage.setItem('clai-theme', theme)
+    localStorage.setItem('pax-theme', theme)
     for (const name of painted.current) root.style.removeProperty(name)
     const variables = palette ? paletteVariables(palette) : {}
     for (const [name, value] of Object.entries(variables)) root.style.setProperty(name, value)
@@ -526,7 +549,7 @@ export function App() {
         const entered = await session.send(text)
         if (entered.menu !== null) openMenu(entered.menu)
       } catch (error) {
-        showError(error instanceof Error ? error.message : String(error))
+        showError(errorMessage(error))
       }
     },
     [local, session, openMenu, showError],
@@ -547,7 +570,7 @@ export function App() {
       .then(({ id }) => {
         if (request === picked.current) showNew(id)
       })
-      .catch((error: unknown) => showError(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => showError(errorMessage(error)))
   }, [followsWorkspace, shown, showNew, showError])
 
   // Closing the preview also drops a transcript still on its way, so it cannot reopen it.
@@ -569,7 +592,7 @@ export function App() {
           else setPreview(null)
         })
         .catch((error: unknown) => {
-          if (request === picked.current) showError(error instanceof Error ? error.message : String(error))
+          if (request === picked.current) showError(errorMessage(error))
         })
     },
     [shown, show, showError],
@@ -592,7 +615,7 @@ export function App() {
         show(session.id)
         const shownRequest = picked.current
         api.open(session.id).catch((error: unknown) => {
-          if (shownRequest === picked.current) showError(error instanceof Error ? error.message : String(error))
+          if (shownRequest === picked.current) showError(errorMessage(error))
         })
         return
       }
@@ -629,7 +652,7 @@ export function App() {
         if (request !== picked.current) return
         focusing.current = null
         setOpening(null)
-        showError(error instanceof Error ? error.message : String(error))
+        showError(errorMessage(error))
       }
     },
     [shown, chats, live, show, showError],
@@ -708,7 +731,7 @@ export function App() {
   const workspace = opening ? (opening.workspace ?? '') : preview ? preview.workspace : (chat.session?.workspace ?? '')
   const entries = preview ? preview.items : chat.entries
   const prompts = useMemo(() => entries.flatMap((entry) => (entry.kind === 'user' ? [entry.text] : [])), [entries])
-  const project = (chat.session?.workspace ?? '').split('/').filter(Boolean).pop() ?? ''
+  const project = basename(chat.session?.workspace ?? '')
   const fresh = !preview && !workerTask && entries.length === 0 && chat.session !== null
   // The watched session whose kept transcript shows; `null` while the main pane shows anything else.
   const kept = !orchestrating && !workerTask && !fresh && !preview && shown !== null && shown in chats ? shown : null
@@ -759,7 +782,7 @@ export function App() {
           onPickTheme={(name) =>
             void session
               .send(`/theme ${name}`)
-              .catch((error: unknown) => showError(error instanceof Error ? error.message : String(error)))
+              .catch((error: unknown) => showError(errorMessage(error)))
           }
           onView={(entry) => void view(entry)}
           onNew={newSession}
@@ -773,6 +796,7 @@ export function App() {
           onPlugins={openPlugins}
           onSettings={openSettings}
           onError={showError}
+          onDeleted={forgetSession}
           tasks={chat.tasks}
           worker={workerTask?.id ?? null}
           onWorker={openWorker}
@@ -787,6 +811,8 @@ export function App() {
             onShowSidebar={sidebar ? null : () => setSidebar(true)}
             onOpenSession={show}
             onError={showError}
+            draft={orchestratorDraft}
+            onDraft={setOrchestratorDraft}
           />
         ) : (
           <>
@@ -799,7 +825,7 @@ export function App() {
               <div className="topbar-title">
                 <span className="title">{title}</span>
                 <span className="workspace" title={workspace}>
-                  {workspace.replace(/^\/Users\/[^/]+/, '~')}
+                  {tilde(workspace)}
                 </span>
               </div>
               {status && !preview && !workerTask && (
@@ -906,6 +932,7 @@ export function App() {
               (preview || kept === null) && (
                 <WorkersContext.Provider value={links}>
                   <Transcript
+                    key={preview?.id ?? chat.session?.id}
                     entries={entries}
                     running={!preview && chat.running}
                     empty={preview ? <div className="empty">This session has no messages yet.</div> : null}
@@ -999,7 +1026,7 @@ export function App() {
           owner={shown ?? ''}
           active={changesActive}
           connected={connection === 'open'}
-          saved={state.sessionsVersion}
+          saved={state.savedVersion}
           edits={edits}
           onClose={() => setChanges(false)}
         />
@@ -1010,7 +1037,7 @@ export function App() {
           width={panelWidth}
           onResize={(width, done) => {
             setPanelWidth(width)
-            if (done) localStorage.setItem('clai-side-panel-width', String(width))
+            if (done) localStorage.setItem('pax-side-panel-width', String(width))
           }}
           onClose={() => setSidePanel(null)}
           onSettings={(plugin) => {

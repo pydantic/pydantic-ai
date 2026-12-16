@@ -14,6 +14,7 @@ from pydantic_ai._utils import gather
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UserError
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.bedrock import remove_bedrock_geo_prefix
 from pydantic_ai.usage import RequestUsage
@@ -723,7 +724,9 @@ class BedrockEmbeddingModel(EmbeddingModel):
         except (HTTPClientError, BotocoreConnectionError) as e:
             # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
             timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
-            raise _model_errors.connection_error(self.model_name, str(e), e, timeout=timeout) from e
+            raise _model_errors.connection_error(
+                self.model_name, redact_echoed_header_value(str(e)), e, timeout=timeout
+            ) from e
         except _model_errors.aws_credential_retrieval_errors() as e:
             raise _model_errors.bedrock_credential_error(self.model_name, e) from e
 

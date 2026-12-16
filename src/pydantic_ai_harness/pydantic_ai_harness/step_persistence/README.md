@@ -429,6 +429,16 @@ compacted history, and retention may delete older ones.
   replay-suppression keys through snapshot pruning; `{table}_tool_effects`
   upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
+`from_spec(backend='file')` and `from_spec(backend='sqlite')` default to
+`.pydantic-ai-harness/step-persistence` and
+`.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
+read-only patterns cover (see its [security
+model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
+`Shell` can still write there. It is git-ignored only once another harness
+capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
+`.step-persistence` or `.step-persistence.db` default stays in use until the new
+one exists.
+
 All implement the async `StepStore` protocol. File and SQLite I/O runs through
 `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are
 natively async.
@@ -785,8 +795,14 @@ read `None` until their next save sets it to the previous `updated_at`.
 Naming has its own metadata version: `name(source=..., title=..., ...)` cannot
 overwrite a newer content revision, newer name, or manual title, and leaves the
 activity timestamp alone. `delete(source=...)` atomically removes the
-conversation and its run records from the same SQLite database, keeping shared
-media; it is not secure erasure. A live local PID marks an unfinished
+conversation and its run records, including the delegated runs below them
+(linked by `parent_run_id`) that no other saved conversation owns, from the same SQLite database, keeping shared
+media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
+step data of every run whose `run_completed` or `run_failed` event is older than
+the cutoff, in small transactions. It keeps conversation heads, the run a
+`running`, `failed` or `cancelled` head may still recover from, and any run
+with a kept run below it. A `SnapshotHistorySource` then no longer finds the
+pruned runs' snapshots, such as messages compaction dropped. A live local PID marks an unfinished
 conversation busy. This is not a distributed lease: don't share the database
 between hosts. On Linux, a process started after the last save means the PID was
 reused, so the conversation is not busy; elsewhere PID reuse is conservatively
