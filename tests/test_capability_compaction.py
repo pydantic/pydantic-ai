@@ -3679,6 +3679,28 @@ class _NotePart(DataCapabilityPart[str], namespace='test_capability_compaction',
     pass
 
 
+@dataclass(kw_only=True)
+class _UnkeyedSurvivalPart(
+    DataCapabilityPart[str],
+    namespace='test_capability_compaction',
+    name='unkeyed',
+    tag='unkeyed',
+    compaction_survival=CompactionSurvival(),
+):
+    pass
+
+
+@dataclass(kw_only=True)
+class _SingletonPart(
+    DataCapabilityPart[str],
+    namespace='test_capability_compaction',
+    name='singleton',
+    tag='singleton',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
+    pass
+
+
 def _board(board: str, content: str) -> _BoardStatePart:
     return _BoardStatePart(content=content, source=OperatorSource(), board=board)
 
@@ -3730,6 +3752,42 @@ async def test_the_latest_part_per_key_survives_a_compaction():
     assert 'a v1' not in repr(sent) and 'a note' not in repr(sent)
     [record] = result.compactions
     assert (record.messages_before, record.messages_after, record.kept_from) == (5, 4, 2)
+
+
+async def test_only_a_kind_with_keep_latest_by_survives_a_compaction():
+    """`CompactionSurvival()` keeps nothing; `keep_latest_by=()` keeps the latest part of the kind."""
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one'),
+                _UnkeyedSurvivalPart(content='unkeyed', source=OperatorSource()),
+                _SingletonPart(content='singleton v1', source=OperatorSource()),
+                _SingletonPart(content='singleton v2', source=OperatorSource()),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('two', message_history=history)
+
+    assert _capability_contents(result.all_messages()) == ['singleton v2']
+
+
+async def test_a_part_before_an_earlier_compaction_does_not_survive_the_next():
+    """Only the parts in the post-compaction window count: one an earlier compaction summarized away stays gone."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'a v1'), _board('c', 'c v1')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[CompactionPart(content='earlier summary')]),
+        ModelRequest(parts=[UserPromptPart('two'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('three', message_history=history)
+
+    messages = result.all_messages()
+    assert sum(isinstance(part, CompactionPart) for message in messages for part in message.parts) == 1
+    assert _capability_contents(messages) == ['a v2']
 
 
 async def test_a_part_the_compaction_kept_is_not_added_again():

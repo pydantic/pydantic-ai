@@ -922,18 +922,6 @@ def test_keep_latest_by_must_name_declared_fields() -> None:
             board: str
 
 
-def test_compaction_survival_without_keep_latest_by_keys_nothing() -> None:
-    @dataclass(kw_only=True)
-    class UnkeyedPart(
-        DataCapabilityPart, namespace='test_parts', tag='unkeyed', compaction_survival=CompactionSurvival()
-    ):
-        pass
-
-    part = UnkeyedPart(content='x', source=OperatorSource())
-    assert part.compaction_survival == CompactionSurvival()
-    assert part._compaction_survival_key() is None  # pyright: ignore[reportPrivateUsage]
-
-
 def test_keep_latest_by_needs_key_values_and_conversation_scope() -> None:
     @dataclass(kw_only=True)
     class ScopedNudgePart(
