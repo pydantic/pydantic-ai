@@ -5,12 +5,15 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 
 import logging
 import os
+import sys
+import webbrowser
 from collections.abc import Callable
 from functools import partial
 
 import anyio
 import fastmcp
 import httpx2
+from anyio import to_thread
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
@@ -19,7 +22,7 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
-from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.runtime.processes import bare_program_name, program_executable, working_directory_program
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
@@ -94,5 +97,21 @@ class Shown(SignIn):
         self._show = show
 
     async def redirect_handler(self, authorization_url: str) -> None:
+        if sys.platform == 'win32':
+            # FastMCP opens the page with `webbrowser.open`, which goes on from a failed browser to the next and
+            # starts each by its name as written. `_tryorder` is `None` until a first `get` looks for the
+            # installed browsers.
+            await to_thread.run_sync(webbrowser.get)
+            # FastMCP opens the browser itself and has no opener hook, so the whole try order is checked here.
+            names = await to_thread.run_sync(
+                lambda: [webbrowser.get(registered).name for registered in webbrowser._tryorder]  # pyright: ignore[reportPrivateUsage]
+            )
+            for name in names:
+                if program := bare_program_name(name):
+                    if (file := await to_thread.run_sync(working_directory_program, program)) is not None:
+                        raise RuntimeError(
+                            f'The folder Pax runs in holds {file}, which Windows could run as your browser. '
+                            'Move it out, or start Pax from another folder.'
+                        )
         self._show(f'If no browser opened, open this link:\n{authorization_url}')
         await super().redirect_handler(authorization_url)

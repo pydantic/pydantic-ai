@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,6 +69,11 @@ def announced(cache_file: Path) -> None:
     write_cache(cache_file, checked_at=None, latest={})
 
 
+def announce_check() -> None:
+    """Show the first banner's side of the check: it records the announcement and starts nothing."""
+    assert _version_check.start_version_check(_version_check.read_cache()) is None
+
+
 def run_check() -> None:
     thread = _version_check.start_version_check(_version_check.read_cache())
     assert thread is not None
@@ -80,7 +86,9 @@ def test_first_banner_announces_the_check_without_making_it(monkeypatch: pytest.
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
     assert _version_check.cached_updates(_version_check.read_cache()) == []
-    run_check()
+    # Recorded before this returns, with no thread to outlive: a script that exits as soon as its run
+    # is done would otherwise announce the check on every run and never make it.
+    announce_check()
 
     assert requests == []
     assert json.loads(cache_file.read_text(encoding='utf-8')) == snapshot({'checked_at': None, 'latest': {}})
@@ -88,7 +96,9 @@ def test_first_banner_announces_the_check_without_making_it(monkeypatch: pytest.
 
 @pytest.mark.usefixtures('announced')
 def test_announced_check_is_made_by_the_next_banner(monkeypatch: pytest.MonkeyPatch, cache_file: Path):
+    monkeypatch.setattr(_version_check.platform, 'python_implementation', lambda: 'CPython')
     monkeypatch.setattr(_version_check.platform, 'python_version', lambda: '3.14.1')
+    monkeypatch.setattr(_version_check, '_installer', lambda: None)
     monkeypatch.setattr(_version_check.platform, 'system', lambda: 'TestOS')
     monkeypatch.setattr(_version_check.platform, 'machine', lambda: 'test-cpu')
     monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
@@ -125,7 +135,7 @@ def test_announced_check_is_made_by_the_next_banner(monkeypatch: pytest.MonkeyPa
     default_headers.pop('user-agent')
     request_headers = dict(request.headers)
     assert request_headers.pop('user-agent') == snapshot(
-        'pydantic-ai/2.45.0 (Python 3.14.1; TestOS; test-cpu) genai-prices/0.1.6'
+        'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu) genai-prices/0.1.6'
     )
     assert (request.method, str(request.url), request_headers) == (
         'GET',
@@ -230,8 +240,8 @@ def test_unwritable_cache_never_checks(monkeypatch: pytest.MonkeyPatch, tmp_path
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
     # Every banner is the first one when the announcement can't be remembered.
-    run_check()
-    run_check()
+    announce_check()
+    announce_check()
 
     assert requests == []
     assert cache_root.read_text(encoding='utf-8') == 'occupied'
@@ -257,8 +267,8 @@ def test_unavailable_home_never_checks(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(Path, 'home', lambda: (_ for _ in ()).throw(RuntimeError('no home')))
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
-    run_check()
-    run_check()
+    announce_check()
+    announce_check()
 
     assert requests == []
 
@@ -269,7 +279,7 @@ def test_corrupt_cache_is_a_miss(monkeypatch: pytest.MonkeyPatch, cache_file: Pa
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
     assert _version_check.cached_updates(_version_check.read_cache()) == []
-    run_check()
+    announce_check()
 
     assert requests == []
     assert json.loads(cache_file.read_text(encoding='utf-8')) == {'checked_at': None, 'latest': {}}
@@ -394,19 +404,19 @@ def test_harness_notice_requires_an_installed_harness(monkeypatch: pytest.Monkey
         pytest.param(
             'AI_AGENT',
             'my secret project',
-            'pydantic-ai/2.45.0 (Python 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0 agent/agent',
+            'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0 agent/agent',
             id='unknown-name-is-private',
         ),
         pytest.param(
             'CODEX_THREAD_ID',
             '123',
-            'pydantic-ai/2.45.0 (Python 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0 agent/codex',
+            'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0 agent/codex',
             id='known-name',
         ),
         pytest.param(
             None,
             None,
-            'pydantic-ai/2.45.0 (Python 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0',
+            'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0',
             id='no-agent',
         ),
     ],
@@ -418,7 +428,9 @@ def test_user_agent_reports_only_known_agent_names(
     if variable is not None and value is not None:
         monkeypatch.setenv(variable, value)
     monkeypatch.setattr(_display, 'detect_coding_agent', _DETECT_CODING_AGENT)
+    monkeypatch.setattr(_version_check.platform, 'python_implementation', lambda: 'CPython')
     monkeypatch.setattr(_version_check.platform, 'python_version', lambda: '3.14.1')
+    monkeypatch.setattr(_version_check, '_installer', lambda: None)
     monkeypatch.setattr(_version_check.platform, 'system', lambda: 'TestOS')
     monkeypatch.setattr(_version_check.platform, 'machine', lambda: 'test-cpu')
     monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
@@ -432,6 +444,82 @@ def test_user_agent_reports_only_known_agent_names(
     run_check()
 
     assert requests[0].headers['user-agent'] == expected
+
+
+@pytest.mark.usefixtures('announced')
+def test_user_agent_names_pax_and_the_installer(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(_display, 'detect_coding_agent', lambda: None)
+    monkeypatch.setattr(_version_check.platform, 'python_implementation', lambda: 'PyPy')
+    monkeypatch.setattr(_version_check.platform, 'python_version', lambda: '3.11.13')
+    monkeypatch.setattr(_version_check.platform, 'system', lambda: 'TestOS')
+    monkeypatch.setattr(_version_check.platform, 'machine', lambda: 'test-cpu')
+    monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
+    monkeypatch.setattr(_version_check, '_installer', lambda: 'uv-tool')
+    versions = {'pydantic-ai-harness': '0.8.0', 'pydantic-ai-pax': '0.8.0', 'genai-prices': '0.1.6'}
+
+    def distribution_version(_module: str, distribution: str) -> str | None:
+        return versions[distribution]
+
+    monkeypatch.setattr(_version_check, '_distribution_version', distribution_version)
+
+    assert _version_check.user_agent() == snapshot(
+        'pydantic-ai/2.45.0 (PyPy 3.11.13; TestOS; test-cpu) pydantic-ai-harness/0.8.0 genai-prices/0.1.6 pydantic-ai-pax/0.8.0 installer/uv-tool'
+    )
+
+
+class _Distribution:
+    def __init__(self, installer: str | None):
+        self.installer = installer
+
+    def read_text(self, filename: str) -> str | None:
+        assert filename == 'INSTALLER'
+        return self.installer
+
+
+def _missing_distribution(name: str) -> metadata.Distribution:
+    raise metadata.PackageNotFoundError(name)
+
+
+@pytest.mark.parametrize(
+    ('installer', 'prefix', 'expected'),
+    [
+        pytest.param('uv\n', 'tool', ' installer/uv-tool', id='uv-tool'),
+        pytest.param('uv\n', 'cache/uv/archive-v0/abc', ' installer/uvx', id='uvx'),
+        pytest.param('uv\n', 'venv', ' installer/uv', id='uv'),
+        pytest.param('pip\n', 'venv', ' installer/pip', id='pip'),
+        pytest.param('my own installer\n', 'venv', '', id='unknown-installer-is-private'),
+        pytest.param(None, 'venv', '', id='no-installer-file'),
+        pytest.param(_missing_distribution, 'venv', '', id='no-metadata'),
+    ],
+)
+def test_user_agent_names_the_installer(
+    installer: str | None | Callable[[str], metadata.Distribution],
+    prefix: str,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    monkeypatch.setattr(_display, 'detect_coding_agent', lambda: None)
+    monkeypatch.setattr(_version_check.platform, 'python_implementation', lambda: 'CPython')
+    monkeypatch.setattr(_version_check.platform, 'python_version', lambda: '3.14.1')
+    monkeypatch.setattr(_version_check.platform, 'system', lambda: 'TestOS')
+    monkeypatch.setattr(_version_check.platform, 'machine', lambda: 'test-cpu')
+    monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
+
+    def no_distribution_version(_module: str, _distribution: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(_version_check, '_distribution_version', no_distribution_version)
+    (tmp_path / 'tool').mkdir()
+    (tmp_path / 'tool' / 'uv-receipt.toml').touch()
+    monkeypatch.setattr(_version_check.sys, 'prefix', str(tmp_path / prefix))
+
+    def distribution(name: str) -> metadata.Distribution | _Distribution:
+        return installer(name) if callable(installer) else _Distribution(installer)
+
+    monkeypatch.setattr(_version_check.metadata, 'distribution', distribution)
+
+    assert _version_check.user_agent() == f'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu){expected}'
 
 
 @pytest.mark.parametrize(

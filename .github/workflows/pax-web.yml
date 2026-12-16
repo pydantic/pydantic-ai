@@ -26,7 +26,7 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       CI: true
-      CLAI2_BROWSER_TESTS: "1"
+      PAX_BROWSER_TESTS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,7 +36,7 @@ jobs:
 
       # The tests and packages below use this build, not the committed bundle, which `main`
       # refreshes only after a web UI change merges (`pax-web-bundle.yml`).
-      - uses: ./.github/actions/build-pax-web-ui
+      - uses: $/.github/actions/build-pax-web-ui
         with:
           npm-cache: ${{ inputs.use-caches }}
 
@@ -80,7 +80,7 @@ jobs:
           # A rerun of the job uploads the same name again.
           overwrite: true
 
-      - uses: ./.github/actions/setup-uv
+      - uses: $/.github/actions/setup-uv
         with:
           python-version: '3.13'
           enable-cache: ${{ inputs.use-caches }}
@@ -97,7 +97,7 @@ jobs:
           done
 
       - name: Install Pax and test dependencies
-        run: uv sync --locked --package pydantic-ai-pax --group dev --group clai2-browser
+        run: uv sync --locked --package pydantic-ai-pax --group dev --group pax-browser
 
       - name: Install Chromium
         run: uv run --no-sync playwright install --with-deps chromium

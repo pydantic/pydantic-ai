@@ -79,6 +79,8 @@ agent = Agent(
 )
 ```
 
+[Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 `Skills` does not search `.agents`, `.claude`, or your home directory
 automatically. Pass each library you want it to load; to layer several the way
 coding agents do, see [Layer project and personal skills](#layer-project-and-personal-skills).
@@ -318,6 +320,14 @@ copies of its `SKILL.md` files, as in many repositories, each skill is listed
 once. Only `SKILL.md` is compared: the first directory's bundled files are the
 ones the model is pointed at.
 
+[`Coder`](coder.md) bundles `Skills('.agents/skills', '.claude/skills')`. A
+`Skills` you bind yourself, on the agent or the run, replaces that discovery
+rather than adding to it, even when it reads other folders: list the project
+folders in yours, or pass `Coder(skills=False)` and keep only yours.
+A `Skills` a capability function or `DynamicCapability` returns is only known
+once the run starts, too late for that: with a `Coder` passed to the run, pass
+`Coder(skills=False)` there.
+
 ## Bundled files
 
 Agent Skill packages can contain directories such as `references/`, `assets/`,
@@ -445,7 +455,7 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 
 | `reason` | Left out |
 |---|---|
-| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name |
+| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name, or past [`Coder`](coder.md)'s bundled-discovery limits (or the rest of a library past them) |
 | `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'` |
 | `'not_a_directory'` | A library path that is a file, unless `missing_directories='error'` |
 | `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |
@@ -544,6 +554,12 @@ whether a missing library, a duplicate skill name, or an unknown `include` or
 `exclude` name fails the run at its start.
 
 Two `Skills` on one agent combine into one catalog.
+
+## Telemetry
+
+`Skills` emits no spans of its own, apart from the scan decision below. It reads skill libraries through the run's workspace at the start of a run, and the model's `load_capability` and file reads are ordinary tool calls in core's tool spans.
+
+With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `artifact_scan.artifact='skill'` and an action of `skipped` or `withheld` (see [Artifact Scanning](artifact-scanning.md)); the matched text is recorded only when instrumentation includes content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
 
 ## Further reading
 

@@ -1,8 +1,12 @@
 # durable_exec/ Guidelines
 
-Durable execution integrations are first-class compatibility targets.
+Durable execution integrations are first-class compatibility targets. The built-in engines are Temporal, DBOS,
+Prefect and Hatchet in this package, and Absurd, AWS Lambda, Azure Durable Task, pgtask and Render Workflows in
+Pydantic AI Harness.
 
-- Treat Temporal, DBOS, Prefect, Restate, and similar engines as compatibility checks for core agent semantics, not peripheral adapters.
+last checked: 2026-12-14 @ 99fd8198e11524e34b3213088a173ed5ffc8f09d
+
+- Treat these engines, and third-party ones like Restate, as compatibility checks for core agent semantics, not peripheral adapters.
 - Preserve run context, dependencies, message history, retries, model/profile selection, and toolset lifecycle across durable boundaries.
 - Avoid hidden ordering assumptions, non-serializable state, and runtime-only closures unless the durable wrapper explicitly owns them.
 - Prefer generic capabilities/toolsets/models extension points over engine-specific escape hatches.
@@ -14,7 +18,8 @@ Durable execution integrations are first-class compatibility targets.
 Build new integrations on the public `pydantic_ai.durable_exec` surface. Subclass
 `BaseDurabilityCapability` for the agent-facing capability and provide a `DurableOperationBackend`
 from `get_durable_operation_backend`. Do not copy the model, toolset, event, or capability-operation
-collection machinery into the integration.
+collection machinery into the integration. Check the engine with the conformance suite, as
+[Checking an engine](#checking-an-engine) says: a built-in engine isn't done until it runs it.
 
 Choose the backend tier from the engine SDK's execution model:
 
@@ -42,10 +47,19 @@ restoration into the integration.
 Set the public `engine_spec` once using `DurabilityEngineSpec`. Declare the engine name, durable
 unit noun, durable container noun, codec, unsupported runtime toolset kinds, wrapped toolset kinds,
 toolset lifecycles, tool-call result upgrade policy, discovery policy, sequential tool policy,
-tool config key, cancellation-token policy, and whether container code replays and runs on a loop
+tool config key, cancellation-token policy, the errors it cancels, suspends or fails a diverged replay
+with (`cancellation_error_types`, `control_flow_error_types`, `nondeterminism_error_types`), how a
+codec failure becomes terminal (`serialization_failure`), and whether container code replays and runs on a loop
 other threads can wake (`replays_orchestrator_code`, `thread_wakeable_loop`) deliberately. Use `IDENTITY_CODEC`
 when the engine SDK serializes Python values itself. Use `JSON_CODEC` when the integration must
 reduce values to JSON-compatible payloads before journaling them.
+
+Capabilities adapt to the engine through `RunContext.durability`, a `RunDurability` that answers from
+those fields while the container runs the code and is neutral elsewhere: `active`, `replays_code`
+(`replays_orchestrator_code`), `thread_wakeable_loop`, `suspends_by_ending_run` (a non-empty
+`control_flow_error_types`), `runs_function_tools_inline` (`'function'` missing from
+`wrapped_toolset_kinds`), `nondeterminism_error_types`, and `name` and `container_noun` for messages. A
+field declared wrong misleads every capability that reads it.
 
 Override `durable_sleep` with the engine's durable timer, so the waits between polls of a background
 response or a batch hold no process and recovery doesn't repeat them. If the timer suspends the
@@ -53,6 +67,38 @@ container by raising, list that error in `engine_spec.control_flow_error_types`,
 waited on is left running for the replayed run. An engine without a durable timer doesn't override
 it and keeps plain in-process sleeps: say so in its docs, with what it costs (the process stays up,
 recovery waits again).
+
+Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
+change that adds or removes durable units asks it through `replay_patched(ctx, patch_id)` from the internal
+`durable_exec/_patches.py`, so a run recorded before the change keeps its old path on replay. An engine with
+no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`.
+
+A capability whose `for_run` asks a patch declares it in `DurableTraits.replay_patches`: the run asks each
+declared patch once, in `apply` order, before the `for_run` gather, so the first ask comes at the same point on
+every execution and never races another durable unit. Declare only patches first asked at the start of a run, or
+new ones: moving an already-released patch that is asked later in a run there changes where recorded runs asked
+it, so it needs its own change, tested against a run recorded before it. Leaves a capability function or a
+`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. Where each
+engine stands:
+
+- Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
+  `patch_taken`).
+- Absurd records the answer in a step named for the patch: a task with checkpoints ahead of the attempt was
+  recorded past this point without the patch (`pydantic_ai_harness.absurd`'s `_has_unreached_checkpoints`).
+- Render needs no gate: a retried run starts over with no recorded progress.
+- Prefect answers `True`, a known limit: it can't tell a flow started before a change from a new one yet.
+  It doesn't replay flow code, but it keys each recorded task on its inputs plus a sequence counter, and all
+  workspace calls in a run share one counter. So when a flow in flight retries on code that adds or removes
+  workspace calls, every later workspace call's ordinal shifts: the call runs again, or, if its parameters
+  match those of the call recorded at its new ordinal, reuses that call's result.
+- AWS Lambda answers from the next recorded operation: one of the execution's own steps means it was recorded
+  past this point without the patch, the marker means it took the patch, and nothing recorded ahead takes the
+  patch (`pydantic_ai_harness.aws_lambda`'s `_answer_patch`).
+- Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for now: a run they
+  recorded before a gated change replays along the new path.
+
+[#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
+answer `True` for now.
 
 Persisted operation names are compatibility data, independent of Python class names. Prefer
 `JournalOperationNamer` when its convention fits. Otherwise implement `DurableOperationNamer` and
@@ -67,7 +113,10 @@ releases. The union includes model requests, suspended-response
 cancellation, message compaction, token counting, event handling, discovery, validation, calls, and
 `CapabilityOperationId`. Capability methods marked with `@durable_operation` arrive through the
 same backend and config resolver as framework operations, so do not maintain a second registration
-path for them.
+path for them. That includes the operations of a capability behind a `WrapperCapability`, which run in
+their own durable units; an engine that replays container code answers
+`_dispatches_wrapped_capability_operations_in_run` with `False` for a container recorded while they ran
+inline, as Temporal and DBOS do with a patch marker.
 
 A toolset the run holds reaches the durable unit through the run context, so an engine that
 serializes it (or dispatches the unit elsewhere) sees none and the unit enters its own, as every unit
@@ -105,6 +154,37 @@ paths, and verify that resources created inside a durable unit do not escape it.
 teardown, control-flow exceptions, persisted-output upgrades, and behavior outside the durable
 context in the engine's own suite.
 
+### Checking an engine
+
+Every engine runs `DurableEngineSuite` from `pydantic_ai.durable_exec.conformance`, or
+`HarnessDurableEngineSuite` from `pydantic_ai_harness.conformance`, which adds the Harness cases. A
+third-party engine runs it the same way, as the user docs' "Checking an engine"
+(`docs/durable_execution/backends.md`) says. Its cases are the public `Calls` in
+`pydantic_ai.capabilities.conformance.CALLS` and `pydantic_ai_harness.conformance.CALLS`, and its
+scenarios `SCENARIO_RUNS`, so it needs nothing from `tests/`. Subclass it and
+provide an `engine` fixture implementing `DurableEngine`: `durability()` returns a new durability
+capability, `run(agent, prompt)` runs the agent in process the way the engine runs a workflow and
+returns an `EngineRun` with the units it recorded (agent name left out) and the output or the error,
+and `recover(run, *, after=None)` recovers the run from its record, keeping only the first `after` units
+when given. Unwrap a refusal the engine wraps back into `UserError`. Return `False` from
+`can_fork_mid_run` when the engine can't recover from part of its record, and document the limit.
+Start the engine once per class (`scope='class'`, as a `classmethod`), with no real waits.
+
+Each built-in engine already declares its support as plain data in its own package, `_conformance.py`:
+`SUPPORT` (each `Support` with its `reason`, `match`, `check` and `issue` as its level requires) and
+`RECOVERY`, `Recovery('restart', ...)` for an engine that restarts a run instead of replaying it. It
+imports nothing from the engine's SDK. While the engine is in `PENDING_ENGINES`
+(`tests/harness/test_engine_support.py`), its table lists every cell measured elsewhere, `supported`
+ones included. When it joins the suite, point its subclass at both, take it out of `PENDING_ENGINES`,
+keep only the cells that aren't `supported`, and regenerate the docs table with
+`uv run python scripts/durable_exec_support.py --write`. A new engine adds its table to
+`ENGINE_SUPPORT_MODULES` (`tests/capability_cases.py`) and `TABLES` in that script. A built-in
+engine's subclass extends `BuiltInEngineSuite` (`tests/harness/_durable_cases.py`), a
+`HarnessDurableEngineSuite` that also runs the cases whose stand-ins are test-only and pins the case
+units to each `CapabilityCase.durable_steps`. Its `count_requests` counts the test-only stand-ins;
+`HarnessDurableEngineSuite` counts the public cases' stores itself. `TestDBOS` and `TestTemporal` are the examples, and
+`agent_docs/capability-conformance.md` ("Durable execution") says what each level checks.
+
 ## Core changes that engines depend on
 
 `scripts/durable_exec_contract.json` lists the core definitions the durable engines import,
@@ -122,11 +202,10 @@ routing.
 CI labels a pull request `needs-durable-exec-review` while its changed lines touch an entry for which
 `gates` holds, and removes the label once a push no longer does. A changed line counts for the
 innermost definition around it, a comment, docstring or blank line for none, and a removed or renamed
-core file for all of its entries; `touched_entries` in the generator has the rules. For such a pull
-request, CI Review gets this file and the touched entries with their engine sites, and checks each
-site. The label job (`durable-exec-label` in `.github/workflows/bots.yml`) and CI Review run the
-generator and the manifest from the base branch, never the pull request's copies, so an edit to
-either takes effect only once merged. To list the touched entries yourself, run
+core file for all of its entries; `touched_entries` in the generator has the rules. The label job
+(`durable-exec-label` in `.github/workflows/bots.yml`) runs the generator and the manifest from the
+base branch, never the pull request's copies, so an edit to either takes effect only once merged. To
+list the touched entries yourself, run
 `uv run python scripts/durable_exec_contract.py --touched <owner/repo> <pr> <base sha> <head sha>`.
 
 A durable-exec reviewer with write access signs off by commenting the marker line that
