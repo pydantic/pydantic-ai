@@ -65,6 +65,8 @@ mode. The mode decides what code inside a durable unit, such as a tool, gets:
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
+  Code the call starts that outlives it, such as a task the tool doesn't await, raises a
+  [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
   The value must be serializable by Pydantic. Two calls running at the same time that change the same state raise:
   see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
   `sequential`, unless each parallel call writes its own state.
@@ -392,6 +394,8 @@ durable execution drops its changes on one too.
 class _ToolCallScope:
     store: CapabilityStateValues
     copies: StateCopies
+    # Set once the call has finished and written its changes back, for code the call started that outlives it.
+    closed: bool = False
 
 
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
@@ -448,7 +452,7 @@ class CapabilityStateValues:
 
     def snapshot(self) -> dict[str, Any]:
         """The serialized `tool_access='copy'` values by `state_key`, for a durable unit to start from."""
-        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+        if (scope := self._open_scope()) is not None:
             return scope.copies.view()
         return self._snapshot()
 
@@ -472,15 +476,18 @@ class CapabilityStateValues:
         # Restored with `set` rather than `reset`, as `recording_unit_side_effects` does: a Temporal workflow torn
         # down while the call is suspended closes it in another `Context`.
         previous = _TOOL_CALL_SCOPE.get()
-        _TOOL_CALL_SCOPE.set(_ToolCallScope(self, copies))
+        scope = _ToolCallScope(self, copies)
+        _TOOL_CALL_SCOPE.set(scope)
         try:
             yield
         except TOOL_CALL_OUTCOMES:
             _TOOL_CALL_SCOPE.set(previous)
+            scope.closed = True
             self._merge_copies(copies)
             raise
         finally:
             _TOOL_CALL_SCOPE.set(previous)
+            scope.closed = True
         self._merge_copies(copies)
 
     def alias(self, source: AbstractCapability[Any], resolved: AbstractCapability[Any]) -> None:
@@ -621,9 +628,25 @@ class CapabilityStateValues:
         return next(iter(matches.values()))
 
     def _scope_copies(self, state: CapabilityState[Any]) -> StateCopies | None:
-        if state.tool_access == 'copy' and (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+        if state.tool_access == 'copy' and (scope := self._open_scope()) is not None:
             return scope.copies
         return None
+
+    def _open_scope(self) -> _ToolCallScope | None:
+        """The scope of the tool call of this run that the current code runs in, if any.
+
+        Raises `UserError` once the call has finished, rather than letting code it started, such as a task it didn't
+        await, change copies the call has already written back.
+        """
+        if (scope := _TOOL_CALL_SCOPE.get()) is None or scope.store is not self:
+            return None
+        if scope.closed:
+            raise UserError(
+                "Capability state with `tool_access='copy'` was used by code that outlived the tool call it started "
+                'in, such as a task the tool started without awaiting it. The call has already written its changes '
+                'back, so a change made now would be lost: await the task before the tool returns.'
+            )
+        return scope
 
     def _check_open(self, state: CapabilityState[Any]) -> None:
         if self._closed:

@@ -610,6 +610,35 @@ async def test_a_tool_call_changes_copy_state_on_its_own_copy() -> None:
     assert notebook.reports == [(['line 0', 'line 1'], [], 0)]
 
 
+async def test_code_that_outlives_its_tool_call_cant_use_the_calls_copies() -> None:
+    notebook = Notebook()
+    left_behind: list[contextvars.Context] = []
+    errors: list[str] = []
+    agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook], deps_type=type(None))
+
+    @agent.tool
+    async def write(ctx: RunContext[None]) -> str:
+        if not left_behind:
+            # Stands in for a task the call starts without awaiting it, which inherits the call's context.
+            left_behind.append(contextvars.copy_context())
+            return 'started'
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        assert run_state is not None
+        # Reading the state, or snapshotting it for a durable unit the task dispatches.
+        for use in (partial(notebook.pages, ctx), run_state.snapshot):
+            with pytest.raises(UserError) as exc_info:
+                left_behind[0].run(use)
+            errors.append(str(exc_info.value))
+        return 'written'
+
+    await agent.run('write')
+
+    assert errors == [errors[0]] * 2
+    assert errors[0] == snapshot(
+        "Capability state with `tool_access='copy'` was used by code that outlived the tool call it started in, such as a task the tool started without awaiting it. The call has already written its changes back, so a change made now would be lost: await the task before the tool returns."
+    )
+
+
 async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
     notebook = Notebook()
     agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[notebook], deps_type=type(None))
