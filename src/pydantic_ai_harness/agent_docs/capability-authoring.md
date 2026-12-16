@@ -228,7 +228,7 @@ A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run
 | `after_run` | After the run produces a result | Changing the result, not cleanup |
 | Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use |
 
-The core docs have the details: [Setting up lazily](https://pydantic.dev/docs/ai/capabilities/custom/#lazy-setup).
+The core docs have the details: [Setting up lazily](../../../docs/capabilities/custom.md#lazy-setup).
 
 ## Composition Checks
 

@@ -1894,19 +1894,20 @@ class Ledger(AbstractCapability[Any]):
 
 
 def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    events.append('model request')
     if len(messages) == 1:
         return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
-    return ModelResponse(parts=[TextPart(f'events before the answer: {events}')])
+    return ModelResponse(parts=[TextPart('Checked.')])
 
 
 agent = Agent(FunctionModel(model_fn), capabilities=[Ledger()])
 
-result = agent.run_sync('Check the ledger.')
-print(result.output)
-#> events before the answer: ['opened']
+agent.run_sync('Check the ledger.')
 print(events)
-#> ['opened', 'closed']
+#> ['model request', 'opened', 'model request', 'closed']
 ```
+
+The toolset opens at the load, between the two model requests, and closes when the run ends. A run in which the model never loads `ledger` doesn't open it at all.
 
 Which hook to use for what:
 
