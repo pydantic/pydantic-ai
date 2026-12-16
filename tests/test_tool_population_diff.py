@@ -894,12 +894,13 @@ async def test_openai_responses_keeps_tools_byte_identical(allow_model_requests:
     assert requests[2]['input'][: len(requests[1]['input'])] == requests[1]['input']
 
 
-async def test_openai_responses_newcomer_before_a_compaction_is_declared_in_tools(allow_model_requests: None):
-    """Once a compaction summarizes the newcomer's delta away, the tool is declared in `tools` like any other.
+async def test_openai_responses_newcomer_before_a_compaction_is_added_again_after_it(allow_model_requests: None):
+    """Once a compaction summarizes the newcomer's delta away, the next run records the delta again after it.
 
     The Responses trim drops the history before the compaction, including the `additional_tools` item
-    that carried the newcomer, so the next run must establish it in `tools` rather than treat it as
-    already delivered.
+    that carried the newcomer, so the next run restores it on its first request: a new `additional_tools`
+    item after the compaction, while `tools` stays as it was. The history has no `run_id`, as one a UI
+    adapter rebuilds (#17183).
     """
     client = MockOpenAIResponses.create_mock(
         [_responses_call('unlock', 'c1'), _responses_call('later', 'c2'), _responses_text(), _responses_text()]
@@ -917,10 +918,14 @@ async def test_openai_responses_newcomer_before_a_compaction_is_declared_in_tool
     )
     second = await agent.run('again', message_history=[*first.all_messages(), compaction])
 
-    assert _deltas(second.new_messages()) == []
+    assert _deltas(second.new_messages()) == [['later']]
     request = get_mock_responses_kwargs(client)[-1]
-    assert [tool['name'] for tool in request['tools']] == ['unlock', 'later']
-    assert not [node for node in _walk(request['input']) if node.get('type') == 'additional_tools']
+    assert [tool['name'] for tool in request['tools']] == ['unlock']
+    assert [item.get('type') or item.get('role') for item in request['input']] == snapshot(
+        ['compaction', 'user', 'additional_tools']
+    )
+    additional = [node for node in _walk(request['input']) if node.get('type') == 'additional_tools']
+    assert [tool['name'] for item in additional for tool in item['tools']] == ['later']
 
 
 class _ForceLaterUntilCalled(AbstractCapability[Any]):

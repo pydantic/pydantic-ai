@@ -7418,8 +7418,9 @@ def _keep_loaded_state_across_response_compaction(
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
-    # Only a response a run committed, which has its `run_id`: a history assembled by hand keeps what it records.
-    if index is None or not isinstance(response := history[index], _messages.ModelResponse) or response.run_id is None:
+    # Any compaction response, `run_id` or not: a UI adapter or a store that drops message metadata rebuilds history
+    # without it (#17183).
+    if index is None or not isinstance(history[index], _messages.ModelResponse):
         return delivered
     restored = keep_loaded_state(
         history[:index],

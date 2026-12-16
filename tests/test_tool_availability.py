@@ -63,6 +63,11 @@ _INVALID_WIRE_BOUNDARIES = [
     pytest.param(CompactionPart(provider_name='anthropic'), 'anthropic', id='anthropic-without-content'),
     pytest.param(CompactionPart(content='', provider_name='anthropic'), 'anthropic', id='anthropic-empty-content'),
 ]
+_COMPACTION_BOUNDARIES = [
+    *_INVALID_WIRE_BOUNDARIES,
+    pytest.param(CompactionPart(content='summary', provider_name='anthropic'), 'anthropic', id='honored'),
+    pytest.param(CompactionPart(content='summary', provider_name='anthropic'), None, id='missing-provider-name'),
+]
 
 
 def _provider_response(parts: list[Any], provider_name: str | None) -> ModelResponse:
@@ -79,12 +84,15 @@ def _iter_refusals(messages: Sequence[ModelMessage]) -> Iterator[ToolReturnPart]
     return (part for part in iter_message_parts(messages, ModelRequest, ToolReturnPart) if part.outcome == 'retried')
 
 
-@pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
-async def test_deferred_tool_call_uses_serving_providers_wire_window(boundary: CompactionPart, provider_name: str):
-    """A boundary the serving provider skipped cannot erase deferred-tool callability evidence.
+@pytest.mark.parametrize(('boundary', 'provider_name'), _COMPACTION_BOUNDARIES)
+async def test_discovery_before_a_compaction_response_is_recorded_again(
+    boundary: CompactionPart, provider_name: str | None
+):
+    """A deferred tool discovered before a provider's compaction stays advertised and callable.
 
-    The test explicitly stamps `ModelResponse.provider_name`; a bare `FunctionModel` would exercise
-    the missing-provenance fallback instead.
+    Whether or not the provider serving the next response honors the boundary, and whether or not
+    that response names its provider, the next run's first request records the discovery again after
+    the compaction (#17183).
     """
     calls = 0
     advertised: list[list[str]] = []
@@ -111,24 +119,21 @@ async def test_deferred_tool_call_uses_serving_providers_wire_window(boundary: C
 
     assert result.output == 'done'
     assert calls == 2
-    # The retrospective supplement did not widen the shared prospective set: the tool was still
-    # absent from the serving request, its explicit re-disclosure survived pruning, and only the
-    # following request advertised it.
-    assert 'hidden' not in advertised[0]
-    assert 'hidden' in advertised[1]
-    assert any(
-        isinstance(part, ToolAvailabilityDeltaPart) and part.tools_added == ['hidden']
-        for message in result.all_messages()
-        for part in message.parts
-    )
+    assert advertised == [['hidden'], ['hidden']]
+    first_request = result.new_messages()[0]
+    assert [part.tools_added for part in first_request.parts if isinstance(part, ToolAvailabilityDeltaPart)] == [
+        ['hidden']
+    ]
 
 
 @pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
-async def test_capability_tool_call_uses_serving_providers_wire_window(boundary: CompactionPart, provider_name: str):
-    """The provider-exact supplement covers capability load and tool discovery independently.
+async def test_capability_loaded_before_a_compaction_response_stays_callable(
+    boundary: CompactionPart, provider_name: str
+):
+    """A capability loaded before a provider's compaction keeps its tool callable.
 
-    The test explicitly stamps `ModelResponse.provider_name`; a bare `FunctionModel` would exercise
-    the missing-provenance fallback instead.
+    The next run's first request records the load again after the compaction (#17183). The test
+    explicitly stamps `ModelResponse.provider_name`, so the serving provider skips the boundary.
     """
 
     def guarded_tool() -> str:
@@ -166,21 +171,17 @@ async def test_capability_tool_call_uses_serving_providers_wire_window(boundary:
 
 
 @pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
-async def test_capability_prepare_tools_governs_a_tool_the_wire_window_admits(
+async def test_capability_prepare_tools_governs_a_tool_of_a_load_recorded_again(
     boundary: CompactionPart, provider_name: str
 ):
-    """A tool admitted on anchored evidence still answers to its owner's `prepare_tools`.
+    """A tool of a load recorded again after a compaction still answers to its owner's `prepare_tools`.
 
-    The mirror of `test_capability_tool_call_uses_serving_providers_wire_window`, which pins that
-    such a call is *not* refused. Admitting it is only half an answer: authorization and filtering
-    have to read the same set. The conservative window drops the load, so `active_capability_ids`
-    alone reports the capability inactive and nothing dispatches to it — while the gate, reading the
-    provider-exact window, admits its tool. A capability using `prepare_tools` as a permission
-    filter would be bypassed, the same fail-open as a processor-injected load reached from the other
-    direction.
+    The mirror of `test_capability_loaded_before_a_compaction_response_stays_callable`, which pins
+    that such a call is *not* refused. Admitting it is only half an answer: authorization and
+    filtering have to read the same set. A capability using `prepare_tools` as a permission filter
+    must not be bypassed, so the filter runs with the capability loaded and removes its tool.
 
-    The test explicitly stamps `ModelResponse.provider_name`; a bare `FunctionModel` would exercise
-    the missing-provenance fallback instead, where the two windows agree and nothing is admitted.
+    The test explicitly stamps `ModelResponse.provider_name`, so the serving provider skips the boundary.
     """
     prepare_tools_calls: list[list[str]] = []
     loaded_ids_seen: list[list[str]] = []
@@ -226,16 +227,11 @@ async def test_capability_prepare_tools_governs_a_tool_the_wire_window_admits(
         if part.tool_name == 'guarded_tool' and part.outcome != 'retried'
     ]
     assert executed == []
-    # The filter ran with the capability treated as active, and it removed the tool.
+    # The filter ran with the capability loaded again, and it removed the tool.
     assert prepare_tools_calls[0] == snapshot(['guarded_tool'])
-    # And it ran off the retrospective supplement alone: the conservative window legitimately
-    # dropped the load, so the prospective set does not name the capability. That gap is the whole
-    # point — the filter has to follow whatever the gate authorizes from, not the narrower set.
-    assert loaded_ids_seen[0] == snapshot([])
+    assert loaded_ids_seen[0] == snapshot(['guarded'])
     assert [str(part.content) for part in _iter_refusals(result.all_messages())] == snapshot(
-        [
-            "Unknown tool name: 'guarded_tool'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
-        ]
+        ["Unknown tool name: 'guarded_tool'. Available tools: 'load_capability'"]
     )
 
 
@@ -262,49 +258,6 @@ async def test_compaction_inside_serving_response_does_not_reset_tool_evidence()
     )
 
     assert result.output == 'done'
-
-
-async def test_missing_provider_name_uses_agnostic_window():
-    """An unstamped `FunctionModel` response has `provider_name=None`, so the agnostic cut wins."""
-    toolset = FunctionToolset[Any]()
-    toolset.add_function(lambda: 'ran', name='hidden', defer_loading=True)
-    history = [
-        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
-        ModelResponse(parts=[CompactionPart(content='summary', provider_name='anthropic')]),
-    ]
-
-    def call_hidden(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        for part in _iter_refusals(messages):
-            return make_text_response(str(part.content))
-        return ModelResponse(parts=[ToolCallPart(tool_name='hidden', args={}, tool_call_id='h1')])
-
-    result = await Agent(FunctionModel(call_hidden), toolsets=[toolset]).run('go', message_history=history)
-
-    assert 'is not available yet' in result.output
-
-
-async def test_boundary_the_serving_provider_honored_still_hides_evidence():
-    """Anchoring makes the window exact, not permissive.
-
-    The counterpart to the cases above: when the serving provider is the one that emitted the
-    boundary and the payload it renders is there, the request really did start over, so the
-    pre-boundary reveal is gone from the model's view and the call has to be refused.
-    """
-    toolset = FunctionToolset[Any]()
-    toolset.add_function(lambda: 'ran', name='hidden', defer_loading=True)
-    history = [
-        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
-        ModelResponse(parts=[CompactionPart(content='summary', provider_name='anthropic')], provider_name='anthropic'),
-    ]
-
-    def call_hidden(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        for part in _iter_refusals(messages):
-            return _provider_response([make_text_response(str(part.content)).parts[0]], 'anthropic')
-        return _provider_response([ToolCallPart(tool_name='hidden', args={}, tool_call_id='h1')], 'anthropic')
-
-    result = await Agent(FunctionModel(call_hidden), toolsets=[toolset]).run('go', message_history=history)
-
-    assert 'is not available yet' in result.output
 
 
 def secret_op() -> str:
