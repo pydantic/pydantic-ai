@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
@@ -70,6 +71,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
+    _toolset as conversation_search_toolset,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
 from pydantic_ai_harness.step_persistence import (
@@ -1560,8 +1562,39 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
+class _YieldingSource(_StubSource):
+    """A `_StubSource` that yields to the event loop on each read, as a real store's thread call does."""
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        await anyio.lowlevel.checkpoint()
+        return await super().run_history(run_id=run_id)
+
+
 class TestSearchBounds:
     """Ranking runs on the event loop, so the query and the scanned corpus are both bounded."""
+
+    async def test_a_search_past_its_deadline_stops_without_reading_as_a_miss(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search that runs out of time returns a result instead of hanging, and says it isn't a miss."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        assert await _search(source, 'mango') == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full this way; pass `run_id` to search one run's history."
+        )
+
+    async def test_a_search_after_one_that_stopped_finds_its_matches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        toolset: ConversationSearchToolset[None] = ConversationSearchToolset(
+            source, tool_id='conversation-search', max_matches=10, context_lines=5, scope='all'
+        )
+        with monkeypatch.context() as patched:
+            patched.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+            stopped = await toolset.search_conversation_history(_run_context(), 'mango')
+        assert stopped.startswith('The search stopped after 0 seconds')
+        rendered = await toolset.search_conversation_history(_run_context(), 'mango')
+        assert 'mango answer' in rendered
 
     async def test_an_over_long_query_is_retried(self) -> None:
         store = InMemoryStepStore()

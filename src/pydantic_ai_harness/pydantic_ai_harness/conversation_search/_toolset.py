@@ -18,6 +18,7 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
+import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
@@ -149,6 +150,14 @@ _SHORT_EXCERPT_CHARS = 200
 
 _ECHOED_QUERY_CHARS = 200
 """How much of the query the result header repeats back."""
+
+SEARCH_DEADLINE_SECONDS = 60.0
+"""How long one search may run before it stops and the tool result says so.
+
+Over a `HistorySource`, a search loads every in-scope run's snapshots before it scores the newest
+`max_scanned_messages`, so a long conversation in a large store can take minutes. The deadline is
+checked at each await, so a store read already in progress finishes first.
+"""
 
 DEFAULT_MAX_SCANNED_MESSAGES = 2_000
 """How many of the newest indexed messages one search scores by default.
@@ -517,7 +526,14 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 another tool or a compaction receipt referenced.
         """
         check_query(query)
-        return await self._search(ctx, query, run_id)
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
+            return await self._search(ctx, query, run_id)
+        # Not an error: the model gets a result it can act on, and the next turn is unaffected.
+        return (
+            f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
+            'evidence that nothing matches. The history in scope is too large to search in full this way; '
+            "pass `run_id` to search one run's history."
+        )
 
     async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
         """Search persisted conversation history.
