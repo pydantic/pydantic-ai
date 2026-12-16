@@ -5,6 +5,7 @@ These tests start a local Temporal dev server via `WorkflowEnvironment.start_loc
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -14,14 +15,19 @@ import pytest
 
 try:
     from temporalio import workflow
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Worker
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
-    from temporalio.workflow import ActivityConfig
+    from temporalio.workflow import ActivityConfig, NondeterminismError
 
     from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+    from tests.harness.skills.temporal_main_recorded_name_clash import (
+        MAIN_RECORDED_NAME_CLASH_HISTORY,
+        MAIN_RECORDED_NAME_CLASH_WORKFLOW_ID,
+        MainRecordedNameClashWorkflow,
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
@@ -291,4 +297,68 @@ async def test_a_user_skill_loaded_in_an_activity_reaches_the_conversation(clien
         '<skill>\n'
         f'# Skill: reviewer\n\nSkill directory: `{directory}`. Relative paths in this skill resolve against it.'
         '\n\nCheck the tests.\n</skill>'
+    )
+
+
+_OPERATOR_WINS_PATCH = 'pydantic_ai_harness.skills.operator_wins_name_clash'
+
+
+def _name_clash_history() -> WorkflowHistory:
+    return WorkflowHistory.from_json(MAIN_RECORDED_NAME_CLASH_WORKFLOW_ID, MAIN_RECORDED_NAME_CLASH_HISTORY.read_text())
+
+
+def _name_clash_replayer() -> Replayer:
+    return Replayer(
+        workflows=[MainRecordedNameClashWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    )
+
+
+async def test_a_name_clash_recorded_before_operator_skills_won_replays() -> None:
+    """A history of a name clash settled the earlier way, recorded with the code before this change, replays.
+
+    The `'operator'` skill now wins a clash, which asks each skill's authority through workspace activities. A run in
+    flight across the upgrade replays without the patch marker, keeps the user's skill as it did, and asks nothing.
+    The history was recorded on `main` at 2b71dbe29b4 with `temporal_main_recorded_name_clash.py`, not with this code,
+    which a history recorded in the test itself would be.
+    """
+    history = _name_clash_history()
+    activities = [
+        event.activity_task_scheduled_event_attributes.activity_type.name.removeprefix(
+            'agent__skills_main_recorded_name_clash__'
+        )
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    assert activities == [*['capability__workspace__call'] * 18, 'model_request']
+    assert not any(event.HasField('marker_recorded_event_attributes') for event in history.events)
+    # The user's `reviewer` was kept, below `'operator'`: the model was offered the tools that list and load it.
+    (completed,) = [
+        event.workflow_execution_completed_event_attributes
+        for event in history.events
+        if event.HasField('workflow_execution_completed_event_attributes')
+    ]
+    assert json.loads(completed.result.payloads[0].data) == 'list_skills,load_skill'
+
+    # The replay keeps the user's `reviewer` as the recorded run did, skipping the operator's as taken.
+    with pytest.warns(UserWarning, match="skill name 'reviewer' is already taken by"):
+        replay = await _name_clash_replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_a_name_clash_recorded_before_operator_skills_won_needs_the_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the patch gate, the replay asks the skills' authority where the history has the model request."""
+    real_patched = workflow.patched
+
+    def ungated(patch_id: str) -> bool:
+        return patch_id == _OPERATOR_WINS_PATCH or real_patched(patch_id)
+
+    monkeypatch.setattr(workflow, 'patched', ungated)
+    replay = await _name_clash_replayer().replay_workflow(_name_clash_history(), raise_on_replay_failure=False)
+    assert isinstance(replay.replay_failure, NondeterminismError)
+    assert "Activity type of scheduled event 'agent__skills_main_recorded_name_clash__model_request'" in str(
+        replay.replay_failure
     )
