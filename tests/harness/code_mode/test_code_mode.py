@@ -15,7 +15,7 @@ import threading
 import warnings as _warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import contextmanager
-from dataclasses import replace as dc_replace
+from dataclasses import dataclass, replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -103,6 +103,7 @@ from pydantic_ai.toolsets._tool_search import (
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.function import FunctionToolset
+from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
@@ -3219,6 +3220,45 @@ class TestCodeMode:
     async def test_code_mode_can_be_registered_as_agent_capability(self) -> None:
         """`CodeMode` can be passed via `Agent(capabilities=[...])` without raising."""
         Agent(TestModel(), capabilities=[CodeMode[object]()])
+
+    async def test_run_code_is_attributed_to_code_mode_under_another_wrapper(self) -> None:
+        """`run_code` carries `CodeMode`'s run id inside another capability's wrapper; the tools it folds don't."""
+        seen: dict[str, Any] = {}
+
+        @dataclass
+        class Outer(WrapperToolset[None]):
+            async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+                seen['outer'] = ctx.attributed_capability_id
+                [seen['code_mode']] = [run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, CodeMode)]
+                return await super().get_tools(ctx)
+
+        @dataclass
+        class OuterCapability(AbstractCapability[None]):
+            id: str | None = 'outer'
+
+            def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+                return Outer(toolset)
+
+        async def prepare(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+            seen['folded_tool'] = ctx.attributed_capability_id
+            return tool_def
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen['run_code'] = next(t.capability_id for t in info.function_tools if t.name == 'run_code')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[OuterCapability(), CodeMode()])
+
+        @agent.tool_plain(prepare=prepare)
+        def lookup() -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('go')
+
+        assert seen['outer'] == 'outer'
+        # `CodeMode` has no `id`, so it's attributed under the run id it was registered under.
+        assert seen['run_code'] == seen['code_mode'] != 'outer'
+        assert seen['folded_tool'] is None
 
     # ---------------------------------------------------------------------------
     # Tool name sanitization

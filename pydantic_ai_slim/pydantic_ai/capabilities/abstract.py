@@ -1105,6 +1105,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
 
+        During a run, the returned toolset's `for_run`, `for_run_step`, `get_tools` and instructions get a context
+        attributed to this capability, as its hooks do, so
+        [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] names it there. The
+        toolset it wraps gets the context the run would have given it, so the tools beneath aren't taken for this
+        capability's.
+
         Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
         the durable units of the toolsets it adds. That call is on the instance passed to the agent, before any

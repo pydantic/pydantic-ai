@@ -30,7 +30,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
-from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset, capability_wrapper_toolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
@@ -627,7 +627,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            result = capability.get_wrapper_toolset(wrapped)
+            # A group member is itself to its wrapper, as to its hooks.
+            member = capability.wrapped if isinstance(capability, _GroupMember) else capability
+            result = capability_wrapper_toolset(member, wrapped)
             if result is not None:
                 wrapped = result
                 any_wrapped = True

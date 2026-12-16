@@ -1469,7 +1469,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
-                capability_id=self._capability_id(ctx),
+                # The framework runs a capability's wrapper toolset as the capability's own code.
+                capability_id=None if self.capability is None else ctx.attributed_capability_id,
                 ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
@@ -1595,12 +1596,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         A durable workflow replays its code, so store I/O there would need to be deterministic.
         """
         return None if ctx.durability.active else self._repl
-
-    def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        """The id `capability` is registered under this run, so `run_code` is attributed to it."""
-        if self.capability is None:
-            return None
-        return next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
 
     def _turn_operation(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.

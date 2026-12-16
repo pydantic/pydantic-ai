@@ -287,11 +287,8 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         callable_defs, sanitized_to_original = partition_callable_tools(
             in_kernel, owner='IPythonCodeMode', reserved_name=RUN_CODE_TOOL_NAME
         )
-        capability_id = (
-            None
-            if self.capability is None
-            else next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
-        )
+        # The framework runs a capability's wrapper toolset as the capability's own code.
+        capability_id = None if self.capability is None else ctx.attributed_capability_id
         result: dict[str, ToolsetTool[AgentDepsT]] = dict(native)
         result[RUN_CODE_TOOL_NAME] = _RunCodeTool(
             toolset=self,

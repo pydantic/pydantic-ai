@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
+from ._instruction_collection import InstructionContribution
 from .abstract import AbstractToolset, ToolsetTool
 from .wrapper import WrapperToolset
 
@@ -64,6 +65,48 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     def apply(self, visitor: Callable[[AbstractToolset[AgentDepsT]], None]) -> None:
         visitor(self)
         self.wrapped.apply(visitor)
+
+
+def capability_wrapper_toolset(
+    capability: AbstractCapability[AgentDepsT], toolset: AbstractToolset[AgentDepsT]
+) -> AbstractToolset[AgentDepsT] | None:
+    """`capability.get_wrapper_toolset(toolset)`, with the wrapper it returns run as the capability's own code.
+
+    The wrapper's `for_run`, `for_run_step`, `get_tools` and instructions get a context attributed to `capability`, as
+    its hooks do, so `ctx.attributed_capability_id` names it there. The toolset it wraps gets an unattributed context,
+    as the run gives every toolset, so the tools beneath aren't taken for the capability's. A tool call isn't attributed
+    here: it's attributed through its tool's `capability_id`.
+    """
+    result = capability.get_wrapper_toolset(_AttributingToolset(wrapped=toolset, capability=None))
+    return None if result is None else _AttributingToolset(wrapped=result, capability=capability)
+
+
+@dataclass
+class _AttributingToolset(WrapperToolset[AgentDepsT]):
+    """Runs the toolset it wraps, but not its tool calls, under a context attributed to `capability`, or to none."""
+
+    capability: AbstractCapability[AgentDepsT] | None
+
+    def _context(self, ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
+        return ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
+
+    @property
+    def label(self) -> str:
+        return self.wrapped.label
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        return await super().for_run(self._context(ctx))
+
+    async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        return await super().for_run_step(self._context(ctx))
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        return await super().get_tools(self._context(ctx))
+
+    async def _collect_instruction_contributions(
+        self, ctx: RunContext[AgentDepsT]
+    ) -> list[InstructionContribution[AgentDepsT]]:
+        return await super()._collect_instruction_contributions(self._context(ctx))
 
 
 def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:

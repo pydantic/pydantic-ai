@@ -1307,11 +1307,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
             )
         return self._attributed_to(capability)
 
-    def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+    def _attributed_to(
+        self, capability: AbstractCapability[RunContextAgentDepsT] | None
+    ) -> RunContext[RunContextAgentDepsT]:
         """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
 
         For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory. The
         framework attributes top-down, so unlike `attributed_to` it may re-attribute a context a capability owns.
+        `None` takes the attribution off again, for code beneath a capability's that isn't the capability's own.
         """
         if type(self) is RunContext:
             ctx = copy(self)
@@ -1322,7 +1325,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     @property
     def attributed_capability_id(self) -> str | None:
-        """The run id of the capability this context is attributed to: the one whose hook or tool is using it.
+        """The run id of the capability this context is attributed to: the one whose hook, tool or toolset is using it.
+
+        A capability's toolsets include the one its
+        [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] returns, but not the
+        toolset that one wraps.
 
         During a run, that's the id the capability is registered under in
         [`capabilities`][pydantic_ai.tools.RunContext.capabilities]: its own `id`, or the one the run gave it. A
