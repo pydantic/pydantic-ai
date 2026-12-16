@@ -5733,10 +5733,11 @@ class CapabilityPart:
         setattr(cls, 'rendering', field(default_factory=lambda: rendering, kw_only=True))
 
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
-        """What the model sees of this part: its `content`, which every kind declares with the type its base allows.
+        """Return the part's stored `content` before rendering.
 
-        For code that reads any capability part, such as a summarizer or a UI, without narrowing it to its base first.
-        A data part's frame and note, and an instruction part's system-message rendering, aren't included.
+        A summarizer or UI can read any capability part this way without narrowing it to its base first.
+        The result excludes frames, notes and system-message formatting. When Pydantic AI renders a framed
+        body, it escapes registered tags in the text without changing the stored content.
         """
         raise NotImplementedError
 
