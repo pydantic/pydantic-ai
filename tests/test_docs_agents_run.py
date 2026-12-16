@@ -155,26 +155,36 @@ def _is_agent_call(node: ast.expr) -> bool:
     )
 
 
-def _agents_built_but_not_run(source: str) -> list[str]:
-    """Names of module-level agents in `source` that are never run, iterated or served."""
+def _agents_built_but_not_run(source: str, run_last: str = '') -> list[str]:
+    """Names of module-level agents in `source` that are never run, iterated or served, once for each agent built.
+
+    A run counts for the agent its variable holds when it runs. A top-level call runs the latest agent assigned
+    before it; a call inside a function or class, and `run_last` (what the fence's `run_agent` runs after the
+    example), run the last one. So an agent whose variable is assigned again before any run is left unrun.
+    """
     tree = ast.parse(source)
-    built = [
-        target.id
-        for node in tree.body
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and _is_agent_call(node.value)
-        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-        if isinstance(target, ast.Name)
-    ]
-    # Only a call runs the agent: `print(agent.run_sync)` names the method without assembling anything.
-    used = {
-        node.func.value.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr in _RUN_METHODS
-        and isinstance(node.func.value, ast.Name)
+    end = len(tree.body)
+    built: list[tuple[str, int]] = []
+    runs: list[tuple[str, int]] = [(run_last, end)] if run_last else []
+    for index, node in enumerate(tree.body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and _is_agent_call(node.value):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            built.extend((target.id, index) for target in targets if isinstance(target, ast.Name))
+        deferred = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        # Only a call runs the agent: `print(agent.run_sync)` names the method without assembling anything.
+        runs.extend(
+            (call.func.value.id, end if deferred else index)
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr in _RUN_METHODS
+            and isinstance(call.func.value, ast.Name)
+        )
+    ran = {
+        max((i for i, (built_name, at) in enumerate(built) if built_name == name and at < position), default=-1)
+        for name, position in runs
     }
-    return [name for name in built if name not in used]
+    return [name for i, (name, _) in enumerate(built) if i not in ran]
 
 
 def _agents_left_unrun(source: str, run_agent: str) -> list[str]:
@@ -186,8 +196,7 @@ def _agents_left_unrun(source: str, run_agent: str) -> list[str]:
     if run_agent.startswith('skip - ') and run_agent.removeprefix('skip - ').strip():
         return []
     # The example runner skips any setting that starts with `skip`, so such a setting never runs a same-named agent.
-    ran = '' if run_agent.startswith('skip') else run_agent
-    return [name for name in _agents_built_but_not_run(source) if name != ran]
+    return _agents_built_but_not_run(source, '' if run_agent.startswith('skip') else run_agent)
 
 
 def _allowlist_violations(found: list[tuple[str, int, str]], allowlist: dict[str, int]) -> tuple[list[str], list[str]]:
@@ -249,6 +258,15 @@ def test_agents_built_but_not_run():
     assert _agents_built_but_not_run('import pydantic_ai\nagent = pydantic_ai.Agent("test")') == ['agent']
     assert _agents_built_but_not_run('agent: Agent[None, str] = Agent[None, str]("test")') == ['agent']
     assert _agents_built_but_not_run('other = Agent("test")\nagent = Agent("test")\nagent.run_sync("hi")') == ['other']
+    # A run counts for the agent the variable holds at that point, so one assigned over before it runs is unrun.
+    rebound = 'agent = Agent("a")\nagent = Agent("b")\n'
+    assert _agents_built_but_not_run(rebound + 'agent.run_sync("hi")') == ['agent']
+    assert _agents_built_but_not_run(rebound, run_last='agent') == ['agent']
+    run_each = 'agent = Agent("a")\nagent.run_sync("hi")\nagent = Agent("b")\nagent.run_sync("hi")'
+    assert _agents_built_but_not_run(run_each) == []
+    assert _agents_built_but_not_run(rebound + 'async def main():\n    await agent.run("hi")') == ['agent']
+    # A run before any assignment runs nothing the example built.
+    assert _agents_built_but_not_run('agent.run_sync("hi")\nagent = Agent("a")') == ['agent']
 
 
 def test_examples_that_build_an_agent_run_it():

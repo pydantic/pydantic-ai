@@ -74,8 +74,14 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
 
     # The default candidates: one model per major provider, the Pydantic AI Gateway first.
     agent = Agent(capabilities=[ModelFromCredentials()])
+    ```
 
-    # Your own candidates, in your order.
+    Or your own candidates, in your order:
+
+    ```python {run_agent="agent"}
+    from pydantic_ai import Agent
+    from pydantic_ai.capabilities import ModelFromCredentials
+
     agent = Agent(capabilities=[ModelFromCredentials('anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol')])
     ```
     """
