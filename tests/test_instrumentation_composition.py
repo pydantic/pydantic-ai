@@ -649,7 +649,10 @@ async def test_url_derived_mcp_id_is_never_recorded(include_content: bool) -> No
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_url_derived_mcp_toolset_id_is_never_recorded(include_content: bool) -> None:
-    """An `MCPToolset` built from a URL without an `id` takes its hostname, which isn't recorded even with content."""
+    """An `MCPToolset` built from a URL without an `id` takes its hostname, which isn't recorded even with content.
+
+    A toolset `id` the user chose is recorded either way.
+    """
     server = FastMCP('test')
 
     @server.tool
@@ -668,7 +671,7 @@ async def test_url_derived_mcp_toolset_id_is_never_recorded(include_content: boo
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
         capabilities=[capability],
-        toolsets=[toolset],
+        toolsets=[toolset, tools()],
     )
     try:
         async with app.router.lifespan_context(app):
@@ -676,7 +679,9 @@ async def test_url_derived_mcp_toolset_id_is_never_recorded(include_content: boo
     finally:
         await client.aclose()
 
-    assert run_span_composition(exporter)['toolsets'] == snapshot({'pydantic_ai.mcp.MCPToolset': [{}]})
+    assert run_span_composition(exporter)['toolsets'] == snapshot(
+        {'pydantic_ai.mcp.MCPToolset': [{}], 'pydantic_ai.toolsets.FunctionToolset': [{'id': 'crm'}]}
+    )
     assert 'testserver' not in str([span.attributes for span in exporter.get_finished_spans()])
 
 

@@ -380,7 +380,7 @@ A capability that holds others lists them in its `members`, keyed the same way: 
 
 What's left out:
 
-- Unnamed pieces Pydantic AI and Harness build a capability from (private classes with no `id`). They count towards the capability you configured.
+- Unnamed pieces Pydantic AI and Harness build a capability from (private classes with no `id`). They count towards the capability you configured, and are left out entirely when an app adds one on its own.
 - The framework's own bookkeeping, such as the toolsets holding the agent's own tools and output tools. Capabilities the framework adds on your behalf, such as `Instrumentation` and `ToolSearch`, are listed.
 - Under [durable execution](durable_execution/overview.md), a `DynamicToolset` is listed as itself, not as what it resolved to.
 
