@@ -40,6 +40,12 @@ def limits_before_parent_request(limits: UsageLimits | None) -> UsageLimits | No
     (tool execution), where nothing covers the parent's next request. Inside the request step, core's
     ledger already covers the pending request: use `request_step_usage_limits`, or plain `ctx.usage_limits`
     for a nested run on the shared `ctx.usage`.
+
+    A pre-check from `before_model_request` that compares `usage.requests` against the limit and hands no
+    limits to a nested run also keeps the flat subtraction, as `WrapUpAtLimits` and
+    `leaves_a_turn_after_nested_request` do: `usage.requests` doesn't yet include the step's own reserved
+    request, and `request_step_usage_limits` would also subtract sibling reservations, which changes when
+    the check fires.
     """
     if limits is None or limits.request_limit is None:
         return limits

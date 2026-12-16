@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Literal
 
 import pytest
 from genai_prices import Usage as GenaiPricesUsage, calc_price
@@ -2492,6 +2493,51 @@ async def test_failed_request_releases_its_reservation(failure: BaseException) -
         await Agent(FunctionModel(model)).run('Go', usage=usage, usage_limits=UsageLimits(request_limit=1))
     assert usage.requests == 0
     assert reserved_requests(usage) == 0
+    await _assert_no_requests_reserved(usage)
+
+
+@dataclass
+class _NestedRunFromHook(AbstractCapability[object]):
+    """Runs a nested agent on the shared usage and limits from a model-request hook."""
+
+    hook: Literal['before_model_request', 'wrap_model_request']
+
+    async def _nested(self, ctx: RunContext[object]) -> None:
+        await Agent(TestModel()).run('nested', usage=ctx.usage, usage_limits=ctx.usage_limits)
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'before_model_request':
+            await self._nested(ctx)
+        return request_context
+
+    async def wrap_model_request(
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        if self.hook == 'wrap_model_request':
+            await self._nested(ctx)
+        return await handler(request_context)
+
+
+@pytest.mark.parametrize('hook', ['before_model_request', 'wrap_model_request'])
+async def test_nested_run_from_a_model_request_hook_counts_the_parents_in_flight_request(
+    hook: Literal['before_model_request', 'wrap_model_request'],
+) -> None:
+    """A run started from a model-request hook on the shared usage sees the parent's reserved request.
+
+    Under `request_limit=1` the parent's request holds the only slot, so the nested run is refused before it
+    sends a second request.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping, which is deterministic and
+    provider-independent.
+    """
+    usage = RunUsage()
+    with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 1'):
+        await Agent(TestModel(), capabilities=[_NestedRunFromHook(hook)]).run(
+            'Go', usage=usage, usage_limits=UsageLimits(request_limit=1)
+        )
+    assert usage.requests == 0
     await _assert_no_requests_reserved(usage)
 
 
