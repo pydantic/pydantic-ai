@@ -9,7 +9,7 @@ from typing import TypeVar
 from pydantic_ai import RunContext
 from pydantic_ai._usage_reservations import (
     claimed_request as claimed_request,
-    reserved_usage_limits as core_reserved_usage_limits,
+    reserved_usage_limits,
 )
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -29,11 +29,11 @@ def leaves_a_turn_after_nested_request(ctx: RunContext[object]) -> bool:
     the request the run needs after that one: the pending request becomes the run's last, after a capability like
     `WrapUpAtLimits` already decided it isn't, and the run ends at the limit instead of wrapping up.
     """
-    limits = reserved_usage_limits(ctx.usage_limits)
+    limits = limits_before_parent_request(ctx.usage_limits)
     return limits is None or limits.request_limit is None or ctx.usage.requests + 2 <= limits.request_limit
 
 
-def reserved_usage_limits(limits: UsageLimits | None) -> UsageLimits | None:
+def limits_before_parent_request(limits: UsageLimits | None) -> UsageLimits | None:
     """Reserve the pending parent request before a nested model call made outside the request step.
 
     For callers that run before the request step reserves its request (model selection) or after it
@@ -52,7 +52,7 @@ def request_step_usage_limits(ctx: RunContext[object]) -> UsageLimits | None:
     For a nested call on a usage other than the shared `ctx.usage`, and for a manual pre-check. Within a durable
     operation the limits are already reduced when the context is serialized, and this leaves them as they are.
     """
-    return core_reserved_usage_limits(ctx.usage, ctx.usage_limits)
+    return reserved_usage_limits(ctx.usage, ctx.usage_limits)
 
 
 async def run_with_count_tokens_fallback(

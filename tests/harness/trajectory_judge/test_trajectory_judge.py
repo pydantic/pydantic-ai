@@ -2102,6 +2102,36 @@ class TestUsageCoordination:
         await asyncio.wait_for(wait_for_enqueue(), timeout=_WAIT)
         assert ctx.usage.requests == 1  # the judge's real request; the launch claim was released
 
+    async def test_trajectory_judge_in_flight_leaves_the_parents_next_request(self) -> None:
+        """With `request_limit=3`, an evaluation in flight and the parent's two requests are three requests, not four.
+
+        The judge's claim in `usage.requests` and its nested run's reservation are the same request.
+        """
+        gate = asyncio.Event()  # never set: the run ends first and cancels the evaluation
+        judge_entered = asyncio.Event()
+
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: lax no cover
+            judge_entered.set()
+            await gate.wait()
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(parent_fn), capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1)])
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(judge_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        usage = RunUsage()
+        result = await agent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=3))
+        assert result.output == 'done'
+        assert usage.requests == 2
+
 
 @dataclass(kw_only=True)
 class _JudgeSubclass(TrajectoryJudge[None]):
