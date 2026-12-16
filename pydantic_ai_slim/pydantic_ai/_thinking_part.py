@@ -11,12 +11,17 @@ REDACTED_THINKING_PART_IDS = frozenset({'redacted_thinking', 'redacted_content'}
 `BedrockConverseModel` as `redacted_content`, both with the same encrypted data as the `signature`."""
 
 
-def split_content_into_text_and_thinking(content: str, thinking_tags: tuple[str, str]) -> list[ThinkingPart | TextPart]:
+def split_content_into_text_and_thinking(
+    content: str, thinking_tags: tuple[str, str] | None
+) -> list[ThinkingPart | TextPart]:
     """Split a string into text and thinking parts.
 
     Some models don't return the thinking part as a separate part, but rather as a tag in the content.
-    This function splits the content into text and thinking parts.
+    This function splits the content into text and thinking parts, or keeps it as plain text when
+    `thinking_tags` is `None`.
     """
+    if thinking_tags is None:
+        return [TextPart(content=content)] if content else []
     scanner = TextTagScanner([TagSpec.literal(*thinking_tags)])
     parts: list[ThinkingPart | TextPart] = []
     thinking: list[str] = []
@@ -66,12 +71,14 @@ def render_replayed_thinking(content: str, profile: ModelProfile) -> tuple[str, 
     because only the adapter knows what its wire accepts next to a tool result or a mid-conversation
     instruction.
     """
-    carry_in_user_turn = profile.get('mimics_assistant_message_formatting', False)
+    tags = profile.get('thinking_tags', DEFAULT_THINKING_TAGS)
+    carry_in_user_turn = profile.get('mimics_assistant_message_formatting', False) or tags is None
     if carry_in_user_turn:
         # The reasoning goes in as written. A lookalike in it gets a note in the application's voice
         # (`_note_lookalike_frames`).
         text = frame(ASSISTANT_THINKING_TAG, f'\n{content}\n')
     else:
-        start_tag, end_tag = profile.get('thinking_tags', DEFAULT_THINKING_TAGS)
+        assert tags is not None
+        start_tag, end_tag = tags
         text = '\n'.join([start_tag, content, end_tag])
     return text, carry_in_user_turn

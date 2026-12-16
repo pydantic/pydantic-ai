@@ -134,9 +134,19 @@ from ._inline_snapshot import snapshot
             '',
             [],
         ),
+        (
+            None,
+            '<think>x</think>answer',
+            [TextPart(content='<think>x</think>answer')],
+        ),
+        (
+            None,
+            '',
+            [],
+        ),
     ],
 )
-def test_split_content(thinking_tags: tuple[str, str], content: str, parts: list[ModelResponsePart]):
+def test_split_content(thinking_tags: tuple[str, str] | None, content: str, parts: list[ModelResponsePart]):
     assert split_content_into_text_and_thinking(content, thinking_tags) == parts
 
 
@@ -184,3 +194,23 @@ def test_thinking_part_delta_applies_to_part_with_none_signature():
 
     # The content is appended, and the signature is updated.
     assert result_none_sig == snapshot(ThinkingPart(content='No sig content extra', signature='added_sig'))
+
+
+def test_streaming_parts_manager_with_thinking_tags_none():
+    from pydantic_ai._parts_manager import ModelResponsePartsManager
+    from pydantic_ai.models import ModelRequestParameters
+
+    manager = ModelResponsePartsManager(ModelRequestParameters())
+    for chunk in ['<thi', 'nk>x</th', 'ink>ans', 'wer']:
+        list(manager.handle_text_delta(vendor_part_id='content', content=chunk, thinking_tags=None))
+    list(manager.release_held_text())
+    assert manager.get_parts() == [TextPart(content='<think>x</think>answer')]
+
+
+def test_render_replayed_thinking_with_thinking_tags_none():
+    from pydantic_ai._thinking_part import render_replayed_thinking
+
+    text, carry_in_user_turn = render_replayed_thinking('internal', {'thinking_tags': None})
+    assert carry_in_user_turn is True
+    assert '<assistant_thinking>' in text
+    assert 'internal' in text

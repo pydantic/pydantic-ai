@@ -752,7 +752,7 @@ class GroqModel(Model[AsyncGroq]):
         return message_param
 
     def _map_thinking_part(self, part: ThinkingPart) -> str:
-        start_tag, end_tag = self.profile.get('thinking_tags', DEFAULT_THINKING_TAGS)
+        start_tag, end_tag = self.profile.get('thinking_tags') or DEFAULT_THINKING_TAGS
         return '\n'.join([start_tag, part.content, end_tag])
 
     @staticmethod

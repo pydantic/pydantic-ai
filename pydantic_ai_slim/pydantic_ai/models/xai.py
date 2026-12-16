@@ -724,7 +724,7 @@ class XaiModel(Model[AsyncClient]):
                 msg.encrypted_content = item.signature
             return msg
         elif item.content:
-            start_tag, end_tag = self.profile.get('thinking_tags', DEFAULT_THINKING_TAGS)
+            start_tag, end_tag = self.profile.get('thinking_tags') or DEFAULT_THINKING_TAGS
             return assistant('\n'.join([start_tag, item.content, end_tag]))
         else:
             return None

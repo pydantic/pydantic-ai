@@ -489,13 +489,15 @@ class ModelProfile(TypedDict, total=False):
     [`tool_choice`][pydantic_ai.settings.ModelSettings.tool_choice] is still sent.
     """
 
-    thinking_tags: tuple[str, str]
-    """The `(start_tag, end_tag)` pair used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS].
+    thinking_tags: tuple[str, str] | None
+    """The `(start_tag, end_tag)` pair used to indicate thinking parts in the model's output, or `None` to disable thinking-tag parsing. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS].
 
     When `start_tag` is `''`, thinking starts immediately from the beginning of the response and runs until the
     first `end_tag`; everything after that `end_tag` is plain text. `end_tag` must not be empty. When `end_tag`
     never appears, non-streaming returns the content as plain text (`TextPart`) while streaming keeps the
     already-started `ThinkingPart` (consistent with an unclosed non-empty `start_tag`).
+
+    When `None`, text content is never split into `ThinkingPart`s (even if it contains `<think>…</think>`).
     """
 
     may_tokenize_special_tokens_in_content: bool
