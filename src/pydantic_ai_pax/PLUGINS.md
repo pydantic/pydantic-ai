@@ -155,7 +155,8 @@ readable only by you. Do not put secrets in it: write `$VAR` or `${VAR}` in an
 `env` or `headers` value and Pax fills it from its own environment when it
 connects, so the file holds only the reference; a server whose variable is
 unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/NAME.log` next to
-`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. The file shape is:
+`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. A log over 1 MB moves to `NAME.log.1` when
+the server next starts, replacing the previous one. The file shape is:
 
 ```json
 {"servers": {"local": {"type": "stdio", "command": "uvx", "args": ["my-mcp-server"], "env": {"TOKEN": "$MY_TOKEN"}},
@@ -740,6 +741,10 @@ Each entry takes:
 - `tools` (tool events only): run only for these tool names; every tool when
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.
+- `pin`: in a project's table, run a list command's program or script from a copy of
+  the approved bytes; off by default (see below). A string command, or your own
+  table, cannot set it, and Pax 0.81 and earlier reject a project table that sets
+  it, so they do not start in that repository.
 
 Commands run one after another in the session's folder. A project's list
 command whose program is a relative path containing a `/`, such as
@@ -794,7 +799,21 @@ approving again after every edit too: pass a file the agent edits through a
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. The check runs just before the start, so a change landing between the
-two is not caught. Nor does the approval cover a program outside the project,
+two is not caught, unless a list command sets `"pin": true`. Its program, or
+else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
+PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
+private copy of the bytes checked, made with the rest of its folder and its
+subfolders (keep a pinned script in a small folder of its own) unless that is
+the project's top folder. Pinning holds or refuses: a pinned command does not
+run, refused like a changed file, when it has no such program or script, as with
+an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
+instead), or when its program or script is a symlink. The copies are in Pax's
+state folder under `hooks/`, removed once the command ends; one left by a Pax
+that was killed mid-run can be deleted. A pinned script's `$0` or `__file__` is
+its copy's path, so a script that finds the project or a top-level sibling from
+its own path, or a program that finds files beside it, such as
+`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
+outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
 table cannot be approved while one of the project files its commands run is
@@ -2300,16 +2319,17 @@ Pax with a `model` option still load; the option is ignored.
 
 A local path is checked out from that repository. A URL is cloned once into
 `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/clones/` and fetched again for each new workspace, with
-your own Git credentials; a REF names `origin`'s branch first. The new branch tracks nothing, so the
+your own Git credentials; a REF names `origin`'s branch first. Destroying the last workspace checked out
+from a clone deletes the clone, unless a branch, tag, stash or detached `HEAD` there holds commits no remote branch has, or Git cannot tell. The new branch tracks nothing, so the
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
-(`~/.local/state/...` by default), readable by you alone, holding `workspace.json`: kind,
+(`~/.local/state/...` by default), readable by your account alone, holding `workspace.json`: kind,
 repository, ref, branch, folder, creation time, teardown, and `conversation`, the saved session the
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
-directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+directly inside the folder it was made in, and only when `git worktree list` shows that folder as a
+linked worktree, through `git worktree remove`. A `create` whose record fails to save, or is cancelled, removes its
 checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
@@ -2382,7 +2402,11 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
 orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace;
 the model is told to ask that way. Its questions show only in the orchestrator chat and only you
-answer them there, never the terminal, so the model cannot give the answer itself.
+answer them there, never the terminal. An answer saved in the chat file from an earlier turn
+counts for nothing.
+A workspace's session can write the saved chat file and the
+registry like any file of yours, so outside `/permissions full` a session's write to either asks you
+first, and under `full` it does not.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
@@ -2400,8 +2424,8 @@ you. It still sends the session prompts and reads its output, which can steer th
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
 
-**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by you
-alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
+**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by your
+account alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
@@ -3131,7 +3155,8 @@ cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
 also when a hostname resolves to one; so are `file:` URLs. By default, this also
 means the browser cannot open a local development server (see
 `block_private_addresses` below). `allowed_domains`
-narrows it further, to the sites you list and their subdomains:
+narrows it further, to the sites you list and their subdomains (name at least one;
+leave it unset to allow every public host):
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
@@ -3223,16 +3248,13 @@ Each budget takes these keys:
 
 | Key | Meaning |
 |---|---|
-| `window` | `run` (one prompt, with its tool calls and retries, but not its delegated tasks) or `conversation`; required |
+| `window` | `run` (one prompt, with its tool calls, retries and delegated tasks) or `conversation`; required |
 | `usd` | ceiling in US dollars, as a string or a number |
 | `tokens` | ceiling in total tokens |
 | `name` | tells apart two budgets on one window, such as a strict and a loose one |
 
-A task the model delegates with `delegate_task` runs as its own run and conversation, so it is not
-charged to the prompt or conversation that started it: a `self` delegate gets an allowance of its own,
-and a named agent that doesn't inherit `spend_limits` has none. One prompt that delegates can
-spend past its `run` ceiling. Turn delegation off (`/plugins configure coder`, `sub_agents`) to
-keep every request under one budget.
+A task the model delegates with `delegate_task` is charged to the prompt and conversation that
+started it, whichever agent runs it, so one prompt and its delegated tasks share one `run` budget.
 
 A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
 save them: Pax keeps the counters in memory, so their counts would start again from zero whenever
@@ -3369,7 +3391,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins list` | show every plugin and whether it is on |
 | `/plugins add NAME module[:Class] [JSON]` | save it and load it now |
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
-| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration |
+| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration. Removing a built-in, a module declaration (loaded or not), or a loaded Git or project plugin also forgets the key choices and sign-ins its `credentials` lists, which `disable` keeps; a drop-in removal is a disable, so it keeps them |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
 | `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |

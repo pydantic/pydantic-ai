@@ -34,6 +34,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     remember,
     remembered,
 )
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row, toggle_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.logfire_oauth import DeviceAuth, LogfireSignIn, forget, status
@@ -81,6 +82,8 @@ class LogfireMCPSettings(BaseModel):
 
 class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     """The settings menu and `/logfire` are there on load; the connection is chosen at session start, off the loop."""
+
+    credentials = (LogfireSignIn(resource=LogfireMCPSettings().url, read_only=True),)
 
     def __init__(self, host: PluginHost[None], settings: LogfireMCPSettings) -> None:
         super().__init__(host, settings)
@@ -241,35 +244,18 @@ _ROWS = (
         default=LOGFIRE_US_MCP_URL,
         choice_labels={region.mcp_url: name for name, region in REGIONS.items()},
     ),
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description="Read-only keeps the agent from changing Logfire resources. The key's scopes still apply.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
+    read_only_row("Read-only keeps the agent from changing Logfire resources. The key's scopes still apply."),
+    server_instructions_row(
+        "Whether the server's instructions, query guidance, and the current UTC time reach the agent."
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the server's instructions, query guidance, and the current UTC time reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
-    FieldRow(
-        key='oauth',
+    toggle_row(
+        'oauth',
         label='Browser sign-in',
         description=(
             'Sign in, or sign up, through the browser when no API key is chosen, set, or saved. /logfire login '
             'shows a link and a code that also work from another device. Tokens stay in the OS keyring.'
         ),
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'when there is no key', 'false': 'off'},
-        allow_custom=False,
+        labels=('when there is no key', 'off'),
     ),
 )
 

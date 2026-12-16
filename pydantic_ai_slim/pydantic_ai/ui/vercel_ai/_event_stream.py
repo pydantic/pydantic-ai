@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic_core import to_json
 
-from ...exceptions import RunCancelled, RunTimedOut
+from ...exceptions import ContentFilterError, RunCancelled, RunTimedOut
 from ...messages import (
     ERROR_OUTCOMES,
     CapabilityLoadDeltaEvent,
@@ -234,6 +234,14 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             if client_closeout is not None:
                 yield self._tool_input_error_chunk(part, client_closeout)
         self._streamed_call_parts.clear()
+
+        if isinstance(error, ContentFilterError):
+            # A refusal that ends the run in an exception, whichever way it was raised: the agent loop for a
+            # response with no text, `RaiseContentFilterError`, or application code. It is reported as
+            # `handle_run_result` reports a refusal with text. No `ErrorChunk`: its text would carry the
+            # serialized response.
+            self._finish_reason = 'content-filter'
+            return
 
         # No `MessageMetadataChunk` here: an errored run has no `AgentRunResultEvent` to source
         # `timestamp` from, so any partial assistant message rendered on the client is persisted
