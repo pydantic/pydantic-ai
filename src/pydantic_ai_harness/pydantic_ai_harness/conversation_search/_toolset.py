@@ -529,10 +529,17 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
             return await self._search(ctx, query, run_id)
         # Not an error: the model gets a result it can act on, and the next turn is unaffected.
-        return (
+        stopped = (
             f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
-            'evidence that nothing matches. The history in scope is too large to search in full this way; '
-            "pass `run_id` to search one run's history."
+            'evidence that nothing matches.'
+        )
+        if isinstance(self._source, SearchableHistorySource):
+            # The time went to the source's own search, not to rebuilding the corpus.
+            return f'{stopped} The history search did not answer in time.'
+        if run_id is not None:
+            return f"{stopped} This run's history is too large to search in full."
+        return (
+            f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
         )
 
     async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:

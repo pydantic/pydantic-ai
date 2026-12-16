@@ -64,6 +64,7 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, summar
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
+    HistoryMatch,
     HistorySource,
     SearchableHistorySource,
     SearchScope,
@@ -1581,7 +1582,36 @@ class TestSearchBounds:
         source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
         assert await _search(source, 'mango') == snapshot(
             'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
-            "The history in scope is too large to search in full this way; pass `run_id` to search one run's history."
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def test_a_run_search_past_its_deadline_does_not_suggest_narrowing_to_a_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search already narrowed to one run is told that run is too large, not to pass `run_id` again."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        assert await _search(source, 'mango', run_id='r1') == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "This run's history is too large to search in full."
+        )
+
+    async def test_a_searchable_source_past_its_deadline_says_the_search_did_not_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When a searchable source's own search runs out of time, the corpus size isn't the reason given."""
+
+        class _YieldingIndex:
+            async def search(
+                self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+            ) -> list[HistoryMatch]:
+                await anyio.lowlevel.checkpoint()
+                return []  # pragma: no cover
+
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        assert await _search(_YieldingIndex(), 'mango', max_scanned_messages=2_000) == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            'The history search did not answer in time.'
         )
 
     async def test_a_search_after_one_that_stopped_finds_its_matches(self, monkeypatch: pytest.MonkeyPatch) -> None:
