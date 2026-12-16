@@ -48,6 +48,7 @@ from pydantic_ai import (
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -83,6 +84,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolResultsEvent,
+    ForceDownloadMode,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
@@ -1715,6 +1717,41 @@ def test_call_tool_without_unrequired_parameters():
         ]
     )
     assert tool_returns == snapshot([15, 17, 51, 68, None])
+
+
+class _ImageAlbum(BaseModel):
+    images: list[ImageUrl]
+
+
+@pytest.mark.parametrize('force_download', [True, 'allow-local'])
+@pytest.mark.parametrize('args_as_json', [False, True], ids=['dict-args', 'json-args'])
+def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloadMode, args_as_json: bool):
+    """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
+
+    `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': force_download}
+    args = {'image': file, 'album': {'images': [file]}}
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('show', json.dumps(args) if args_as_json else args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool))
+    received: list[ImageUrl] = []
+
+    @agent.tool_plain
+    def show(image: ImageUrl, album: _ImageAlbum) -> str:
+        received.extend([image, *album.images, ImageUrl('https://example.com/own.png', force_download=force_download)])
+        return 'shown'
+
+    agent.run_sync('Hello')
+    assert received == [
+        ImageUrl('https://example.com/image.png'),
+        ImageUrl('https://example.com/image.png'),
+        ImageUrl('https://example.com/own.png', force_download=force_download),
+    ]
 
 
 def test_schema_generator():
