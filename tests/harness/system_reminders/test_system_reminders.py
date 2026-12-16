@@ -39,6 +39,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
@@ -1487,8 +1488,8 @@ class TestLLMReminder:
         generated: dict[str, str] = {}
         seen: dict[str, list[ModelMessage]] = {}
 
-        class Wrapper(LLMReminder[None]):
-            async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+        class Wrapper(LLMReminder[AgentDepsT]):
+            async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | GeneratedReminder | None:
                 return await super().__call__(ctx)
 
         def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
