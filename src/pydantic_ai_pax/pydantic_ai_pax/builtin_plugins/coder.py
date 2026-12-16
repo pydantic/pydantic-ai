@@ -286,17 +286,6 @@ class CoderSettings(BaseModel):
                 project.append(_expand_home(value, home=home))
         return list(dict.fromkeys([*project, *personal]))
 
-    def personal_folders(self, *, home: Path) -> list[str]:
-        """The skill and agent folders under `home`, which are yours whatever the folder you work in."""
-        skills = [_expand_home(value, home=home) for value in self.skill_folders if value.startswith('~/')]
-        agents = [_expand_home(value, home=home) for value in self.agent_folders if value.startswith('~/')] + [
-            (home / f'{prefix}/{value}').as_posix()
-            for value in self.agent_folders
-            if is_folder_name(value)
-            for prefix in ('.agents', '.claude', '.codex')
-        ]
-        return list(dict.fromkeys([*skills, *agents]))
-
     def skill_libraries(self, *, home: Path, parents: Sequence[Path] = ()) -> list[str]:
         """`skill_folders` with `~/` expanded, each once, in precedence order.
 
@@ -316,6 +305,18 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
+def _personal_folders(settings: CoderSettings, *, home: Path) -> list[str]:
+    """The skill and agent folders under `home`, which are yours whatever the folder you work in."""
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if value.startswith('~/')]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if value.startswith('~/')] + [
+        (home / f'{prefix}/{value}').as_posix()
+        for value in settings.agent_folders
+        if is_folder_name(value)
+        for prefix in ('.agents', '.claude', '.codex')
+    ]
+    return list(dict.fromkeys([*skills, *agents]))
+
+
 def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
 
@@ -325,7 +326,7 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     belong to whoever put them there.
     """
     return [
-        *settings.personal_folders(home=home),
+        *_personal_folders(settings, home=home),
         *(str(home / name) for name in INSTRUCTION_FILENAMES),
         str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
     ]
