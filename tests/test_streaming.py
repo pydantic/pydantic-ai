@@ -5539,6 +5539,34 @@ async def test_stream_output_fenced_partial_native_output():
         assert result.is_complete
 
 
+async def test_stream_output_fenced_partial_arrives_before_closing_fence():
+    """The model withholds the rest of the fenced response until the consumer has received a partial output."""
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    partial_received = anyio.Event()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '```json\n{"city": "Mexico'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await partial_received.wait()
+        yield ' City"}\n```'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=PromptedOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs: list[CityLocation] = []
+        async for output in result.stream_output(debounce_by=None):
+            outputs.append(output)
+            partial_received.set()
+
+    assert outputs == snapshot(
+        [CityLocation(city='Mexico'), CityLocation(city='Mexico City'), CityLocation(city='Mexico City')]
+    )
+
+
 async def test_iter_stream_structured_output():
     class CityLocation(BaseModel):
         city: str
