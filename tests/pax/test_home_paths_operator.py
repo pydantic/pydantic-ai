@@ -429,8 +429,9 @@ class AuthorityProbePlugin(Plugin):
     probe: ClassVar[AuthorityProbe | None] = None
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        type(self).probe = AuthorityProbe(*type(self).paths)
-        return [type(self).probe]
+        probe = AuthorityProbe(*type(self).paths)
+        type(self).probe = probe
+        return [probe]
 
 
 async def acp_authorities(opened: Path, store: SettingsStore, *paths: Path) -> dict[Path, Authority]:
