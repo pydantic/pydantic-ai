@@ -49,6 +49,7 @@ _PATH_EVENTS = frozenset(
         'shutil.copyfile',
     }
 )
+_TWO_PATH_EVENTS = frozenset({'os.rename', 'shutil.copyfile'})
 
 
 class _Tripwire:
@@ -63,11 +64,17 @@ class _Tripwire:
             return
         if event in _PROCESS_EVENTS:
             self.trips.append((event, repr(args[:2])))
-        elif event in _PATH_EVENTS and args and isinstance(target := args[0], str | bytes | os.PathLike):
-            # Not `os.path.abspath`, which reads the working directory: a blocking call on the event loop.
-            path = posixpath.normpath(posixpath.join(self.roots[0], os.fsdecode(cast('str | bytes', target))))
-            if any(path == root or path.startswith(f'{root}/') for root in self.roots):
-                self.trips.append((event, path))
+        elif event in _PATH_EVENTS:
+            # A rename or copy names its source and its destination; either may be on the host.
+            for target in args[: 2 if event in _TWO_PATH_EVENTS else 1]:
+                if isinstance(target, str | bytes | os.PathLike):
+                    self._check_path(event, cast('str | bytes', target))
+
+    def _check_path(self, event: str, target: str | bytes) -> None:
+        # Not `os.path.abspath`, which reads the working directory: a blocking call on the event loop.
+        path = posixpath.normpath(posixpath.join(self.roots[0], os.fsdecode(target)))
+        if any(path == root or path.startswith(f'{root}/') for root in self.roots):
+            self.trips.append((event, path))
 
 
 _tripwires: list[_Tripwire] = []
@@ -175,6 +182,7 @@ class TestNoHostAccess:
         _audit('open', ('/workspace/notes.txt', 'r', 0))
         _audit('open', ('/elsewhere/notes.txt', 'r', 0))
         _audit('open', (3, 'r', 0))
+        _audit('os.rename', ('/elsewhere/notes.txt', 'out.txt', None, None))
         _audit('import', ('json', None, sys.path, sys.meta_path, sys.path_hooks))
         host.armed = False
 
@@ -182,6 +190,7 @@ class TestNoHostAccess:
             ('subprocess.Popen', "('true', ['true'])"),
             ('os.listdir', str(Path.cwd() / 'skills')),
             ('open', '/workspace/notes.txt'),
+            ('os.rename', str(Path.cwd() / 'out.txt')),
         ]
 
     async def test_a_capability_on_a_host_workspace_trips_the_fixture(self, host: _Tripwire) -> None:
