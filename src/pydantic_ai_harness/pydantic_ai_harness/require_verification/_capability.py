@@ -7,11 +7,11 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic_ai import CallToolsNode, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai._capability_parts import check_operator_text
-from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityOrdering, NodeResult
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityOrdering, CapabilityState, NodeResult
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -125,6 +125,23 @@ class VerificationRequiredPart(
     """Which of the run's redirects it is, from 1. Never sent to the model."""
 
 
+@dataclass
+class _Ledger:
+    """What a run has edited and verified, and how often it was sent back."""
+
+    edits: int = 0
+    started: dict[str, int] = field(default_factory=dict[str, int])
+    """The edits that preceded each running verification command, by tool call id."""
+    results: dict[str, bool] = field(default_factory=dict[str, bool])
+    """Whether each verification command since the last edit passed, by command."""
+    attempts: int = 0
+    reported: bool = False
+    calls: int = 0
+    calls_at_redirect: int = 0
+    command_args: dict[str, str] = field(default_factory=dict[str, str])
+    """The argument that holds the command, by the name of each tool that takes a shell command."""
+
+
 @dataclass(kw_only=True)
 class RequireVerification(AbstractCapability[AgentDepsT]):
     """Send the agent back to verify its code edits before the run ends.
@@ -162,14 +179,9 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
 
     _verification: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False)
     _edit: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False)
-    _edits: int = field(default=0, init=False, repr=False, compare=False)
-    _started: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
-    _results: dict[str, bool] = field(default_factory=dict[str, bool], init=False, repr=False, compare=False)
-    _attempts: int = field(default=0, init=False, repr=False, compare=False)
-    _reported: bool = field(default=False, init=False, repr=False, compare=False)
-    _calls: int = field(default=0, init=False, repr=False, compare=False)
-    _calls_at_redirect: int = field(default=0, init=False, repr=False, compare=False)
-    _command_args: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False, compare=False)
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _ledger: ClassVar[CapabilityState[_Ledger]] = CapabilityState(_Ledger)
 
     def __post_init__(self) -> None:
         warn_deferred_control('RequireVerification', self.defer_loading)
@@ -188,13 +200,18 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Note which tools take a shell command, to read edits from the history of a resumed run."""
+        command_args = self._ledger(ctx).command_args
         for tool_def in tool_defs:
             if (name := shell_command_arg(tool_def)) is not None:
-                self._command_args[tool_def.name] = name
+                command_args[tool_def.name] = name
         return tool_defs
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RequireVerification[AgentDepsT]:
-        """Return a fresh instance, so runs don't share their edits, results, or attempts."""
+        """Return a fresh instance, so an instance registered more than once keeps a ledger for each registration.
+
+        The edits, results, and attempts themselves are per-run capability state, kept for each `for_run` copy apart
+        from the others.
+        """
         return replace(self)
 
     async def before_tool_execute(
@@ -212,7 +229,8 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
             and args.get('mode') != 'background'
             and self._verifies(command)
         ):
-            self._started[call.tool_call_id] = self._edits
+            ledger = self._ledger(ctx)
+            ledger.started[call.tool_call_id] = ledger.edits
         return args
 
     async def after_tool_execute(
@@ -225,19 +243,22 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Record a successful edit or verification command."""
-        self._calls += 1
-        edits_before = self._started.pop(call.tool_call_id, None)
+        ledger = self._ledger(ctx)
+        ledger.calls += 1
+        edits_before = ledger.started.pop(call.tool_call_id, None)
         if tool_def.tool_kind in _FILE_EDIT_KINDS:
             if not self._exempt(args.get('path')):
-                self._mark_edit()
+                _mark_edit(ledger)
         elif (command := shell_command(tool_def, args)) is not None:
-            self._record_command(command, edits_before, result, background=starts_background_command(tool_def))
+            self._record_command(ledger, command, edits_before, result, background=starts_background_command(tool_def))
         return result
 
     def _exempt(self, path: object) -> bool:
         return isinstance(path, str) and any(fnmatch(path, pattern) for pattern in self.exempt_paths)
 
-    def _edited_before_resume(self, messages: Sequence[ModelMessage], run_id: str | None) -> bool:
+    def _edited_before_resume(
+        self, messages: Sequence[ModelMessage], run_id: str | None, command_args: dict[str, str]
+    ) -> bool:
         """Whether an earlier run in this turn, which paused for its caller, made an edit."""
         returned = {
             part.tool_call_id
@@ -255,18 +276,18 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
             default=0,
         )
         return any(
-            isinstance(part, ToolCallPart) and part.tool_call_id in returned and self._is_edit(part)
+            isinstance(part, ToolCallPart) and part.tool_call_id in returned and self._is_edit(part, command_args)
             for message in messages[turn_start:]
             if isinstance(message, ModelResponse) and message.run_id != run_id
             for part in message.parts
         )
 
-    def _is_edit(self, call: ToolCallPart) -> bool:
+    def _is_edit(self, call: ToolCallPart, command_args: dict[str, str]) -> bool:
         """Whether a call from history was an edit: a `FileSystem` or ACP editor write, or a shell command matching `edit_commands`."""
         args = call.args_as_dict()
         if call.tool_kind in _FILE_EDIT_KINDS:
             return not self._exempt(args.get('path'))
-        name = self._command_args.get(call.tool_name)
+        name = command_args.get(call.tool_name)
         command = None if name is None else args.get(name)
         return isinstance(command, str) and self._is_edit_command(command)
 
@@ -274,18 +295,20 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         unquoted = _QUOTED.sub('', command)
         return any(pattern.search(unquoted) for pattern in self._edit)
 
-    def _record_command(self, command: str, edits_before: int | None, result: object, *, background: bool) -> None:
+    def _record_command(
+        self, ledger: _Ledger, command: str, edits_before: int | None, result: object, *, background: bool
+    ) -> None:
         if self._is_edit_command(command):
-            self._mark_edit()
+            _mark_edit(ledger)
             return
         # A verification that an edit in a parallel call may have raced, or no verification at all, records nothing.
-        if edits_before != self._edits:
+        if edits_before != ledger.edits:
             return
         # A tool that only starts its command has no result to read, whatever its text says.
         if (passed := None if background else _passed(result)) is None:
-            self._results.pop(command, None)
+            ledger.results.pop(command, None)
         else:
-            self._results[command] = passed
+            ledger.results[command] = passed
 
     async def after_node_run(
         self,
@@ -297,46 +320,41 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         """Send an unverified run back to the model, or report that it ended unverified."""
         # As in `RefineOutput`: a run paused for its caller, `Agent.run_stream()`'s own end node, and an
         # output that came from no model request cannot take another turn.
+        ledger = self._ledger(ctx)
         if not (
             isinstance(node, CallToolsNode)
             and node.model_response.model_name is not None
             and isinstance(result, End)
             and not isinstance(result.data.output, DeferredToolRequests | PendingModelResponse)
-            and (self._edits or self._edited_before_resume(ctx.messages, ctx.run_id))
-            and not (self._results and all(self._results.values()))
+            and (ledger.edits or self._edited_before_resume(ctx.messages, ctx.run_id, ledger.command_args))
+            and not (ledger.results and all(ledger.results.values()))
         ):
             return result
         # A model that answers a redirect without calling a tool has explained a blocker: asking again repeats it.
         # A response to a `WrapUpAtLimits` request cannot take another turn or call tools.
         if (
-            self._attempts < self.max_attempts
-            and (not self._attempts or self._calls > self._calls_at_redirect)
+            ledger.attempts < self.max_attempts
+            and (not ledger.attempts or ledger.calls > ledger.calls_at_redirect)
             and not _wrapped_up(ctx.messages)
         ):
-            self._attempts += 1
-            self._calls_at_redirect = self._calls
+            ledger.attempts += 1
+            ledger.calls_at_redirect = ledger.calls
             ctx.tracer.start_span(
-                'verification required', attributes={'require_verification.attempt': self._attempts}
+                'verification required', attributes={'require_verification.attempt': ledger.attempts}
             ).end()
             redirect = VerificationRequiredPart(
-                content=OperatorText(self.instructions), source=OperatorSource(), attempt=self._attempts
+                content=OperatorText(self.instructions), source=OperatorSource(), attempt=ledger.attempts
             )
             ctx.enqueue(redirect, priority='when_idle')
-        elif not self._reported:
+        elif not ledger.reported:
             # Something else, like `RefineOutput`, can still continue the run: report its first unverified end once.
-            self._reported = True
+            ledger.reported = True
             ctx.tracer.start_span(
-                'completion unverified', attributes={'require_verification.attempts': self._attempts}
+                'completion unverified', attributes={'require_verification.attempts': ledger.attempts}
             ).end()
-            failed = [command for command, passed in self._results.items() if not passed]
-            await ctx.emit(CompletionUnverifiedEvent(attempts=self._attempts, failed_commands=failed))
+            failed = [command for command, passed in ledger.results.items() if not passed]
+            await ctx.emit(CompletionUnverifiedEvent(attempts=ledger.attempts, failed_commands=failed))
         return result
-
-    def _mark_edit(self) -> None:
-        # Any edit makes every earlier result stale. Narrowing that to the edits a check depends on would need
-        # its full dependency closure (fixtures, config, imports), and a wrong guess there passes unverified work.
-        self._edits += 1
-        self._results.clear()
 
     def _verifies(self, command: str) -> bool:
         """Whether `command` runs a verification whose exit status no other part of it can hide.
@@ -359,6 +377,13 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
             for step in steps
             for pattern in self._verification
         )
+
+
+def _mark_edit(ledger: _Ledger) -> None:
+    # Any edit makes every earlier result stale. Narrowing that to the edits a check depends on would need
+    # its full dependency closure (fixtures, config, imports), and a wrong guess there passes unverified work.
+    ledger.edits += 1
+    ledger.results.clear()
 
 
 def _after_runner(words: Sequence[str]) -> Sequence[str]:
