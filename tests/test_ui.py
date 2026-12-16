@@ -1902,6 +1902,29 @@ async def test_run_stream_native_metadata_forwarded():
     assert run_result_event.result.metadata == {'ui': 'native'}
 
 
+async def test_run_stream_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    agent = Agent(model=TestModel(custom_output_text='explicit name'), name='explicit')
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request)
+
+    events = [event async for event in adapter.run_stream()]
+
+    assert agent.name == 'explicit'
+    assert events
+
+
+async def test_run_stream_native_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream_native`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    agent = Agent(model=TestModel(custom_output_text='explicit native name'), name='explicit')
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert agent.name == 'explicit'
+    assert events
+
+
 async def test_adapter_dispatch_request(monkeypatch: pytest.MonkeyPatch):
     # The agent carries a capability that recognizes the ref: a `WorkspaceRef` no capability can
     # supply is a `UserError`, and this test is about the forwarding, not that failure.
@@ -2924,6 +2947,94 @@ async def test_server_message_history_resubmission_keeps_the_stored_tool_results
             'return server-call: noon',
             'return frontend-call: Paris',
             'user-prompt: thanks, and the weather?',
+        ]
+    )
+
+
+async def test_server_message_history_plain_continuation_does_not_warn_for_already_answered_tool_results():
+    """A client that echoes the stored history back resends results the history already holds.
+
+    The server tool's result arrives in the stored history itself, so the history's last response is no
+    longer waiting on the call, but an honest client still sends its copy back with the next turn; it's
+    dropped quietly, and the stored copy stays what the model sees.
+    """
+    agent, requests = _recording_agent()
+    server_call = ModelResponse(parts=[ToolCallPart('get_time', {}, tool_call_id='server-call')])
+    server_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon', tool_call_id='server-call')]), 't1'
+    )
+    stored = [
+        _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
+        server_call,
+        server_result,
+    ]
+    client_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon-client', tool_call_id='server-call')]), 't1'
+    )
+    client = [
+        _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
+        server_call,
+        client_result,
+        _with_ui_id(ModelRequest.user_text_prompt('thanks!'), 'u2'),
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        ['user-prompt: what time is it?', 'call server-call', 'return server-call: noon', 'user-prompt: thanks!']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'user-prompt: what time is it?',
+            'call server-call',
+            'return server-call: noon',
+            'user-prompt: thanks!',
+            'text: ok',
+        ]
+    )
+
+
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """A server tool and a frontend tool called together: the client answers the frontend call and echoes the server's.
+
+    The stored history already answers the server call, so its echoed copy drops quietly, while the frontend
+    call, which the history still waits on, takes the client's result.
+    """
+    agent, requests = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('pick a file'),
+        ModelResponse(
+            parts=[
+                ToolCallPart('lookup', {}, tool_call_id='srv-1'),
+                ToolCallPart('pick_file', {}, tool_call_id='front-1'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'server value', tool_call_id='srv-1')]),
+    ]
+    client: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart('lookup', 'client copy', tool_call_id='srv-1'),
+                ToolReturnPart('pick_file', 'a.txt', tool_call_id='front-1'),
+            ]
+        )
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
         ]
     )
 

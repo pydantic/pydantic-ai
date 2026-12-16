@@ -23,6 +23,7 @@ from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -157,7 +158,7 @@ with try_import() as otel_sdk_installed:
 with try_import() as starlette_import_successful:
     from starlette.exceptions import HTTPException
     from starlette.requests import Request
-    from starlette.responses import StreamingResponse
+    from starlette.responses import Response, StreamingResponse
 
     from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES, NativeEvent
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
@@ -198,6 +199,7 @@ with try_import() as starlette_import_successful:
     from pydantic_ai.ui.vercel_ai.response_types import (
         BaseChunk,
         DataChunk,
+        DoneChunk,
         ErrorChunk,
         FileChunk,
         SourceDocumentChunk,
@@ -5616,6 +5618,144 @@ async def test_run_stream_with_explicit_deferred_tool_results():
             ),
         ]
     )
+
+
+def _hello_request() -> SubmitMessage:
+    return SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+
+
+async def test_run_stream_infers_agent_name_from_caller():
+    """The name comes from the caller's variable, not from the adapter's own frames, where the agent is `self.agent`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream()]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+
+async def test_run_stream_native_infers_agent_name_from_caller():
+    """`run_stream_native` names the agent after the caller's variable. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert isinstance(events[-1], AgentRunResultEvent)
+    assert served.name == 'served'
+
+
+async def test_dispatch_request_infers_agent_name_from_caller():
+    """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=served)
+
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+
+async def test_run_stream_infer_name_false_leaves_agent_unnamed():
+    """`infer_name=False` leaves the agent unnamed. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream(infer_name=False)]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name is None
+
+
+class _OverridingAdapter(VercelAIAdapter[Any, Any]):
+    """Overrides the entry points the way a third-party adapter does, holding the agent as a local called `agent`."""
+
+    def run_stream(self, **kwargs: Any) -> AsyncIterator[BaseChunk]:
+        agent = self.agent
+        assert agent.name is None
+        return super().run_stream(**kwargs)
+
+    @classmethod
+    async def dispatch_request(cls, request: Request, *, agent: AbstractAgent[Any, Any], **kwargs: Any) -> Response:
+        return await super().dispatch_request(request, agent=agent, **kwargs)
+
+
+def _starlette_hello_request() -> Request:
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    return Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+
+async def test_run_stream_override_does_not_name_agent_after_its_own_local():
+    """A subclass's `run_stream` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    chunks = [chunk async for chunk in _OverridingAdapter(agent=served, run_input=_hello_request()).run_stream()]
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+    unheld = [Agent(model=TestModel())]
+    chunks = [chunk async for chunk in _OverridingAdapter(agent=unheld[0], run_input=_hello_request()).run_stream()]
+    assert isinstance(chunks[-1], DoneChunk)
+    assert unheld[0].name is None
+
+
+class _UnrelatedOwner:
+    @classmethod
+    async def start(cls, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    async def start_instance(self, adapter: VercelAIAdapter[Any, Any], method_local: Agent[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+
+async def test_run_stream_does_not_skip_an_unrelated_callers_frame():
+    """A caller whose first parameter is not this adapter or its class is not skipped: a classmethod or function leaves the agent unnamed, and an instance method of another object names it from its own frame. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+
+    async def start(request: object, *, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    served = Agent(model=TestModel())
+    await start(None, adapter=VercelAIAdapter(agent=served, run_input=_hello_request()))
+    assert served.name is None
+
+    owned = Agent(model=TestModel())
+    await _UnrelatedOwner.start(VercelAIAdapter(agent=owned, run_input=_hello_request()))
+    assert owned.name is None
+
+    held = Agent(model=TestModel())
+    await _UnrelatedOwner().start_instance(VercelAIAdapter(agent=held, run_input=_hello_request()), held)
+    assert held.name == 'method_local'
+
+
+async def test_dispatch_request_override_does_not_name_agent_after_its_parameter():
+    """A subclass's `dispatch_request` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=served)
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+    unheld = [Agent(model=TestModel())]
+    response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=unheld[0])
+    assert isinstance(response, StreamingResponse)
+    assert unheld[0].name is None
 
 
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
@@ -15472,6 +15612,58 @@ async def test_server_message_history_follow_up(client_sends: str):
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
+
+
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """`addToolOutput` for a frontend tool resends the server tool's result with it, which the history already holds."""
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content == 'pick a file':
+            yield {
+                0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='srv-1'),
+                1: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1'),
+            }
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=[ExternalToolset([ToolDefinition(name='pick_file')])],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'server value'
+
+    prompt = UIMessage(id='u1', role='user', parts=[TextUIPart(text='pick a file')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt]), None)
+    answered = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='lookup', tool_call_id='srv-1', input={}, output='server value'),
+            DynamicToolOutputAvailablePart(tool_name='pick_file', tool_call_id='front-1', input={}, output='a.txt'),
+        ],
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt, answered]), stored)
+
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+        ]
+    )
 
 
 async def test_client_held_history_drops_provider_part_state():
