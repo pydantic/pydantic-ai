@@ -109,34 +109,16 @@ class TestModelConfigRouting:
         assert option.current_value == 'test'
 
 
-class TestUnstableMethodRouting:
-    """transports/schema: an UNSTABLE method is reachable only with `use_unstable_protocol`."""
+class TestSessionCloseRouting:
+    """transports/schema: `session/close` is stable in SDK 1.2 and routes without `use_unstable_protocol`."""
 
-    async def test_unstable_close_reaches_the_adapter_when_enabled(self) -> None:
-        # session/close is UNSTABLE in the SDK router; with the flag on it must route through to
-        # the adapter. (Direct-call tests bypass the router and cannot see this.)
-        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
-        async with wire_agent(adapter, unstable=True) as (conn, _client):
-            await conn.initialize(protocol_version=1)
-            session = await conn.new_session(cwd='/ws', mcp_servers=[])
-            closed = await conn.close_session(session_id=session.session_id)
-        assert closed == schema.CloseSessionResponse()
-
-    # The SDK router emits a UserWarning before rejecting an unstable method; this suite promotes
-    # warnings to errors (so the warning would otherwise surface as a wrapped Internal error in the
-    # agent task). Letting it stay a warning lets the real production error code -- method_not_found
-    # -- reach the client, which is the contract this test pins.
-    @pytest.mark.filterwarnings('ignore::UserWarning')
-    async def test_unstable_close_is_gated_off_without_the_flag(self) -> None:
-        # The load-bearing reason `run_acp_stdio` passes use_unstable_protocol=True: without it the
-        # SDK router rejects close with method_not_found before the adapter.
+    async def test_close_reaches_the_adapter_without_unstable_protocol(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         async with wire_agent(adapter, unstable=False) as (conn, _client):
             await conn.initialize(protocol_version=1)
             session = await conn.new_session(cwd='/ws', mcp_servers=[])
-            with pytest.raises(RequestError) as exc:
-                await conn.close_session(session_id=session.session_id)
-        assert exc.value.code == _method_not_found_code()
+            closed = await conn.close_session(session_id=session.session_id)
+        assert closed == schema.CloseSessionResponse()
 
 
 class TestErrorCodes:
@@ -173,7 +155,7 @@ class TestErrorCodes:
         async with wire_agent(_agent()) as (conn, _client):
             await conn.initialize(protocol_version=1)
             with pytest.raises(RequestError) as exc:
-                await conn.prompt(prompt=[acp.text_block('hi')], session_id='missing')
+                await conn.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id='missing')
         assert exc.value.code == -32002
         assert str(exc.value) == 'Resource not found'
         assert exc.value.data == {'sessionId': 'missing'}
@@ -198,7 +180,9 @@ class TestSessionLoadReplay:
         async with wire_agent(adapter) as (conn, _client):
             await conn.initialize(protocol_version=1)
             session = await conn.new_session(cwd='/ws', mcp_servers=[])
-            await conn.prompt(prompt=[acp.text_block('remember this')], session_id=session.session_id)
+            await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='remember this')], session_id=session.session_id
+            )
 
         # Reopen on a fresh connection, as an editor would after a restart.
         reopened = WireClient()
@@ -229,6 +213,8 @@ class TestStreamedFrameBytes:
         async with wire_agent(_agent(payload)) as (conn, client):
             await conn.initialize(protocol_version=1)
             session = await conn.new_session(cwd='/ws', mcp_servers=[])
-            response = await conn.prompt(prompt=[acp.text_block('go')], session_id=session.session_id)
+            response = await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id
+            )
         assert response.stop_reason == 'end_turn'
         assert client.texts() == payload

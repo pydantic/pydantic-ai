@@ -37,8 +37,14 @@ from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOptio
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
-from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, InputAction, InputBindings, KeyboardLabels
+from pydantic_ai_pax.config.input_bindings import (
+    KEYBOARD_LABELS,
+    InputAction,
+    InputBindings,
+    KeyboardLabels,
+)
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
+from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
@@ -442,6 +448,198 @@ async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.
         sent = await live.read()
         assert sent.startswith('[image:') and sent.endswith('] ab')
         assert live.images.resolve(sent) == ('ab', [image])
+
+
+def _slow_clipboard(monkeypatch: pytest.MonkeyPatch, image: BinaryContent) -> ThreadEvent:
+    """Make the clipboard read wait for the returned event."""
+    release = ThreadEvent()
+
+    def slow() -> list[BinaryContent]:
+        assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
+        return [image]
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
+    return release
+
+
+@pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
+async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """A slow clipboard read leaves the turn interruptible and the transcript scrollable, and the image still attaches.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        scrolled: list[str] = []
+
+        def transcript_key(key: str, data: str = '') -> None:
+            scrolled.append(key)
+
+        monkeypatch.setattr(live.output, 'transcript_key', transcript_key)
+        started, done = anyio.Event(), anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        async def run() -> None:
+            assert not await live.interrupts.run(operation())
+            done.set()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(run)
+                await started.wait()
+                for typed in ('ctrl-v', 'a', 'b', 'backspace', 'mouse'):
+                    live.feed(typed, typed)
+                assert scrolled == ['mouse']
+                live.feed(key)
+                await done.wait()
+                assert live.buffer.text == ''
+        finally:
+            release.set()
+        await _pasted(live)
+        assert live.images.resolve(live.buffer.text) == ('a', [image])
+
+
+async def test_escape_on_an_edited_queued_prompt_waits_for_a_pending_image_paste(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esc on a queued prompt being edited ends the edit, not the turn: it waits, so the image skips the draft it restores.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        started = anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.submit('queued')
+                live.buffer.replace('draft')
+                live.edit_queue_entry(live.queued_prompts()[0])
+                live.feed('ctrl-v')
+                live.feed('escape')
+                release.set()
+                await _pasted(live)
+                assert live.queued_messages == ('queued',)
+                assert live.buffer.text == 'draft'
+                assert live.interrupts.active
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+async def test_escape_stays_behind_a_held_key_that_may_take_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Up held by a pending paste may open an edit of a queued prompt, which takes Esc, so Esc keeps its place.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        release = _slow_clipboard(monkeypatch, BinaryContent(data=b'png', media_type='image/png'))
+        started = anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.submit('queued')
+                for key in ('ctrl-v', 'up', 'escape'):
+                    live.feed(key)
+                release.set()
+                await _pasted(live)
+                assert live.interrupts.active, 'Esc cancelled the turn'
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
+@pytest.mark.parametrize('overlay', ['key setup', 'delivery choice', 'queue panel', 'question'])
+async def test_interrupt_keys_wait_for_a_pending_paste_behind_an_open_overlay(
+    monkeypatch: pytest.MonkeyPatch, overlay: str, key: str
+) -> None:
+    """An open overlay takes Ctrl+C and Esc before the turn does, so they wait for the paste and then reach it.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        owner, attribute, value = {
+            'key setup': (live.calibration, 'test', KeyTest()),
+            'delivery choice': (live.delivery, 'active', True),
+            'queue panel': (live.queue_panel, 'open', True),
+            'question': (live.questions, 'focused', True),
+        }[overlay]
+        started, taken = anyio.Event(), anyio.Event()
+
+        def take(key: str, data: str, **_: object) -> bool:
+            taken.set()
+            return True
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr(live, 'paint', lambda: None)
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.feed('ctrl-v')
+                monkeypatch.setattr(owner, attribute, value)
+                monkeypatch.setattr(owner, 'feed', take)
+                live.feed(key)
+                await anyio.wait_all_tasks_blocked()
+                assert not taken.is_set(), 'the key passed the paste'
+                release.set()
+                await taken.wait()
+                assert live.images.resolve(live.buffer.text) == ('', [image])
+                assert live.interrupts.active
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+async def test_idle_interrupt_keys_wait_for_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no turn to interrupt, Esc and Ctrl+C keep their place after the paste, as they did before.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        live.feed('ctrl-v')
+        live.feed('escape')
+        assert live.notice == '', 'Esc acted before the paste'
+        release.set()
+        await _pasted(live)
+        assert live.images.resolve(live.buffer.text) == ('', [image])
+
+        # Ctrl+C after the paste clears the draft, image included; before it, the image would survive.
+        release = _slow_clipboard(monkeypatch, image)
+        live.feed('ctrl-v')
+        live.feed('ctrl-c')
+        release.set()
+        await _pasted(live)
+        assert live.buffer.text == ''
+        with pytest.raises(KeyboardInterrupt):
+            await live.read()
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:

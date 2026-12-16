@@ -191,7 +191,7 @@ class TestDurableRun:
 
         assert errors == snapshot(
             [
-                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
             ]
         )
 
@@ -780,6 +780,7 @@ class TestBinding:
         """
         spec = AWSLambdaDurability.engine_spec
         assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+        assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
     def test_binding_does_not_mutate_the_template_capability(self) -> None:
         capability = AWSLambdaDurability()
