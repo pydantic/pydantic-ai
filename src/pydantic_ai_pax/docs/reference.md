@@ -136,7 +136,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.code_mode` | `true` | Fold tools into a `run_code` tool, running in the Monty sandbox or a local IPython kernel per `run.code_mode_backend`. Off, every tool is called natively. |
 | `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
-| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
+| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -192,6 +192,7 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
+| `/etc/pax/managed-settings.json` (see the table for other platforms) | [Managed settings](#managed-settings) |
 | `memory/` in the state folder | Notes the model saved with the [`memory` plugin](#memory-across-sessions), a folder per project |
 | `.pax/settings.json` in a repository | [Project settings](#project-settings) (falls back to `.clai/settings.json`) |
 | `.mcp.json` or `.pax/mcp_servers.json` in a repository | Project MCP servers, loaded after `/mcp trust accept` (falls back to `.clai/mcp_servers.json`) |
@@ -2984,10 +2985,10 @@ sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), w
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
 
-Outside `full`, a change to Pax's own settings always asks, and only you can approve it, one call at a time
+Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
@@ -3017,6 +3018,65 @@ Approving `exit_plan_mode` turns plan mode off and lets the same run continue im
 `/permissions` mode; declining keeps plan mode on and sends any typed feedback back to the model to revise the plan.
 Plan mode is backed by harness [`PlanMode`](../../../docs/harness/plan-mode.md) and works both on Pax's stock agent
 and with `pax --agent`.
+
+### Managed settings
+
+An organization can set limits on the Pax installs it manages with a file the people running Pax cannot write. Pax reads
+it once, at startup. It is a client-side control on a machine the user controls: it keeps Pax within the organization's
+settings, and does not stop someone who can change the file or the code. A hard lock on models or base URLs
+belongs in a [gateway](../../../docs/gateway.md).
+
+| Platform | Location |
+|---|---|
+| Linux and other POSIX | `/etc/pax/managed-settings.json` |
+| macOS | `/Library/Application Support/Pax/managed-settings.json` |
+| Windows | `%ProgramData%\Pax\managed-settings.json` |
+
+No environment variable moves it. Without the file, nothing changes. A file the current user can write still
+applies, but `pax config show` warns that it is not locked down.
+
+```json
+{
+  "version": "2026-12-01",
+  "requirements": {
+    "max_permission_mode": "auto",
+    "permission_rules": {
+      "deny": ["Bash(curl:*)"],
+      "ask": ["Bash(git push:*)", "web_fetch"]
+    },
+    "locked": ["run.request_limit"]
+  },
+  "defaults": {"run.request_limit": 200, "display.theme": "default"}
+}
+```
+
+- **`requirements.max_permission_mode`**: the widest `/permissions` mode (`full`, `auto`, or `read-only`). A stored
+  mode that is wider applies clamped to it: the footer shows the mode runs follow, marked `(managed)`, and
+  `/permissions` shows it with a line naming the managed file and its ceiling. Every sub-agent is held to it too.
+- **`requirements.permission_rules`**: [`Permissions`](../../../docs/harness/permissions.md#limits-from-outside-the-run)
+  managed rules, as `Tool(pattern)` strings by verdict. A `deny` refuses a call even when approved. An `ask`
+  holds it for you to answer, one call at a time: the question offers no **Approve for this session**, and nothing
+  remembers it. Your own rules and `/permissions` can only make Pax stricter.
+- **`defaults`**: values for settings, by their `/set` keys, that apply under everything you set yourself
+  (your saved settings, a project file, and launch flags).
+- **`requirements.locked`**: `/set` keys whose value is the one in `defaults`, whatever else sets it. Each needs a
+  value in `defaults`. `run.permissions` cannot be locked, since `max_permission_mode` is its limit, and neither can `model`: a later version adds requirements for models. A `model` in `defaults` is only a default.
+- **`version`**: a label you choose for the file's revision.
+
+Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
+`locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
+`max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
+`Managed by your organization (PATH)`.
+
+A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
+string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
+naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
+the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+it or a command naming it asks.
+
+When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
 
 ### A decision model
 

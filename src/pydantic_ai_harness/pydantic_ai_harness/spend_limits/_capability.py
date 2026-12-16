@@ -108,6 +108,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     because its single-key `add` method has nowhere to receive `SpendEntry.token`.
     """
 
+    telemetry_namespace = 'spend'
+
     budgets: Sequence[Budget[AgentDepsT]] = ()
     """Windows to accumulate against, and which of them can refuse a request."""
 
@@ -812,21 +814,27 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return delimited(token, str(response_index)) if response_index else token
 
     def _check(self, budget: Budget[AgentDepsT], limits: Ceilings, spent: Spent, ctx: RunContext[AgentDepsT]) -> None:
-        """Raise if `spent` has reached either of the budget's ceilings."""
+        """Raise if `spent` has reached either of the budget's ceilings, the dollar one checked first."""
         usd, tokens = limits
         if usd is not None and spent.usd >= usd:
-            self._refuse(budget, ctx, f'spent ${spent.usd} of ${usd}')
+            # OpenTelemetry has no decimal type; a dollar amount is recorded as a float.
+            ceiling = {'pydantic_ai.spend.limit_usd': float(usd), 'pydantic_ai.spend.spent_usd': float(spent.usd)}
+            self._refuse(budget, ctx, f'spent ${spent.usd} of ${usd}', ceiling)
         if tokens is not None and spent.tokens >= tokens:
-            self._refuse(budget, ctx, f'used {spent.tokens} of {tokens} tokens')
+            ceiling = {'pydantic_ai.spend.limit_tokens': tokens, 'pydantic_ai.spend.spent_tokens': spent.tokens}
+            self._refuse(budget, ctx, f'used {spent.tokens} of {tokens} tokens', ceiling)
 
-    def _refuse(self, budget: Budget[AgentDepsT], ctx: RunContext[AgentDepsT], detail: str) -> None:
-        """Record the refusal as a span and raise."""
-        attributes: dict[str, str] = {'spend.budget': budget.name, 'spend.window': budget.window}
-        if ctx.trace_include_content and budget.scope is not None:
-            # A scope key is usually a tenant or user id, and a trace has a wider
-            # audience than the application that produced it.
-            attributes['spend.scope'] = budget.scope(ctx)
-        ctx.tracer.start_span('spend budget exhausted', attributes=attributes).end()
+    def _refuse(
+        self, budget: Budget[AgentDepsT], ctx: RunContext[AgentDepsT], detail: str, ceiling: Mapping[str, float | int]
+    ) -> None:
+        """Record the refusal by `ceiling`, its limit and spend in that ceiling's unit, as a span and raise."""
+        ctx.instrumentation.record_decision(
+            'spend budget exhausted',
+            attributes={'pydantic_ai.spend.budget': budget.name, 'pydantic_ai.spend.window': budget.window, **ceiling},
+            # A scope key is usually a tenant or user id, and a trace has a wider audience than the
+            # application that produced it.
+            content={'pydantic_ai.spend.scope': budget.scope(ctx)} if budget.scope is not None else None,
+        )
         raise SpendLimitExceeded(f'Budget {budget.name!r} exhausted for this {budget.window}: {detail}')
 
     @durable_operation('read')

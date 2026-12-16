@@ -116,6 +116,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -13526,6 +13527,63 @@ async def _server_history_turn(
     return result.all_messages()
 
 
+@pytest.mark.parametrize('echoes_tool_calls', [False, True], ids=['orphaned_result', 'echoed_call'])
+async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answered_tool_results(
+    echoes_tool_calls: bool,
+):
+    """A plain AG-UI continuation echoes the stored history back, server tool results included.
+
+    A client that sends only the `ToolMessage` leaves the result orphaned from its call, and one that also
+    echoes the assistant turn's `tool_calls` doesn't. The stored history already holds a result for the
+    call either way; the client's copy is dropped without a warning, and the model still sees the stored one.
+    The `skipped_tool_calls` scenario in `tests/ui_roundtrip` shows the real AG-UI client sending that copy.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield 'ok'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), output_type=str)
+    stored = [
+        ModelRequest(parts=[UserPromptPart(content='what time is it?')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='get_time', args={}, tool_call_id='srv-1')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_time', content='noon', tool_call_id='srv-1')]),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await _server_history_turn(
+            agent,
+            create_input(
+                UserMessage(id='u1', content='what time is it?'),
+                AssistantMessage(
+                    id='a1',
+                    content='',
+                    tool_calls=[ToolCall(id='srv-1', function=FunctionCall(name='get_time', arguments='{}'))]
+                    if echoes_tool_calls
+                    else None,
+                ),
+                ToolMessage(id='t1', tool_call_id='srv-1', content='noon-client'),
+                UserMessage(id='u2', content='thanks!'),
+            ),
+            stored,
+        )
+
+    assert conversation_view(seen[-1]) == snapshot(
+        ['user-prompt: what time is it?', 'call srv-1', 'return srv-1: noon', 'user-prompt: thanks!']
+    )
+    assert conversation_view(result) == snapshot(
+        [
+            'user-prompt: what time is it?',
+            'call srv-1',
+            'return srv-1: noon',
+            'user-prompt: thanks!',
+            'text: ok',
+        ]
+    )
+
+
 async def test_server_message_history_drops_client_supplied_capability_loads():
     """With the history on the server, the client's new turn can't load a capability.
 
@@ -13623,6 +13681,46 @@ async def test_server_message_history_frontend_tool_result_from_a_new_turn_only_
         snapshot(['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'user-prompt: and now?'])
         if with_follow_up
         else snapshot(['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris'])
+    )
+
+
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one and the turn is
+    appended. AG-UI has no regenerate trigger, so there is no refused regenerate to assert.
+    """
+    agent, requests, _ = server_history_agent()
+    location = Tool(name='get_location', description='Where the user is', parameters={'type': 'object'})
+    stored = await _server_history_turn(
+        agent, create_input(UserMessage(id='u1', content='where am I?'), tools=[location]), None
+    )
+    stored = await _server_history_turn(
+        agent,
+        create_input(ToolMessage(id='t1', content='Paris', tool_call_id='loc-1'), tools=[location]),
+        stored,
+    )
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+
+    persisted = await _server_history_turn(
+        agent, create_input(UserMessage(id='r1', content='and now?'), tools=[location]), stored
+    )
+
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok', 'user-prompt: and now?']
+    )
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
     )
 
 

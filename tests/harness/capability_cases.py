@@ -1149,6 +1149,11 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(), temporal=('toolset__plan_mode__call_tool',), prefect=('Call Tool: exit_plan_mode',)
         ),
     ),
+    '_InheritedPermissions': CapabilityCase(
+        Anonymous(
+            '`SubAgents` adds one per managed parent `Permissions` to a delegate; each holds what its own limits do'
+        )
+    ),
     'ManagedPrompt': CapabilityCase(
         Anonymous(
             'one per prompt name; the name derives its `id`, so two of one prompt are rejected when the agent is built'

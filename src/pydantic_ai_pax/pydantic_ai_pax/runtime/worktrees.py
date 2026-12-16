@@ -195,6 +195,24 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
+def is_linked_worktree(*, path: Path) -> bool:
+    """Whether `git worktree list` shows `path` as a linked worktree, on any branch or none."""
+    try:
+        common = _common_directory(path=path)
+        listing = _git('-C', str(common), 'worktree', 'list', '--porcelain')
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    target = os.path.realpath(path)
+    # The first entry is the repository's own checkout, which is not a linked worktree. A NUL-delimited listing
+    # would need Git 2.36 or newer, so a folder name with a newline never matches.
+    return any(
+        os.path.realpath(line.removeprefix('worktree ')) == target
+        for entry in listing.split('\n\n')[1:]
+        for line in entry.splitlines()
+        if line.startswith('worktree ')
+    )
+
+
 def holds_work(repo: Path) -> bool:
     """Whether `repo` has linked worktrees, or commits only its own refs reach; `True` when Git fails."""
     try:
