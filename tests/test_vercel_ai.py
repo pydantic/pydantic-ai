@@ -5726,7 +5726,7 @@ class _UnrelatedOwner:
         [chunk async for chunk in adapter.run_stream()]
 
 
-async def test_run_stream_leaves_agent_unnamed_when_caller_receiver_is_unrelated():
+async def test_run_stream_does_not_skip_an_unrelated_callers_frame():
     """A caller whose first parameter is not this adapter or its class is not skipped: a classmethod or function leaves the agent unnamed, and an instance method of another object names it from its own frame. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
 
     async def start(request: object, *, adapter: VercelAIAdapter[Any, Any]) -> None:
