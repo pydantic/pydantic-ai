@@ -3953,9 +3953,9 @@ class TestDurableReplayPatch:
                 capabilities=[FileSystem(), RepoContext(autoload_instructions=False, nested_max_chars=4)],
             )
 
-        def notes(messages: list[ModelMessage]) -> list[str]:
+        def notes(messages: list[ModelMessage]) -> list[tuple[str, str]]:
             return [
-                part.content if isinstance(part, ContextFilePathPart) else part.path
+                (type(part).__name__, part.content if isinstance(part, ContextFilePathPart) else part.path)
                 for message in messages
                 if isinstance(message, ModelRequest)
                 for part in message.parts
@@ -3969,7 +3969,9 @@ class TestDurableReplayPatch:
             ('read_file', '{"path":"src/pkg/b.py"}'),
             ('write_file', '{"path":"other/AGENTS.md","content":"Other."}'),
         ).run('go', workspace=workspace)
-        assert notes(first.new_messages()) == snapshot(['src/AGENTS.md', 'src/pkg/AGENTS.md'])
+        assert notes(first.new_messages()) == snapshot(
+            [('ContextFilePart', 'src/AGENTS.md'), ('ContextFilePathPart', 'src/pkg/AGENTS.md')]
+        )
         # A later run doesn't repeat a note its history holds with the file's text.
         second = await agent(('read_file', '{"path":"src/pkg/a.py"}')).run(
             'go', workspace=workspace, message_history=first.all_messages()
