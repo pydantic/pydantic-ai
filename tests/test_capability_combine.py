@@ -1503,3 +1503,60 @@ def test_an_instrumentation_subclass_that_adds_an_argument_hook_can_change_the_a
     assert not Instrumentation()._can_change_validated_args  # pyright: ignore[reportPrivateUsage]
     assert getattr(subclass(), predicate)
     assert not getattr(subclass(), other)
+
+
+def _in_a_bundle(capability: AbstractCapability[object]) -> AbstractCapability[object]:
+    return CombinedCapability([capability])
+
+
+@pytest.mark.parametrize(
+    ('agent_text', 'run_text', 'bundled', 'expected'),
+    [
+        ('agent', 'bundled', True, 'agent'),
+        ('agent', 'run', False, 'run'),
+        (None, 'bundled', True, 'bundled'),
+    ],
+    ids=['bundled', 'overrides', 'alone'],
+)
+@pytest.mark.parametrize('wrap', [_in_a_bundle, WrapperCapability], ids=['combined', 'wrapped'])
+async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
+    agent_text: str | None,
+    run_text: str,
+    bundled: bool,
+    expected: str,
+    wrap: Callable[[AbstractCapability[object]], AbstractCapability[object]],
+) -> None:
+    """A default a run-level bundle adds doesn't replace what the agent configured under its `id`.
+
+    Not a VCR test: bundled-default precedence is settled before any provider-visible request, so a recording can't
+    observe it.
+    """
+
+    @dataclass
+    class Hint(AbstractCapability[object]):
+        text: str = ''
+
+        _: KW_ONLY
+
+        bundled: bool = False
+        id: str | None = 'hint'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+        def is_bundled_default(self) -> bool:
+            return self.bundled
+
+    seen: list[str | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(request.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[] if agent_text is None else [Hint(agent_text)])
+
+    await agent.run('hi', capabilities=[wrap(Hint(run_text, bundled=bundled))])
+
+    assert seen == [expected]

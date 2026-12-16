@@ -352,6 +352,18 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _can_wrap_model(self) -> bool:
+        return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
+            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+        )
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
+            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 
@@ -480,8 +492,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
@@ -1503,11 +1521,12 @@ def _ctx_for_active_cap(
 async def _prepare_unloaded_capability_tools(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
 ) -> list[ToolDefinition]:
-    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+    """Run an unloaded deferred capability's `prepare_tools` over the tools listed before the load that claim it.
 
-    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
-    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
-    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    Its own toolsets aren't listed until it's active, so these are tools listed outside it whose `capability_id` is
+    the capability's. They're offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once
+    loaded: a tool it hides isn't offered and a description it rewrites is the one sent. It sees only those tools,
+    inactive: it governs the others only once it's loaded.
     """
     own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
     if own_position is None:

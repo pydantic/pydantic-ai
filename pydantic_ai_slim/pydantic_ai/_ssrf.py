@@ -11,16 +11,20 @@ import ipaddress
 import re
 import socket
 import zlib
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import KW_ONLY, dataclass
+from types import MappingProxyType
+from typing import TypeAlias
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx2
+import idna
 
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
-from ._utils import run_in_executor
+from ._utils import await_maybe, run_in_executor
+from .exceptions import UserError
 
-__all__ = ['safe_download']
+__all__ = ['OutgoingRequest', 'PerRequestHeadersFunc', 'safe_download']
 
 _DOWNLOAD_EXCEEDS_TEMPLATE = 'Download exceeds the maximum size of {max_bytes} bytes.'
 # Bounded downloads only negotiate encodings we can size-limit while streaming.
@@ -212,6 +216,36 @@ async def _read_body(response: httpx2.Response) -> None:
         await response.aread()
     except httpx2.RequestError as e:
         raise _compatible_request_error(e) from e
+
+
+@dataclass(frozen=True)
+class OutgoingRequest:
+    """A request that `safe_download` is about to send, as passed to a `per_request_headers` function."""
+
+    _: KW_ONLY
+
+    method: str
+    """The request method."""
+
+    url: str
+    """The URL of the request, without its fragment.
+
+    It names the host the request is for, as `Host` and certificate validation do, not the IP address the
+    request connects to.
+    """
+
+    headers: Mapping[str, str]
+    """The headers the request carries before the function adds its own, `Host` included.
+
+    Names are matched case-sensitively as sent: `Host` and `Accept-Encoding` are spelled as the tool
+    sets them, and a header you passed in keeps the case you gave it.
+    """
+
+
+PerRequestHeadersFunc: TypeAlias = Callable[
+    [OutgoingRequest], Mapping[str, str] | None | Awaitable[Mapping[str, str] | None]
+]
+"""A sync or async function that returns headers to add to one request `safe_download` sends."""
 
 
 @dataclass
@@ -429,6 +463,15 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
 
     if hostname:
         hostname = _normalized_host(hostname)
+        if not hostname.isascii():
+            # The name that is checked against the domain lists, resolved, sent as `Host` and used for SNI is the
+            # one `_domain_key` compares, so a list entry and the host it names agree on every one of them.
+            try:
+                hostname = _normalized_host(_idna_ascii(hostname))
+            except UnicodeError as e:
+                raise ValueError(
+                    f'Invalid URL: the host "{hostname}" is not a valid internationalized domain name.'
+                ) from e
 
     if not hostname:
         raise ValueError(f'Invalid URL: no hostname found in "{url}"')
@@ -588,17 +631,39 @@ def resolve_redirect_url(current_url: str, location: str) -> str:
     return urljoin(current_url, location)
 
 
-# Characters the IDNA codec turns into a label separator: the three RFC 3490 section 3.1 forms
-# (ideographic, fullwidth and halfwidth ideographic full stop) plus the two more the codec's NFKC
-# pass maps to `.` (one dot leader, small full stop). This list only has to cover the spellings the
-# codec rejects outright, since `_domain_key` strips the root label again after encoding.
+# Characters read as a label separator: the three RFC 3490 section 3.1 forms (ideographic, fullwidth and
+# halfwidth ideographic full stop) plus the dot leader and small full stop, which the stdlib codec's NFKC pass
+# turned into `.` and UTS 46 leaves unmapped. `_idna_ascii` folds them to `.` before encoding, so a repeated one
+# does not make the host unencodable.
 _IDNA_LABEL_SEPARATORS = ('\u3002', '\uff0e', '\uff61', '\u2024', '\ufe52')
+
+
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be, so a longer host is refused before the encoder spends time on it."""
+
+
+def _idna_ascii(host: str) -> str:
+    """Encode a hostname to ASCII under UTS 46 non-transitional rules, which is how browsers read it.
+
+    The stdlib `idna` codec implements IDNA 2003 and maps `\u00df` to `ss` and a final `\u03c2` to `\u03c3`, so it keys
+    `fa\u00df.de` as `fass.de`, a different domain from the `xn--fa-hia.de` a browser opens for it.
+
+    Raises:
+        UnicodeError: If the host is longer than a DNS name, or a label is empty, too long or not allowed in a
+            domain name.
+    """
+    if len(host) > _MAX_HOST_LENGTH:
+        raise UnicodeError('host is longer than a DNS name')
+    # UTS 46 leaves the dot leader and the small full stop unmapped, which the stdlib codec read as `.`.
+    for separator in _IDNA_LABEL_SEPARATORS:
+        host = host.replace(separator, '.')
+    return idna.encode(host.rstrip('.'), uts46=True, transitional=False).decode('ascii')
 
 
 def _domain_key(host: str) -> str:
     """The form a hostname and a domain-list entry are compared in.
 
-    `getaddrinfo` IDNA-encodes a non-ASCII hostname before resolving it, and that encoding
+    `extract_host_and_port` encodes a non-ASCII hostname before it is resolved, and that encoding
     folds spellings that a comparison on the raw string reads as different domains:
     `\uff45\uff56\uff49\uff4c.\uff43\uff4f\uff4d` written in fullwidth characters, or
     `evil\u3002com` with an ideographic full stop, both resolve to `evil.com`. Comparing the
@@ -611,11 +676,13 @@ def _domain_key(host: str) -> str:
     The root label is stripped again *after* encoding, because a non-ASCII separator is only
     turned into a `.` by the codec, i.e. after the first strip has already run: `evil.com\u2024`
     would otherwise key as `evil.com.` and miss an `evil.com` entry. Stripping afterwards covers
-    every character the codec maps to a separator without this having to enumerate them.
+    every character that maps to a separator without this having to enumerate them.
 
-    A label the codec rejects (empty, or longer than 63 characters) is left as-is: it names a
-    host DNS cannot resolve, so the raw string is the only key it can have. The separators are
-    folded before encoding as well, so that a repeated one does not push the host onto that path.
+    A host `idna` rejects, such as one with the symbol label `\u2603`, keys as the stdlib codec spells it, which
+    is the spelling a punycode URL for it keys to. Only a host neither codec encodes (an empty label, or one over 63
+    characters) or one longer than a DNS name is left as-is: it names a host DNS cannot resolve, so the raw string
+    is the only key it can have. The separators are folded before encoding as well, so that a repeated one does not
+    push the host onto that path.
     """
     for separator in _IDNA_LABEL_SEPARATORS:
         host = host.replace(separator, '.')
@@ -626,9 +693,14 @@ def _domain_key(host: str) -> str:
     # otherwise authorize the other.
     host = address.lower() + separator + zone
     try:
-        key = host.encode('idna').decode('ascii')
+        key = _idna_ascii(host)
     except UnicodeError:
-        return host
+        if len(host) > _MAX_HOST_LENGTH:
+            return host
+        try:
+            key = host.encode('idna').decode('ascii')
+        except UnicodeError:
+            return host
     # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
     return key if separator else key.rstrip('.')
 
@@ -710,6 +782,7 @@ async def safe_download(
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
     max_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
+    per_request_headers: PerRequestHeadersFunc | None = None,
 ) -> httpx2.Response:
     """Download content from a URL with SSRF protection.
 
@@ -750,9 +823,23 @@ async def safe_download(
                 when fetching untrusted URLs; for authenticated downloads, validate
                 the full HTTPS origin first and pass `max_redirects=0`.
         allowed_domains: If set, only these hostnames are permitted (exact match, ignoring case,
-                a trailing dot, and IDNA spelling). Checked on every hop including redirects.
+                a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
+                `fass.de`). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
-                a trailing dot, and IDNA spelling). Checked on every hop including redirects.
+                a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
+                `fass.de`). Checked on every hop including redirects.
+        per_request_headers: A sync or async function that returns headers to add to one request,
+                for headers that must be computed per request, such as an HTTP message signature.
+                It is called before each request, redirects included, once the request's host has
+                passed the checks above, with an
+                [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names that host.
+                The headers it returns are added to that request only, replacing any of the same name.
+                It cannot set `Host`: returning one raises `UserError`, `request.headers | {...}`
+                included, so return only the headers to add. From the first redirect that
+                leaves the origin on, other than an `http` to `https` upgrade on the same host and
+                default ports, the `Authorization`, `Cookie` and `Proxy-Authorization` headers it
+                returns are dropped, as they are from `headers`. Other headers it returns are sent
+                to whatever host the request names. Exceptions it raises propagate.
 
     Returns:
         The `httpx2.Response`, with its body already read.
@@ -761,6 +848,7 @@ async def safe_download(
         ValueError: If the URL fails SSRF validation or domain validation, too many
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
@@ -777,6 +865,7 @@ async def safe_download(
     current_url = url
     redirects_followed = 0
     effective_headers: dict[str, str] = dict(headers) if headers else {}
+    sensitive_headers_dropped = False
     cookie_jars: dict[str, httpx2.Cookies] = {}
 
     async with create_async_httpx2_client(timeout=httpx2.Timeout(timeout, connect=5)) as client:
@@ -810,6 +899,12 @@ async def safe_download(
             cookie_scope_request = _cookie_scope_request(resolved)
             cookies = cookie_jars.setdefault(cookie_scope_request.url.host, httpx2.Cookies())
             _apply_cookie_header(cookies, cookie_scope_request, request_headers)
+            request_headers = await _add_per_request_headers(
+                per_request_headers,
+                cookie_scope_request.url,
+                request_headers,
+                sensitive_headers_dropped=sensitive_headers_dropped,
+            )
 
             request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
             response = await _send_request(client, request)
@@ -830,6 +925,7 @@ async def safe_download(
                 # RFC 9110 section 15.4 advises for headers added by the calling context.
                 if not _keeps_credentials(previous_url, current_url):
                     effective_headers = _without_sensitive_headers(effective_headers)
+                    sensitive_headers_dropped = True
 
                 continue
 
@@ -856,6 +952,43 @@ def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
         raise ValueError(
             f'Invalid URL: the zone-scoped host "{resolved.hostname}" cannot be used as a request host.'
         ) from e
+
+
+async def _add_per_request_headers(
+    per_request_headers: PerRequestHeadersFunc | None,
+    url: httpx2.URL,
+    headers: dict[str, str],
+    *,
+    sensitive_headers_dropped: bool,
+) -> dict[str, str]:
+    """Return one request's `headers` with the ones `per_request_headers` returns for it, if it is set.
+
+    Raises:
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
+    """
+    if per_request_headers is None:
+        return headers
+    # The function gets a copy: `request.headers | obj` hands `obj.__ror__` the mapping behind the view.
+    request = OutgoingRequest(
+        method='GET', url=str(url.copy_with(fragment=None)), headers=MappingProxyType(dict(headers))
+    )
+    # Read what it returns once, so the `Host` check covers what is sent.
+    returned = await await_maybe(per_request_headers(request))
+    if returned is None:
+        return headers
+    if not isinstance(returned, Mapping):
+        raise UserError(
+            f'`per_request_headers` must return a mapping of headers or `None`, not {type(returned).__name__}.'
+        )
+    added = dict(returned)
+    if not added:
+        return headers
+    if any(name.lower() == 'host' for name in added):
+        raise UserError('`per_request_headers` cannot set `Host`: `safe_download` sets it to the host the URL names.')
+    if sensitive_headers_dropped:
+        added = _without_sensitive_headers(added)
+    replaced = {name.lower() for name in added}
+    return {**{name: value for name, value in headers.items() if name.lower() not in replaced}, **added}
 
 
 def _hop_request_headers(
@@ -898,7 +1031,7 @@ def _redirect_target(response: httpx2.Response, current_url: str, redirects_foll
     return resolve_redirect_url(current_url, location)
 
 
-def _without_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
+def _without_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Return `headers` without the ones in `_SENSITIVE_HEADERS`, matching names case-insensitively."""
     return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
 

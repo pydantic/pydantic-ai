@@ -177,7 +177,7 @@ async def report(limits: SpendLimits[None]) -> None:
 
 Without a run context, `run` and `conversation` budgets are omitted, as are budgets with a callable ceiling, and scoped budgets unless `scope=` names the partition. Inside a run, pass `ctx` instead and every budget resolves; passing both is refused.
 
-`expose_tools=True` gives the agent a `get_spend` tool. It is off by default: a tool costs schema tokens on every request, and most applications want the number on a screen, not in the model's context. To show the model its remaining budget on every request, use [Report Remaining Budget](../report_remaining_budget/).
+`tools=['get_spend']` gives the agent a `get_spend` tool; `expose_tools=True` is its deprecated form and still works, with a warning. It is off by default: a tool costs schema tokens on every request, and most applications want the number on a screen, not in the model's context. To show the model its remaining budget on every request, use [Report Remaining Budget](../report_remaining_budget/).
 
 ## Reacting to a threshold
 
@@ -353,6 +353,8 @@ Under durable execution, `price` and each budget's `scope` and ceiling callables
 
 State outlives a run on purpose, so `for_run` is not overridden: a daily budget that reset every run would not be a daily budget. For per-run isolation use `Budget(window='run')`, whose key carries the run id.
 
+A run `SubAgents` or `DynamicWorkflow` starts locally is charged to the run that started it: it carries each of that run's `SpendLimits`, whose `run` and `conversation` windows count against the delegating run's, so one prompt that fans out shares one `run` budget. As with any shared counter, requests already in flight when it is reached can still finish. The copy takes an `id` of its own and brings no tools, so whatever `SpendLimits` the delegate has, on the agent, by override, from a capability function or in `SubAgents.shared_capabilities`, still applies alongside it, and a counter they share in one store is written once. The copy enforces its ceilings and records the delegate's spend, but emits no `SpendRecordedEvent` and calls no `on_spend`: a delegate's responses are reported only by its own `SpendLimits`. A `SpendLimits` with `id=None`, a remote delegate, a delegate started inside a durable workflow, and a durable delegate (one with a durability capability), whose durable operations are registered when the agent is built, keep only their own budgets.
+
 `defer_loading=True` is refused: a deferred capability's hooks do not run until the model loads it, so an exhausted budget would not stop a request and the requests made meanwhile would go uncounted.
 
 `SpendLimits` accrues every response the provider billed, even one a hook nested inside it rejects or replaces, so its position among capabilities doesn't change what it counts. A cached response, or one supplied with `SkipModelRequest`, never reached the provider and is not charged.
@@ -398,7 +400,7 @@ For a ceiling on one run, or on a whole conversation carried with `conversation=
 
 ## Tracing
 
-A refusal emits a `spend budget exhausted` span with `spend.budget` and `spend.window`. Accrual emits nothing: a span per model request would double a trace without recording a decision. `spend.scope` is attached only when `RunContext.trace_include_content` is set, since a scope is usually a tenant or user id and traces have a wider audience than the application.
+A refusal emits a `spend budget exhausted` span with `pydantic_ai.spend.budget`, `pydantic_ai.spend.window`, and the ceiling that refused, with a key per unit so each has one type: `pydantic_ai.spend.limit_usd` and `pydantic_ai.spend.spent_usd` as floats, or `pydantic_ai.spend.limit_tokens` and `pydantic_ai.spend.spent_tokens` as integers. When both ceilings of one budget are reached, its dollar one is checked first and is the one recorded. Accrual emits nothing: a span per model request would double a trace without recording a decision. `pydantic_ai.spend.scope` is attached only when `RunContext.trace_include_content` is set, since a scope is usually a tenant or user id and traces have a wider audience than the application.
 
 ## Specs
 
