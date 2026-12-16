@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,10 @@ write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` 
 
 class RunAlreadyRegistered(ValueError):
     """A store already holds a record for this run ID."""
+
+    def __init__(self, run_id: str, existing: RunRecord | None = None) -> None:
+        super().__init__(f'run_id {run_id!r} is already in the store')
+        self.existing = existing
 
 
 def _atomic_write_text(path: Path, text: str) -> os.stat_result:
@@ -225,21 +230,22 @@ class StepStore(Protocol):
     async def list_unresolved_tool_effects(self, *, run_id: str) -> list[ToolEffectRecord]: ...  # pragma: no cover
 
 
+_registration_attempt: ContextVar[RunRecord | None] = ContextVar('step_persistence_registration_attempt', default=None)
+
+
 async def register_run(store: StepStore, record: RunRecord) -> RunRecord | None:
     """Register a new run or return the record that won an overlapping registration."""
+    # Scope the SQLite conflict handling to this write while still calling store overrides.
+    token = _registration_attempt.set(record)
     try:
         await store.register_run(record)
-    except (RunAlreadyRegistered, sqlite3.IntegrityError) as exc:
-        if isinstance(exc, sqlite3.IntegrityError) and (
-            not isinstance(store, SqliteStepStore)
-            or getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
-            or str(exc) != 'UNIQUE constraint failed: runs.run_id'
-        ):
-            raise
-        # A trigger can report a conflict on the same column for a different run ID.
-        if (existing := await store.get_run(run_id=record.run_id)) is None:
+    except RunAlreadyRegistered as exc:
+        existing = exc.existing or await store.get_run(run_id=record.run_id)
+        if existing is None:
             raise
         return existing
+    finally:
+        _registration_attempt.reset(token)
     return None
 
 
@@ -472,10 +478,21 @@ def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BE
     try:
         yield
     except BaseException:
-        conn.execute('ROLLBACK TO step_store')
-        conn.execute('RELEASE step_store')
+        # A trigger can roll back the transaction and remove the savepoint itself.
+        if conn.in_transaction:
+            conn.execute('ROLLBACK TO step_store')
+            conn.execute('RELEASE step_store')
         raise
     conn.execute('RELEASE step_store')
+
+
+def _sqlite_run(conn: sqlite3.Connection, run_id: str) -> RunRecord | None:
+    row = conn.execute(
+        'SELECT run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id '
+        'FROM runs WHERE run_id = ?',
+        (run_id,),
+    ).fetchone()
+    return _run_from_row(row) if row is not None else None
 
 
 def _referenced_messages(
@@ -828,7 +845,7 @@ class FileStepStore:
             except FileNotFoundError:
                 _atomic_write_text(path, json.dumps(_run_to_dict(record)))
             else:
-                raise RunAlreadyRegistered(f'run_id {record.run_id!r} is already in the store')
+                raise RunAlreadyRegistered(record.run_id)
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)
@@ -1547,20 +1564,38 @@ class SqliteStepStore:
         conn = self._open()
         try:
             self._ensure_schema(conn)
-            conn.execute(
+            insert = (
                 'INSERT INTO runs ('
                 'run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id'
-                ') VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (
-                    record.run_id,
-                    record.conversation_id,
-                    record.parent_run_id,
-                    record.agent_name,
-                    json.dumps(dict(record.metadata)),
-                    record.started_at.isoformat(),
-                    record.registration_id,
-                ),
+                ') VALUES (?, ?, ?, ?, ?, ?, ?)'
             )
+            params = (
+                record.run_id,
+                record.conversation_id,
+                record.parent_run_id,
+                record.agent_name,
+                json.dumps(dict(record.metadata)),
+                record.started_at.isoformat(),
+                record.registration_id,
+            )
+            if _registration_attempt.get() is not record:
+                conn.execute(insert, params)
+                return
+
+            # An INSERT would begin a legacy implicit transaction. Start it before the savepoint
+            # so the caller still owns the transaction after releasing or rolling back the savepoint.
+            if (
+                self._connection is not None
+                and not conn.in_transaction
+                and (isolation_level := conn.isolation_level) is not None
+                and getattr(conn, 'autocommit', None) is not True
+            ):
+                conn.execute(f'BEGIN {isolation_level}')
+            with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                cursor = conn.execute(f'{insert} ON CONFLICT(run_id) DO NOTHING', params)
+                cursor.fetchall()  # Finalize rowcount even when `PRAGMA count_changes` is on.
+                if cursor.rowcount == 0 and (existing := _sqlite_run(conn, record.run_id)) is not None:
+                    raise RunAlreadyRegistered(record.run_id, existing)
         finally:
             self._maybe_close(conn)
 
@@ -1571,16 +1606,9 @@ class SqliteStepStore:
         conn = self._open()
         try:
             self._ensure_schema(conn)
-            row = conn.execute(
-                'SELECT run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id '
-                'FROM runs WHERE run_id = ?',
-                (run_id,),
-            ).fetchone()
+            return _sqlite_run(conn, run_id)
         finally:
             self._maybe_close(conn)
-        if row is None:
-            return None
-        return _run_from_row(row)
 
     async def list_runs(
         self,
