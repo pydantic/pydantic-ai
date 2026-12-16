@@ -591,7 +591,8 @@ def _instant(cutoff: Cutoff) -> datetime | None:
         except OverflowError:
             # The last days of year 9999 order against nothing, so the caller treats the cutoff as later.
             return None
-    return cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=UTC)
+    # A timestamp without an offset is read in the machine's time zone, so it orders against nothing.
+    return cutoff if cutoff.tzinfo else None
 
 
 def _later(old: Cutoff, new: Cutoff) -> bool:

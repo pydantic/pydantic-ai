@@ -3819,6 +3819,8 @@ INDEX = '\n[[tool.uv.index]]\nname = "override"\nurl = "https://pypi.org/simple"
         (pyproject(termflow__md='2026-12-16T00:00:00Z'), pyproject(termflow__md='2026-12-16'), True),
         (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='2026-12-16T00:00:00Z'), False),
         (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='9999-12-31'), True),
+        (pyproject(termflow__md='2026-12-16T00:00:00Z'), pyproject(termflow__md='2026-12-16T00:00:00'), True),
+        (pyproject(termflow__md='2026-12-16T00:00:00'), pyproject(termflow__md='2026-12-16T00:00:00Z'), True),
     ],
     ids=[
         'index-disabled',
@@ -3830,6 +3832,8 @@ INDEX = '\n[[tool.uv.index]]\nname = "override"\nurl = "https://pypi.org/simple"
         'timestamp-to-date',
         'date-to-timestamp',
         'date-overflow',
+        'timestamp-to-local-timestamp',
+        'local-timestamp-to-timestamp',
     ],
 )
 def test_an_index_cutoff_or_a_bare_date_is_judged_like_any_other_cutoff(base: str, head: str, triggers: bool) -> None:
