@@ -40,7 +40,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import WorkspaceUnavailableError
 
 try:
     from pydantic_monty import (
@@ -59,7 +58,9 @@ except ImportError as _import_error:  # pragma: no cover
         'pydantic-monty is required for CodeMode. Install it with: pip install "pydantic-ai-harness[code-mode]"'
     ) from _import_error
 from pydantic_ai_harness._code_tools import (
+    BLOCKED_CALL_REFUSAL,
     NestedCallOutcome,
+    RunEndingError,
     can_be_sandboxed,
     contains_multimodal,
     from_native_capability,
@@ -105,7 +106,7 @@ from pydantic_ai_harness._warn import (
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
-from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
+from pydantic_ai_harness.guardrails._exceptions import GuardrailError, OutputBlocked
 
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
@@ -896,9 +897,9 @@ class RunCodeExecution:
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
-    # An error that ends the run, like a usage limit a nested call hit or an output guardrail blocking a
+    # An error that ends the run, like a usage limit a nested call hit or a guardrail blocking a call or a
     # submission. Snippet code can catch it at the call site, so the feed re-raises it once it stops.
-    run_ending_error: UsageLimitExceeded | OutputBlocked | WorkspaceUnavailableError | None = None
+    run_ending_error: RunEndingError | None = None
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
@@ -1011,16 +1012,18 @@ _WORKER_FAILURE_ADVICE: dict[WorkerFailure, str] = {
 
 
 def _refuse_after_output(execution: RunCodeExecution) -> None:
-    """Refuse a sandbox call once the code submitted the final output, or had a submission blocked.
+    """Refuse a sandbox call once the code submitted the final output, or a guardrail blocked a call.
 
     Code that caught the stop doesn't get to run more functions, including after a submission an output
-    guardrail blocked, which only `_submit_output` records.
+    guardrail blocked or a tool call a tool guardrail blocked, both of which end the run.
     """
     if execution.output_submission is not None or isinstance(execution.run_ending_error, OutputBlocked):
         raise RuntimeError(
             'This code already submitted the final output, or had a submission blocked, so it cannot call more '
             'functions.'
         )
+    if isinstance(execution.run_ending_error, GuardrailError):
+        raise RuntimeError(BLOCKED_CALL_REFUSAL)
 
 
 def _raise_run_ending_error(execution: RunCodeExecution) -> None:

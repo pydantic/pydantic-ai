@@ -127,6 +127,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     _SEARCH_TOOLS_MODIFIER,  # pyright: ignore[reportPrivateUsage]
     _tool_search_addendum,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
 
 from .._recording_durability import RecordingDurability
@@ -3214,6 +3215,38 @@ class TestCodeMode:
 
         assert not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
         assert 'internal-box.prod.internal' not in str(messages)
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('await delete_file()', id='uncaught'),
+            pytest.param(
+                'try:\n    await delete_file()\nexcept Exception as exc:\n    caught = str(exc)\nawait ping(n=1)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_tool_blocked_ends_run(self, code: str) -> None:
+        """A tool guardrail raising `ToolBlocked` on a nested call ends the run, even if the snippet catches it."""
+        agent, pinged = self._ping_agent(code)
+        deleted: list[bool] = []
+
+        @agent.tool_plain
+        async def delete_file() -> str:
+            deleted.append(True)  # pragma: no cover
+            return 'deleted'  # pragma: no cover
+
+        def guard(call: ToolCallInfo) -> bool:
+            raise ToolBlocked(call.name, 'internal-policy-7')
+
+        with capture_run_messages() as messages:
+            with pytest.raises(ToolBlocked, match='internal-policy-7'):
+                await agent.run('go', capabilities=[ToolGuardrail(guard=guard, tools=['delete_file'])])
+
+        assert deleted == []
+        assert pinged == []
+        assert not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        assert 'internal-policy-7' not in str(messages)
 
     # ---------------------------------------------------------------------------
     # Capability registration

@@ -43,6 +43,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolse
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
+from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -786,6 +787,45 @@ def book(*, trip: Trip, travellers: int) -> str:
                 await agent.run('Run the code')
 
         assert 'internal-box.prod.internal' not in str(messages)
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('delete_file()', id='uncaught'),
+            pytest.param(
+                'try:\n    delete_file()\nexcept Exception as exc:\n    caught = str(exc)\nping()\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_tool_blocked_ends_run(self, kernel: IPythonKernel, code: str) -> None:
+        """A tool guardrail raising `ToolBlocked` on a nested call ends the run, even if the cell catches it."""
+        ran: list[str] = []
+
+        def delete_file() -> str:
+            ran.append('delete_file')  # pragma: no cover
+            return 'deleted'  # pragma: no cover
+
+        def ping() -> str:
+            ran.append('ping')  # pragma: no cover
+            return 'pong'  # pragma: no cover
+
+        def guard(call: ToolCallInfo) -> bool:
+            if call.name == 'delete_file':
+                raise ToolBlocked(call.name, 'internal-policy-7')
+            return True  # pragma: no cover
+
+        agent = Agent(
+            _scripted(code),
+            capabilities=[IPythonCodeMode(kernel=kernel), ToolGuardrail(guard=guard, tools=['delete_file', 'ping'])],
+            tools=[Tool(delete_file), Tool(ping)],
+        )
+        with capture_run_messages() as messages:
+            with pytest.raises(ToolBlocked, match='internal-policy-7'):
+                await agent.run('Run the code')
+
+        assert ran == []
+        assert 'internal-policy-7' not in str(messages)
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:

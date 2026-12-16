@@ -21,7 +21,7 @@ from typing import Any, TypeVar
 import anyio
 import pytest
 
-from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
@@ -57,6 +57,7 @@ from pydantic_ai_harness.code_mode import (
     SpeculativeCallSettledEvent,
     SpeculativeCodeUpdateEvent,
 )
+from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
@@ -1009,6 +1010,38 @@ class TestSpeculationEdgeCases:
 
         assert capability.speculation_stats.launched == 3
         assert log.calls == [('search', 'a'), ('search', 'b')]
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('a = await search(query="alpha")\nprint(a)', id='uncaught'),
+            pytest.param(
+                'try:\n    await search(query="alpha")\nexcept Exception as exc:\n    caught = str(exc)\n'
+                'await side_effect(payload="after")',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_tool_blocked_launch_ends_run_when_adopted(self, code: str):
+        """A launch a tool guardrail blocked with `ToolBlocked` ends the run once the snippet claims it."""
+        log = ToolLog()
+        capability = CodeMode[None](speculate=['search'])
+
+        def guard(call: ToolCallInfo) -> bool:
+            raise ToolBlocked(call.name, 'internal-policy-7')
+
+        agent = build_agent(
+            log, padded(code), capability, extra_capabilities=[ToolGuardrail(guard=guard, tools=['search'])]
+        )
+
+        with capture_run_messages() as messages:
+            with pytest.raises(ToolBlocked, match='internal-policy-7'):
+                await agent.run('go')
+
+        assert log.calls == []
+        assert capability.speculation_stats.launched == 1
+        assert capability.speculation_stats.adopted == 1
+        assert 'internal-policy-7' not in str(messages)
 
     async def test_launch_refused_by_tool_calls_limit_runs_cold_once_the_budget_frees(self):
         """A launch the limit refused while another call was pending runs cold when the snippet asks for it.
