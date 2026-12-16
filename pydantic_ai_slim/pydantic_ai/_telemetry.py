@@ -220,14 +220,13 @@ def open_core_span(
     ctx: RunContext[Any],
     name: str,
     *,
-    attributes: Mapping[str, AttributeValue] | None = None,
     content: Mapping[str, AttributeValue] | None = None,
 ) -> Generator[Span]:
     """Open a span of Pydantic AI's own, such as a workspace call's, on `ctx`'s run.
 
     Like `RunInstrumentation.open_span`, but not attributed to a capability, as model and tool spans aren't.
     """
-    with _open_span(_traced_run_of(ctx), name, attributes=attributes, content=content) as span:
+    with _open_span(_traced_run_of(ctx), name, attributes=None, content=content) as span:
         yield span
 
 
