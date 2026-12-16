@@ -1875,8 +1875,8 @@ ends with &lt;/plan_reminder
         responses = [message for message in messages if isinstance(message, ModelResponse)]
         assert [(r.usage.cache_read_tokens, r.usage.cache_write_tokens) for r in responses] == snapshot(
             {
-                'anthropic': [(0, 1551), (1551, 136), (1687, 3201), (4888, 3201), (8089, 132)],
-                'openai': [(0, 0), (0, 0), (0, 3412), (3412, 2578), (5990, 86)],
+                'anthropic': [(0, 1541), (1541, 136), (1677, 3201), (4878, 3201), (8079, 132)],
+                'openai': [(0, 0), (0, 0), (0, 3400), (3400, 2578), (5978, 71)],
             }
         )[provider]
 
