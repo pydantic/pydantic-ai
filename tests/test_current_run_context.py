@@ -287,7 +287,7 @@ class StepProbe(AbstractCapability[str]):
             Seen(location, ctx.run_id, current.run_id if current is not None else None, STEP_VAR.get(), ctx.deps)
         )
 
-    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         token = STEP_VAR.set(ctx.deps)
         try:
             return await handler()
@@ -451,7 +451,7 @@ async def test_a_value_a_step_sets_carries_to_its_own_runs_later_steps():
             STEP_VAR.set(f'changed-{ctx.deps}')
             return node
 
-        async def after_run(self, ctx: RunContext[str], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        async def after_run(self, ctx: RunContext[str], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
             seen.append((ctx.deps, 'after_run', STEP_VAR.get()))
             return result
 
@@ -661,7 +661,7 @@ async def test_an_exception_a_context_manager_suppresses_on_exit_in_a_step_is_no
     """`entered_in_run_step` exits the context manager as a step of the run, and leaves an exception it suppresses
     suppressed."""
     run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    exited_in: list[RunContext[Any] | None] = []
+    exited_in: list[RunContext[None] | None] = []
 
     @asynccontextmanager
     async def suppressing() -> AsyncGenerator[None]:

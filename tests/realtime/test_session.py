@@ -11466,7 +11466,7 @@ async def test_each_step_of_a_realtime_session_sees_its_own_run_context() -> Non
 
     @dataclass
     class Probe(AbstractCapability[str]):
-        async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
             token = _SESSION_VAR.set(ctx.deps)
             try:
                 return await handler()

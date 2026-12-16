@@ -3734,7 +3734,7 @@ _step_scope_seen: list[tuple[str, str | None, bool]] = []
 class _MarkRunInWrapRun(AbstractCapability[str]):
     """Sets a context variable in `wrap_run`, and records what each node hook sees of it and of the run context."""
 
-    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         _step_run_marker.set(ctx.deps)
         return await handler()
 
