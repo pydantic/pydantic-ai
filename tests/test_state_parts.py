@@ -1184,6 +1184,28 @@ def test_a_state_part_subclass_cannot_declare_attributes():
             revision: str
 
 
+def test_a_state_part_subclass_requires_a_namespace():
+    """`pydantic_ai` is the framework's namespace, so a subclass can't inherit it from `StatePart`."""
+    with pytest.raises(
+        UserError, match=r"`StatePart` subclass .*BasketPart requires a namespace, .*namespace='my_capability'"
+    ):
+
+        @dataclass(kw_only=True)
+        class BasketPart(StatePart, tag='basket'):
+            pass
+
+    @dataclass(kw_only=True)
+    class ShopStatePart(StatePart, namespace='shop', name='shop_state', tag='shop_state'):
+        pass
+
+    # A subclass of a namespaced kind inherits its namespace, as other capability parts do.
+    @dataclass(kw_only=True, slots=True)
+    class AisleStatePart(ShopStatePart, name='aisle_state', tag='aisle_state'):
+        pass
+
+    assert AisleStatePart(key='aisle', content='3', source=UserSource()).kind == 'shop.aisle_state'
+
+
 def test_a_state_part_subclass_cannot_add_fields():
     """A statement is recorded and compared by its `content`, so a change to only another field would never be recorded."""
     with pytest.raises(UserError, match=r'`StatePart` subclass .*PriorityPart adds the field\(s\) level\.'):

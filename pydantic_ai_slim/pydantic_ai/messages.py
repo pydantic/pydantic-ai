@@ -6222,8 +6222,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     the request it's recorded in.
 
     Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-    (`namespace`, `name`, `tag` and `note`, but not `attributes`: the frame carries the `key` alone), for a kind of
-    state with its own frame tag and note. It can't add fields: a statement is recorded and compared by its `content`
+    (`namespace`, required as `pydantic_ai` is the framework's own, `name`, `tag` and `note`, but not `attributes`: the
+    frame carries the `key` alone), for a kind of state with its own frame tag and note. It can't add fields: a statement is recorded and compared by its `content`
     alone, so a change to another field would never be recorded. Statements are tracked per kind and key, so two kinds can use the
     same key, and the recording, changes, withdrawal and restatement work for every kind the same way. A subclass's
     `note` is written in the application's voice and names its frame with `{frame}`, as a data part's does; it's sent
@@ -6249,6 +6249,14 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
             )
         if _register:
             _refuse_added_state_fields(cls)
+            # `@dataclass(slots=True)` recreates the class without its class arguments; it keeps the registration.
+            recreated = cls.__dict__.get('_registered_kind') is not None
+            if namespace is None and not recreated and _inherited_namespace(cls, CapabilityPart) == 'pydantic_ai':
+                raise UserError(
+                    f'`StatePart` subclass {cls.__qualname__} requires a namespace, as `pydantic_ai` is reserved for '
+                    f"the framework's own kinds, e.g. `class {cls.__name__}(StatePart, namespace='my_capability', "
+                    f"tag='my_state')`."
+                )
         super().__init_subclass__(namespace=namespace, name=name, tag=tag, note=note, _register=_register, **kwargs)
 
     key: str
