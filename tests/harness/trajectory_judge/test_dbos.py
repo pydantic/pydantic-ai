@@ -68,7 +68,11 @@ async def test_replay_reuses_the_recorded_evaluation(dbos: DBOS) -> None:
 
 
 async def test_evaluation_fits_a_tight_request_limit(dbos: DBOS) -> None:
-    """The parent's two requests and one evaluation are three requests, which `request_limit=3` allows."""
+    """Guard: the parent's two requests and one evaluation are three requests, which `request_limit=3` allows.
+
+    Not a regression pin: the durable inline evaluation also passes without the claim marker, since its claim stands
+    in for the parent's request and nothing else reserves it.
+    """
     agent = Agent(
         FunctionModel(respond),
         name='trajectory_judge_dbos_limit',
