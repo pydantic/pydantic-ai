@@ -23,7 +23,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, QueuedInput
+from pydantic_ai_pax.plugins import MessageDelivery, PluginHost, QueuedInput
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.image_codec import decode_images
 from pydantic_ai_pax.runtime.session_runtime import Inbox, SessionRuntime, create_shell
@@ -447,6 +447,8 @@ def test_a_live_session_counts_the_queue_its_prompt_holds() -> None:
         def remove_queued(self, input_id: str) -> None: ...  # pragma: no cover
 
         def steer(self, text: str) -> bool: ...  # pragma: no cover
+
+        def send_message(self, text: str, *, sender: str, steer: bool) -> MessageDelivery: ...  # pragma: no cover
 
         handling = False
 

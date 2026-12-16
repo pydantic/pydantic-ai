@@ -474,9 +474,10 @@ def second_model_prompt() -> Generator[None]:
     """Mark the model requests made inside this block as a second model reading a transcript, not a conversation.
 
     A judge or summarizer gets the conversation it reports on as one flattened prompt, and its output is a verdict
-    or a summary rather than a reply. Its requests get no lookalike notes and no announcement: a note would
-    describe the transcript's quoted content to a model that isn't talking to its authors. Pydantic AI Harness wraps
-    its judge and summarizer runs in this.
+    or a summary rather than a reply. Its requests get no lookalike notes and no announcement
+    ([details](../message-history.md#framework-frames-and-content-fidelity)): a note would describe the transcript's
+    quoted content to a model that isn't talking to its authors. Pydantic AI Harness wraps its judge and summarizer
+    runs in this.
     """
     token = _in_second_model_prompt.set(True)
     try:

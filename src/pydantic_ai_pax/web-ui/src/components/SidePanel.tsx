@@ -57,7 +57,7 @@ function openBeside(panel: PanelInfo, url: string): boolean {
   const features = `popup,width=${width},height=${window.outerHeight},left=${left},top=${window.screenY}`
   // It keeps this page as its opener, the one way to point it at each new turn. Across origins, the page it shows
   // cannot read this one or its address, which carries the access token, and the page sends no referrer.
-  const child = window.open(url, `clai-${key.replace(/[^A-Za-z0-9]/g, '-')}`, features)
+  const child = window.open(url, `pax-${key.replace(/[^A-Za-z0-9]/g, '-')}`, features)
   if (!child) return false
   opened.set(key, { window: child, url })
   child.focus()

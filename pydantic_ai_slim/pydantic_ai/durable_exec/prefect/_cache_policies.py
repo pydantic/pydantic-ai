@@ -11,6 +11,7 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
+from pydantic_ai._run_context import permission_layers
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
@@ -18,6 +19,7 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     InstructionDeltaPart,
@@ -193,6 +195,12 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool reading `user_id` must not replay a result computed for another user. Projected only
+        # when set, so the keys of runs without one are unchanged.
+        **({'user_id': value.user_id} if value.user_id is not None else {}),
+        # A delegation run under a different managed permission layer can end differently, so it must not replay
+        # another's result. Projected only when set, so the keys of runs without one are unchanged.
+        **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
     }
 
 
@@ -300,6 +308,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
+    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
+        unset.add('unloaded')
     if isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it.
         unset.add('destination')

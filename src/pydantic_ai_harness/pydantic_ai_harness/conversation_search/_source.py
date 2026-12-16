@@ -27,8 +27,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import chain, takewhile
 from typing import Protocol, runtime_checkable
 
@@ -40,6 +41,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
+    SystemPromptPart,
 )
 from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.compaction._reset_compaction import is_reset_part
@@ -89,6 +91,21 @@ class HistoryMatch:
 
     first_index: int | None = None
     """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
+
+
+class HistoryMatches(list[HistoryMatch]):
+    """The matches of a search that may have left messages out, such as one bounded to the newest messages.
+
+    `SearchableHistorySource.search` can return one in place of a plain list. When `searched_messages` is below
+    `total_messages`, the tool result says that older messages were not searched.
+    """
+
+    def __init__(self, matches: Iterable[HistoryMatch] = (), *, searched_messages: int, total_messages: int) -> None:
+        super().__init__(matches)
+        self.searched_messages = searched_messages
+        """How many of the newest in-scope messages the search covered."""
+        self.total_messages = total_messages
+        """How many messages are in scope."""
 
 
 @runtime_checkable
@@ -157,12 +174,19 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
     bookkeeping to a request that an earlier snapshot already holds: an
     `InstructionDeltaPart` when an `on_change='append'` block changes, an
     `InstructionBaselinePart` when an instruction window opens or closes.
-    Clearing exactly those makes the dedup key stable across
-    the boundary; every other field keeps participating in the key, so two
-    genuinely distinct messages sharing parts stay distinct.
+    A run given `message_history` also generates each dynamic system prompt in it again, in a part with a new
+    `timestamp`, so that timestamp is overwritten too. Changing exactly those makes the dedup key
+    stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
+    parts stay distinct.
     """
     if isinstance(message, ModelRequest):
-        parts = [part for part in message.parts if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)]
+        parts = [
+            replace(part, timestamp=datetime.min.replace(tzinfo=UTC))
+            if isinstance(part, SystemPromptPart) and part.dynamic_ref
+            else part
+            for part in message.parts
+            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+        ]
         return replace(message, parts=parts, timestamp=None, run_id=None, conversation_id=None, instructions=None)
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
     # other message is a `ModelResponse`.

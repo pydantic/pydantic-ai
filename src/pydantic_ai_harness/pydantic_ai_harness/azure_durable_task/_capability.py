@@ -33,6 +33,7 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from . import _transports
 from ._bridge import current_loop
+from ._external_events import AzureDurableTaskExternalEventWaiter
 from ._operation_backend import (
     AzureDurableTaskOperationBackend,
     SerializationFailure,
@@ -78,6 +79,8 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # outside an activity.
         replays_orchestrator_code=True,
         thread_wakeable_loop=False,
+        # A failed activity is recorded in the orchestration history, so a replay raises it again.
+        _records_unit_failures=True,
     )
 
     def __init__(
@@ -176,6 +179,10 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         return ActivityRunContext.restore(
             snapshot.context, deps=self._activity_deps.get(), agent=self._agent, engine_spec=self.engine_spec
         )
+
+    def external_event_waiter(self) -> AzureDurableTaskExternalEventWaiter:
+        """Wait for external events durably in an orchestration, with an SDK external event the history records."""
+        return AzureDurableTaskExternalEventWaiter()
 
     def get_default_run_id(self) -> str | None:
         loop = current_loop()

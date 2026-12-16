@@ -17,13 +17,15 @@ from typing import Literal
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.trace import StatusCode
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, EndStrategy, ModelRetry, RunCancelled, RunContext, ToolOutput
 from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability, WrapRunHandler
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.durable_exec import _patches
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.external_events import ExternalEventWaiter, external_event_scope, wait_for_external_event
 from pydantic_ai.in_flight import (
@@ -48,6 +50,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import RunUsage
 
@@ -1459,10 +1462,15 @@ def _approve_all(ctx: RunContext, requests: DeferredToolRequests, token: str) ->
     return requests.build_results(approve_all=True)
 
 
-async def test_a_durable_wait_cancels_cancel_work_and_returns_once_drain_work_has_finished():
-    """At a wait the engine records, `'cancel'` work is cancelled first, and `'drain'` work runs on through the wait."""
+async def test_a_durable_wait_cancels_cancel_work_and_goes_on_without_waiting_for_drain_work():
+    """At a wait the engine records, `'cancel'` work is cancelled first, and `'drain'` work runs on past the wait.
+
+    The run goes on once the wait has its answer, so the approved call runs while the `'drain'` work is still running,
+    and the work's result reaches a later request.
+    """
     seen: list[list[str]] = []
     handles: dict[str, InFlightWork[None] | InFlightWork[bool]] = {}
+    approved = asyncio.Event()
     states_when_asked: dict[str, InFlightWorkState] = {}
     states_when_approved: dict[str, InFlightWorkState] = {}
     asked = asyncio.Event()
@@ -1479,12 +1487,9 @@ async def test_a_durable_wait_cancels_cancel_work_and_returns_once_drain_work_ha
     @agent.tool
     async def start(ctx: RunContext) -> str:
         async def report() -> None:
-            # Still running when the approver answers, and for a few turns of the event loop after that, so the
-            # approved call would run first if the wait didn't wait for it.
+            # Still running when the approved call runs: it finishes only after that call.
             await asked.wait()
-            await anyio.lowlevel.checkpoint()
-            await anyio.lowlevel.checkpoint()
-            await anyio.lowlevel.checkpoint()
+            await approved.wait()
             ctx.enqueue('background result')
 
         handles['cancel'] = ctx.in_flight.start(
@@ -1496,6 +1501,7 @@ async def test_a_durable_wait_cancels_cancel_work_and_returns_once_drain_work_ha
     @agent.tool_plain(requires_approval=True)
     async def delete() -> str:
         states_when_approved.update({name: work.state for name, work in handles.items()})
+        approved.set()
         return 'deleted'
 
     with no_leaked_tasks(), external_event_scope(_EngineWaiter(on_asked=on_asked)):
@@ -1503,9 +1509,152 @@ async def test_a_durable_wait_cancels_cancel_work_and_returns_once_drain_work_ha
 
     assert result.output == 'done'
     assert states_when_asked == {'cancel': 'cancelled', 'drain': 'running'}
-    assert states_when_approved == {'cancel': 'cancelled', 'drain': 'succeeded'}
-    # The result the drain work queued reached the request that followed the wait, with the approved call's return.
-    assert seen == [['go'], ['go'], ['go', 'background result']]
+    assert states_when_approved == {'cancel': 'cancelled', 'drain': 'running'}
+    assert seen == snapshot([['go'], ['go'], ['go', 'background result']])
+
+
+@pytest.mark.parametrize('recorded_before', [True, False])
+async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after_a_durable_wait(
+    recorded_before: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Replaying a run its engine recorded before the change, the wait goes on only once `'drain'` work has finished.
+
+    A new run goes on without it, so the approved call runs first.
+    """
+    patches: list[str] = []
+
+    async def patched(ctx: RunContext[None], patch_id: str) -> bool:
+        patches.append(patch_id)
+        return not recorded_before
+
+    monkeypatch.setattr(_patches, 'replay_patched', patched)
+    order: list[str] = []
+    asked = asyncio.Event()
+    release = asyncio.Event()
+
+    agent = Agent(
+        _start_then_delete_then_report([]),
+        capabilities=[HandleDeferredToolCalls(_approve_all, timeout=timedelta(minutes=1))],
+    )
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def report() -> None:
+            await release.wait()
+            order.append('drain work finished')
+
+        async def release_later() -> None:
+            # Many turns of the event loop after the approver answered: the approved call runs within them, unless
+            # the wait holds it back for this work.
+            await asked.wait()
+            for _ in range(50):
+                await anyio.lowlevel.checkpoint()
+            release.set()
+
+        ctx.in_flight.start(report, kind='test', name='drain', id='drain')
+        # `'drain'` work too: the wait cancels `'cancel'` work, which would leave the report waiting forever.
+        ctx.in_flight.start(release_later, kind='test', name='release', id='release')
+        return 'started'
+
+    @agent.tool_plain(requires_approval=True)
+    async def delete() -> str:
+        order.append('approved call ran')
+        return 'deleted'
+
+    with no_leaked_tasks(), external_event_scope(_EngineWaiter(on_asked=asked.set)):
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert patches == ['pydantic_ai.in_flight.no_drain_after_durable_wait']
+    if recorded_before:
+        assert order == ['drain work finished', 'approved call ran']
+    else:
+        assert order == ['approved call ran', 'drain work finished']
+
+
+async def test_drain_work_waiting_on_an_approved_call_lets_the_run_finish():
+    """Background work that waits for what an approval-gated call does doesn't hold that call back.
+
+    A watcher started next to an approval-gated deploy waits for the deploy. If the wait held the approved call back
+    until the watcher finished, neither could ever finish.
+    """
+    seen: list[list[str]] = []
+    deployed = asyncio.Event()
+
+    agent = Agent(
+        _start_then_delete_then_report(seen),
+        capabilities=[HandleDeferredToolCalls(_approve_all, timeout=timedelta(minutes=1))],
+    )
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def watch() -> None:
+            await deployed.wait()
+            ctx.enqueue('deploy is live')
+
+        ctx.in_flight.start(watch, kind='test', name='watch', id='watch')
+        return 'watching'
+
+    @agent.tool_plain(requires_approval=True)
+    async def delete() -> str:
+        deployed.set()
+        return 'deployed'
+
+    with no_leaked_tasks(), external_event_scope(_EngineWaiter()):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert 'deploy is live' in seen[-1]
+
+
+@pytest.mark.parametrize('ending', ['error', 'cancelled', 'abandoned'])
+async def test_a_run_that_does_not_finish_stops_its_work_before_the_capabilities_wrap_run_unwinds(
+    ending: Literal['error', 'cancelled', 'abandoned'],
+):
+    """An outer `wrap_run` that releases what in-flight work uses does so only once that work has stopped.
+
+    That holds for a run that fails, one that's cancelled, and one abandoned with a `break` out of iterating it.
+    """
+    handles: dict[str, InFlightWork[bool]] = {}
+    states_at_unwind: list[InFlightWorkState] = []
+
+    class ReleasesResources(AbstractCapability[None]):
+        async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+            try:
+                return await handler()
+            finally:
+                states_at_unwind.append(handles['work'].state)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='fail', args={})])
+
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[ReleasesResources()])
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        handles['work'] = ctx.in_flight.start(asyncio.Event().wait, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool_plain
+    async def fail() -> str:
+        if ending == 'cancelled':
+            raise asyncio.CancelledError
+        raise RuntimeError('tool broke')
+
+    with no_leaked_tasks():
+        if ending == 'abandoned':
+            async with agent.iter('go') as run:
+                async for _ in run:
+                    if 'work' in handles:
+                        break
+        else:
+            with pytest.raises(asyncio.CancelledError if ending == 'cancelled' else RuntimeError):
+                await agent.run('go')
+
+    assert states_at_unwind == ['cancelled']
 
 
 async def test_a_failing_cancel_callback_at_a_durable_wait_fails_the_run_without_asking():

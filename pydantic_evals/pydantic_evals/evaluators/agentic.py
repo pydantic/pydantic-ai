@@ -89,6 +89,8 @@ _TOOL_DEFERRAL_NAME_ATTR = 'pydantic_ai.tool.deferral.name'
 # `_task_run.extract_span_tree_metrics` uses to count the `requests` metric
 _GEN_AI_REQUEST_MODEL_ATTR = 'gen_ai.request.model'
 _GEN_AI_OPERATION_NAME_ATTR = 'gen_ai.operation.name'
+# every instrumentation version sets this `gen_ai.operation.name` on the agent run span
+_INVOKE_AGENT_OPERATION = 'invoke_agent'
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,22 @@ def _count_model_requests(span_tree: SpanTree) -> int:
 
 
 _NO_SPAN_TREE_REASON = 'No span tree available — ensure logfire/instrumentation is configured.'
+_NO_AGENT_SPAN_REASON = 'No agent run span in the span tree — ensure the agent is instrumented.'
+
+
+def _agent_span_tree_error(ctx: EvaluatorContext[object, object, object]) -> str | None:
+    """Return the failure reason when `ctx` has no span tree that observed an agent run, else `None`.
+
+    A span tree with no agent run span means the agent was not instrumented, so an empty tool-call or
+    model-request count is a missing observation rather than a measured zero.
+    """
+    try:
+        span_tree = ctx.span_tree
+    except SpanTreeRecordingError:
+        return _NO_SPAN_TREE_REASON
+    if not span_tree.any({'has_attributes': {_GEN_AI_OPERATION_NAME_ATTR: _INVOKE_AGENT_OPERATION}}):
+        return _NO_AGENT_SPAN_REASON
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -222,10 +240,9 @@ class ToolCorrectness(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
+        if (error := _agent_span_tree_error(ctx)) is not None:
+            return EvaluationReason(value=False, reason=error)
+        span_tree = ctx.span_tree
 
         actual = Counter(call.name for call in _extract_tool_calls(span_tree, include_failed=self.include_failed))
         expected = Counter(self.expected_tools)
@@ -324,10 +341,9 @@ class TrajectoryMatch(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=0.0, reason=_NO_SPAN_TREE_REASON)
+        if (error := _agent_span_tree_error(ctx)) is not None:
+            return EvaluationReason(value=0.0, reason=error)
+        span_tree = ctx.span_tree
 
         actual = [call.name for call in _extract_tool_calls(span_tree, include_failed=self.include_failed)]
         expected = list(self.expected_trajectory)
@@ -536,10 +552,9 @@ class MaxToolCalls(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
+        if (error := _agent_span_tree_error(ctx)) is not None:
+            return EvaluationReason(value=False, reason=error)
+        span_tree = ctx.span_tree
 
         tool_count = _count_tool_calls(span_tree, include_failed=self.include_failed)
         return EvaluationReason(
@@ -579,10 +594,9 @@ class MaxModelRequests(Evaluator[object, object, object]):
             request_count = int(metric)
             source = "ctx.metrics['requests']"
         else:
-            try:
-                span_tree = ctx.span_tree
-            except SpanTreeRecordingError:
-                return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
+            if (error := _agent_span_tree_error(ctx)) is not None:
+                return EvaluationReason(value=False, reason=error)
+            span_tree = ctx.span_tree
             request_count = _count_model_requests(span_tree)
             source = 'span tree'
         return EvaluationReason(
