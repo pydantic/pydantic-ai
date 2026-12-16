@@ -21,11 +21,12 @@ import pytest
 from pydantic import BaseModel, field_serializer
 from typing_extensions import TypeIs
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, _state_parts
 from pydantic_ai._state import RESTATE_AFTER, json_patch
 from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
     capability_statements,
+    default_change,
     drop_rewritten_state,
     project_state,
     statement_content,
@@ -1814,6 +1815,67 @@ async def test_a_change_to_very_long_text_is_stated_in_full_rather_than_diffed()
     change = records(third.all_messages())[-1]
     assert (change.base_hash, change.change) == (None, None)
     assert received.texts(2)[-1].startswith('<state key="cart">\nline 0\n')
+
+
+async def test_a_stored_change_is_diffed_once_not_again_on_every_later_request(monkeypatch: pytest.MonkeyPatch):
+    diffed: list[str | StructuredContent] = []
+
+    def counted(previous: StatePart, content: str | StructuredContent) -> str | None:
+        diffed.append(content)
+        return default_change(previous, content)
+
+    monkeypatch.setattr(_state_parts, 'default_change', counted)
+    received = Received()
+    agent = state_agent(received)
+    lines = [f'row {i % 100} of a table' for i in range(_DIFF_MAX_LINES)]
+    deps = Deps('\n'.join(lines))
+    first = await agent.run('One', deps=deps)
+    lines[1_000] = 'row 0: changed'
+    deps.state = '\n'.join(lines)
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+    # Recording the statement diffs it once, and the request that sends it checks the change without diffing again.
+    assert diffed == [deps.state]
+    assert records(second.all_messages())[-1].change is not None
+    sent = received.messages[1][-1]
+
+    diffed.clear()
+    third = await agent.run('Three', deps=deps, message_history=second.all_messages())
+    await agent.run('Four', deps=deps, message_history=third.all_messages())
+    assert diffed == []
+    # The later requests still send the change, as the first one did.
+    assert received.messages[2][-3] == received.messages[3][-5] == sent
+    assert '@@' in received.texts(1)[-1] and len(received.texts(1)[-1]) < len(deps.state) // 10
+
+
+async def test_a_change_a_hook_made_stale_is_checked_once_and_still_not_sent(monkeypatch: pytest.MonkeyPatch):
+    diffed: list[str | StructuredContent] = []
+
+    def counted(previous: StatePart, content: str | StructuredContent) -> str | None:
+        diffed.append(content)
+        return default_change(previous, content)
+
+    monkeypatch.setattr(_state_parts, 'default_change', counted)
+    checked: dict[Any, bool] = {}
+    monkeypatch.setattr(_state_parts, '_CHECKED_CHANGES', checked)
+    monkeypatch.setattr(_state_parts, '_CHECKED_CHANGES_MAX', 1)
+    received = Received()
+    agent = state_agent(received, _RedactChangedStatement())
+    deps = Deps(cart())
+    first = await agent.run('One', deps=deps)
+    deps.state = cart(qty=30)
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+    # Diffed once to record it, and once more to check it against the content the hook replaced.
+    assert len(diffed) == 2
+    # The check, the latest of the two changes remembered, is that the stored change doesn't hold.
+    assert list(checked.values()) == [False]
+
+    diffed.clear()
+    await agent.run('Three', deps=deps, message_history=second.all_messages())
+    assert diffed == []
+    redacted = json.dumps(cart(qty=-1), separators=(',', ':')).join(['<state key="cart">', '</state>'])
+    assert received.texts(1)[-1] == redacted
+    # The later request sends that statement as the first did: the redacted value in full, not the stale change.
+    assert received.messages[2][-3] == received.messages[1][-1]
 
 
 async def test_a_patch_longer_than_the_new_value_is_cut_short_and_the_value_stated_in_full():

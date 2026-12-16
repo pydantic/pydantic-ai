@@ -255,9 +255,9 @@ of the two once rendered; `_statement` makes that call. Past this, the patch can
 _DIFF_MAX_LINES = 2_000
 """The most lines either side of a text change may have for it to be sent as a diff; a longer text is restated in full.
 
-`difflib`'s matching is quadratic in the number of lines at worst, and it runs on the event loop before every request.
-State is something the model reads each turn, so text this long is rare, and at 2,000 lines a side the worst case stays
-in the milliseconds.
+`difflib`'s matching is quadratic in the number of lines at worst, and it runs on the event loop. State is something the
+model reads each turn, so text this long is rare, and at 2,000 lines a side the worst case stays in the tens of
+milliseconds. Each change is computed once per process: `_stored_change_holds` remembers the ones it has checked.
 """
 
 
@@ -299,6 +299,56 @@ def _change(previous: StatePart, current: StatePart) -> str | None:
     return change or None
 
 
+_ChangeKey = tuple[tuple[bool, str], tuple[bool, str], str]
+"""The inputs of a default change and the stored change: each value's text digest and whether it's diffed as JSON."""
+
+_CHECKED_CHANGES: dict[_ChangeKey, bool] = {}
+"""Whether the stored change of each default change checked in this process is the one its two values give."""
+
+_CHECKED_CHANGES_MAX = 8_192
+"""How many checked changes are remembered, least recently used first out: a few digests each, about a megabyte."""
+
+
+def _change_key(previous: StatePart, current: StatePart, change: str) -> _ChangeKey | None:
+    """What `current`'s change from `previous` depends on, or `None` for a `render_change` override, which isn't kept.
+
+    `default_change` reads only the two contents: their texts, and for structured content whether its text is its
+    value's JSON, which then follows from the text. An override may read more, so its change is checked every time.
+    """
+    if type(current).render_change is not StatePart.render_change:
+        return None
+
+    def of(content: str | StructuredContent) -> tuple[bool, str]:
+        text = content if isinstance(content, str) else content.content
+        return _jsonable(content) is not _NOT_JSON, _state.text_hash(text)
+
+    return of(previous.content), of(current.content), _state.text_hash(change)
+
+
+def _remember_change(key: _ChangeKey, holds: bool) -> None:
+    _CHECKED_CHANGES.pop(key, None)
+    if len(_CHECKED_CHANGES) >= _CHECKED_CHANGES_MAX:
+        _CHECKED_CHANGES.pop(next(iter(_CHECKED_CHANGES)), None)
+    _CHECKED_CHANGES[key] = holds
+
+
+def _stored_change_holds(previous: StatePart, current: StatePart) -> bool:
+    """Whether `current`'s stored change is the one from `previous` to its content, as a hook may have edited either.
+
+    Every request projects every statement in the window, so a default change, which only depends on the two values, is
+    computed once and remembered rather than diffed again on each request.
+    """
+    assert current.change is not None
+    key = _change_key(previous, current, current.change)
+    if key is not None and (holds := _CHECKED_CHANGES.get(key)) is not None:
+        _remember_change(key, holds)
+        return holds
+    holds = _change(previous, current) == current.change
+    if key is not None:
+        _remember_change(key, holds)
+    return holds
+
+
 def _rendered_length(part: StatePart) -> int:
     """How many characters of text `part` reaches the model as, its note included."""
     length = 0
@@ -322,12 +372,15 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
         or fold.runs[state_key(wanted)] >= _state.RESTATE_AFTER
     ):
         return replace(wanted, base_hash=None, change=None)
-    change = _change(fold.parts[state_key(wanted)], wanted)
+    prior = fold.parts[state_key(wanted)]
+    change = _change(prior, wanted)
     if change is None:
         return replace(wanted, base_hash=None, change=None)
     candidate = replace(wanted, base_hash=previous.hash, change=change)
     shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
     if _rendered_length(shown) < _rendered_length(wanted):
+        if (key := _change_key(prior, candidate, change)) is not None:
+            _remember_change(key, True)
         return candidate
     return replace(wanted, base_hash=None, change=None)
 
@@ -847,6 +900,6 @@ def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]
         and previous.authority == effective_authority(part)
     ):
         assert prior is not None  # the fold holds a statement's part with its text
-        if _change(prior, part) == part.change:
+        if _stored_change_holds(prior, part):
             return _RenderedStatePart.of(part, form=form)
     return _RenderedStatePart.of(part, form='full')
