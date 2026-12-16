@@ -2460,6 +2460,73 @@ class TestInjection:
         # Restored on the request after compaction, then found there instead of restored again.
         assert len(_memory_contexts(post_compaction_window(result.all_messages()))) == 1
 
+    @pytest.mark.parametrize('strategy', ['sliding', 'summarizing'])
+    async def test_a_compaction_commits_the_stored_snapshot_not_a_request_only_edit(self, strategy: str) -> None:
+        """A hook's edit to a snapshot is only this request's: a compaction that keeps the snapshot commits the stored one.
+
+        The model and the summarizer only ever see the edited snapshot, and the history keeps the stored one, once.
+        """
+        snapshot_part = MemorySnapshotPart(
+            content='- likes tea', source=ModelSource('agent'), scope_hash='a', memory_id=''
+        )
+        history: list[ModelMessage] = []
+        for turn in range(4):
+            history += [
+                ModelRequest(parts=[UserPromptPart(f'turn {turn}'), *([snapshot_part] if turn == 1 else [])]),
+                ModelResponse(parts=[TextPart('ok')]),
+            ]
+        sent: list[list[ModelMessage]] = []
+        summarized: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            summarized.append(messages)
+            return ModelResponse(parts=[TextPart('Earlier turns.')])
+
+        @dataclass
+        class RedactSnapshot(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                request_context.messages = [
+                    replace(
+                        message,
+                        parts=[
+                            replace(part, content='- redacted') if isinstance(part, MemorySnapshotPart) else part
+                            for part in message.parts
+                        ],
+                    )
+                    if isinstance(message, ModelRequest)
+                    else message
+                    for message in request_context.messages
+                ]
+                return request_context
+
+        compactor: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=2)
+            if strategy == 'sliding'
+            else SummarizingCompaction(model=FunctionModel(summarize), keep_messages=2)
+        )
+        result = await Agent(
+            FunctionModel(model), deps_type=type(None), capabilities=[RedactSnapshot(), compactor]
+        ).run('what do I like?', message_history=history)
+
+        assert result.compactions
+        assert bool(summarized) == (strategy == 'summarizing')
+        assert not any(
+            b'likes tea' in ModelMessagesTypeAdapter.dump_json(messages) for messages in [*sent, *summarized]
+        )
+        contexts = _memory_contexts(sent[-1])
+        assert len(contexts) == 1
+        assert '- redacted' in contexts[0]
+        assert _snapshot_parts(result.all_messages()) == [snapshot_part]
+        stored = ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
+        assert [part.content for part in _snapshot_parts(stored)] == ['- likes tea']
+
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_compaction_mid_run_keeps_the_run_snapshot_current(self) -> None:
         store = InMemoryMemoryStore()

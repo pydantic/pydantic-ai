@@ -1109,7 +1109,7 @@ The [`ShowRequestsLeft` capability](../message-history.md#request-scoped-system-
 
 A request-only change never reaches the history through a [compaction](compaction.md#the-compaction-hook) either. Pydantic AI tells the request-only changes of `before_model_request`, `wrap_model_request` and `prepare_model_request` hooks apart by comparing the request's messages and parts with the history's own objects:
 
-- A **substitution** is a copy of something the history holds, standing in for it in this request, like a file described for a model that can't read it, or a redacted tool result. The compaction is made from the substitute, so a model that couldn't take the original can still compact, but the history keeps the original of any message the compaction keeps.
+- A **substitution** is a copy of something the history holds, standing in for it in this request, like a file described for a model that can't read it, or a redacted tool result. The compaction is made from the substitute, so a model that couldn't take the original can still compact, but the history keeps the original of any message the compaction keeps, and of a substituted part it keeps in a request of its own, like a pinned part a compaction strategy keeps.
 - An **insertion** is something only this request adds, like a reminder appended to a copy of the last request. The compaction never sees it, and it's added again to what the compaction kept, for this request only.
 - A **removal** is something the history holds that this request leaves out, like content filtered out for privacy. The compaction doesn't see it either, and the history keeps it unless it sits among the messages the compaction summarized.
 

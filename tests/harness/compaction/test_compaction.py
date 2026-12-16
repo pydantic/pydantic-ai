@@ -6170,6 +6170,66 @@ class TestStructuralFeaturesThroughAgent:
             if isinstance(part, UserPromptPart) and is_pinned(part)
         ] == ['DURABLE STATE']
 
+    @pytest.mark.parametrize('strategy', ['sliding', 'summarizing'])
+    async def test_a_compaction_commits_the_stored_pin_not_a_request_only_edit(self, strategy: str):
+        """A hook's edit to a pin is only this request's: a compaction that keeps the pin commits the stored one."""
+        durable = pin('DURABLE STATE')
+        history: list[ModelMessage] = [
+            _user('first'),
+            _assistant('a'),
+            ModelRequest(parts=[UserPromptPart('second'), durable]),
+            _assistant('b'),
+        ]
+        seen: list[list[ModelMessage]] = []
+        prompts: list[str] = []
+
+        @dataclass
+        class EditPin(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                request_context.messages = [
+                    dataclasses.replace(
+                        message,
+                        parts=[
+                            dataclasses.replace(
+                                part,
+                                content=[
+                                    dataclasses.replace(item, content='EDITED STATE')
+                                    if isinstance(item, TextContent)
+                                    else item
+                                    for item in part.content
+                                ],
+                            )
+                            if isinstance(part, UserPromptPart)
+                            and is_pinned(part)
+                            and not isinstance(part.content, str)
+                            else part
+                            for part in message.parts
+                        ],
+                    )
+                    if isinstance(message, ModelRequest) and any(is_pinned(part) for part in message.parts)
+                    else message
+                    for message in request_context.messages
+                ]
+                return request_context
+
+        compactor: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+            if strategy == 'sliding'
+            else SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1)
+        )
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=[EditPin(), compactor])
+        result = await agent.run('go', message_history=history)
+
+        assert result.compactions
+        assert bool(prompts) == (strategy == 'summarizing')
+        assert not any('DURABLE STATE' in prompt for prompt in prompts)
+        assert _pinned_texts(seen[-1]) == ['EDITED STATE']
+        assert _pinned_parts(result.all_messages()) == [durable]
+        assert _pinned_parts(result.all_messages())[0] is durable
+
     async def test_stream_only_summarizer_completes_parent_run(self):
         seen: list[list[ModelMessage]] = []
         prompts: list[str] = []
