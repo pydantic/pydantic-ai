@@ -144,7 +144,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
-    _PreparedToolsRecord,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
     Model,

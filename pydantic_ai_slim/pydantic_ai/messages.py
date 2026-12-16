@@ -8182,7 +8182,7 @@ def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
     record of an unload, a revocation with it, is never taken, whatever the options.
     """
     if not isinstance(part, CapabilityLoadDeltaPart) or not (
-        part.unloaded or part.reloadable is not None or part._prepared_tools is not None
+        part.unloaded or part.reloadable is not None or part._prepared_tools is not None  # pyright: ignore[reportPrivateUsage]
     ):
         return part
     return replace(part, unloaded=[], reloadable=None, _prepared_tools=None) if part.loaded else None

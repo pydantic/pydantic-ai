@@ -55,7 +55,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
-    _PreparedToolsRecord,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
 from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
@@ -1581,8 +1581,8 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
     assert reveals == [ToolAvailabilityDeltaPart(tools_removed=['public_tool'])]
     # Its tools are resolved again as if it were still loaded, so the tool its `prepare_tools` hid stays hidden.
     [record] = _records(result.new_messages())
-    assert record._prepared_tools is not None
-    assert record._prepared_tools.hidden == ['hidden_tool']
+    assert record._prepared_tools is not None  # pyright: ignore[reportPrivateUsage]
+    assert record._prepared_tools.hidden == ['hidden_tool']  # pyright: ignore[reportPrivateUsage]
     assert offered == [['load_capability', 'public_tool']]
 
 
@@ -1725,7 +1725,7 @@ async def test_an_unloaded_capabilitys_tools_keep_the_definitions_its_prepare_to
     assert script.definitions[2] == script.definitions[1]
     [record] = [record for record in _records(messages) if record.unloaded]
     # Only what the hook changed is recorded, with a hash of what the model was given; no definitions.
-    assert record._prepared_tools == _PreparedToolsRecord(
+    assert record._prepared_tools == _PreparedToolsRecord(  # pyright: ignore[reportPrivateUsage]
         changed={'refund_status': {'description': 'Check a refund.'}},
         hidden=['refund_override'],
         hash=snapshot('9541369d732ad705'),
@@ -1810,8 +1810,8 @@ async def test_an_unload_records_a_tool_whose_metadata_is_not_json_and_keeps_its
     result = await agent.run('Was I refunded?')
 
     [record] = [record for record in _records(result.all_messages()) if record.unloaded]
-    assert record._prepared_tools is not None
-    assert record._prepared_tools.changed == {'refund_status': {'description': 'Check a refund.'}}
+    assert record._prepared_tools is not None  # pyright: ignore[reportPrivateUsage]
+    assert record._prepared_tools.changed == {'refund_status': {'description': 'Check a refund.'}}  # pyright: ignore[reportPrivateUsage]
     [rebuilt] = [tool_def for tool_def in script.definitions[3] if tool_def.name == 'refund_status']
     assert rebuilt.metadata == config
     assert rebuilt.metadata is not None and rebuilt.metadata['retry_condition_fn'] is retry_condition

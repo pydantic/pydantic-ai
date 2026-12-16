@@ -81,7 +81,7 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserContent,
     WebCitationSource,
-    _PreparedToolsRecord,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestParameters

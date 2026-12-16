@@ -25,7 +25,7 @@ from .messages import (
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
-    _PreparedToolsRecord,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -391,7 +391,7 @@ def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, 
         return {}
     # The latest unload of each capability is the one in effect.
     return {
-        capability_id: part._prepared_tools
+        capability_id: part._prepared_tools  # pyright: ignore[reportPrivateUsage]
         for message in messages
         for part in message.parts
         if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None

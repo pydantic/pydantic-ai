@@ -7989,7 +7989,8 @@ def _replaced_entries(
 
 
 def _with_prepared_tools_of_unloads(
-    tool_defs: list[ToolDefinition], prepared: Mapping[str, _messages._PreparedToolsRecord | None]
+    tool_defs: list[ToolDefinition],
+    prepared: Mapping[str, _messages._PreparedToolsRecord | None],  # pyright: ignore[reportPrivateUsage]
 ) -> list[ToolDefinition]:
     """`tool_defs`, with the tools of each capability unloaded from code as its `prepare_tools` last left them.
 
@@ -8038,7 +8039,7 @@ async def _record_prepared_tools_of_unloads(
             isinstance(record, _messages.CapabilityLoadDeltaPart)
             and record.unloaded
             and record.reloadable is not None
-            and record._prepared_tools is None
+            and record._prepared_tools is None  # pyright: ignore[reportPrivateUsage]
         ):
             continue
         unloaded = set(record.unloaded)
@@ -8060,7 +8061,7 @@ async def _record_prepared_tools_of_unloads(
                 unloaded,
             )
         )
-        record._prepared_tools = prepared_tools_record(raw, prepared)
+        record._prepared_tools = prepared_tools_record(raw, prepared)  # pyright: ignore[reportPrivateUsage]
 
 
 async def _capability_tool_defs(
