@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import difflib
 import gc
+import json
 import os
 import re
 import sys
@@ -41,6 +42,8 @@ _LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 _RELAUNCH_ONLY = 'PAX_RELAUNCH_ONLY'
 _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` or `--agent -x` launch may load, one per line, with those enabled since."""
+_RELAUNCH_DATABASE_AS_TYPED = 'PAX_RELAUNCH_DATABASE_AS_TYPED'
+"""Carries across `/update` the `--database` path as typed, only to keep it protected: `--database` stays the resolved path."""
 _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 """The directory Pax was launched in, kept when `/update` restarts it in another one."""
 
@@ -323,6 +326,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
+    parser.set_defaults(database_as_typed=())
     parser.add_argument(
         'command',
         nargs='?',
@@ -422,7 +426,7 @@ def _launch(
     worktree = launched = launch_folder = None
     resumable: list[tuple[str, Path]] = []
     try:
-        store = SettingsStore(args.database)
+        store = SettingsStore(args.database, typed_paths=args.database_as_typed)
         store.path = store.path.resolve()
         if _ran_without_a_session(args, store):
             return
@@ -628,9 +632,25 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
 
 def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
+    relaunched_as_typed = os.environ.pop(_RELAUNCH_DATABASE_AS_TYPED, '')
     if args.database is not None:
+        from pydantic import TypeAdapter, ValidationError
+
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
-        args.database = args.database.resolve()
+        resolved = args.database.resolve()
+        # `abspath` drops `..`, as the paths of a command are normalized. A spelling handed over by `/update` counts
+        # only when it names the database being opened, and beside the one typed now, so a value loaded from a dotenv
+        # file can add a protected spelling but never replace the typed one.
+        try:
+            handed = [Path(spelling) for spelling in TypeAdapter(list[str]).validate_json(relaunched_as_typed or '[]')]
+        except ValidationError:
+            handed = []
+        args.database_as_typed = tuple(
+            dict.fromkeys(
+                [Path(os.path.abspath(args.database)), *(path for path in handed if path.resolve() == resolved)]
+            )
+        )
+        args.database = resolved
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
     if args.agent is not None:
@@ -718,6 +738,8 @@ def _relaunch(
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if launch_folder not in (None, str(Path.cwd().resolve())):
         os.environ[_RELAUNCH_LAUNCH_FOLDER] = launch_folder
+    if args.database_as_typed:
+        os.environ[_RELAUNCH_DATABASE_AS_TYPED] = json.dumps(list(map(str, args.database_as_typed)))
     if relaunch.web is not None:
         # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
         os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
