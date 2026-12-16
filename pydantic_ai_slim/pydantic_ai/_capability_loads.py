@@ -238,15 +238,19 @@ def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     """The latest part per key of each capability part kind with a `keep_latest` policy, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
-    The latest is the one created last, and of parts created at the same time the one found last: a part added again
-    after a compaction that kept an older one of its key goes ahead of that one.
+    The latest is the one created last: by `timestamp`, then by `record_id`, a UUIDv7 that orders the parts a process
+    created within one clock tick, and then the one found last. Not by position first: a part added again after a
+    compaction that kept an older one of its key goes ahead of that one.
     """
     latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
     for message in post_compaction_window(messages):
         for part in message.parts:
             if not isinstance(part, CapabilityPart) or (key := part._survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
                 continue
-            if (found := latest.get(key)) is None or part.timestamp >= found.timestamp:
+            if (found := latest.get(key)) is None or (part.timestamp, part.record_id) >= (
+                found.timestamp,
+                found.record_id,
+            ):
                 # Moved to the end, so the parts keep the order their latest ones were found in.
                 latest.pop(key, None)
                 latest[key] = part

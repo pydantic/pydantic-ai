@@ -3784,10 +3784,12 @@ async def test_the_latest_part_survives_an_in_request_provider_compaction():
     assert recorded_load_ids(messages) == ['weather']
 
 
-async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one():
+@pytest.mark.parametrize('same_timestamp', [False, True])
+async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one(same_timestamp: bool):
     """A compaction that keeps an older part of a key but drops the latest one leaves the restored one the latest.
 
-    It's added again ahead of the older part, so a later compaction tells which is latest by when they were created.
+    It's added again ahead of the older part, so a later compaction tells which is latest by when they were created,
+    also when the clock gave both the same timestamp.
     """
 
     def keep_the_first_request(request: CompactionRequest) -> CompactionResult:
@@ -3798,10 +3800,13 @@ async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_olde
             handler='keep_first',
         )
 
+    older, latest = _board('a', 'a v1'), _board('a', 'a v2')
+    if same_timestamp:
+        latest.timestamp = older.timestamp
     history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'a v1')]),
+        ModelRequest(parts=[UserPromptPart('one'), older]),
         ModelResponse(parts=[TextPart('ok')]),
-        ModelRequest(parts=[UserPromptPart('two'), _board('a', 'a v2')]),
+        ModelRequest(parts=[UserPromptPart('two'), latest]),
         ModelResponse(parts=[TextPart('ok')]),
     ]
     first = await Agent(seen_by([]), capabilities=[RequestOnce(), Returns(keep_the_first_request)]).run(
