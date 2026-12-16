@@ -29,7 +29,15 @@ from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, DeferredToolRequests, ModelRequestNode, RunContext, Tool, UsageLimitExceeded
+from pydantic_ai import (
+    Agent,
+    CallToolsNode,
+    DeferredToolRequests,
+    ModelRequestNode,
+    RunContext,
+    Tool,
+    UsageLimitExceeded,
+)
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, Capability, Hooks, RaiseContentFilterError
 from pydantic_ai.exceptions import ApprovalRequired, ContentFilterError
 from pydantic_ai.messages import (
@@ -1044,7 +1052,7 @@ class TestStopReason:
     async def test_refusal_without_text_ends_the_turn_with_refusal(
         self, chunks: list[str | dict[int, DeltaThinkingPart]]
     ) -> None:
-        """A refusal with no text ends the turn with `refusal` and commits the prompt without the response.
+        """A refusal with no text ends the turn with `refusal` and commits nothing of the turn.
 
         Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
         `FunctionModel` and a capability that marks the response `content_filter`.
@@ -1074,7 +1082,7 @@ class TestStopReason:
         assert response.usage is not None and response.usage.input_tokens > 0
         # The refused response, which the run's error carries, never reaches the client.
         assert not any('content_filter' in str(update) for update in client.updates)
-        # The refused prompt is committed without the refusal, so the session carries on and the model
+        # The refused prompt is rolled back with the refusal, so the session carries on and the model
         # is never sent an empty or reasoning-only assistant turn.
         follow_up = await adapter.prompt(
             prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
@@ -1084,7 +1092,7 @@ class TestStopReason:
         prompts = [
             part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
         ]
-        assert prompts == [['go'], ['next']]
+        assert prompts == [['next']]
 
     @pytest.mark.parametrize('after_tool_call', [False, True], ids=['second-turn', 'after-tool-call'])
     async def test_raised_refusal_keeps_the_history_it_did_not_append(self, after_tool_call: bool) -> None:
@@ -1150,7 +1158,7 @@ class TestStopReason:
         prompts = [
             part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
         ]
-        assert prompts == ([['go'], ['three']] if after_tool_call else [['one'], ['two'], ['three']])
+        assert prompts == ([['go'], ['three']] if after_tool_call else [['one'], ['three']])
 
     @pytest.mark.parametrize('response', ['text', 'tool-call'])
     async def test_raised_refusal_on_a_response_with_content_ends_the_turn_with_refusal(self, response: str) -> None:
@@ -1204,8 +1212,7 @@ class TestStopReason:
         stored = await store.load(session_id)
         assert stored is not None
         assert stored.messages == adapter.session_history(session_id)
-        assert _user_texts(stored.messages) == ['go']
-        assert not any(isinstance(message, ModelResponse) for message in stored.messages)
+        assert stored.messages == []
 
         refusing = False
         follow_up = await adapter.prompt(
@@ -1263,6 +1270,53 @@ class TestStopReason:
         prompts = [part.content for m in follow_up_messages for part in m.parts if isinstance(part, UserPromptPart)]
         # The refused prompt never reached the request, so it is not committed (as for a usage limit there).
         assert prompts == [['one'], ['three']]
+
+    async def test_refusal_raised_after_a_tool_call_response_commits_no_orphan_calls(self) -> None:
+        """A `ContentFilterError` raised before a response's tool calls run commits nothing of the turn.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is raised from a
+        capability hook, as an application guardrail would.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        armed = True
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            else:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        @dataclass
+        class RaiseOnToolCalls(AbstractCapability[None]):
+            async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+                if armed and isinstance(node, CallToolsNode):
+                    raise ContentFilterError('blocked before the tool calls ran')
+                return node
+
+        agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[RaiseOnToolCalls()])
+
+        @agent.tool_plain
+        def spin() -> str:
+            # The refusal is raised before the tool call runs.
+            return 'again'  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+        assert refused.stop_reason == 'refusal'
+        assert adapter.session_history(session_id) == []
+
+        armed = False
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(part, ToolCallPart) for m in follow_up_messages for part in m.parts)
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""

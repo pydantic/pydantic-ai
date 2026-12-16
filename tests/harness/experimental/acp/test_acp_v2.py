@@ -30,7 +30,6 @@ from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
@@ -390,10 +389,10 @@ class TestV2LifecycleAndStreaming:
     @pytest.mark.parametrize(
         'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
     )
-    async def test_refusal_without_text_reports_refusal_and_commits_the_prompt_only(
+    async def test_refusal_without_text_reports_refusal_and_rolls_the_turn_back(
         self, chunks: list[str | dict[int, DeltaThinkingPart]]
     ) -> None:
-        """A refusal with no text ends the turn `refusal`, not `error`, and the history keeps the prompt only.
+        """A refusal with no text ends the turn `refusal`, not `error`, and the turn is rolled back.
 
         Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
         `FunctionModel` and a capability that marks the response `content_filter`.
@@ -415,7 +414,7 @@ class TestV2LifecycleAndStreaming:
         assert idle.error is None
         assert idle.usage is not None and idle.usage.input_tokens > 0
         assert not any('content_filter' in str(update) for update in client.updates)
-        assert [type(message) for message in adapter.session_history(session_id) or []] == [ModelRequest]
+        assert adapter.session_history(session_id) == []
 
     async def test_unhandled_error_and_request_error_emit_idle_error(self, caplog: pytest.LogCaptureFixture) -> None:
         async def boom(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

@@ -633,8 +633,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         pass received before the limit, including one the history leaves out because its tool
         calls never ran: those tokens were spent.
 
-        A turn ended by a `ContentFilterError`, however it was raised, answers `refusal` and commits the
-        prompt and the tool calls that ran, without the refused response.
+        A turn ended by a `ContentFilterError`, however it was raised, answers `refusal` and commits what a
+        usage limit at the same point commits, without the refused response.
         """
         conn = self._conn
         assert conn is not None

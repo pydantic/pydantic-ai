@@ -188,9 +188,9 @@ def apply_interrupted_turn(
 ) -> tuple[list[ModelMessage], schema.StopReason]:
     """Fold an interrupted pass's usage and committable history into the turn and map its stop reason.
 
-    A `ContentFilterError` answers `refusal` and commits the messages the pass exchanged and the tools that ran, without the
-    refused response: the Anthropic and OpenAI Chat adapters already drop an empty or reasoning-only response
-    when they replay history, so it is not kept rather than relying on every provider to accept one.
+    A `ContentFilterError` answers `refusal` and commits what a usage limit at the same point commits, without
+    the refused response: the tools that ran stay, and a prompt or tool call the turn never got past is rolled
+    back, so the refused content is not resent on the next turn.
     """
     stop_reason = 'refusal' if isinstance(exc, ContentFilterError) else usage_limit_stop_reason(exc)
     if not captured:
@@ -198,15 +198,14 @@ def apply_interrupted_turn(
     add_interrupted_pass_usage(usage, captured, history)
     if not isinstance(exc, ContentFilterError):
         return committable_history(captured, ran_calls), stop_reason
-    # The tools that ran stay, so nothing is trimmed from the front. A raise before the request is built
-    # leaves the prompt out of `captured`, so it is not committed, as for a usage limit at that point.
     # Only a refused response this pass produced is dropped: the graph appends it before raising, while
     # `RaiseContentFilterError` and a raise before the request is built leave `captured` ending in a
     # request or in an earlier turn's response.
     last = captured[-1]
     earlier_runs = {message.run_id for message in history}
     refused = isinstance(last, ModelResponse) and last.finish_reason == 'content_filter'
-    return (captured[:-1] if refused and last.run_id not in earlier_runs else captured), stop_reason
+    trimmed = captured[:-1] if refused and last.run_id not in earlier_runs else captured
+    return committable_history(trimmed, ran_calls), stop_reason
 
 
 def session_not_found(session_id: str, *, reason: str | None = None) -> acp.RequestError:
