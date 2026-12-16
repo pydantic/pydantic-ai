@@ -1,8 +1,13 @@
 """A capability given a run workspace reaches files and processes only through it, never the host (#18133).
 
 The host holds the same paths as the workspace with different content, and is the process's working
-directory and home. An audit hook trips on any file or directory the process opens under the host
-directory or at a workspace path, and on any process it starts, while a capability runs.
+directory and home. While a capability runs, an audit hook trips on any process the process starts, and on
+any file or directory it opens, lists, creates, removes, renames or changes to under the host directory or
+at a workspace path. CPython raises no audit event for `stat`, so a host `exists()` or `is_dir()` check
+alone goes unseen.
+
+The capabilities are listed by hand. Checking every `CASES` entry that reads workspace files, as a
+contract of the conformance suite's workspaces area, is the next step of #18133.
 """
 
 from __future__ import annotations
@@ -13,13 +18,15 @@ import posixpath
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
@@ -28,7 +35,20 @@ from pydantic_ai_harness.skills import Skills
 from ..workspace_fakes import FakeWorkspace
 
 _PROCESS_EVENTS = frozenset({'subprocess.Popen', 'os.posix_spawn', 'os.exec', 'os.system', 'os.spawn', 'os.fork'})
-_PATH_EVENTS = frozenset({'open', 'os.listdir', 'os.scandir'})
+_PATH_EVENTS = frozenset(
+    {
+        'open',
+        'os.listdir',
+        'os.scandir',
+        'os.mkdir',
+        'os.rmdir',
+        'os.remove',
+        'os.rename',
+        'os.truncate',
+        'os.chdir',
+        'shutil.copyfile',
+    }
+)
 
 
 class _Tripwire:
@@ -43,9 +63,9 @@ class _Tripwire:
             return
         if event in _PROCESS_EVENTS:
             self.trips.append((event, repr(args[:2])))
-        elif event in _PATH_EVENTS and args and isinstance(args[0], str | bytes | os.PathLike):
+        elif event in _PATH_EVENTS and args and isinstance(target := args[0], str | bytes | os.PathLike):
             # Not `os.path.abspath`, which reads the working directory: a blocking call on the event loop.
-            path = posixpath.normpath(posixpath.join(self.roots[0], os.fsdecode(args[0])))  # pyright: ignore[reportUnknownArgumentType]
+            path = posixpath.normpath(posixpath.join(self.roots[0], os.fsdecode(cast('str | bytes', target))))
             if any(path == root or path.startswith(f'{root}/') for root in self.roots):
                 self.trips.append((event, path))
 
@@ -122,10 +142,13 @@ async def _ignore_events(ctx: RunContext[None], events: AsyncIterable[AgentStrea
 
 
 async def _run(
-    host: _Tripwire, workspace: FakeWorkspace, capability: Any, *calls: tuple[str, dict[str, Any]]
+    host: _Tripwire,
+    workspace: WorkspaceBackend,
+    capability: AbstractCapability[None],
+    *calls: tuple[str, dict[str, Any]],
 ) -> list[list[ModelMessage]]:
     seen: list[list[ModelMessage]] = []
-    agent: Agent[None, str] = Agent(_calling(*calls, seen=seen), deps_type=type(None), capabilities=[capability])
+    agent = Agent(_calling(*calls, seen=seen), deps_type=type(None), capabilities=[capability])
     host.armed = True
     try:
         # A handler streams every request, so one stream function serves capabilities that stream and ones that don't.
@@ -161,6 +184,12 @@ class TestNoHostAccess:
             ('open', '/workspace/notes.txt'),
         ]
 
+    async def test_a_capability_on_a_host_workspace_trips_the_fixture(self, host: _Tripwire) -> None:
+        # The same run as the tests below, on a workspace that is the host: its reads happen in worker threads.
+        await _run(host, LocalWorkspaceBackend(Path.cwd()), FileSystem(), ('read_file', {'path': 'notes.txt'}))
+
+        assert ('open', str(Path.cwd() / 'notes.txt')) in host.trips
+
     async def test_file_system_reads_lists_and_writes_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('files', dict(_WORKSPACE_FILES))
 
@@ -191,7 +220,7 @@ class TestNoHostAccess:
     async def test_repo_context_loads_instructions_from_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('repo', dict(_WORKSPACE_FILES))
 
-        seen = await _run(host, workspace, RepoContext[None]())
+        seen = await _run(host, workspace, RepoContext())
 
         instructions = seen[0][0].instructions if isinstance(seen[0][0], ModelRequest) else None
         assert instructions is not None and 'Workspace rules.' in instructions
@@ -201,7 +230,7 @@ class TestNoHostAccess:
     async def test_skills_discovers_skills_in_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('skills', dict(_WORKSPACE_FILES))
 
-        seen = await _run(host, workspace, Skills[None]('skills'))
+        seen = await _run(host, workspace, Skills('skills'))
 
         instructions = seen[0][0].instructions if isinstance(seen[0][0], ModelRequest) else None
         assert instructions is not None and 'Workspace guide.' in instructions
