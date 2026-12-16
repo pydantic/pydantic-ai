@@ -349,7 +349,7 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
         return PermissionDecision(approved=False)
 
     resumed, _ = _shell(elsewhere, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
-    notice = await resumed.sessions.resume(conversation_id, allow_other_workspace=True)
+    notice = await resumed.sessions.resume(conversation_id, allow_other_directory=True)
     assert 'Interrupted session' in notice and 'No tools were replayed.' in notice
     assert resumed.session.pending_deferred is None
     resumed.send_input('/exit')
@@ -357,6 +357,49 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
     await resumed.close('exit')
     assert ran == []
     assert unexpected == []
+
+
+def _set_pending_run_id(database: Path, conversation_id: str, run_id: str) -> None:
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute('UPDATE pending_deferred SET run_id = ? WHERE conversation_id = ?', (run_id, conversation_id))
+        conn.commit()
+
+
+@pytest.mark.parametrize('case', ['other_folder', 'stale_run', 'replaced'])
+async def test_next_turn_deletes_unrestored_pending_row(tmp_path: Path, case: str) -> None:
+    """A row resume leaves unrestored (another folder, or an earlier run's orphan) is deleted by the next turn.
+
+    A row another Pax saved for a later run after this resume (`replaced`) is left alone.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    database = tmp_path / 'after' / 'sessions.db'
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
+    )
+    if case == 'stale_run':
+        _set_pending_run_id(database, conversation_id, 'superseded-run')
+
+    replying = Agent(streamed(lambda messages, info: ModelResponse(parts=[TextPart('ok')])), deps_type=type(None))
+    resumed, _ = _shell(workspace if case == 'stale_run' else elsewhere, tmp_path / 'after', replying)
+    await resumed.sessions.resume(conversation_id, allow_other_directory=True)
+    assert resumed.session.pending_deferred is None
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(conversation_id) is not None
+    if case == 'replaced':
+        _set_pending_run_id(database, conversation_id, 'later-run')
+    await resumed.session.prompt('continue')
+    kept = await store.get(conversation_id)
+    if case == 'replaced':
+        assert kept is not None and kept.run_id == 'later-run' and not kept.cancelled
+    else:
+        assert kept is None
+    await resumed.close('exit')
+    assert ran == []
 
 
 async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
