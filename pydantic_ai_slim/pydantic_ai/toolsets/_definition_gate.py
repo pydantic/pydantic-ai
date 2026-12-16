@@ -196,10 +196,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                 tool_def=replace(
                     _gate_tool_def(tool_name, group.wording),
                     sequential=any(t.tool_def.sequential for t in gated.values()),
-                    # Its arguments stream before the tool is known, so it's as hidden as the most hidden one.
-                    ui_visibility=max(
-                        gated.values(), key=lambda tool: _UI_VISIBILITY_RANK[tool.tool_def.ui_visibility]
-                    ).tool_def.ui_visibility,
+                    ui_visibility=_gate_ui_visibility(gated.values()),
                     # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
                     capability_id=first.tool_def.capability_id,
                 ),
@@ -412,7 +409,21 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
     return visible
 
 
-_UI_VISIBILITY_RANK: Final[dict[ToolUIVisibility | None, int]] = {None: 0, 'public': 1, 'redacted': 2, 'private': 3}
+_UI_VISIBILITY_RANK: Final[dict[ToolUIVisibility, int]] = {'public': 0, 'redacted': 1, 'private': 2}
+
+
+def _gate_ui_visibility(tools: Iterable[ToolsetTool[Any]]) -> ToolUIVisibility | None:
+    """How hidden a gate tool is: its arguments stream before the tool is known, and its result is the tool's.
+
+    When its tools agree, theirs. Otherwise the most hidden of them; an unstamped tool gets the UI adapter's
+    `default_ui_visibility`, which the run doesn't know and may be the strictest, so a mix with one is `'private'`.
+    """
+    stamps: set[ToolUIVisibility | None] = {tool.tool_def.ui_visibility for tool in tools}
+    if len(stamps) == 1:
+        return stamps.pop()
+    if None in stamps:
+        return 'private'
+    return max((stamp for stamp in stamps if stamp is not None), key=_UI_VISIBILITY_RANK.__getitem__)
 
 
 def _catalog_entry(tool_def: ToolDefinition) -> dict[str, Any]:

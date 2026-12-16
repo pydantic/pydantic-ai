@@ -614,10 +614,20 @@ async def test_a_filter_keyed_on_the_toolsets_id_applies_to_the_servers_tools():
 
 @pytest.mark.parametrize(
     ('add_visibility', 'subtract_visibility', 'expected'),
-    [('redacted', 'private', 'private'), ('private', 'redacted', 'private'), ('redacted', 'redacted', 'redacted')],
+    [
+        ('redacted', 'private', 'private'),
+        ('private', 'redacted', 'private'),
+        ('redacted', 'redacted', 'redacted'),
+        (None, None, None),
+        # An unstamped tool gets the adapter's default, which may be `'private'`, so a mix with one isn't looser.
+        ('public', None, 'private'),
+        ('redacted', None, 'private'),
+    ],
 )
 async def test_the_bridge_is_as_hidden_from_a_ui_as_the_most_hidden_server_tool(
-    add_visibility: ToolUIVisibility, subtract_visibility: ToolUIVisibility, expected: ToolUIVisibility
+    add_visibility: ToolUIVisibility | None,
+    subtract_visibility: ToolUIVisibility | None,
+    expected: ToolUIVisibility | None,
 ):
     """Its arguments stream before the server's tool is known, so the bridge takes the most restrictive visibility."""
     server = docs_server()
