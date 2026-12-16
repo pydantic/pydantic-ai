@@ -1283,6 +1283,7 @@ async def test_dbos_workflow_recorded_before_the_wrapper_relay_recovers(
 ) -> None:
     """A workflow recorded before the relay recovers without the MCP instructions step it never recorded.
 
+    Not a VCR test: a FunctionModel lets us check DBOS step order on recovery without a provider request.
     Recovery's `DBOS.patch_async` finds the recorded model request where the marker would be, so it takes the
     unpatched branch. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
     """
