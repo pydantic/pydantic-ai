@@ -324,6 +324,54 @@ A description of shot.
     assert kept.content == ['taken', image]
 
 
+@dataclass(kw_only=True)
+class CaptionedScreenshotPart(
+    DataCapabilityPart[Sequence[UserContent]], namespace='file_understanding_test', tag='captioned_screenshot'
+):
+    """A data kind whose model content is derived from its content rather than equal to it."""
+
+    def model_content(self) -> Sequence[UserContent]:
+        return ['Screenshot:', *self.content]
+
+
+async def test_files_in_a_data_kind_that_derives_its_model_content_are_left_alone():
+    """Replacing items in `content` of a kind that derives what the model reads could duplicate or re-wrap them.
+
+    So such a kind is skipped: the file is neither described nor replaced, and the model reads the kind's own
+    derivation of the original content, once.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('take_screenshot', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    image = BinaryContent(b'\x89PNG', media_type='image/png', identifier='shot')
+    source = ToolResultSource(tool_name='take_screenshot', tool_call_id='call-1')
+
+    def take_screenshot(ctx: RunContext) -> str:
+        ctx.enqueue(CaptionedScreenshotPart(content=[image], source=source))
+        return 'taken'
+
+    describer = Describer()
+    agent = Agent(
+        FunctionModel(model, profile=ModelProfile(supports_image_input=False)),
+        tools=[take_screenshot],
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describer))],
+    )
+    result = await agent.run('Take a screenshot')
+
+    assert describer.calls == 0
+    [kept] = [part for part in result.all_messages()[-2].parts if isinstance(part, CaptionedScreenshotPart)]
+    assert kept.content == [image]
+    sent = [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)]
+    framed = [item for content in sent if not isinstance(content, str) for item in content]
+    assert framed.count(image) == 1
+    assert [item for item in framed if item == 'Screenshot:' or getattr(item, 'content', None) == 'Screenshot:']
+
+
 async def test_urls_without_an_inferable_media_type_are_described():
     """A URL with no extension has no media type to read, so it counts as not text and the describer fetches it."""
     seen: list[list[ModelMessage]] = []

@@ -174,12 +174,19 @@ def file_content(part: ModelRequestPart) -> Sequence[object]:
     capability parts unrendered, since they're rendered after it runs, so files reach it there: the user content a
     capability with `'none'` authority sent, which `within_ceiling` turns into a `_CapabilityContentPart`, and data
     kinds that carry files, such as a background tool's result.
+
+    A data kind that overrides `model_content` is skipped: the model reads what that method derives from `content`, so
+    replacing items in `content` could duplicate, drop or re-wrap what the model sees. No kind in this repository
+    overrides it, so for every kind matched here `content` is exactly what the model reads.
     """
     if isinstance(part, ToolReturnPart):
         return part.content_items() if part.files else ()
+    # Checked before narrowing, since a narrowed `DataCapabilityPart` has an unknown content type parameter.
+    keeps_base_model_content = getattr(type(part), 'model_content', None) is DataCapabilityPart.model_content
     if isinstance(part, UserPromptPart):
         content = part.content
-    elif isinstance(part, DataCapabilityPart):
+    elif isinstance(part, DataCapabilityPart) and keeps_base_model_content:
+        # The base `model_content` returns `content`, so this reads the same items `with_file_content` replaces.
         content = part.model_content()
     else:
         return ()
