@@ -748,6 +748,7 @@ async def test_config_directory_scopes_process_and_discovery(tmp_path: Path):
     model, fake = claude_agent(FakeResponse([text('One')]), FakeResponse([text('Two')]))
     agent = Agent(model)
     history: list[ModelMessage] = []
+    fake.mcp_servers = ['reports']
     paths = [str(tmp_path / 'one'), str(tmp_path / 'twø')]
     async with agent:
         for path in paths:

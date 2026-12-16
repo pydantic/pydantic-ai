@@ -37,6 +37,7 @@ class _InheritedRunSettings(ModelSettings, total=False):
     anthropic_inference_geo: object
     bedrock_guardrail_config: object
     bedrock_inference_profile: object
+    claude_agent_extra_env: object  # Only CLAUDE_CONFIG_DIR, which selects the configuration for this run.
     google_safety_settings: object
     google_model_armor_config: object
     google_interactions_safety_settings: object
