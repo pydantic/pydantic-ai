@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable, MutableSet, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -50,19 +51,21 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 
 - `'full'`: every call runs without asking.
 - `'auto'`: file writes, commands, and IPython cells run, except commands and cells matching
-  `Permissions.ask_commands` and changes to `Permissions.protected_paths`. With `Permissions.review`, the other
-  commands run only once it clears them; cells and other tools run unreviewed.
-- `'read-only'`: every file write, command, and IPython cell asks first, and `CodeMode`'s `'read-write'` mounts
-  are read-only.
+  `Permissions.ask_commands` and changes to `Permissions.protected_paths`. A tool annotated
+  `ToolAnnotations(read_only=False)` asks first too. With `Permissions.review`, the other commands and such tools
+  run only once it clears them; cells and other tools run unreviewed.
+- `'read-only'`: every file write, command, IPython cell, and tool annotated `ToolAnnotations(read_only=False)`
+  asks first, and `CodeMode`'s `'read-write'` mounts are read-only.
 """
 
 _STRICTNESS: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
 
 
-PermissionAction = Literal['command', 'write']
-"""What a call that asks would do: run a shell command or an IPython cell, or write a file."""
+PermissionAction = Literal['command', 'write', 'tool']
+"""What a call that asks would do: run a shell command or an IPython cell, write a file, or run a tool
+annotated `ToolAnnotations(read_only=False)`."""
 
-_WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write'}
+_WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write', 'tool': 'tool call'}
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     r'\brm\s+(-\S*[rRf]|--recursive\b|--force\b)',
@@ -78,9 +81,11 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
+_TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
     'write': 'This file write changes a protected path, so only a person can approve it.',
+    'tool': 'This tool call may change a protected path, so only a person can approve it.',
 }
 
 
@@ -89,6 +94,7 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     person_only: bool = False
+    rememberable: bool = True
     protected_matches: tuple[ProtectedMatch, ...] = ()
 
 
@@ -108,7 +114,7 @@ class _Decision(NamedTuple):
     asked: _Asked | None = None
     reason: str | None = None
     action: PermissionAction | None = None
-    """What a denied call would have done, `None` for a call that runs no command and writes no file."""
+    """What a denied call would have done, `None` for a call with no subject."""
     review: bool = False
     """Whether `Permissions.review` may clear the call in place of a person."""
     managed: bool = False
@@ -161,7 +167,7 @@ class RememberedApproval(NamedTuple):
     """The tool approved."""
 
     subject: str
-    """The command, or the path written, approved."""
+    """The command, the path written, or the tool call as `name(args)`, approved."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -172,10 +178,10 @@ class PermissionRequest:
     """The call waiting for approval, with the arguments it will run with."""
 
     action: PermissionAction
-    """Whether the call runs a command or writes a file."""
+    """Whether the call runs a command, writes a file, or runs a tool that is not read-only."""
 
     subject: str
-    """The command, or the path written."""
+    """The command, the path written, or the tool call as `name(args)`."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -184,6 +190,13 @@ class PermissionRequest:
     """Only a person may approve this call: an `ApprovalReviewer` skips it and no session approval covers it.
 
     `Permissions` sets it for a call that changes one of its `protected_paths` or runs one of its `protected_commands`.
+    """
+
+    rememberable: bool = True
+    """Whether an approval with `remember=True` covers the same call again.
+
+    `False` for a tool call whose arguments are not JSON values, such as a dataclass: its `subject` renders them
+    with `str()`, which can hide a field, so no two such calls are taken to be the same and each asks on its own.
     """
 
     protected_matches: tuple[ProtectedMatch, ...] = ()
@@ -202,7 +215,10 @@ class PermissionDecision:
     """Run the call, or send the model a denial instead."""
 
     remember: bool = False
-    """With `approved`, also run this tool on the same subject without asking, for the rest of the conversation."""
+    """With `approved`, also run this tool on the same subject without asking, for the rest of the conversation.
+
+    Ignored when the request's `rememberable` is `False`.
+    """
 
     reason: str | None = None
     """When denied, the person's reason, sent to the model with the denial."""
@@ -227,9 +243,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
     approved. Calls no rule matches follow the mode.
 
     The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory` and the ACP
-    editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata
-    declares `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do, and
-    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s `'read-write'`
+    editor's `write_file`, recognized by their tool kind whatever they are named, commands, the tools whose metadata
+    declares `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do,
+    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind, and any other tool annotated
+    `ToolAnnotations(read_only=False)`, such as a mutating MCP tool; a tool with no annotation, or `read_only=True`,
+    is not checked. In `'read-only'`, `CodeMode`'s `'read-write'`
     mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents' runs this
     capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
@@ -280,12 +298,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
     )
-    """In `'auto'`, decides the calls no rule or mode decides, which otherwise run: `True` runs the call, and
+    """In `'auto'`, decides the calls no rule allows, which otherwise run or ask: `True` runs the call, and
     `False` holds it for the person like any other ask.
 
-    These are the shell commands no rule allows and no `ask_commands` pattern matches; IPython cells and other tools
-    aren't reviewed. Calls approved or remembered before are not reviewed again, and a call whose arguments
-    validation or a hook changed is held for the person unreviewed.
+    These are the commands no `ask_commands` pattern matches and the tools annotated
+    `ToolAnnotations(read_only=False)`; IPython cells aren't reviewed. Calls approved or remembered before
+    are not reviewed again, and a call whose arguments validation or a hook changed is held for the person unreviewed.
     """
 
     protected_paths: Sequence[str] = ()
@@ -458,6 +476,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 return decision if by == 'agent' else decision._replace(verdict='deny', source='approved')
             if (
                 asked is not None
+                and asked.rememberable
                 and not person_only
                 and not ctx.durability.active
                 and _remember(ctx.tool_call_metadata)
@@ -465,7 +484,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
             return decision._replace(verdict='allow', source='approved')
         # A protected change is approved one call at a time: no remembered approval covers it.
-        if asked is not None and not person_only and self._remembered(ctx, tool_name, asked.subject):
+        if (
+            asked is not None
+            and asked.rememberable
+            and not person_only
+            and self._remembered(ctx, tool_name, asked.subject)
+        ):
             return decision._replace(verdict='allow', source='remembered')
         return decision
 
@@ -490,7 +514,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
             return result
         asked = (await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)).asked
-        if asked is None or asked.person_only or _nests_tool_return(result):
+        if asked is None or not asked.rememberable or asked.person_only or _nests_tool_return(result):
             return result
         tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else ToolReturn[Any](result)
         existing: object = {} if tool_return.metadata is None else tool_return.metadata
@@ -543,6 +567,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
         asked = self._mode_asks(person, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
+            if asked.action == 'tool' and person == 'auto' and self.review is not None:
+                asked = asked.model_copy(update={'reason': _TOOL_REVIEW_REASON})
+                return _Decision('ask', 'mode', asked, asked.reason, review=True)
             return _Decision('ask', 'mode', asked, asked.reason)
         allowing = rule or managed
         if allowing is not None:
@@ -557,25 +584,30 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return _Decision('allow', 'mode')
 
     async def _protected(
-        self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
+        self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str, bool] | None, *, posix: bool
     ) -> _Asked | None:
         if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
-        action, text = subject
+        action, text, rememberable = subject
         return _Asked(
-            action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, protected_matches=matched
+            action=action,
+            subject=text,
+            reason=_PROTECTED_REASONS[action],
+            person_only=True,
+            rememberable=rememberable,
+            protected_matches=matched,
         )
 
     async def _protects(
-        self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
+        self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str, bool], *, posix: bool
     ) -> tuple[ProtectedMatch, ...] | None:
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
         Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
         naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
         """
-        action, text = subject
-        if not (self.protected_paths or self.protected_commands):
+        action, text, _ = subject
+        if action == 'tool' or not (self.protected_paths or self.protected_commands):
             return None
         if action == 'command' and (
             # Too long to check in reasonable time: it counts as protected.
@@ -634,6 +666,15 @@ class Permissions(AbstractCapability[AgentDepsT]):
             # A cell can write files and run `!` shell lines, so it asks as a command does.
             command, what = code, 'IPython cell'
         if command is None:
+            if not allowed and _not_read_only(tool_def):
+                subject, rememberable = _tool_subject(tool_def, args)
+                return _Asked(
+                    action='tool',
+                    subject=subject,
+                    reason=f'{label} asks before a tool that is not read-only.',
+                    person_only=ceiling,
+                    rememberable=rememberable,
+                )
             return None
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
@@ -687,22 +728,61 @@ def _as_sent(call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any])
     )
 
 
+def _not_read_only(tool_def: ToolDefinition) -> bool:
+    """Whether the tool is annotated `ToolAnnotations(read_only=False)`; unset or `True` never counts."""
+    return tool_def.annotations is not None and tool_def.annotations.read_only is False
+
+
+def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> tuple[str, bool]:
+    """A tool call as `name(args)`, arguments as JSON as Pax names such a call, and whether it can be remembered.
+
+    Arguments that are not JSON values render with `str()`, which can hide a field -- a dataclass field declared
+    `repr=False`, say -- so two different calls can share a subject. Such a call is not rememberable: approving it
+    with `remember=True` does not cover the next one, which asks on its own.
+    """
+    try:
+        rendered = json.dumps(args, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        # A hook can leave the arguments holding a cycle, which JSON cannot render; `repr` can.
+        return f'{tool_def.name}({args!r})', False
+    return f'{tool_def.name}({rendered})', _json_exact(args)
+
+
+def _json_exact(value: object) -> bool:
+    """Whether `json.dumps` renders `value` exactly: JSON values only, with string keys.
+
+    A tuple renders as a list and an int key as a string, so neither counts, and neither does a value `str()` renders.
+    Only called on arguments `json.dumps` already rendered, so they hold no cycle.
+    """
+    if value is None or isinstance(value, str | bool | int | float):
+        return True
+    if isinstance(value, list):
+        return all(_json_exact(item) for item in cast('list[object]', value))
+    if isinstance(value, dict):
+        mapping = cast('dict[object, object]', value)
+        return all(isinstance(key, str) for key in mapping) and all(_json_exact(item) for item in mapping.values())
+    return False
+
+
 def _subject(
     tool_def: ToolDefinition, args: dict[str, Any], command: str | None
-) -> tuple[PermissionAction, str] | None:
-    """Whether a call runs a command or writes a file, and which; `None` for any other call."""
+) -> tuple[PermissionAction, str, bool] | None:
+    """What a call does, and which, and whether it can be remembered; `None` for a call with no subject."""
     if command is not None:
-        return 'command', command
+        return 'command', command, True
     path = args.get('path')
     if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
-        return 'write', path
+        return 'write', path, True
+    if _not_read_only(tool_def):
+        subject, rememberable = _tool_subject(tool_def, args)
+        return 'tool', subject, rememberable
     return None
 
 
 def _rule_asks(
-    rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None, *, managed: bool = False
+    rule: PermissionRule[Any], subject: tuple[PermissionAction, str, bool] | None, *, managed: bool = False
 ) -> _Asked | None:
-    """What a rule asks about a call that runs a command or writes a file; `None` for any other call.
+    """What a rule asks about a call with a subject; `None` for a call without one.
 
     A managed rule's ask is for a person only.
     """
@@ -710,7 +790,7 @@ def _rule_asks(
         return None
     source = 'A managed permission rule' if managed else 'A permission rule'
     reason = rule.reason or f'{source} asks before this {_WHAT[subject[0]]}.'
-    return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed)
+    return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed, rememberable=subject[2])
 
 
 _UNRECORDED = (
@@ -730,7 +810,7 @@ def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
         message = f'{source} denied this {what}, so it did not run. Do not retry it.'
         return SkipToolExecution(ToolDenied(f'{message} Reason: {reason}' if reason else message))
     if asked is None:
-        # Not a command or file write, so it takes the plain approval flow, like `requires_approval=True`.
+        # No subject, so it takes the plain approval flow, like `requires_approval=True`.
         metadata: dict[str, Any] = {'reason': reason} if reason else {}
         if decision.managed:
             metadata |= _PersonOnlyMetadata(permissions=_PersonOnly(person_only=True)).model_dump()
@@ -828,6 +908,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 subject=asked.subject,
                 reason=asked.reason,
                 person_only=asked.person_only,
+                rememberable=asked.rememberable,
                 protected_matches=asked.protected_matches,
             )
         )

@@ -45,7 +45,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
@@ -56,6 +56,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode as HarnessPermissionMode,
     PermissionRequest,
+    Permissions,
     approved_by,
 )
 from pydantic_ai_harness.shell import Shell
@@ -239,13 +240,13 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     await shell.run()
     text = output.getvalue()
     auto = (
-        'Permissions: Auto: file edits run; a reviewer model clears commands or asks you; commands matching a risky '
-        "pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to Pax's own settings always ask, and "
-        'run_code gets the workspace read-only.'
+        'Permissions: Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or '
+        'asks you; commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes '
+        "to Pax's own settings always ask, and run_code gets the workspace read-only."
     )
     assert auto in ' '.join(text.split())
     assert '/permissions auto' in text
-    assert 'Permissions: Read only: every file write and command asks first.' in text
+    assert 'Permissions: Read only: every file write, command, and tool that is not read-only asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
     assert shell.context.settings.permissions == 'read-only'
     assert 'read-only' in shell.status.text()
@@ -1247,6 +1248,94 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
         assert 'denied this tool call' in str(returned.content)
         if denial_reason is not None:
             assert denial_reason in str(returned.content)
+
+
+async def test_auto_asks_the_user_before_a_tool_that_is_not_read_only() -> None:
+    """A `read_only=False` tool held in `auto` asks through `approval_handler`, with a session choice."""
+    asked: list[PermissionRequest] = []
+
+    def mutate(target: str) -> str:
+        return f'mutated {target}'
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('mutate', {'target': 'x'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        tools=[Tool(mutate, annotations=ToolAnnotations(read_only=False))],
+        capabilities=[Permissions('auto'), approval_handler(recording_approver(asked))],
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    [request] = asked
+    assert (request.action, request.subject) == ('tool', 'mutate({"target": "x"})')
+    question = approval_question(request)
+    assert 'Allow this tool call?' in question.questions[0].question
+    assert [option.label for option in question.questions[0].options] == [APPROVE, APPROVE_SESSION, DENY]
+
+
+@pytest.mark.parametrize(
+    ('target', 'asks'),
+    [pytest.param('x', True, id='denied-before'), pytest.param('y', False, id='different-arguments')],
+)
+async def test_a_denied_tool_call_asks_again_without_a_review(target: str, asks: bool) -> None:
+    """Retrying a mutating tool call the user denied goes back to the user, not to the reviewer model."""
+    ran: list[str] = []
+    reviewed: list[str] = []
+    asked: list[PermissionRequest] = []
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('mutate', {'target': 'x'}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('mutate', 'Denied.', tool_call_id='old', outcome='denied')]),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            reviewed.append(reviewer_prompt(messages))
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+        if any(isinstance(part, ToolReturnPart) and part.tool_call_id != 'old' for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('mutate', {'target': target})])
+
+    def mutate(target: str) -> str:
+        ran.append(target)
+        return f'mutated {target}'
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        tools=[Tool(mutate, annotations=ToolAnnotations(read_only=False))],
+    )
+    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c', typed_prompt=lambda: 'mutate it')
+    await agent.run(
+        'mutate it',
+        capabilities=[*permissions, approval_handler(recording_approver(asked))],
+        message_history=history,
+        conversation_id='c',
+    )
+
+    assert ran == [target]
+    assert [held.subject for held in asked] == ([f'mutate({{"target": "{target}"}})'] if asks else [])
+    assert bool(reviewed) is not asks
+
+
+async def test_a_call_that_cannot_be_remembered_offers_no_session_approval() -> None:
+    held = PermissionRequest(
+        call=ToolCallPart('mutate', {'target': 'x'}, tool_call_id='call1'),
+        action='tool',
+        subject='mutate({"target": "x"})',
+        reason='Asks.',
+        rememberable=False,
+    )
+
+    question = approval_question(held)
+
+    assert [option.label for option in question.questions[0].options] == [APPROVE, DENY]
 
 
 async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:

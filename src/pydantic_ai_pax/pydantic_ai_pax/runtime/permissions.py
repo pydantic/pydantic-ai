@@ -88,11 +88,11 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears commands or asks you; commands matching a risky pattern '
-        "(rm -rf, git push, sudo, curl, installs) always ask, changes to Pax's own settings always ask, and run_code "
-        'gets the workspace read-only.'
+        'Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or asks you; '
+        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to '
+        "Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
-    'read-only': 'Read only: every file write and command asks first.',
+    'read-only': 'Read only: every file write, command, and tool that is not read-only asks first.',
 }
 
 HEADER = 'Approve?'
@@ -313,13 +313,13 @@ async def review_call(
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
-    """Whether a command `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
+    """Whether a call `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
-    results, so text the agent read can't talk it into approving. A command the user denied before, one computed in
-    a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
-    the user. Without a request-response model, `auto` stays rule-based and the command runs.
+    results, so text the agent read can't talk it into approving. A call the user denied before, a command computed
+    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
+    the user. Without a request-response model, `auto` stays rule-based and the call runs.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
     `denials` keeps the denials found in the run's messages, so each review reads only what was added since.
@@ -380,13 +380,16 @@ def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> b
 
 
 def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart, denials: _Denials) -> bool:
-    """Whether the same command was denied earlier in the run's messages or the running cell, also in a `run_code` cell.
+    """Whether the same call was denied earlier in the run's messages or the running cell, also in a `run_code` cell.
 
-    Only the command counts, so a retry that changes how it runs, such as its timeout, is still the denied command.
+    For a command, only the command counts, so a retry that changes how it runs, such as its timeout, is still the
+    denied command. Any other call, such as a tool that is not read-only, counts only with the same arguments, so a
+    retry of the denied call goes back to the user instead of to the reviewer.
     """
-    command = _command(ctx, call.tool_name, call.args_as_dict())
-    return command is not None and any(
-        name == call.tool_name and _command(ctx, name, earlier) == command
+    args = call.args_as_dict()
+    command = _command(ctx, call.tool_name, args)
+    return any(
+        name == call.tool_name and (_command(ctx, name, earlier) == command if command is not None else earlier == args)
         for name, earlier in denials.read(ctx.messages) + _denied_in_running_cell(ctx)
     )
 
@@ -778,9 +781,9 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     text = _question_text(request)
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
-    noun = 'command' if request.action == 'command' else 'file'
+    noun = {'command': 'command', 'write': 'file', 'tool': 'tool call'}[request.action]
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
-    if not isinstance(request, _ToolCallRequest) and not request.person_only:
+    if not isinstance(request, _ToolCallRequest) and not request.person_only and request.rememberable:
         options.append(
             QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
         )
@@ -869,6 +872,8 @@ def _question_text(request: PermissionRequest) -> str:
     reason = approval_reason(request)
     if request.action == 'command':
         return printable(f'{reason} Run this command?\n{request.subject}')
+    if request.action == 'tool':
+        return printable(f'{reason} Allow this tool call?\n{request.subject}')
     return printable(f'{reason} Write {request.subject}?')
 
 
