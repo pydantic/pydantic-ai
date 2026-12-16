@@ -58,7 +58,7 @@ class FailingStore:
         raise FileNotFoundError(handle)
 
 
-def limits(action: Truncate | Spill, store: OverflowStore | None = None) -> ToolOutputLimits[object]:
+def limits(action: Truncate | Spill | Summarize, store: OverflowStore | None = None) -> ToolOutputLimits[object]:
     return ToolOutputLimits[object](bands=[Band(over=100, action=action)], store=store)
 
 
@@ -102,6 +102,19 @@ class TestToolOutputLimitsTelemetry:
                     }
                 ),
                 id='failed-spill-falls-back',
+            ),
+            pytest.param(
+                limits(Summarize(summarize=lambda tool_name, text: 'short')),
+                TEXT,
+                snapshot(
+                    {
+                        'pydantic_ai.tool_output_limits.action': 'summarize',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 83,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
+                    }
+                ),
+                id='summarize',
             ),
             # Each failed action in a chain names itself; the band's own action, the outermost, is kept.
             pytest.param(
