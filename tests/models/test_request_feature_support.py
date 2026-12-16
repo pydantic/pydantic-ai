@@ -119,6 +119,10 @@ class Feature:
     """Whether the feature is a file in a user prompt, which may be sent or refused when its flag is off."""
 
 
+NO_TEXT_OUTPUT = RequestShape(parameters=ModelRequestParameters(allow_text_output=False))
+"""The request an output definition is compared against: it also disallows text output, which can move the payload by
+itself (a forced `tool_choice`), so only the output definition differs."""
+
 PROMPT_PARTS = RequestShape(('probe',), parameters=BARE)
 """The request without a prompt-content feature: the prompt as the same list of parts, so a plain string prompt that an
 adapter serializes differently from a list can't make the payload move."""
@@ -134,6 +138,7 @@ FEATURES = [
         RequestShape(
             parameters=ModelRequestParameters(output_mode='tool', output_tools=[OUTPUT_TOOL], allow_text_output=False)
         ),
+        NO_TEXT_OUTPUT,
         flag='supports_tools',
     ),
     Feature(
@@ -143,6 +148,7 @@ FEATURES = [
                 output_mode='native', output_object=OUTPUT_OBJECT, allow_text_output=False
             )
         ),
+        NO_TEXT_OUTPUT,
         flag='supports_json_schema_output',
     ),
     Feature(
@@ -152,6 +158,7 @@ FEATURES = [
                 output_mode='prompted', output_object=OUTPUT_OBJECT, allow_text_output=False
             )
         ),
+        NO_TEXT_OUTPUT,
     ),
     Feature(
         'instruction_parts',

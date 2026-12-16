@@ -1045,8 +1045,8 @@ SNOWFLAKE_WITHOUT_TOOLS = Case(
     cites_unasked=True,
 )
 """A second `SnowflakeModel` for `test_request_feature_support.py`, whose profile turns `supports_tools` and the JSON
-schema output flag off: every other case has them on, so nothing else shows what a model does with tools when they're
-off. It isn't in `CASES`, so the settings checks keep one case per class."""
+schema output flag off: it adds the flag-off side for a model that goes over HTTP, which `MCPSamplingModel`, the only
+other case with `supports_tools` off, doesn't. It isn't in `CASES`, so the settings checks keep one case per class."""
 
 
 SUPPORTED_BY_LISTS = parse_supported_by_lists()
