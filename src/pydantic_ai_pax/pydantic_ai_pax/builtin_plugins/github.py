@@ -22,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
+from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_login
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
@@ -92,6 +94,26 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
                 include_instructions=settings.include_instructions,
             ),
         )
+
+    def get_commands(self) -> Sequence[Command]:
+        return (
+            Command.subcommands(
+                'github',
+                'Show where GitHub gets its token (/github status); settings: /plugins configure github.',
+                {'status': self._status},
+                default='status',
+                during_turn=True,
+            ),
+        )
+
+    async def _status(self) -> str:
+        settings = self.current_settings()
+        problem = await anyio.to_thread.run_sync(_token_problem, settings, abandon_on_cancel=True)
+        if problem is not None:
+            return f'GitHub has no token: {problem} {SETUP}'
+        if settings.login == 'key':
+            return f'GitHub uses {settings.token.name} from /keys.'
+        return f'GitHub uses the GitHub CLI login for {gh_host(settings.url)}.'
 
     def settings_menu(self) -> SettingsMenu:
         source = GitHubSource(self.host)
@@ -165,15 +187,7 @@ _ENTERPRISE_URL = FieldRow(
 _ROWS = (
     _LOGIN,
     _HOST,
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only keeps the agent from changing repositories, issues, or pull requests.',
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
-    ),
+    read_only_row('Read-only keeps the agent from changing repositories, issues, or pull requests.'),
     FieldRow(
         key='toolsets',
         label='Tool groups',
@@ -185,15 +199,7 @@ _ROWS = (
         choices=('default', 'all', 'repos,issues,pull_requests', 'context,repos,issues,pull_requests,users'),
         choice_labels={'default': 'server defaults', 'all': 'every group'},
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the GitHub server's own instructions reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
+    server_instructions_row("Whether the GitHub server's own instructions reach the agent."),
 )
 
 
@@ -205,11 +211,14 @@ class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Every edit goes through `host.save_settings`."""
         super().__init__(host, GitHubSettings, title=self.title)
+        self._checked: tuple[GitHubSettings, str | None] | None = None
 
     def rows(self) -> list[FieldRow]:
-        """Every option, with sign-in marked when no token is available."""
-        problem = _token_problem(self.settings)
-        return [replace(_LOGIN, note='no token') if problem else _LOGIN, *_ROWS[1:]]
+        """Every option, with sign-in marked when no token is available, checked again only after a save."""
+        settings = self.settings
+        if self._checked is None or self._checked[0] != settings:
+            self._checked = (settings, _token_problem(settings))
+        return [replace(_LOGIN, note='no token') if self._checked[1] else _LOGIN, *_ROWS[1:]]
 
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
@@ -229,6 +238,10 @@ class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
         if row.key == 'enterprise_url':
             return super().updated(_HOST, enterprise_url(raw))
         return super().updated(row, raw)
+
+    def save(self, settings: GitHubSettings) -> None:
+        self._checked = None
+        super().save(settings)
 
 
 def _options(row: FieldRow) -> list[Option]:
@@ -306,9 +319,10 @@ async def _gh_login(hostname: str, show: Callable[[str], None], messages: list[s
         messages.append(await anyio.to_thread.run_sync(login.finish, abandon_on_cancel=True))
     finally:
         stop.set()
-        for login in started:
-            if login.process.poll() is None:
-                login.cancel()
+        with anyio.CancelScope(shield=True):
+            for login in started:
+                if login.process.poll() is None:
+                    await anyio.to_thread.run_sync(login.cancel)
 
 
 def _open(url: str) -> None:

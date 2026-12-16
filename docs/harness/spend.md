@@ -180,7 +180,7 @@ async def report(limits: SpendLimits[None]) -> None:
 
 Without a run context, `run` and `conversation` budgets are omitted, as are budgets with a callable ceiling, and scoped budgets unless `scope=` names the partition. Inside a run, pass `ctx` instead and every budget resolves; passing both is refused.
 
-`expose_tools=True` gives the agent a `get_spend` tool. It is off by default: a tool costs schema tokens on every request, and most applications want the number on a screen, not in the model's context. To show the model its remaining budget on every request, use [Report Remaining Budget](report-remaining-budget.md).
+`tools=['get_spend']` gives the agent a `get_spend` tool; `expose_tools=True` is its deprecated form and still works, with a warning. It is off by default: a tool costs schema tokens on every request, and most applications want the number on a screen, not in the model's context. To show the model its remaining budget on every request, use [Report Remaining Budget](report-remaining-budget.md).
 
 ## Reacting to a threshold
 
@@ -347,6 +347,8 @@ Under durable execution, `price` and each budget's `scope` and ceiling callables
 ## Composition
 
 State outlives a run on purpose, so `for_run` is not overridden: a daily budget that reset every run would not be a daily budget. For per-run isolation use `Budget(window='run')`, whose key carries the run id.
+
+A run `SubAgents` or `DynamicWorkflow` starts locally is charged to the run that started it: it carries each of that run's `SpendLimits`, whose `run` and `conversation` windows count against the delegating run's, so one prompt that fans out shares one `run` budget. As with any shared counter, requests already in flight when it is reached can still finish. The copy takes an `id` of its own and brings no tools, so whatever `SpendLimits` the delegate has, on the agent, by override, from a capability function or in `SubAgents.shared_capabilities`, still applies alongside it, and a counter they share in one store is written once. The copy enforces its ceilings and records the delegate's spend, but emits no `SpendRecordedEvent` and calls no `on_spend`: a delegate's responses are reported only by its own `SpendLimits`. A `SpendLimits` with `id=None`, a remote delegate, a delegate started inside a durable workflow, and a durable delegate (one with a durability capability), whose durable operations are registered when the agent is built, keep only their own budgets.
 
 `defer_loading=True` is refused: a deferred capability's hooks do not run until the model loads it, so an exhausted budget would not stop a request and the requests made meanwhile would go uncounted.
 
