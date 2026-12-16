@@ -10,13 +10,15 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.messages import ToolReturn, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.tool_output_limits import (
     Band,
     LocalFileOverflowStore,
+    OverflowStore,
     Spill,
+    Summarize,
     ToolOutputLimits,
     Truncate,
 )
@@ -24,10 +26,9 @@ from tests.harness.conftest import Instrumented
 
 
 def agent_with_tool(
-    limits: ToolOutputLimits[object], output: object, instrumentation: Instrumentation | None = None
+    limits: ToolOutputLimits[object], output: object, instrumentation: Instrumentation
 ) -> Agent[object, str]:
-    capabilities: list[AbstractCapability[object]] = [limits] if instrumentation is None else [limits, instrumentation]
-    agent: Agent[object, str] = Agent(TestModel(call_tools=['big_tool']), capabilities=capabilities)
+    agent: Agent[object, str] = Agent(TestModel(call_tools=['big_tool']), capabilities=[limits, instrumentation])
 
     @agent.tool_plain
     def big_tool() -> object:
@@ -57,8 +58,12 @@ class FailingStore:
         raise FileNotFoundError(handle)
 
 
-def limits(action: Truncate | Spill) -> ToolOutputLimits[object]:
-    return ToolOutputLimits[object](bands=[Band(over=100, action=action)], store=FailingStore())
+def limits(action: Truncate | Spill, store: OverflowStore | None = None) -> ToolOutputLimits[object]:
+    return ToolOutputLimits[object](bands=[Band(over=100, action=action)], store=store)
+
+
+def failing_summarize(tool_name: str, text: str) -> str:
+    raise RuntimeError('summary model down')
 
 
 TEXT = 'x' * 500
@@ -85,7 +90,7 @@ class TestToolOutputLimitsTelemetry:
             pytest.param(limits(Truncate(max_chars=1_000)), TEXT, snapshot({}), id='truncate-cuts-nothing'),
             # The fallback cuts nothing, and is still recorded: the store failing is what an operator needs to see.
             pytest.param(
-                limits(Spill(then=Truncate(max_chars=1_000))),
+                limits(Spill(then=Truncate(max_chars=1_000)), FailingStore()),
                 TEXT,
                 snapshot(
                     {
@@ -97,6 +102,21 @@ class TestToolOutputLimitsTelemetry:
                     }
                 ),
                 id='failed-spill-falls-back',
+            ),
+            # Each failed action in a chain names itself; the band's own action, the outermost, is kept.
+            pytest.param(
+                limits(Spill(then=Summarize(summarize=failing_summarize, then=Truncate(max_chars=50))), FailingStore()),
+                TEXT,
+                snapshot(
+                    {
+                        'pydantic_ai.tool_output_limits.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 50,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.fallback_from': 'spill',
+                    }
+                ),
+                id='fallback-chain',
             ),
             # The default `Spill(then=Truncate())`: the store fails and `Truncate` can't take binary.
             pytest.param(

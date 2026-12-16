@@ -477,11 +477,13 @@ its own: the tool call is already spanned, and the reduction happens inside it.
 A `ToolReturn`'s text `content` is reduced on its own, so its reduction is recorded under
 `pydantic_ai.tool_output_limits.content.*` with the same names. Nothing is recorded when no band
 applies, a `Passthrough()` band keeps the return, or a `Truncate` finds the text already fits.
-When the band's action can't run and its `then` produces the result, both are recorded, even if
-the fallback cut nothing: a failing store under the default `Spill(then=Truncate())` shows up as
-`action` `truncate` with `fallback_from` `spill`, and the store's error is in the log. When no
-fallback produces a result, for example for a binary return, which `Truncate` can't take, the
-return is unchanged and only `fallback_from` is recorded.
+A fallback is recorded even when it cut nothing; the failed action's error is logged or warned.
+When no fallback produces a result, the return is unchanged and only `fallback_from` is recorded.
+
+A `Summarize` action without its own `summarize` callable makes an extra model call through a
+nested agent named `tool_output_limits`. It has its own `invoke_agent` and model spans only when agents
+are instrumented globally, with `Agent.instrument_all()`; an `Instrumentation` capability on your
+agent does not reach it.
 
 ## Edge cases
 
