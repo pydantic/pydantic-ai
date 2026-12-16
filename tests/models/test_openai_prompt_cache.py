@@ -1431,6 +1431,7 @@ async def test_openai_responses_cache_instructions_not_relocated_after_compactio
         [
             {'id': None, 'encrypted_content': 'encrypted', 'type': 'compaction'},
             {'role': 'user', 'content': 'And order 5678?'},
+            {'role': 'system', 'content': 'Support policies.'},
         ]
     )
 
@@ -1789,6 +1790,37 @@ async def test_openai_responses_stable_instructions_as_input(
 
     request = get_mock_responses_kwargs(mock_client)[0]
     assert {'instructions': request.get('instructions'), 'input': request['input']} == expected
+
+
+async def test_azure_responses_stable_instructions_as_input(allow_model_requests: None):
+    """Azure OpenAI's GPT-6.2 never caches the top-level `instructions` either, so the static instructions and the
+    append blocks lead the input there too, and the instruction that rewrites the prefix stays in the field."""
+    mock_client = MockOpenAIResponses.create_mock(responses_completion())
+    model = OpenAIResponsesModel(
+        'gpt-6.2-sol', provider=AzureProvider(openai_client=cast(AsyncAzureOpenAI, mock_client))
+    )
+
+    await _support_agent(model).run('Where is order 1234?', deps='open')
+
+    request = get_mock_responses_kwargs(mock_client)[0]
+    assert {'instructions': request.get('instructions'), 'input': request['input']} == snapshot(
+        {
+            'instructions': 'Today is 2026-08-18.',
+            'input': [
+                {'role': 'system', 'content': 'Support policies.'},
+                {
+                    'role': 'system',
+                    'content': """\
+<pyai:context id="agent:queue">
+Queue: open.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+                },
+                {'role': 'user', 'content': 'Where is order 1234?'},
+            ],
+        }
+    )
 
 
 async def _run_rewrite_change(model: Model, stable: str = 'Support policies.') -> list[AgentRunResult[str]]:

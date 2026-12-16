@@ -71,6 +71,17 @@ class DurableOperationBackend(ABC, Generic[ConfigT]):
     @abstractmethod
     def registrations(self) -> Sequence[Callable[..., object]]: ...
 
+    def execution_attempt(self) -> int:
+        """Which execution of the durable unit running now this is, called from inside the unit.
+
+        It goes up each time the engine runs the unit again, for instance after a failure. An engine that counts the
+        attempts or claims of a whole task, rather than of the unit, may skip numbers and start above `1`. A model
+        unit's stream events record it as their origin's
+        [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt], so a consumer can drop the
+        events of an earlier execution. Override it when the engine reports it; the default is `1`.
+        """
+        return 1
+
 
 class _CallableBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[ParamsT, WireT, ResultT]):
     def __init__(

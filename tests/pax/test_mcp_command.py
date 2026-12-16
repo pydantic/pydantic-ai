@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+import pydantic_ai_pax.mcp.form as mcp_form
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.mcp import (
     CLAUDE_MCP_FILE,
@@ -32,9 +34,13 @@ from pydantic_ai_pax.mcp import (
     run_form,
 )
 from pydantic_ai_pax.plugins import PluginHost, collect
+from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
+from tests.pax.planted_programs import plant_programs
 
 ESC = MenuResult(cancelled=True)
 
@@ -193,6 +199,17 @@ async def test_json_fallback_when_no_editor_runs(tmp_path: Path) -> None:
     assert script.opened == ['choice', 'text', 'choice', 'text', 'choice', 'text', 'choice']
 
 
+async def test_json_dialog_refuses_json_with_an_oversized_integer(tmp_path: Path) -> None:
+    """JSON `json.loads` rejects for an integer past the digit limit opens as it is, and the dialog refuses it."""
+    oversized = '{"command": ' + '1' * 5_000 + '}'
+    form = ServerForm(MCPStore(tmp_path / 'config'))
+    form.config = oversized
+    dialogs = ScriptedDialogs([Pick(value='json'), Type(text=oversized)])
+    with pytest.raises(AssertionError, match='Invalid JSON'):
+        await run_form(form, dialogs, editor=lambda _: None)
+    assert dialogs.asked[1].initial == oversized
+
+
 async def test_without_an_editor_the_dialog_edits_the_indented_json(tmp_path: Path) -> None:
     """As the web UI asks: the JSON as it is, which its dialog edits over several lines."""
     form = ServerForm(MCPStore(tmp_path / 'config'))
@@ -266,9 +283,13 @@ async def test_edit_restarts_a_running_server(tmp_path: Path) -> None:
         'server = MCPServer("t")\n'
         '@server.tool()\ndef ping() -> str:\n    return "pong"\nserver.run()\n'
     )
-    config = json.dumps({'command': sys.executable, 'args': [str(server)], 'cwd': str(tmp_path)})
+    config = json.dumps(
+        {'command': sys.executable, 'args': [str(server)], 'cwd': str(tmp_path), 'timeout': READINESS_WAIT_TIMEOUT}
+    )
     command, store = make(tmp_path, Script(lists=[], choices=[pick('json'), pick('save')], texts=[]), edits=[config])
-    store.put('local', stdio(sys.executable, str(server)))
+    store.put(
+        'local', StdioServer(type='stdio', command=sys.executable, args=[str(server)], timeout=READINESS_WAIT_TIMEOUT)
+    )
     await command(['start', 'local'])
     lines = (await command(['edit', 'local'])).splitlines()
     assert lines[0].startswith('Updated local.')
@@ -295,11 +316,38 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None
     monkeypatch.setenv('VISUAL', 'vim "unclosed')
     assert edit_in_editor('{}') is None, 'an unparsable editor falls back to the one-line input'
+    monkeypatch.setenv('VISUAL', ' ')
+    assert edit_in_editor('{}') is None, 'a blank editor does too'
+
+
+def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: the lookup runs as on Windows, and the editor call records the command it is handed instead
+    of starting a process.
+    """
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'edit.exe')
+    handed: list[list[str]] = []
+
+    def call(argv: list[str]) -> int:
+        handed.append(argv[:-1])
+        return 0
+
+    monkeypatch.setenv('VISUAL', 'edit --wait')
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(text_editor.subprocess, 'call', call)
+    assert edit_in_editor('{}') == '{}'
+    assert handed == [[str(trusted.resolve() / 'edit.exe'), '--wait']], 'the arguments after the program are kept'
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert edit_in_editor('{}') is None
+    assert len(handed) == 1, 'an editor missing from PATH is never taken from the working directory'
 
 
 async def test_project_file_trust(tmp_path: Path) -> None:
     command, store = make(tmp_path)
-    assert 'No .clai/mcp_servers.json' in await command(['trust'])
+    assert 'No .pax/mcp_servers.json' in await command(['trust'])
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text('{"servers": {"team": {"type": "stdio", "command": "team-server"}}}')
@@ -562,7 +610,18 @@ async def test_revoke_disconnects_project_servers(tmp_path: Path) -> None:
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text(
-        json.dumps({'servers': {'team': {'type': 'stdio', 'command': sys.executable, 'args': [str(server)]}}})
+        json.dumps(
+            {
+                'servers': {
+                    'team': {
+                        'type': 'stdio',
+                        'command': sys.executable,
+                        'args': [str(server)],
+                        'timeout': READINESS_WAIT_TIMEOUT,
+                    }
+                }
+            }
+        )
     )
     await command(['trust', 'accept'])
     assert 'Started team' in await command(['start', 'team'])
@@ -582,3 +641,120 @@ def test_oauth_toggle_restores_a_short_timeout(tmp_path: Path) -> None:
     form.toggle_oauth()
     form.toggle_oauth()
     assert json.loads(form.config)['timeout'] == 330, 'a timeout the user chose is kept'
+
+
+async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, and revoking clears shadowed legacy trust too."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    legacy = repo / '.clai' / 'mcp_servers.json'
+    legacy.parent.mkdir(parents=True)
+    legacy_json = json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}})
+    legacy.write_text(legacy_json)
+    monkeypatch.chdir(repo)
+
+    store = MCPStore(tmp_path / 'config')
+    command = MCPCommand(servers=MCPServers(store))
+    assert store.project_files() == [legacy]
+    store.trust(legacy)
+    assert set(store.project_servers()[legacy]) == {'legacy-srv'}
+    assert store.revoke(legacy) == [legacy]
+    assert store.project_servers() == {}
+    store.trust(legacy)
+
+    pax_file = repo / PROJECT_MCP_FILE
+    pax_file.parent.mkdir(parents=True)
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert store.project_files() == [pax_file]
+    store.trust(pax_file)
+    assert set(store.project_servers()[pax_file]) == {'pax-srv'}
+    assert legacy not in store.project_servers()
+
+    # Revoking trust while `.pax/` shadows `.clai/` clears both approvals, so deleting `.pax/` does not re-enable `.clai/`.
+    result = await command(['trust', 'revoke'])
+    assert str(pax_file) in result and str(legacy) in result
+    pax_file.unlink()
+    assert store.project_servers() == {}
+
+    # Revoking also clears an approved `.clai/` file removed during migration, so restoring it later requires trust again.
+    store.trust(legacy)
+    legacy.unlink()
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert str(legacy) in await command(['trust', 'revoke'])
+    pax_file.unlink()
+    legacy.write_text(legacy_json)
+    assert store.project_servers() == {}
+
+    # A nested `.pax/` shadowing an ancestor `.clai/` also clears the ancestor approval on `/mcp trust revoke`.
+    store.trust(legacy)
+    nested = repo / 'sub'
+    nested_pax = nested / PROJECT_MCP_FILE
+    nested_pax.parent.mkdir(parents=True)
+    nested_pax.write_text(json.dumps({'servers': {'sub-srv': {'type': 'http', 'url': 'https://sub.example/mcp'}}}))
+    nested_store = MCPStore(tmp_path / 'config', workspace=nested)
+    nested_command = MCPCommand(servers=MCPServers(nested_store))
+    await nested_command(['trust', 'revoke'])
+    nested_pax.unlink()
+    assert nested_store.project_servers() == {}
+
+
+@pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])
+async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: Path, config_path: Path) -> None:
+    """Relative stdio commands anchor to the project folder; bare, absolute, remote, `cwd`, and user servers do not."""
+    repo = tmp_path / 'repo'
+    nested = repo / 'pkg' / 'sub'
+    (repo / '.git').mkdir(parents=True)
+    nested.mkdir(parents=True)
+    absolute = str((tmp_path / 'bin' / 'mcp-server').resolve())
+
+    servers_raw: dict[str, object] = {
+        'dot-rel': {'type': 'stdio', 'command': './scripts/mcp-server', 'cwd': 'work'},
+        'plain-rel': {'type': 'stdio', 'command': 'scripts/mcp-server'},
+        'parent-rel': {'type': 'stdio', 'command': '../shared/mcp-server'},
+        'bare': {'type': 'stdio', 'command': 'npx', 'args': ['-y', 'some-server']},
+        'abs': {'type': 'stdio', 'command': absolute},
+        'remote': {'type': 'http', 'url': 'https://example.com/mcp'},
+    }
+    mcp_file = repo / config_path
+    mcp_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'mcpServers': servers_raw} if config_path == CLAUDE_MCP_FILE else {'servers': servers_raw}
+    mcp_file.write_text(json.dumps(payload))
+
+    store = MCPStore(tmp_path / 'config', workspace=nested)
+    store.trust(mcp_file.resolve())
+    store.put('user-rel', stdio('./scripts/user-server'))
+    command = MCPCommand(servers=MCPServers(store))
+
+    root = repo.resolve()
+    by_name = {entry.name: entry.server for entry in command.servers.entries()}
+    dot_rel = by_name['dot-rel']
+    plain_rel = by_name['plain-rel']
+    parent_rel = by_name['parent-rel']
+    bare = by_name['bare']
+    abs_srv = by_name['abs']
+    user_rel = by_name['user-rel']
+
+    assert isinstance(dot_rel, StdioServer)
+    assert dot_rel.command == str(root / './scripts/mcp-server')
+    assert dot_rel.cwd == 'work', 'relative cwd stays session-relative'
+    assert isinstance(plain_rel, StdioServer) and plain_rel.command == str(root / 'scripts/mcp-server')
+    assert isinstance(parent_rel, StdioServer) and parent_rel.command == str(root / '../shared/mcp-server')
+    assert isinstance(bare, StdioServer) and bare.command == 'npx'
+    assert isinstance(abs_srv, StdioServer) and abs_srv.command == absolute
+    assert isinstance(by_name['remote'], HTTPServer)
+    assert isinstance(user_rel, StdioServer) and user_rel.command == './scripts/user-server'
+    assert f'target   {root / "scripts/mcp-server"}' in await command(['status', 'dot-rel'])
+
+    # A closer project file in a subdirectory anchors against its own folder, not the repository root.
+    sub_file = (repo / 'pkg') / config_path
+    sub_file.parent.mkdir(parents=True, exist_ok=True)
+    sub_server = {'local': {'type': 'stdio', 'command': './scripts/mcp-server'}}
+    sub_file.write_text(
+        json.dumps({'mcpServers': sub_server} if config_path == CLAUDE_MCP_FILE else {'servers': sub_server})
+    )
+    store.trust(sub_file.resolve())
+    sub_entry = command.servers.get('local').server
+    assert isinstance(sub_entry, StdioServer)
+    assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')

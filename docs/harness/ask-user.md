@@ -187,7 +187,7 @@ run waits for the thread and then uses its late answer. An abandoned thread keep
 terminal answerer should read input with an async prompt library rather than `input()` in a
 thread, which would take the next line the user types.
 
-```python {test="skip"}
+```python {test="skip - fragment: AskUser and pick_first come from the examples above"}
 AskUser(answerer=pick_first, timeout=300)
 ```
 
@@ -203,15 +203,19 @@ makes the wait durable on an engine that supports it:
 - On [AWS Lambda durable functions](aws-lambda.md#approvals), the answerer runs in a step that records its response, so
   a replay doesn't ask again. Since it runs in a step, it must return quickly: a person who may take a
   while should answer through a resume token, below.
-- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in a
-  local activity that records its response, so a replay doesn't ask again, and the workflow waits for
-  an answer sent through a resume token without holding a worker. The same rule applies: return quickly.
-  The tool runs in an activity, which can't emit events yet
-  ([#7971](https://github.com/pydantic/pydantic-ai/issues/7971)), so `AskUserRequestedEvent` isn't emitted;
-  `AskUserAnsweredEvent` is. Import the module that defines the agent under
-  `workflow.unsafe.imports_passed_through()`, or the answerer is the workflow sandbox's copy, with its
-  own copies of the clients it uses ([details](../durable_execution/temporal.md#waiting-for-approvals-and-answers)).
-- On DBOS, Prefect and other durable engines without support for waiting, the engine refuses
+- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
+  activity of the capability, `agent__<name>__capability__ask_user__ask`, on the worker's own agent, and its
+  response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
+  resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
+  worker-side context a tool gets, so `ctx.deps` is serialized for it, and `ctx.messages` and `ctx.prompt` aren't
+  on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
+  result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
+  so that isn't emitted; `AskUserAnsweredEvent` is.
+- On [DBOS](../durable_execution/dbos.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
+  recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
+  token. The same rule applies: return quickly.
+- On [Absurd](absurd.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
+- On Prefect and other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the
   engine's history, and a restart would lose the wait.
@@ -221,7 +225,8 @@ resume token. It can answer right away as the other forms do, or hand the token 
 Slack message, and return `None`. The answer then arrives when your code resolves the token with the
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
 process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
-`pydantic_ai.durable_exec.temporal` or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+`pydantic_ai.durable_exec.temporal`, `resolve_external_event(token, payload)` from
+`pydantic_ai.durable_exec.dbos`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 _ACTIVE: ContextVar[Callable[[], str]] = ContextVar('clai_theme', default=lambda: 'default')
 _BRANDED: ContextVar[bool] = ContextVar('clai_branded', default=False)
 _LIGHT_BACKGROUND: ContextVar[str | None] = ContextVar('clai_light_background', default=None)
+_REPORTED_BACKGROUND: ContextVar[str | None] = ContextVar('clai_reported_background', default=None)
 
 
 def names() -> tuple[str, ...]:
@@ -61,6 +62,11 @@ def current() -> TerminalPalette | None:
 def light_background() -> str | None:
     """The terminal's background when it is light, else `None`; the default theme paints for it."""
     return _LIGHT_BACKGROUND.get()
+
+
+def reported_background() -> str | None:
+    """The background the terminal itself reported (OSC 11), light or dark; a guess does not count."""
+    return _REPORTED_BACKGROUND.get()
 
 
 def color(role: str) -> str:
@@ -175,18 +181,26 @@ def diff_renderer() -> DiffRenderer:
 
 
 def prompt_background() -> str | None:
-    """The background of the user's own messages: the palette's, moved towards its text.
+    """The background of the user's own messages: the background moved towards the text colour.
 
-    `None` under the default theme, whose prompts keep their bold text alone, and without `truecolor()`, the
-    signal `sgr()` uses: rounded to 256 colours, the tint is often not grey.
+    That is the palette's; under the default theme, the terminal's reported one, towards black or white.
+    `None` under the default theme without such a report (the prompts keep their bold text alone, as a
+    `COLORFGBG` guess could tint them out of sight) and without `truecolor()`, the signal `sgr()` uses:
+    rounded to 256 colours, the tint is often not grey.
     """
     from termflow.themes.palette import blend_hex
 
     palette = current()
-    if palette is None or not truecolor():
+    if palette is not None:
+        background, text = palette.bg, palette.fg
+    elif (background := reported_background()) is not None:
+        text = '#000000' if _is_light_colour(background) else '#FFFFFF'
+    else:
+        return None
+    if not truecolor():
         return None
     # A darker tint stands out more than a lighter one, so a light background moves less.
-    return blend_hex(palette.bg, palette.fg, 0.04 if _is_light(palette) else 0.12)
+    return blend_hex(background, text, 0.04 if _is_light_colour(background) else 0.12)
 
 
 def _is_light(palette: TerminalPalette) -> bool:
@@ -203,7 +217,7 @@ def roles(name: str) -> tuple[tuple[str, str], ...]:
 
     Roles are the background and foreground, the user's messages' background, diff lines and markers,
     Pax's brand colours, and the 16 ANSI slots. The default theme leaves the background, foreground,
-    and slots to the terminal, and has no message background.
+    and slots to the terminal, and tints the message background only from a reported terminal background.
     Output painted in one theme repaints in another by translating its colours role by role.
     """
     with use(lambda: name):
@@ -241,17 +255,19 @@ def apply(name: str, *, output: IO[str]) -> None:
 
 @contextmanager
 def use(
-    get_name: Callable[[], str], *, output: IO[str] | None = None, background: str | None = None
+    get_name: Callable[[], str], *, output: IO[str] | None = None, background: str | None = None, reported: bool = False
 ) -> Generator[None]:
     """Scope colours to a shell, leaving the terminal untouched when no palette is chosen.
 
     `background` is the terminal's background colour (`#RRGGBB`); `None` keeps the enclosing scope's. On a
     light one the default theme paints brand roles in `_ON_LIGHT` and diffs on pale lines; on a dark one
-    it keeps its original colours.
+    it keeps its original colours. `reported` says the terminal itself gave `background`, which then also
+    tints the default theme's prompts; a guess from `COLORFGBG` does not.
     """
     active = _ACTIVE
     token = active.set(get_name)
     light = _LIGHT_BACKGROUND.set(background if _is_light_colour(background) else None) if background else None
+    shown = _REPORTED_BACKGROUND.set(background if reported else None) if background else None
     try:
         if output is not None and get_name() != 'default':
             apply(get_name(), output=output)
@@ -259,6 +275,8 @@ def use(
     finally:
         if output is not None and get_name() != 'default':
             apply('default', output=output)
+        if shown is not None:
+            _REPORTED_BACKGROUND.reset(shown)
         if light is not None:
             _LIGHT_BACKGROUND.reset(light)
         active.reset(token)

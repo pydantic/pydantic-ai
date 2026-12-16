@@ -35,6 +35,9 @@ Before implementing or reviewing a capability change:
 
 1. Read `src/pydantic_ai_harness/agent_docs/index.md`.
 2. Read the linked `src/pydantic_ai_harness/agent_docs/` guide for the task.
+   For changes to a conversation store or to what reads stored history (`conversation_store/`,
+   `conversation_search/`, `memory/` or `step_persistence/` under `pydantic_ai_harness/`), also
+   read core's `agent_docs/conversation-storage.md`.
 3. Read the public Pydantic AI docs for every integration point you touch:
    - capabilities: <https://pydantic.dev/docs/ai/capabilities/overview/>
    - hooks: <https://pydantic.dev/docs/ai/core-concepts/hooks/>
@@ -126,6 +129,8 @@ structure. Tag names are lowercase snake_case. See
   what a capability tells the model mid-conversation is a `CapabilityPart` kind (see "Framing tags"), with
   `snake_case` tag names, attributes and no preambles; text that can't be one goes through
   `pydantic_ai.framing.wrap()`/`neutralize_tags()` with the tag registered, never a hand-rolled escaper
+- every toolset a capability exposes has a stable `id`, the capability's own by default, as the "Durable
+  execution" rules in core's `agent_docs/capability-conformance.md` require and its `toolset_id` contract checks
 
 ## Writing style
 

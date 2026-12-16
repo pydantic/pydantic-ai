@@ -4,26 +4,91 @@ runtimes:
     version: "3.12"
 pre-agent-steps:
   - name: Preinstall Pydantic AI coder agent
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      GITHUB_SERVER_URL: ${{ github.server_url }}
     run: |
       # This step runs on the host runner with the checkout as its working
       # directory, before the AWF sandbox exists. -P keeps that directory off
       # sys.path, so a repo-local pip.py or pydantic_ai_harness/ cannot be
       # imported in place of the installed packages.
       #
-      # Pax's published `-p` command is the headless interface used by this
-      # engine. The agent hooks and MCP composition require Pydantic AI 2.54, and
-      # GITHUB_COPILOT_INTEGRATION_ID below requires 2.59.
-      python3 -P -m pip install --quiet --user --disable-pip-version-check "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}" "pydantic-clai2==${GH_AW_ENGINE_VERSION}" "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1"
-      # Logfire 4.39.0 is pydantic-ai-slim's compatibility floor. Install it only
-      # when gh-aw supplies an OTLP endpoint, so other runs pay no installation cost.
-      if [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]; then
-        python3 -P -m pip install --quiet --user --disable-pip-version-check "logfire>=4.39.0"
+      # The runtime installs from `requirements.txt` next to this file, at the
+      # versions and hashes it pins. These values name it by its git blob id and
+      # its sha256, so the revision of this file a workflow imports fixes the
+      # bytes it installs. `src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py`
+      # rewrites them with the lock.
+      lock_version=0.79.0
+      lock_blob=a75fc29a71ff2a8b4cb98ad92eb1c39fc694c01c
+      lock_sha256=973c2ea14e77c1a91a8c5330ffe9c8c8d196a5714805f74a3e2582a15e2820b3
+      # Only the lock request reads the token, and only on github.com: on another
+      # host, such as GitHub Enterprise Server, `github.token` is that host's.
+      lock_token=""
+      if [ "${GITHUB_SERVER_URL:-}" = "https://github.com" ]; then
+        lock_token="${GITHUB_TOKEN:-}"
       fi
-      "$HOME/.local/bin/clai2" --help
+      unset GITHUB_TOKEN
+      if [ -z "${GH_AW_ENGINE_VERSION:-}" ] || [ "${GH_AW_ENGINE_VERSION}" = "$lock_version" ]; then
+        lock="${RUNNER_TEMP}/pydantic-ai-engine-requirements.txt"
+        if [ -n "$lock_token" ]; then
+          export GITHUB_TOKEN="$lock_token"
+        fi
+        python3 -P - "$lock" "$lock_blob" "$lock_sha256" <<'PYTHON'
+      import hashlib
+      import os
+      import sys
+      import urllib.error
+      import urllib.request
+
+      path, blob, digest = sys.argv[1:]
+
+
+      class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+          def redirect_request(self, *args: object) -> None:
+              return None
+
+
+      request = urllib.request.Request(
+          f'https://api.github.com/repos/pydantic/pydantic-ai/git/blobs/{blob}',
+          headers={'Accept': 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28'},
+      )
+      if token := os.environ.get('GITHUB_TOKEN'):
+          # urllib copies ordinary headers onto a redirected request, but not this one.
+          request.add_unredirected_header('Authorization', f'Bearer {token}')
+      try:
+          with urllib.request.build_opener(RefuseRedirect).open(request, timeout=60) as response:
+              status = response.status
+              body = response.read()
+      except urllib.error.HTTPError as error:
+          sys.exit(f'Fetching the engine runtime lock {blob} returned HTTP {error.code}.')
+      if status != 200:
+          sys.exit(f'Fetching the engine runtime lock {blob} returned HTTP {status}.')
+      if hashlib.sha256(body).hexdigest() != digest:
+          sys.exit(f'The engine runtime lock {blob} does not have sha256 {digest}.')
+      with open(path, 'wb') as file:
+          file.write(body)
+      PYTHON
+        unset GITHUB_TOKEN lock_token
+        python3 -P -m pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r "$lock"
+      else
+        # A workflow's own `engine: version:` takes precedence over this file's.
+        unset lock_token
+        echo "::warning::engine.version ${GH_AW_ENGINE_VERSION} is not ${lock_version}, the version of this engine definition's hash-locked runtime, so the runtime installs by name and its dependencies resolve at run time. For a reproducible install, remove the workflow's engine.version or import a revision of the definition that pins ${GH_AW_ENGINE_VERSION}."
+        # Pax's published `-p` command is the headless interface used by this
+        # engine. The agent hooks and MCP composition require Pydantic AI 2.54, and
+        # GITHUB_COPILOT_INTEGRATION_ID below requires 2.59.
+        python3 -P -m pip install --quiet --user --disable-pip-version-check "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}" "pydantic-ai-pax==${GH_AW_ENGINE_VERSION}" "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1"
+        # Logfire 4.39.0 is pydantic-ai-slim's compatibility floor, which the
+        # engine's OTLP export needs.
+        if [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]; then
+          python3 -P -m pip install --quiet --user --disable-pip-version-check "logfire>=4.39.0"
+        fi
+      fi
+      "$HOME/.local/bin/pax" --help
       python3 -P -c "from pydantic_ai_harness import Coder"
 engine:
   id: pydantic-ai
-  version: "0.75.0"
+  version: "0.79.0"
   display-name: Pydantic AI
   description: Pax headless runner for Pydantic AI agents with MCP tool support
   mcp: true
@@ -61,7 +126,7 @@ engine:
         openai: api.openai.com
         codex: api.openai.com
     execution:
-      command-name: clai2
+      command-name: pax
       step-name: Execute Pydantic AI CLI
       model-env-var: PAI_MODEL
       write-timestamp: true
@@ -137,7 +202,7 @@ engine:
           sequence += 1
       `;
 
-      // `clai2 -a` takes one target, either an import path or a JSON/YAML agent
+      // `pax -a` takes one target, either an import path or a JSON/YAML agent
       // spec, and the spec format resolves capability names through a closed
       // registry that the harness capabilities are not part of, so the coder
       // composition cannot be expressed as a spec. It is written as a Python
@@ -468,7 +533,7 @@ engine:
       telemetry_enabled = False
       metadata = None
       try:
-          importlib.import_module('pydantic_clai2')
+          importlib.import_module('pydantic_ai_pax')
           telemetry_path = os.environ.get('PAI_OTEL_EXPORT_PATH')
           if telemetry_path or os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT'):
               import atexit
@@ -525,9 +590,12 @@ engine:
               if not isinstance(loaded_metadata, dict) or not all(isinstance(key, str) for key in loaded_metadata):
                   raise TypeError('PAI_RESULT_METADATA must refer to a dictionary with string keys')
               metadata = loaded_metadata
+          # Pax runs on the environment this step prepared. Set after the agent module imports, so the
+          # step environment the default agent hands its commands stays as it was.
+          os.environ['PYTHON_DOTENV_DISABLED'] = '1'
           # Read in-process: workflow context can exceed the OS argv limit.
-          sys.argv = ['clai2', *cli_args, '-p', Path(prompt_file).read_text(encoding='utf-8')]
-          runpy.run_module('pydantic_clai2', run_name='__main__', alter_sys=True)
+          sys.argv = ['pax', *cli_args, '-p', Path(prompt_file).read_text(encoding='utf-8')]
+          runpy.run_module('pydantic_ai_pax', run_name='__main__', alter_sys=True)
       except SystemExit as exc:
           if isinstance(exc.code, int):
               exit_code = exc.code
@@ -632,7 +700,7 @@ engine:
 
         const env = { ...process.env };
         delete env.GH_AW_SESSION_CAPTURE_FD;
-        // `pip install --user` puts `clai2` here. The runner tool cache that holds
+        // `pip install --user` puts `pax` here. The runner tool cache that holds
         // `uv` and the interpreter's own bin directory is under /opt, which the
         // sandbox exposes read-only, but the home directory is where the CLI and
         // its user site-packages actually live.

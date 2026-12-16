@@ -5,14 +5,26 @@ import pickle
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, Field, JsonValue, WithJsonSchema, field_validator
 
-from pydantic_ai import Agent, BinaryContent, BoolCriteria, DocumentUrl, ModelRetry, RunContext, Tool, ToolOutput
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    BoolCriteria,
+    Choices,
+    DocumentUrl,
+    ModelRetry,
+    PartialRubricWarning,
+    RunContext,
+    Tool,
+    ToolOutput,
+    UseEnumMemberDocstrings,
+)
 from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
@@ -1072,6 +1084,45 @@ async def test_no_score_limit(allow_model_requests: None):
     assert len(question.criteria) == 11
 
 
+async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_model_requests: None):
+    """Whole-number keys are labels to pick from, each with its meaning, and the answer is the number itself.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = InMemoryDecisionModel()
+    outcome = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened?')
+    result = await Agent(model, output_type=outcome).run('The page loaded.')
+
+    assert result.output == 200
+    question = model.requests[0].questions['response']
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {'200': 'It worked.', '404': 'There is nothing there.'}
+
+
+async def test_described_choices_from_zero_are_scored_as_a_rubric(allow_model_requests: None):
+    """Whole-number keys from 0 upwards with every one described are levels, scored like a described `IntEnum`.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class ThreeLevelScorer(InMemoryDecisionModel):
+        async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+            self.requests.append(request)
+            answer = ScoreAnswer(score=1.6, confidence=0.9, probabilities={0: 0.1, 1: 0.2, 2: 0.7})
+            return DecisionResponse(answers={'response': answer}, model_name='three-level')
+
+    model = ThreeLevelScorer()
+    urgency = Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'}, description='How urgent?')
+    result = await Agent(model, output_type=urgency).run('Payments fail in an hour.')
+
+    assert result.output == 2
+    question = model.requests[0].questions['response']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == snapshot(['It can wait.', 'Handle it today.', 'Money is at risk.'])
+
+
 class TenLevelDecisionModel(InMemoryDecisionModel):
     max_score_levels = 10
 
@@ -1088,6 +1139,41 @@ async def test_levels_over_score_limit_are_a_pick_one(allow_model_requests: None
     question = model.requests[0].questions['score']
     assert isinstance(question, ChoiceQuestion)
     assert question.criteria == {str(level): f'Level {level}' for level in range(11)}
+
+
+class Urgency(UseEnumMemberDocstrings, IntEnum):
+    routine = 0
+    """It can wait a few days."""
+    soon = 1
+    now = 2
+    """Money is at risk until someone acts."""
+
+
+class UrgencyReview(BaseModel):
+    urgency: Urgency = Field(description='How urgent is this?')
+
+
+async def test_a_rubric_with_a_level_left_undescribed_warns_that_it_is_a_pick_one(allow_model_requests: None):
+    """Describing some of the levels 0 to n says a rubric was meant, so asking a pick-one instead is said out loud.
+
+    A level whose docstring is missing, or could not be read, turned the rubric into a pick-one with nothing said.
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = InMemoryDecisionModel()
+    with pytest.warns(
+        PartialRubricWarning, match="Output field 'urgency' has levels 0 to 2, but not every level is described"
+    ):
+        result = await Agent(model, output_type=UrgencyReview).run('Triage this.')
+
+    assert result.output == UrgencyReview(urgency=Urgency.routine)
+    question = model.requests[0].questions['urgency']
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {
+        '0': 'It can wait a few days.',
+        '1': None,
+        '2': 'Money is at risk until someone acts.',
+    }
 
 
 async def test_profile_score_limit(allow_model_requests: None):

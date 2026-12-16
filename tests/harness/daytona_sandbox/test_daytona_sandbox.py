@@ -20,6 +20,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError, WorkspaceRef
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 
@@ -38,10 +39,13 @@ def _ctx() -> RunContext[None]:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
-async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona) -> None:
+@pytest.mark.parametrize(('idle_timeout', 'auto_stop_interval'), [(1800, 30), (0, 0), (None, None)])
+async def test_capability_is_lazy_and_forwards_options(
+    fake_daytona: FakeDaytona, idle_timeout: int | None, auto_stop_interval: int | None
+) -> None:
     capability = DaytonaSandbox(
         snapshot='python',
-        auto_stop_interval=0,
+        idle_timeout=idle_timeout,
         working_dir='/work',
         env={'A': 'b'},
         secrets={'GH_TOKEN': 'github-token'},
@@ -58,14 +62,16 @@ async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona
         params.env_vars,
         params.secrets,
         params.network_block_all,
-    ) == ('python', 0, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
+    ) == ('python', auto_stop_interval, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
 
 
 @pytest.mark.parametrize(
     ('settings', 'message'),
     [
         ({'working_dir': 'repo'}, 'working_dir must be an absolute POSIX path'),
-        ({'auto_stop_interval': -1}, 'auto_stop_interval must be an integer of at least 0'),
+        ({'idle_timeout': -1}, 'idle_timeout must be an integer of at least 0'),
+        ({'idle_timeout': 1.5}, 'idle_timeout must be an integer of at least 0'),
+        ({'idle_timeout': 90}, 'whole minutes'),
         ({'auto_stop_interval': 1.5}, 'auto_stop_interval must be an integer of at least 0'),
         ({'defer_loading': True, 'id': 'sandbox'}, 'does not support `defer_loading=True`'),
         ({'secrets': ['GH_TOKEN']}, r'^`secrets` maps environment variable names to Secret names'),
@@ -359,6 +365,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
         'desktop',
         'env',
         'id',
+        'idle_timeout',
         'path_authority',
         'secrets',
         'snapshot',
@@ -374,8 +381,20 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'env': {'FOO': 'bar'},
         'secrets': {'GH_TOKEN': 'github-token'},
         'snapshot': 'base',
-        'auto_stop_interval': 30,
+        'idle_timeout': 1800,
         'allow_internet_access': False,
         'desktop': (1280, 800),
     }
     assert DaytonaSandbox[None].from_spec(**spec_fields) == DaytonaSandbox[None](**spec_fields)
+
+
+def test_auto_stop_interval_is_a_deprecated_form_of_idle_timeout() -> None:
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=r'`DaytonaSandbox\(auto_stop_interval=30\)` is deprecated: pass `idle_timeout=1800`, in seconds\.',
+    ):
+        assert DaytonaSandbox[None](auto_stop_interval=30).idle_timeout == 1800
+    with pytest.warns(HarnessDeprecationWarning):
+        assert DaytonaSandbox[None].from_spec(auto_stop_interval=30).idle_timeout == 1800
+    with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
+        DaytonaSandbox[None](auto_stop_interval=30, idle_timeout=60)

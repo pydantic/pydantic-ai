@@ -30,8 +30,8 @@ That means that you should always start by gathering context about the task at h
 Considering that the user's input does not necessarily match what the wider user base or maintainers would prefer, you should "trust but verify" and are encouraged to do your own research to fill any gaps in your (and their) knowledge, by looking up things like:
 
 - relevant GitHub issues and PRs, especially if cross-linked from the main issue/PR
-- LLM provider API docs and SDK type definitions
-- other LLM/agent libraries' solutions to similar problems
+- LLM provider API docs and SDK type definitions. For work on a model adapter or other provider-specific behavior, this is required, not optional: check the provider's SDK types in the installed package, its API reference and the adapter's cassettes, as [Provider Adapters](agent_docs/provider-adapters.md#provider-facts-live-next-to-the-code-that-decides-them-with-their-source-and-a-test) describes
+- other LLM/agent libraries' solutions to similar problems, including Claude Code's
 - Pydantic AI documentation on related features and established API patterns
     - In particular, the docs on [agents](docs/agent.md), [dependency injection](docs/dependencies.md), [tools](docs/tools.md), [output](docs/output.md), and [message history](docs/message-history.md) are going to be relevant to many tasks.
 
@@ -78,12 +78,12 @@ All changes need to:
 - be fully type-safe (both internally and in public API) without unnecessary `cast`s or `Any`s, so that users don't need `isinstance` checks and can trust that code that typechecks will work at runtime
 - have comprehensive tests covering 100% of code paths, favoring integration tests and real requests (using recordings and snapshots -- see below) over unit tests and mocking; "integration" means real in-process code paths with recorded requests, not process spawns or real waits (see "Test cost" in [tests/AGENTS.md](tests/AGENTS.md))
 - update/add all relevant documentation, following the existing voice and patterns
-- update [THREAT_MODEL.md](THREAT_MODEL.md) when one of the triggers in its "Keeping this model current" section applies
+- update [THREAT_MODEL.md](THREAT_MODEL.md) when one of the triggers in its "Keeping this model current" section applies; only a maintainer can change that file, so unless you are a maintainer pushing as yourself, propose the update in the PR description or a comment for a maintainer to carry forward
 - update the relevant agent skills when introducing a new feature or when a skill needs to reflect the correct mechanics; Pydantic AI skills belong in [pydantic_ai_slim/pydantic_ai/.agents/skills/building-pydantic-ai-agents/](pydantic_ai_slim/pydantic_ai/.agents/skills/building-pydantic-ai-agents/), Pydantic AI Harness skills in [src/pydantic_ai_harness/pydantic_ai_harness/.agents/skills/pydantic-ai-harness/](src/pydantic_ai_harness/pydantic_ai_harness/.agents/skills/pydantic-ai-harness/), cross-harness repository workflow skills live under [.agents/skills/](.agents/skills/), and Claude-only workflow skills live under [.claude/skills/](.claude/skills/)
 
 When you submit a PR, make sure you include the [PR template](.github/pull_request_template.md) and fill in the issue number that should be closed when the PR is merged.
 
-PR titles feed directly into the release changelog. Write one as an imperative sentence naming the change — no `fix:` / `docs:` / `chore:` prefix, which belongs on the commit subject and not on the title — and wrap every code identifier (class names, keyword arguments, module paths, CLI flags, env vars, file paths) in backticks. The one exception to the no-prefix rule is the `[<name>]` prefix of a PR in a cluster, which [PR clusters](.agents/skills/pushing-commits-to-the-repo/SKILL.md#pr-clusters) defines. An issue's [priority title prefix](.agents/skills/file-followup-issue/SKILL.md#priority-title-prefix) never carries over to a PR title. Check the convention against merged PRs rather than commit subjects, which follow a different one: `gh pr list --state merged --limit 20`.
+PR titles feed directly into the release changelog. Write one as an imperative sentence naming the change — no `fix:` / `docs:` / `chore:` prefix, which belongs on the commit subject and not on the title — and wrap every code identifier (class names, keyword arguments, module paths, CLI flags, env vars, file paths) in backticks. The one exception to the no-prefix rule is the `[<name>]` prefix of a PR in a cluster, which [PR clusters](.agents/skills/pushing-commits-to-the-repo/SKILL.md#pr-clusters) defines. Check the convention against merged PRs rather than commit subjects, which follow a different one: `gh pr list --state merged --limit 20`.
 
 Never add yourself (Claude) as a co-author on commits. Commits should be authored as the user only, with no `Co-Authored-By` trailer referencing Claude.
 
@@ -161,6 +161,7 @@ Additionally, always read the directory-specific instructions when working in th
 - [docs/model_aliases/AGENTS.md](docs/model_aliases/AGENTS.md)
 - [docs/realtime/AGENTS.md](docs/realtime/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/AGENTS.md](pydantic_ai_slim/pydantic_ai/AGENTS.md)
+- [pydantic_ai_slim/pydantic_ai/agent/AGENTS.md](pydantic_ai_slim/pydantic_ai/agent/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md](pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md](pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/AGENTS.md)

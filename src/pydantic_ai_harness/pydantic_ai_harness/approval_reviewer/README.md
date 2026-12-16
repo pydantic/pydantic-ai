@@ -91,7 +91,7 @@ The reviewing model returns only the literal `yes`, `no`, or `unsure`, not a fre
 
 ## Which calls are reviewed
 
-Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_call_judge/) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too.
+Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_call_judge/) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too. A call [`Permissions`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/permissions/#protected-paths) holds for one of its `protected_paths` or `protected_commands` is left for the person too, whatever the selector. In a run with such a `Permissions`, the reviewer marks the calls it approves with `{'approval_reviewer': {'approved': True}}` in their `tool_call_metadata`, so `Permissions` still asks a person about such a call that turns out to be protected when it resumes.
 
 `tools` narrows that further. It is a [`ToolSelector`](https://pydantic.dev/docs/ai/api/pydantic-ai/tools/#pydantic_ai.tools.ToolSelector), the same selector the other tool-scoped capabilities take:
 
@@ -102,7 +102,7 @@ Only calls that need approval reach the reviewer. A call needs approval when its
 | `{'risk': 'low'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for.
+Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises, the actions Gemini flags for a person under [`ComputerUse`](https://pydantic.dev/docs/ai/harness/computer-use/#safety), and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for. When the reviewer approves a flagged Gemini action, Gemini is told it was confirmed, although no person saw it, so leave `computer` out of `tools` to keep those for a person.
 
 ## What happens to the rest
 

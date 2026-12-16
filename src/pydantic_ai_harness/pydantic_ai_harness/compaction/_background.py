@@ -11,7 +11,7 @@ from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._shared import CompactionStrategy
+from pydantic_ai_harness.compaction._shared import CompactionStrategy, strategy_id
 
 _SPAN_NAME = 'background_compaction'
 
@@ -73,7 +73,7 @@ async def _compact_traced(
 ) -> list[ModelMessage]:
     with ctx.tracer.start_as_current_span(
         _SPAN_NAME,
-        attributes={'compaction.strategy': type(strategy).__name__, 'compaction.messages_before': len(messages)},
+        attributes={'compaction.strategy': strategy_id(strategy), 'compaction.messages_before': len(messages)},
     ):
         return await strategy.compact(messages, ctx)
 

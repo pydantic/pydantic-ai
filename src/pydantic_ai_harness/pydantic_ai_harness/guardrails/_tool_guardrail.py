@@ -27,7 +27,7 @@ import warnings
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeGuard, assert_never, cast
 
@@ -44,6 +44,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
     RecordedVerdict,
@@ -167,6 +168,7 @@ structured result arrives as the object the tool produced.
 """
 
 
+@positional_args_deprecated('guard', 'result_guard', 'tools', 'hidden')
 @dataclass
 class ToolGuardrail(AbstractCapability[AgentDepsT]):
     """Validate tool arguments before execution and tool results after it.
@@ -229,6 +231,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
     guard: ToolGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool call before it executes."""
 
+    _: KW_ONLY
     result_guard: ToolResultGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool result before the model sees it."""
 

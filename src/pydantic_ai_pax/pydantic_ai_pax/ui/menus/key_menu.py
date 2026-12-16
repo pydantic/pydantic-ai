@@ -278,8 +278,12 @@ async def run_keys_flow(*, runners: Runners = TERMINAL) -> None:
 
 
 async def keys_command(args: list[str]) -> str:
-    """Open the manager; do not accept secret values on the command line."""
-    if args:
-        raise ValueError('Usage: /keys (enter secrets only in the masked editor)')
-    await run_keys_flow()
-    return ''
+    """Open the manager, or forget an orphaned third-party plugin key slot (`/keys forget SLOT`)."""
+    match args:
+        case []:
+            await run_keys_flow()
+            return ''
+        case ['forget', slot]:
+            return await to_thread.run_sync(partial(api_keys.forget_plugin_slot, account=slot))
+        case _:
+            raise ValueError('Usage: /keys [forget SLOT] (enter secrets only in the masked editor)')

@@ -656,6 +656,7 @@ class FakeModal:
             name: str | None = None,
             timeout: int = 300,
             idle_timeout: int | None = None,
+            block_network: bool = False,
             workdir: str | None = None,
             env: dict[str, str | None] | None = None,
             client: object = None,
@@ -672,6 +673,7 @@ class FakeModal:
                     'env': env,
                     'timeout': timeout,
                     'idle_timeout': idle_timeout,
+                    'block_network': block_network,
                 }
             )
             control.owned_creates += 1

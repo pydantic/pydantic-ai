@@ -14,7 +14,11 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
 
-_FOLDER_PACKAGE = 'pydantic_clai2_plugins'
+_FOLDER_PACKAGE = 'pax_plugins'
+
+
+class CapabilitySettingsError(TypeError):
+    """A `module:Capability` declaration's settings don't fit the capability's constructor."""
 
 
 def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleType:
@@ -78,13 +82,20 @@ def build(module: ModuleType, declaration: PluginSettings, host: PluginHost[Deps
         plugin_type: type[Plugin[BaseModel, DepsT]] = target  # pyright: ignore[reportUnknownVariableType]
         return plugin_type.from_host(host)
     if isinstance(target, type) and issubclass(target, AbstractCapability):
-        capability: AbstractCapability[DepsT] = target(**declaration.settings)  # pyright: ignore[reportUnknownVariableType]
+        capability_type: type[AbstractCapability[DepsT]] = target  # pyright: ignore[reportUnknownVariableType]
+        try:
+            inspect.signature(capability_type).bind(**declaration.settings)
+        except TypeError as exc:
+            raise CapabilitySettingsError(f'{declaration.factory} does not take these settings: {exc}') from None
+        except ValueError:  # No signature to check against, so the constructor decides.
+            pass
+        capability = capability_type(**declaration.settings)
         return _CapabilityPlugin(host, capability)
     legacy: object = getattr(module, attr or 'activate', None)
     if inspect.isfunction(legacy):
         raise TypeError(
             f'{declaration.factory} is an `activate(host)` function; plugins are now `Plugin` subclasses.'
-            ' See "What a plugin declares" in PLUGINS.md.'
+            ' See "What a plugin declares" in docs/writing-plugins.md.'
         )
     raise TypeError(f'{declaration.factory} is neither a `Plugin` nor a capability class')
 

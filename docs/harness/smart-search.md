@@ -51,7 +51,7 @@ only finds what you can already name.
 Pass the judge as `model`, which is required (see [Choosing the judge](#choosing-the-judge)). `SmartSearch` searches the run's
 [workspace](../workspace.md), so attach one next to it:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import SmartSearch
@@ -63,6 +63,7 @@ agent = Agent(
 
 result = agent.run_sync('Where do we retry failed webhook deliveries?')
 print(result.output)
+#> In the webhook delivery worker.
 ```
 
 The workspace must be able to run commands and have [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`)
@@ -216,7 +217,7 @@ capabilities:
       threshold: 0.6
 ```
 
-```python {test="skip"}
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import SmartSearch
 

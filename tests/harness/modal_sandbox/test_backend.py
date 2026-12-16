@@ -830,10 +830,12 @@ class TestCreate:
             create_app_if_missing=False,
             sandbox_timeout=120,
             idle_timeout=60,
+            allow_internet_access=False,
             working_dir='/work',
             env={'FOO': 'bar'},
         )
         assert backend.ref == WorkspaceRef(provider='modal', id='sb-owned')
+        assert fake_modal.create_kwargs[-1]['block_network'] is True
         assert fake_modal.app_lookups[-1] == {'name': 'my-app', 'create_if_missing': False}
         assert fake_modal.image_tags[-1] == 'ubuntu:22.04'
         assert fake_modal.create_kwargs[-1]['timeout'] == 120
@@ -861,6 +863,7 @@ class TestCreate:
         # so it would end a conversation that pauses for a while.
         assert fake_modal.create_kwargs[-1]['timeout'] == 86_400
         assert fake_modal.create_kwargs[-1]['idle_timeout'] is None
+        assert fake_modal.create_kwargs[-1]['block_network'] is False
 
     @pytest.mark.parametrize(
         ('name', 'match'),

@@ -1,6 +1,7 @@
 """The `github` plugin's GitHub CLI sign-in, driven through a fake `gh` (see `conftest.fake_gh`)."""
 
 import io
+import os
 import time
 import webbrowser
 from collections.abc import Callable
@@ -47,7 +48,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=terminal),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(BUILTIN.model_copy(update={'settings': settings or {}}),),
         )
 
@@ -214,6 +215,23 @@ def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyP
     executable.write_text('#!/bin/sh\n')
     executable.chmod(0o755)
     assert gh_command() == [str(executable)]
+
+
+def test_gh_command_finds_only_gh_exe_outside_the_working_directory_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / 'workspace'
+    batch = tmp_path / 'batch'
+    trusted = tmp_path / 'trusted'
+    for directory in (workspace, batch, trusted):
+        directory.mkdir()
+    for program in (workspace / 'gh.exe', batch / 'gh.cmd', batch / 'gh.bat', trusted / 'gh.exe'):
+        program.touch()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(batch), str(trusted))))
+    assert gh_command(windows=True) == [str(trusted.resolve() / 'gh.exe')]
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(batch))))
+    assert gh_command(windows=True) is None
 
 
 def test_a_stalled_gh_api_fails_instead_of_hanging(monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:

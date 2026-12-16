@@ -73,6 +73,7 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 def no_native_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy out through OSC 52 only: the local clipboard command would replace the developer's clipboard."""
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.text_clipboard.copy_command', lambda: None)
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.image_input.windows_powershell', lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -128,6 +129,7 @@ def isolated_environment(
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     # Away from this repository's own files, such as the Agent Skills the `coder` plugin would load.
     monkeypatch.chdir(tmp_path_factory.mktemp('work'))
+    monkeypatch.delenv('PAX_MODEL', raising=False)
     monkeypatch.delenv('CLAI_MODEL', raising=False)
     # Claude Code and Codex sessions are read from the isolated home, never the developer's own.
     monkeypatch.delenv('CLAUDE_CONFIG_DIR', raising=False)
@@ -161,7 +163,9 @@ def isolated_environment(
     monkeypatch.setenv('PYTHON_KEYRING_BACKEND', 'keyring.backends.null.Keyring')
     # The encryption key is read once per process; each test gets a fresh keyring, so a fresh read.
     credential_store._stored_key.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    credential_store._warn_plaintext_fallback.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._PLAINTEXT_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._ENCRYPTED_SKIPPED_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._secret_service_lock = None  # pyright: ignore[reportPrivateUsage]
     credential_store._NO_OLDER_ENTRY.clear()  # pyright: ignore[reportPrivateUsage]
 
 
@@ -209,6 +213,15 @@ def vault(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
     monkeypatch.setattr(keyring, 'set_password', set_value)
     monkeypatch.setattr(keyring, 'delete_password', delete)
     return entries
+
+
+@pytest.fixture
+def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep user, system, and CI Git config out of a test's repositories."""
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
+    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
 
 
 @pytest.fixture

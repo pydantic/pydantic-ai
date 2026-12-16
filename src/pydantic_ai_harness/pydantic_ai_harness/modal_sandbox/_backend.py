@@ -244,6 +244,8 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
             Defaults to Modal's maximum, 24 hours.
         idle_timeout: Seconds without activity after which Modal terminates a newly created
             sandbox; `None` (the default) never terminates it for being idle.
+        allow_internet_access: Whether a newly created sandbox can reach the network; `False` sets Modal's
+            `block_network`.
         working_dir: Absolute directory commands start in and relative paths resolve against,
             applied to every command, including in an attached sandbox. `None` (the default) is
             `/root` on the default image, otherwise the image's own working directory.
@@ -264,6 +266,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
+        allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
@@ -279,6 +282,8 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         # Checked here, as `ModalSandbox` does, so a bad value fails before any app lookup or image build.
         if idle_timeout is not None and (type(idle_timeout) is not int or idle_timeout < 1):
             raise ValueError('idle_timeout must be a positive integer or None')
+        if type(allow_internet_access) is not bool:
+            raise ValueError('allow_internet_access must be a bool')
         _check_image(image)
         check_env_types(env)
         self._ref = ref if sandbox is None else WorkspaceRef(provider='modal', id=sandbox.object_id)
@@ -289,6 +294,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         self._create_app_if_missing = create_app_if_missing
         self._sandbox_timeout = sandbox_timeout
         self._idle_timeout = idle_timeout
+        self._block_network = not allow_internet_access
         self._working_dir = absolute_path('working_dir', working_dir)
         self._display = x11_display(
             self._run_argv,
@@ -533,6 +539,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
                     env=variables,
                     timeout=self._sandbox_timeout,
                     idle_timeout=self._idle_timeout,
+                    block_network=self._block_network,
                     client=self._client,
                 )
         except Exception as error:

@@ -50,7 +50,9 @@ async def test_effort_command(tmp_path: Path, model: str, key: str | None, choic
         project=ProjectSettings(),
         headless=True,
     )
-    assert not shell.commands.runs_during_turn('/effort')
+    assert shell.commands.runs_during_turn('/effort')
+    assert shell.commands.runs_during_turn('/effort high')
+    assert shell.commands.runs_during_turn('/effort reset')
     assert '/effort:' in await shell.commands.execute_async('/help')
     with pytest.raises(ValueError, match='Usage: /effort'):
         await shell.commands.execute_async('/effort high low')

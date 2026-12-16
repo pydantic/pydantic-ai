@@ -12,6 +12,17 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo
+from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
+
+
+class CountingMediaStore(SqliteMediaStore):
+    """Counts the text parts the step store serializes, as each one at or over the threshold is put here."""
+
+    puts = 0
+
+    async def put(self, data: bytes, *, context: MediaContext = MediaContext()) -> str:
+        self.puts += 1
+        return await super().put(data, context=context)
 
 
 def lookup_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

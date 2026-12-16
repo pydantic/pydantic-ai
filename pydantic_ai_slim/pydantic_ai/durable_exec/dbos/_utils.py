@@ -32,10 +32,11 @@ class ChildWorkflowConfig(TypedDict, total=False):
 
 
 def guard_enqueue_in_workflow(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """Make `ctx.enqueue()` raise inside a workflow's step-wrapped tool call.
+    """Guard `ctx.enqueue()` inside a workflow's step-wrapped tool call.
 
-    Recovery replays a step's recorded output without re-executing the tool, so in-step
-    enqueued messages would be silently dropped. Outside a workflow, steps degrade to
+    Recovery replays a step's recorded output without re-executing the tool, so the guard records an
+    in-step enqueued message in a step result that carries it, and raises in any other step, where it
+    would be silently dropped. Outside a workflow, steps degrade to
     plain calls and enqueueing keeps working, so the original context is returned.
     """
     if DBOS.workflow_id is None:
@@ -48,7 +49,7 @@ def in_workflow_code() -> bool:
     return DBOS.workflow_id is not None and DBOS.step_id is None
 
 
-async def _durable_sleep(seconds: float) -> None:
+async def sleep_in_workflow(seconds: float) -> None:
     # DBOS rejects its durable sleep inside a step, which a nested run can reach through the
     # inherited `ContextVar`, so only workflow code sleeps durably.
     if in_workflow_code():
@@ -67,5 +68,5 @@ def using_durable_sleep() -> Generator[None]:
     if not in_workflow_code():
         yield
         return
-    with set_agent_graph_sleep(_durable_sleep):
+    with set_agent_graph_sleep(sleep_in_workflow):
         yield
