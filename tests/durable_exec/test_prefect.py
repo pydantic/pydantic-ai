@@ -3912,6 +3912,37 @@ def test_cache_key_projects_permission_layers_only_when_set():
     assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
 
 
+def test_cache_key_projects_model_request_parameters_only_when_set():
+    """A durable `process_history` reading the request's parameters must not replay a history processed for others.
+
+    A unit test: no provider response shows a cache key, so the keys of a capability operation's task inputs are
+    compared directly.
+    """
+
+    def key(params: ModelRequestParameters | None) -> str | None:
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', model_request_parameters=params)
+        # The inputs `PrefectOperationBackend` gives a capability operation's task: `CapabilityCacheIdentity`'s
+        # projection, then the operation's sequence key and ordinal.
+        logical_inputs: tuple[object, ...] = ('test', {'messages': []}, ctx, 'sequence', 0)
+        return PrefectAgentInputs().compute_key(
+            task_ctx=MagicMock(),
+            inputs={'operation_name': 'process_history', 'logical_inputs': logical_inputs},
+            flow_parameters={},
+        )
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert 'model_request_parameters' not in projected_cache_inputs({'ctx': ctx})['ctx']
+
+    tool_a = ModelRequestParameters(function_tools=[ToolDefinition(name='a')], revealed_tool_names={'x', 'y'})
+    assert key(tool_a) != key(ModelRequestParameters(function_tools=[ToolDefinition(name='b')]))
+    assert key(tool_a) != key(None)
+    assert key(tool_a) == key(
+        ModelRequestParameters(function_tools=[ToolDefinition(name='a')], revealed_tool_names={'y', 'x'})
+    )
+    projected = projected_cache_inputs({'ctx': replace(ctx, model_request_parameters=tool_a)})['ctx']
+    assert projected['model_request_parameters']['revealed_tool_names'] == ['x', 'y']
+
+
 def test_cache_key_run_context_projection_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Prefect cache-key hashing.
 
@@ -3958,7 +3989,6 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
-        'model_request_parameters',  # only set while `process_history` runs, never for a tool task
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
@@ -3975,6 +4005,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
         '_permission_layers',  # so keys of calls without a managed layer don't change
+        'model_request_parameters',  # set only while `process_history` runs, so keys of tool tasks don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
