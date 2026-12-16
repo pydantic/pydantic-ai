@@ -1487,10 +1487,10 @@ class _RecordsContentFiles:
     data it holds. What a file a client supplied may be is `sanitize_messages`' to check, not the loader's.
 
     Every dump writes `file_positions`, empty if need be, unless the output (and a `ToolReturn`'s `content`) is a
-    scalar, which holds no file and so dumps as it did before positions existed. A result without it otherwise was
-    serialized by a version from before it, and loads through `_validate_recorded_files` as it did then. Its digests of the output's URL and
-    uploaded-file items go under `content_file_digests`, the record those versions read, whenever the output isn't
-    a scalar, as they wrote it, so they load a new dump as they loaded their own.
+    scalar, which holds no file and so dumps as it did before positions existed. A result without it loads through
+    `_validate_recorded_files` as earlier versions loaded it, which for a scalar rebuilds nothing. Its digests of the
+    output's URL and uploaded-file items go under `content_file_digests`, the record those versions read, whenever
+    the output isn't a scalar, as they wrote it, so they load a new dump as they loaded their own.
 
     Serializing costs a few Python calls per tool result, one per file item, and a walk of the dump down to the
     file items when there are any. Validating costs a few per tool result and one per listed path: never one per
@@ -2416,7 +2416,8 @@ else:
         ],
     )
     # The union above is how a tool result an earlier version dumped, without file positions, loads its output. A
-    # result serialized now lists its file positions (see `_RecordsContentFiles`), and its output loads as plain
+    # result serialized now lists its file positions unless its output is a scalar (see `_RecordsContentFiles`),
+    # and its output loads as plain
     # data: the check runs once per output, not per node, since the recursion goes through `_ToolReturnContentTree`.
     ToolReturnContent = Annotated[_ToolReturnContentTree, pydantic.WrapValidator(_validate_output)]
 

@@ -359,7 +359,7 @@ def test_a_dump_read_without_its_positions_loads_as_an_earlier_version_loaded_it
     ],
 )
 def test_a_new_dump_of_data_lists_its_file_positions(output: Any):
-    """A dump of data writes `file_positions`, empty if need be, so only an earlier version's dump goes without."""
+    """A dump of data writes `file_positions`, empty if need be; only a scalar or an earlier version's dump goes without."""
     part = ToolReturnPart('t', output, tool_call_id='c')
 
     stored = json.loads(ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])]))[0]['parts'][0]
@@ -594,7 +594,12 @@ def test_a_deferred_tool_return_without_positions_gets_the_client_file_rules():
 def test_a_deferred_tool_return_lists_its_positions_whatever_the_dump():
     """A `ToolReturn` in `DeferredToolResults` writes `file_positions`, an empty list included, whatever is excluded."""
     results = DeferredToolResults(
-        calls={'a': ToolReturn(['x']), 'b': ToolReturn(ImageUrl('https://example.com/a.png'))}
+        calls={
+            'a': ToolReturn(['x']),
+            'b': ToolReturn(ImageUrl('https://example.com/a.png')),
+            'c': ToolReturn('ok', content=['x']),
+            'd': ToolReturn('ok', content='x'),
+        }
     )
 
     for dump in (
@@ -604,8 +609,15 @@ def test_a_deferred_tool_return_lists_its_positions_whatever_the_dump():
         dumped = json.loads(dump)
         assert dumped['calls']['a']['file_positions'] == []
         assert dumped['calls']['b']['file_positions'] == [['return_value']]
+        # A scalar return value with `content` that isn't a scalar still lists them; with scalar `content` too, not.
+        assert dumped['calls']['c']['file_positions'] == []
+        assert 'file_positions' not in dumped['calls']['d']
         journaled = JSON_CODEC.dump(CallToolResult, _ToolReturn(result=results.calls['a']))
         assert journaled['result']['file_positions'] == []
+        journaled = JSON_CODEC.dump(CallToolResult, _ToolReturn(result=results.calls['c']))
+        assert journaled['result']['file_positions'] == []
+        journaled = JSON_CODEC.dump(CallToolResult, _ToolReturn(result=results.calls['d']))
+        assert 'file_positions' not in journaled['result']
 
 
 def test_a_deferred_answer_without_positions_survives_a_durable_payload_round_trip():
