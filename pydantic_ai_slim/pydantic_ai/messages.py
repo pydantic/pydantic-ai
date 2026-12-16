@@ -5669,6 +5669,9 @@ class CapabilityPartRendering:
 class CapabilityPartSurvival:
     """How a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] survives compaction: the policy its class declared, stored on each part.
 
+    It holds every policy a class declares with a class keyword, each in the field of the same name: today only
+    `keep_latest`. So a part stores one `survival` however many policies its kind declares.
+
     A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
     history loaded by a process that doesn't import the part's kind still keeps the part across compaction. A part
     stored without a policy, such as before its kind declared one, is loaded without one.
