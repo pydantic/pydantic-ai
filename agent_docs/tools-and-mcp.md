@@ -12,7 +12,7 @@ Other guides own the neighbouring code. Read the one that matches the change:
 
 Directory rules are in [toolsets/AGENTS.md](../pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md) and [native_tools/AGENTS.md](../pydantic_ai_slim/pydantic_ai/native_tools/AGENTS.md).
 
-last checked: 2026-12-10 @ 345d481e29f343dc7f6900030d234345a0011cf2
+last checked: 2026-12-16 @ 2b71dbe29b423d89bf6070a4bca6fd71dcbdccaf
 
 ## What the area is for
 
@@ -32,7 +32,7 @@ The area turns Python functions, MCP servers and provider-run tools into one thi
 
 ## External surfaces
 
-Check a claim about any of these against the installed SDK types, the spec page or a cassette before you rely on it. The facts below were read on the `last checked` date.
+Check a claim about any of these against the installed SDK types, the spec page or a cassette before you rely on it. The SDK versions below reflect the 2026-12-10 survey. The `last checked` date tracks repository changes.
 
 - **MCP SDK generations.** `pydantic-ai-slim[mcp]` requires `fastmcp-slim[client]>=3.3.0,<4.2.6` (`pydantic_ai_slim/pyproject.toml`). FastMCP 3 runs on MCP SDK v1, whose model fields are camelCase. FastMCP 4 runs on MCP SDK v2, whose fields are snake_case. The workspace locks FastMCP 4.1.8 and `mcp` 2.3.0 (`uv.lock`), and FastMCP 3 is tested in its own CI job (#13721). The upper bound exists because FastMCP 4.2.6 keeps a stdio server alive after the toolset is dropped (#15162, cap in #15177, lift tracked in #15175).
 - **MCP protocol versions.** `mcp` 2.3.0 lists the handshake revisions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` and one modern revision, `2026-07-28` (`mcp_types/version.py`). A modern session has no `initialize` handshake: `Client.initialize_result` is `None`, there is no `logging/setLevel`, a server sends `list_changed` only while it handles a request, or on a `subscriptions/listen` stream the client opened, which `MCPToolset` does not open (#16369), and a server asks for sampling or elicitation by ending the tool call with an `InputRequiredResult` ([docs/mcp/client.md](../docs/mcp/client.md)).
@@ -59,12 +59,15 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 ### Validation, retries and deferral
 
+- Call `args_validator` with the tool's positional arguments intact, including positional-only parameters and `*args` (#16231). See `test_args_validator_positional_only_tool` and `test_args_validator_var_positional_tool` in `tests/test_tools.py`.
+- Exhausting tool retries raises `ToolRetriesExceeded`. Exhausting output retries raises `OutputRetriesExceeded` (#15863).
 - Retries are counted per tool name, in `ToolManager`, against the tool's own `max_retries`. A step carries a failed tool's count forward and clears it when the tool succeeds (`ToolManager.for_run_step`).
 - `ModelRetry` and argument `ValidationError` become a retried tool return and spend the budget. A `ValidationError` the tool body raises is currently handled the same way, which #16349 questions. `ToolFailed` becomes a failed tool return and spends none (#5585). Any other exception ends the run unless a capability's `on_tool_execute_error` recovers it.
 - Each stage of a call gets its own copy of the arguments (#16654). Arguments re-validate to the same value across a durable boundary (#13434, #14767, #15809), except a revealed `SecretBytes` (#15810).
 - Function tool calls in one batch have unique `tool_call_id`s; a duplicate raises `UnexpectedModelBehavior` before any call runs (#8782).
 - `prepare_tools` governs every tool the availability gate admits, and tools are re-resolved when capability availability moves mid-step (#8071).
 - `max_tool_concurrency` is enforced in `ToolManager`, with a fresh limiter per run unless the caller shares one (#7007).
+- `tool_calls_limit` counts deferred calls approved inline (#16107). When runs share a `RunUsage`, check the limit against calls still in flight as well as completed calls (#17852).
 - A call may be deferred only after its arguments validate: from `args_validator`, `after_tool_validate`, `wrap_tool_validate` after its handler returned, `before_tool_execute` or the tool body. Earlier (`before_tool_validate`, `on_tool_validate_error`) is a `UserError` (#6897, #6951).
 - `requires_approval=True` and external tools defer declaratively through `ToolDefinition.defer`. Two places apply that gate: the graph, before it executes a step's calls (`_ToolCallProcessor._collect_deferred_calls`), and `ToolManager.handle_call()` (#6324). `validate_tool_call()` then `execute_tool_call()`, and `toolset.call_tool()`, do not check it: they run a `requires_approval=True` tool unapproved and raise for an external tool, deferring neither, so a nested dispatcher dispatches through `handle_call()`.
 - `ApprovalRequired` for an external tool is a `UserError`: the run cannot approve a call it does not execute (#12958).
@@ -74,6 +77,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 ### Toolset contract
 
+- Enter a deferred capability's toolsets at load time. An unused capability must not start its toolsets. Treat a failed connection as a load failure (#15792, `tests/test_deferred_capability_toolsets.py`).
 - `for_run()` is called once per run before `__aenter__`; `for_run_step()` at each step. A toolset that returns a new instance from `for_run_step()` owns the lifecycle of what it replaced (`AbstractToolset.for_run_step`, #13326).
 - A wrapper that changes names pushes a name layer with `with_tool_name_layer()` so the inner tool's `prepare` reads its own retry count (#10219).
 - Instructions a wrapper passes on keep the id of the toolset that wrote them (#10909).
@@ -89,6 +93,8 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Handlers that FastMCP keeps alive hold the toolset weakly, and a kept-alive stdio session connects without the ambient `RunContext` or `user_id`, so a dropped toolset stops its server (#14666, #14889).
 - `auth` or `headers` given as a function makes the toolset a template: each run connects through its own copy, and the template never connects (#10846).
 - `MCPToolset` leaves server instructions off by default, because the model reads them with the application's (`'operator'`) authority. With an `id` they use `on_change='append'` (#4123, #10791). The `MCP` capability includes them by default, at the capability's authority, which `with_authority()` lowers (#14457).
+- Count MCP sampling requests and reported usage against the serving run's limits (#15227). Check the request budget before sampling and token and cost limits after recording usage. See `test_in_process_sampling_counts_in_the_run_usage_and_limits` in `tests/test_mcp.py`.
+- `MCPSamplingModel` raises `ModelFeatureUnsupportedError` when asked to use tools (#15494). Don't silently omit them.
 - Sampling on a kept-alive stdio session runs in the run that is making requests when there is exactly one (#15398).
 - A tool whose `_meta.ui.visibility` omits `'model'` is not listed to the model; `call_tool_for_app()` refuses a tool that omits `'app'` (#9862, #10190). The MCP Apps record rides on `ToolReturnPart.metadata['mcp_app']` with no opt-in flag (#10179).
 - `load_mcp_toolsets()` ignores unknown config keys and never honours them (#1374).
@@ -115,7 +121,7 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - **Toolset state shared where it should not be**: `add_tool()` writes toolset defaults onto a shared `Tool` (#12617), a `CombinedToolset` entered twice loses its first exit stack (#15824), deferred capability toolsets entered every step (#15346), a factory's toolset never given `for_run()` / `for_run_step()` (#11266).
 - **MCP lifecycle, cancellation and leaks**: exit in a cancelled scope (#8682), a dropped stdio toolset that keeps its server (#14651, #14829, #15162), `logging/setLevel` on a server without it (#16499), a response hook left on a user's `http_client` (#16366).
 - **MCP list caching**: a `list_changed` lost mid-listing (#14553, #16407), no refresh on `2026-07-28` servers that use `subscriptions/listen` (#16369), cached lists a caller can mutate (#7477, #7505).
-- **MCP sampling**: wrong run or limiter (#14908, #15389, #15087), usage not counted (#15224, #16010, #16038), `MCPSamplingModel` dropping tools or raising on typed text (#14774, #15668).
+- **MCP sampling regressions to guard against**: wrong run or limiter (#14908, #15389, #15087), usage not counted (#15224, #16010, #16038), `MCPSamplingModel` dropping tools or raising on typed text (#14774, #15668).
 - **MCP result mapping**: `return_schema` keeps the `{'result': ...}` wrapper the value loses (#16400), MCP Apps input lost across a durable engine (#16623).
 - **Native tool history round-trip and mapping**: #8582, #10182, #11762, #10284, #16951, #9736, #15148.
 - **Deferred calls, approval and resume**: cut-off deferred calls (#14120), calls deferred while running (#14322, #14940), an approval-gated tool run after deny then approve (#15850), validated arguments missing on some paths (#13690, #13700).
