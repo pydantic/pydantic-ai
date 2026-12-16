@@ -965,8 +965,16 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
             delivered.append(event.enqueue_id)
 
     session = Session(agent, deps=None, on_stream_event=observe)
-    async with editor() as (live, _, _):
+    toolbar = 'fixture-model | context: 1%'
+    async with editor(toolbar=lambda: [('', toolbar)]) as (live, _, _):
         live.steering_status = session.steering_status
+
+        def check_checkpoint(status: str) -> None:
+            rows = live.frame()
+            assert Text.from_ansi(rows[-1]).plain.startswith(toolbar)
+            assert status in '\n'.join(rows[:-1])
+            assert 'new direction' not in '\n'.join(rows)
+
         live.busy_delivery = lambda: mode
         live.steer = session.steer
 
@@ -991,14 +999,15 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
                     assert 's Steer/promote: next checkpoint' in '\n'.join(live.frame())
                     await anyio.lowlevel.checkpoint()
                     live.feed('s')
-                assert 'Checkpoint accepted: new direction' in live.notice
-                live.feed('x')  # A new draft clears the transient acceptance notice.
-                assert 'Checkpoint queued: 1' in '\n'.join(live.frame())
+                    live.feed('x')  # Also cover starting a new draft before delivery.
+                check_checkpoint('Checkpoint queued: 1')
                 assert delivered == [] and len(seen) == 1
             release.set()
             await completed.wait()
             await anyio.wait_all_tasks_blocked()
             assert len(seen) == 1 and not other_completed.is_set()
+            assert not delivered
+            assert ('Checkpoint queued: 1' in '\n'.join(live.frame())) is (mode == 'next-checkpoint')
             other_release.set()
         assert completed.is_set() and other_completed.is_set() and not session.running
         assert len(seen) == 2
@@ -1012,7 +1021,11 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
         expected = int(mode == 'next-checkpoint')
         assert prompts.count('new direction') == len(delivered) == expected
         if expected:
-            assert 'Delivered to history: 1' in '\n'.join(live.frame())
+            assert not live.interrupts.active
+            live.paint()
+            check_checkpoint('Delivered to history: 1')
+            assert 'Checkpoint queued' not in '\n'.join(live.frame())
+            assert live.buffer.text == ('x' if older_entries else '')
         assert 'older' not in prompts
         assert any(
             isinstance(part, ToolReturnPart) and part.content == 'tool completed'

@@ -975,8 +975,6 @@ class LivePrompt:
 
     def finish_steering(self, text: str) -> None:
         """Consume a draft only after native steering accepted it, restoring any earlier composer."""
-        if self.busy_delivery() == 'next-checkpoint':
-            self.notice = f'Checkpoint accepted: {" ".join(terminal_text(text).split())}'
         self.delivery.close()
         # The steered text may be an edit of a queued prompt, which then no longer waits for its own turn.
         edited = self._editing is not None
@@ -1201,7 +1199,9 @@ class LivePrompt:
                 ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
             )
             rows.append((accent if index == self._selection else muted) + line + reset)
-        rows.append(muted + '─' * width + reset)
+        # Use the session's current delivery state, not a notice that survives until the next key.
+        status = truncate(self.steering_status(), width)
+        rows.append(muted + status + '─' * max(0, width - visible_length(status)) + reset)
         if pinned:
             rows.append(truncate(pinned, width) + reset)
         rows.append(muted + truncate(self._footer(width, muted=muted), width) + reset)
@@ -1308,7 +1308,6 @@ class LivePrompt:
         if self.buffer.search is not None:
             return f'reverse-i-search: {self.buffer.search}'
         notice = self.notice or self.images.notice or self._completion_error
-        status = self.steering_status()
         queued = ''
         # The count is of what can run, so a prompt being edited is not in it.
         if (runnable := self.runnable_prompts()) and (
@@ -1320,8 +1319,6 @@ class LivePrompt:
             if notice
             else ''.join((theme.sgr(style) if style else muted) + _toolbar_text(text) for style, text in self.toolbar())
         )
-        if status:
-            footer = f'{status} | {footer}'
         # Cut the notice or toolbar, not the queue count after it.
         footer = truncate(footer, max(0, width - visible_length(queued)))
         # A cut can drop a link's end, which would link the rest of the row.

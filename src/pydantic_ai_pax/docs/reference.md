@@ -1868,9 +1868,9 @@ the prompt to the active run through native steering, without cancelling current
 work. It waits for current tool work, including parallel tools and explicit
 approval questions, then reaches the next feasible model request. If a response
 would end the run, native enqueue requests another response. It cannot change a
-request already sent. **Checkpoint accepted** means Pax took the draft, not that
-the model has seen it. **Checkpoint queued** counts prompts still waiting for
-inclusion. **Delivered to history** means they joined the run history, not that
+request already sent. The line below the draft shows checkpoint status without
+replacing the model footer. **Checkpoint queued** counts accepted prompts still
+waiting for inclusion. **Delivered to history** means they joined the run history, not that
 the provider acknowledged them. If the run stops first, **Not delivered** tells
 you to recall and retry. A refused draft stays editable with the reason shown.
 This never answers a question or approves a tool.
