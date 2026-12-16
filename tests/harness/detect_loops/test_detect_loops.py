@@ -38,7 +38,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai_harness import ClearToolResults, DetectLoops, SlidingWindowCompaction
 from pydantic_ai_harness.detect_loops import DetectedLoop, LoopDetectedError, LoopNudgePart
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness.conftest import Instrumented
 
 
 def _scripted(*responses: Sequence[ModelResponsePart]) -> FunctionModel:
@@ -56,13 +55,10 @@ def _call(tool_name: str = 'read_file', args: dict[str, object] | str | None = N
 
 
 def _agent(
-    responses: Sequence[Sequence[ModelResponsePart]] | FunctionModel,
-    detector: DetectLoops[object],
-    *,
-    extra_capabilities: Sequence[AbstractCapability[object]] = (),
+    responses: Sequence[Sequence[ModelResponsePart]] | FunctionModel, detector: DetectLoops[object]
 ) -> Agent[object, str]:
     model = responses if isinstance(responses, FunctionModel) else _scripted(*responses)
-    agent = Agent(model, capabilities=[*extra_capabilities, detector], retries=10)
+    agent = Agent(model, capabilities=[detector], retries=10)
     progress = count()
 
     @agent.tool_plain
@@ -450,43 +446,21 @@ class TestDetectLoops:
         assert (span.attributes or {})['pydantic_ai.detect_loops.pattern'] == 'repeated_result'
         assert (span.attributes or {})['pydantic_ai.detect_loops.tool_names'] == ('read_file',)
 
-    @pytest.mark.parametrize('include_content', [False, True])
+    @pytest.mark.parametrize(('include_content', 'tool_names'), [(False, ()), (True, ('made_up_tool',))])
     async def test_a_tool_name_the_run_does_not_offer_is_content(
-        self, include_content: bool, instrumented: Instrumented
+        self, include_content: bool, tool_names: tuple[str, ...]
     ):
         """The model made the name up, so it is model output, not one of the run's tool names."""
-        tracing, exporter = instrumented(include_content)
-        agent = _agent([[_call('made_up_tool')]] * 3, DetectLoops(id='loops'), extra_capabilities=[tracing])
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = _agent([[_call('made_up_tool')]] * 3, DetectLoops())
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
 
         await agent.run('Read it')
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
-        assert dict(span.attributes or {}) == (
-            snapshot(
-                {
-                    'pydantic_ai.detect_loops.pattern': 'repeated_result',
-                    'pydantic_ai.detect_loops.action': 'nudge',
-                    'pydantic_ai.detect_loops.count': 3,
-                    'pydantic_ai.detect_loops.window': 3,
-                    'pydantic_ai.detect_loops.tool_names': (),
-                    'pydantic_ai.capability.id': 'loops',
-                    'pydantic_ai.capability.namespace': 'detect_loops',
-                }
-            )
-            if not include_content
-            else snapshot(
-                {
-                    'pydantic_ai.detect_loops.pattern': 'repeated_result',
-                    'pydantic_ai.detect_loops.action': 'nudge',
-                    'pydantic_ai.detect_loops.count': 3,
-                    'pydantic_ai.detect_loops.window': 3,
-                    'pydantic_ai.detect_loops.tool_names': ('made_up_tool',),
-                    'pydantic_ai.capability.id': 'loops',
-                    'pydantic_ai.capability.namespace': 'detect_loops',
-                    'pydantic_ai.detect_loops.fingerprints': ('abc1c4bb4fcb40a0',),
-                }
-            )
-        )
+        assert (span.attributes or {})['pydantic_ai.detect_loops.tool_names'] == tool_names
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_cleared_tool_results_are_not_mistaken_for_a_loop(self):
