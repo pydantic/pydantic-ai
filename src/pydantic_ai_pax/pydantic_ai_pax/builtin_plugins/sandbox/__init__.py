@@ -699,9 +699,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             case _:
                 raise ValueError(f'Usage: /workspace [{" | ".join(PROVIDERS)} | bubblewrap [on | off] | delete]')
 
-    async def computer_use_command(self, args: list[str]) -> str:
-        return await self._computer_use_cmd.run(args)
-
     async def _toggle_computer_use(self) -> str:
         on = self._armed() if self.current() is None else self._on()
         return await self._computer_use(on=not on)

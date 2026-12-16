@@ -387,6 +387,12 @@ def plugin_of(loaded: LoadedPlugin[None]) -> SandboxPlugin:
     return loaded.plugin
 
 
+async def computer_use(plugin: SandboxPlugin, args: list[str]) -> str:
+    """Run `/computer-use` the way the shell does."""
+    [command] = [command for command in plugin.get_commands() if command.name == 'computer-use']
+    return await command.run(args)
+
+
 def worked_in(ref: WorkspaceRef) -> list[ModelRequest | ModelResponse]:
     """A history whose one turn ran in the workspace `ref` names."""
     return [
@@ -3579,11 +3585,11 @@ async def test_a_computer_use_record_carries_the_trust_the_sandbox_is_held_to(
     session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=checkout)
     session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
     loaded.host.conversation = session
-    await plugin_of(loaded).computer_use_command(['on'])
+    await computer_use(plugin_of(loaded), ['on'])
     await plugin_of(loaded).command(['fake'])
     await session.prompt('go')
 
-    await plugin_of(loaded).computer_use_command(['off'])
+    await computer_use(plugin_of(loaded), ['off'])
 
     last = session.messages[-1]
     assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: False, SANDBOX_AUTHORITY: 'none'}
