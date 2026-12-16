@@ -267,10 +267,12 @@ def test_sibling_file_positions_copy_the_container_once():
 
 def test_a_listed_path_without_a_file_loads_as_data():
     """A listed path that names nothing in the output, or something that isn't a file, leaves the data as it is."""
-    content = ['x', {'kind': 'image-url'}, {'n': 1}, [_FILE_SHAPES['image-url']]]
+    content = ['x', {'kind': 'image-url'}, {'n': 1}, [_FILE_SHAPES['image-url']], {'7': 'seven'}]
     positions: list[JsonValue] = [
         ['content', 9],
         ['content', 0],
+        ['content', 0, 'below-a-string'],
+        ['content', 4, 7],
         ['content', 1],
         ['content', 2, 'missing'],
         ['content', 'not-an-index'],
@@ -285,6 +287,20 @@ def test_a_listed_path_without_a_file_loads_as_data():
     loaded = ModelMessagesTypeAdapter.validate_python(_stored_part(content, file_positions=positions))
 
     assert message_part(loaded, ToolReturnPart).content == content
+
+
+@pytest.mark.parametrize('key', [1.5, (1, 2), True], ids=['float', 'tuple', 'bool'])
+def test_a_file_under_a_key_a_position_cant_name_loads_as_data(key: Any):
+    """A position names keys as strings or integers, so a file a Python-mode dump keeps under any other key isn't
+    listed, and loads back as the mapping it dumped as."""
+    file = ImageUrl('https://example.com/a.png', media_type='image/png')
+    messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('t', {key: file}, tool_call_id='c')])]
+
+    dumped = ModelMessagesTypeAdapter.dump_python(messages)
+
+    assert dumped[0]['parts'][0]['file_positions'] == []
+    loaded = ModelMessagesTypeAdapter.validate_python(dumped)
+    assert message_part(loaded, ToolReturnPart).content == {key: dumped[0]['parts'][0]['content'][key]}
 
 
 # History saved before positions existed
@@ -380,7 +396,7 @@ def test_a_new_dump_of_data_lists_its_file_positions(output: Any):
 )
 def test_a_scalar_dumps_as_before_file_positions(output: Any):
     """A scalar holds no file, so it dumps without `file_positions`, as before, and loads back without a warning."""
-    messages = [ModelRequest(parts=[ToolReturnPart('t', output, tool_call_id='c')])]
+    messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('t', output, tool_call_id='c')])]
 
     dumped = ModelMessagesTypeAdapter.dump_json(messages)
 
@@ -683,9 +699,15 @@ def test_deferred_json_content_drops_client_files_listed_in_a_structured_value()
                 'kind': 'structured-content',
                 'content': 'files',
                 'value': {'uploaded': _FILE_SHAPES['uploaded-file'], 'image': _FILE_SHAPES['image-url']},
-            }
+            },
+            # A value that is itself a file the answer may not send drops the whole item.
+            {'kind': 'structured-content', 'content': 'upload', 'value': _FILE_SHAPES['uploaded-file']},
         ],
-        'file_positions': [['content', 0, 'value', 'uploaded'], ['content', 0, 'value', 'image']],
+        'file_positions': [
+            ['content', 0, 'value', 'uploaded'],
+            ['content', 0, 'value', 'image'],
+            ['content', 1, 'value'],
+        ],
     }
 
     loaded = _RESULTS_ADAPTER.validate_json(json.dumps({'calls': {'c': answer}})).calls['c']

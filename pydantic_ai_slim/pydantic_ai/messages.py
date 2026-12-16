@@ -1426,8 +1426,8 @@ def _record_file(serialized: Any, *, digest: bool = True) -> Any:
     serialized as a file, where it serialized it.
     """
     digests = _dumped_file_digests.get()
-    if digest and digests is not None and isinstance(item := serialized, Mapping):
-        file_digest = _file_digest(cast(Mapping[str, Any], item))
+    if digest and digests is not None and (mapping := _as_mapping(serialized)) is not None:
+        file_digest = _file_digest(mapping)
         if file_digest is not None:
             digests.append(file_digest)
     record = _marking_files.get()
@@ -1508,9 +1508,10 @@ class _RecordsContentFiles:
         record = _output_files.get()
         if record is None or _serializing_tool_data.get():
             return handler(value)
-        if info.field_name == self._content_field or (info.field_name == 'content' and isinstance(self, ToolReturn)):
+        content_field = self._content_field
+        if info.field_name == content_field or (info.field_name == 'content' and isinstance(self, ToolReturn)):
             record.holds_data |= not isinstance(value, str | int | float | bool | None)
-        if info.field_name == self._content_field:
+        if info.field_name == content_field:
             record.records_digests = not isinstance(value, str | int | float | bool | None)
             # The record earlier versions read holds every file item serialized in the output, those of a result
             # nested in it too, as they wrote it.
@@ -1603,8 +1604,7 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(tokens[2])
             _positions_required.reset(tokens[1])
             _output_as_data.reset(tokens[0])
-        if isinstance(tool_return := result, ToolReturn):
-            tool_return.content = content
+        _restore_tool_return_content(result, content)
         return result
 
     @staticmethod
@@ -1647,6 +1647,17 @@ class _RecordsContentFiles:
         finally:
             _output_as_data.reset(tokens[1])
             _loaded_file_digests.reset(tokens[0])
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any] | None:
+    """`value` if it's a mapping, else `None`, without narrowing `value` itself to a partially unknown mapping."""
+    return cast(Mapping[str, Any], value) if isinstance(value, Mapping) else None
+
+
+def _restore_tool_return_content(result: Any, content: Any) -> None:
+    """Give a `ToolReturn` the `content` it was validated without; leave any other result as it is."""
+    if isinstance(result, ToolReturn):
+        result.content = content
 
 
 def _is_path_key(key: Any) -> bool:
@@ -1763,13 +1774,12 @@ class _FilePositions:
         positions.listed = True
 
     def load(self, node: Any) -> Any:
-        if self.listed and isinstance(listed := node, Mapping):
-            item = cast(Mapping[str, Any], listed)
-            if not _has_extra_file_keys(item):
-                try:
-                    return _file_item_ta.validate_python(item)
-                except pydantic.ValidationError:
-                    pass  # A stale position can point at plain data.
+        item = _as_mapping(node) if self.listed else None
+        if item is not None and not _has_extra_file_keys(item):
+            try:
+                return _file_item_ta.validate_python(item)
+            except pydantic.ValidationError:
+                pass  # A stale position can point at plain data.
         if not self.children:
             return node
         if isinstance(node, list | tuple):
