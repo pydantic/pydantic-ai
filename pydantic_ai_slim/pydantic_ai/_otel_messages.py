@@ -134,6 +134,11 @@ class ThinkingPart(_IdentifiedPart):
     content: NotRequired[str]
 
 
+def thinking_part(content: str, *, include_content: bool) -> ThinkingPart:
+    """A thinking part, with its `content` only when content is included."""
+    return ThinkingPart(type='thinking', content=content) if include_content else ThinkingPart(type='thinking')
+
+
 MessagePart: TypeAlias = 'TextPart | ToolCallPart | ToolCallResponsePart | MediaUrlPart | UriPart | FilePart | BinaryDataPart | BlobPart | ThinkingPart'
 
 

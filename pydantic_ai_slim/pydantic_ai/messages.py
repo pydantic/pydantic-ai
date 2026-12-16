@@ -1728,10 +1728,11 @@ def _convert_media_url_to_otel_part(
             uri_part['uri'] = part.url
         return uri_part
     else:
-        media_url_part = _otel_messages.MediaUrlPart(type=part.kind)
-        if settings.include_content:
-            media_url_part['url'] = part.url
-        return media_url_part
+        return (
+            _otel_messages.MediaUrlPart(type=part.kind, url=part.url)
+            if settings.include_content
+            else _otel_messages.MediaUrlPart(type=part.kind)
+        )
 
 
 def _convert_uploaded_file_to_otel_part(
@@ -6756,10 +6757,7 @@ class ModelResponse:
             if isinstance(part, TextPart):
                 parts.append(_otel_messages.text_part(part.content, include_content=settings.include_content))
             elif isinstance(part, ThinkingPart):
-                thinking_part = _otel_messages.ThinkingPart(type='thinking')
-                if settings.include_content:
-                    thinking_part['content'] = part.content
-                parts.append(thinking_part)
+                parts.append(_otel_messages.thinking_part(part.content, include_content=settings.include_content))
             elif isinstance(part, FilePart):
                 parts.append(
                     _convert_binary_to_otel_part(part.content.media_type, lambda p=part: p.content.base64, settings)
