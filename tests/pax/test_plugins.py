@@ -59,6 +59,7 @@ from pydantic_ai_pax.plugins import (
     prepare_plugin,
     sign_in,
 )
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
@@ -170,6 +171,14 @@ def test_a_generic_settings_model_is_specialized_by_the_plugin(plugin: type[Plug
 def test_an_unknown_scope_is_refused(scope: str) -> None:
     with pytest.raises(ValueError, match=rf"^Bad.scope must be 'session' or 'process', not '{scope}'.$"):
         type('Bad', (Plugin,), {'scope': scope})
+
+
+@pytest.mark.parametrize(
+    'credentials', [KeySlot('bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
+)
+def test_credentials_that_are_not_key_slots_or_sign_ins_are_refused(credentials: object) -> None:
+    with pytest.raises(TypeError, match=r'^Bad.credentials must be a tuple of `KeySlot`s and sign-ins'):
+        type('Bad', (Plugin,), {'credentials': credentials})
 
 
 def test_settings_that_are_not_a_model_are_refused() -> None:
