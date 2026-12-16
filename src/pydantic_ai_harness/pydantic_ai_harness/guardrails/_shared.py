@@ -539,5 +539,7 @@ def trace_approval(
             **decision_attributes(direction, 'approve', guard=guard, position=None, tool_name=tool_name),
             'gen_ai.tool.call.id': tool_call_id,
         },
-        content={'pydantic_ai.guardrail.arguments': to_json(args).decode()} if ctx.trace_include_content else None,
+        content={'pydantic_ai.guardrail.arguments': to_json(args, fallback=str).decode()}
+        if ctx.trace_include_content
+        else None,
     )

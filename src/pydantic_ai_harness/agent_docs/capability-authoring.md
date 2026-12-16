@@ -444,7 +444,7 @@ Content:
 - `content=` and `attributes=` are built even when nothing is recorded, so pass plain values. When
   building a content value costs something or can raise, such as serializing an object a guard returned
   or a message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
-  `content={'pydantic_ai.guardrail.arguments': to_json(args).decode()} if ctx.trace_include_content else None`. Don't
+  `content={'pydantic_ai.guardrail.arguments': to_json(args, fallback=str).decode()} if ctx.trace_include_content else None`. Don't
   test `span.is_recording()` for this: `record_decision` gives you no span, and a span records when the
   run is traced without content too.
 
