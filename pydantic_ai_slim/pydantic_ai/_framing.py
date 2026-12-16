@@ -1090,14 +1090,17 @@ def _comparable(text: str) -> str:
     skips the folding, and every pass that runs is a C-level one. NFKC reorders each run of combining marks, which
     takes time quadratic in the run's length, so a run longer than `_MAX_COMBINING_RUN` is cut to that length first:
     no tag needs more marks than that on a letter, and the cut leaves the folding linear in the length of the text.
+    Text NFKC would leave as it is, as most accented and non-Latin text is, skips both the cut and NFKC, as matching
+    a long class of marks at every character costs far more than NFKC's own check.
     """
     if not any(char in text for char in _COULD_FOLD_TO_A_TAG):
         return text
     text = _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
     if text.isascii():
         return text
-    text = _long_combining_runs().sub(lambda run: run[0][:_MAX_COMBINING_RUN], text)
-    text = _FORMAT_CHARACTERS.sub('', unicodedata.normalize('NFKC', text)).translate(_CONFUSABLES)
+    if not unicodedata.is_normalized('NFKC', text):
+        text = unicodedata.normalize('NFKC', _long_combining_runs().sub(lambda run: run[0][:_MAX_COMBINING_RUN], text))
+    text = _FORMAT_CHARACTERS.sub('', text).translate(_CONFUSABLES)
     return _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
 
 

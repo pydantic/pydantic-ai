@@ -678,6 +678,19 @@ def test_a_run_of_combining_marks_up_to_the_cap_is_normalized_whole(monkeypatch:
     assert normalized == [text]
 
 
+def test_text_nfkc_leaves_as_it_is_skips_the_cut_and_nfkc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accented and non-Latin text is mostly NFKC-normal already, so it skips matching every character against marks.
+
+    A run of marks NFKC leaves in place can't fold into a tag, so it is matched as it is, however long.
+    """
+    normalized = _recording_normalize(monkeypatch)
+
+    assert lookalike_tags('<system> café Привет 你好') == ['system']
+    assert lookalike_tags('<system' + '\u05b0' * 40 + '>') == []
+
+    assert normalized == []
+
+
 def _only_combining_marks(char: str) -> bool:
     """Whether NFKC's decomposition of `char` holds only marks with a nonzero combining class, the ones it reorders."""
     if unicodedata.combining(char):
