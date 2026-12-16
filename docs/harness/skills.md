@@ -185,6 +185,8 @@ in the tool's result; the run warns about skips only once, at its start.
 
 Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], in the workspace its library is read from. So with a run workspace at `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))` keeps its skills in the catalog, while `Skills('skills')`, read from the run's workspace, offers its skills through `list_skills`; and a `path_authority` entry such as `{'skills/vendored': 'none'}` moves just those skills.
 
+A library you lower yourself, such as `Skills('vendor').with_authority('none')`, keeps its skills loadable with `load_capability`, but their names and descriptions are left out of the catalog too: they reach the model as [framed data](../capabilities/custom.md#lowered-instructions) at the library's authority, like the instructions of a skill it loads.
+
 ## Choose which skills to expose
 
 By default, all discovered skills are included. Use `include` or `exclude` to

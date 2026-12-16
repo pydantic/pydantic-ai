@@ -4764,6 +4764,25 @@ async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Lit
     await Agent(FunctionModel(respond), capabilities=[plugin]).run('hi')
 
 
+async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_stay_distinct():
+    """Lowered ids that only differ in characters a block id can't hold, or past its length, each keep their entry."""
+    ids = ['vendor_plugin', 'vendor plugin', 'v' * 70 + 'a', 'v' * 70 + 'b']
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    plugins = [
+        Capability[object](id=capability_id, defer_loading=True, description=f'Entry {i}.').with_authority('none')
+        for i, capability_id in enumerate(ids)
+    ]
+    await Agent(FunctionModel(respond), capabilities=plugins).run('hi')
+
+    for i, capability_id in enumerate(ids):
+        assert f'{capability_id}: Entry {i}.' in seen[0]
+
+
 async def test_a_hook_loading_a_group_keeps_its_redactions_of_a_lowered_catalog_entry():
     """A hook that loads a deferred group and redacts a lowered deferred capability's catalog entry keeps the redaction.
 

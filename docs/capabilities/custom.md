@@ -537,6 +537,8 @@ print(delta.content, delta.authority)
 #> Prefer the cheapest option. none
 ```
 
+An [on-demand capability](on-demand.md) below `'operator'` is left out of the catalog in the instructions too, since its `id` and `description` are text that lower authority wrote: its catalog entry goes out as a block of framed data at its authority, in the same way, and the model still loads it with `load_capability`.
+
 A container or [wrapper](#wrapping-capabilities) whose subclass overrides `get_instructions()` decides what the model gets: below `'operator'` its text is one lowered block, and at `'operator'` its override replaces a lowered child's own `get_instructions()`, which then aren't sent at all (Pydantic AI warns once), since lowered text never goes out in a higher-authority override. The instructions of the child's toolsets, such as an MCP server's, are still sent as data. To send them as data, leave the child's instructions to the framework rather than merging them into the override.
 
 A realtime session has no channel for such a block, so a lowered capability's instructions aren't sent to one ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/14458)).

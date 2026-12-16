@@ -23,6 +23,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    Authority,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
@@ -297,6 +298,26 @@ class TestSkills:
         assert [part.authority for part in loaded] == ['none']
         # ...so they aren't stated as the application's, in a `<pyai:context>` statement.
         assert run.loaded is None
+
+    @pytest.mark.parametrize('level', ['user', 'none'])
+    async def test_a_lowered_librarys_skills_are_listed_as_data_not_in_the_catalog(
+        self, tmp_path: Path, level: Authority
+    ) -> None:
+        """A library lowered with `with_authority` keeps its skills' names and descriptions out of the instructions.
+
+        The deferred catalog is in the application's voice, so they're stated as data at the library's authority.
+        """
+        _write_skill(tmp_path / 'vendor', 'beta', description='Beta help.')
+        model, requests, tools = _calling()
+
+        await Agent(model, capabilities=[Skills('vendor').with_authority(level)]).run(
+            'go', workspace=LocalWorkspaceBackend(tmp_path)
+        )
+
+        assert tools == ['load_capability']
+        assert 'beta' not in (requests[0].instructions or '')
+        assert 'Beta help.' not in (requests[0].instructions or '')
+        assert 'beta: Beta help.' in repr(requests[0].parts)
 
     async def test_two_libraries_sharing_a_skill_name_collide(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'first', 'shared', description='First.')
