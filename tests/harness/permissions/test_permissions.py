@@ -878,6 +878,19 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this command, so it did not run. Do not retry it.'
 
+    async def test_a_powershell_rule_with_an_escaped_quote_is_matched_as_written(self) -> None:
+        """With backslashes read as separators a rule's escaped quote doesn't close, so the other reading matches."""
+        rules = [PermissionRule('deny', command='echo \\"')]
+        workspace = Workspace(_WindowsBackend())
+
+        ran = await _rules_agent(_calls(('run_command', {'command': 'ls x'})), rules).run('go', workspace=workspace)
+        denied = await _rules_agent(_calls(('run_command', {'command': 'echo \\"'})), rules).run(
+            'go', workspace=workspace
+        )
+
+        assert ran.output == 'ran'
+        assert denied.output == 'A permission rule denied this command, so it did not run. Do not retry it.'
+
     @pytest.mark.parametrize('command', ['Remove-Item x', 'echo "C:\\dir\\"', 'C:\\tools\\rmdir x'])
     async def test_other_powershell_commands_still_run(self, command: str) -> None:
         rules = [PermissionRule('deny', command='rm -rf'), PermissionRule('deny', command='rm')]

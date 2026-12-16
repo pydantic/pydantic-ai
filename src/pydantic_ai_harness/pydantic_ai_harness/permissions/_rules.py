@@ -430,7 +430,12 @@ def _loose_rule(
 
     `rules_slashed` and `command_slashed` read a backslash in the rules or the command as `/`.
     """
-    restrictive = [(rule, _loose(_words(_slashed(rule.command or '', rules_slashed)))) for rule in rules]
+    # A rule's escaped quote, as in `echo \"`, leaves an unclosed quote when slashed, and nothing to match.
+    restrictive = [
+        (rule, rule_words)
+        for rule in rules
+        if (rule_words := _loose(_words(_slashed(rule.command or '', rules_slashed))))
+    ]
     command = _slashed(command, command_slashed)
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
