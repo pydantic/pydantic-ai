@@ -707,7 +707,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 capability_id='docs.example.com',
             ),
             ToolDefinition(
-                name='call_mcp_12a435ec_tool',
+                name='call_mcp_d9298a10_tool',
                 parameters_json_schema={
                     'type': 'object',
                     'properties': {
@@ -727,7 +727,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 capability_id='other',
             ),
             ToolDefinition(
-                name='call_mcp_79f076ab_tool',
+                name='call_mcp_ff777205_tool',
                 parameters_json_schema={
                     'type': 'object',
                     'properties': {
@@ -760,7 +760,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
             'capability:both': ['kept_add'],
         }
     )
-    # The catalog names the server by its id, also when the bridge is named for its `tool_prefix`.
+    # The gate tool is named for the capability's id, also with a `tool_prefix`, and the catalog names the server by it.
     assert {key: catalog['server'] for key, catalog in catalogs.items()} == {
         'capability:docs.example.com': 'docs.example.com',
         'capability:other': 'other',
@@ -792,8 +792,8 @@ async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']]
 
 
-async def test_only_the_hostname_of_a_server_url_reaches_the_gate_tool():
-    """A URL's userinfo, path, query and fragment can hold a credential; only its hostname names the gate."""
+async def test_no_part_of_a_server_url_reaches_the_gate_tool():
+    """A URL's userinfo, path, query and fragment can hold a credential, and even its hostname stays out of the gate."""
     url = 'https://alice:pw-SECRET@mcp.example.com:8443/v1/tok-SECRET/mcp?key=SECRET#frag-SECRET'
     capability = MCP(url, local=docs_server()).with_authority('none')
     received = Received()
@@ -807,8 +807,8 @@ async def test_only_the_hostname_of_a_server_url_reaches_the_gate_tool():
     await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
 
     [[gate]] = received.tools
-    assert gate.name == 'call_mcp_example_com_tool'
-    assert "'mcp.example.com'" in (gate.description or '')
+    assert gate.name == gate_tool_name('mcp.example.com', capability._gate_wording())  # pyright: ignore[reportPrivateUsage]
+    assert 'example' not in gate.name + (gate.description or '')
     sent = json.dumps([tool.__dict__ for tool in received.tools[0]], default=str) + str(seen)
     assert 'SECRET' not in sent and '8443' not in sent and 'alice' not in sent
 
@@ -1037,7 +1037,7 @@ async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_i
     capabilities: list[AbstractCapability[None]] = [capability]
     await Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities).run('Hi')
 
-    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_server_tool']]
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_b3eacd33_tool']]
 
 
 async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools():
@@ -1078,7 +1078,7 @@ async def test_a_capabilitys_tool_prefix_names_the_servers_tools_behind_the_brid
         ModelResponse(
             parts=[
                 ToolCallPart(
-                    'kb_call_mcp_46b42b42_tool',
+                    'call_mcp_46b42b42_tool',
                     {'tool_name': 'kb_add', 'args_json': '{"a": 1, "b": 2}'},
                     tool_call_id='call',
                 )
@@ -1097,16 +1097,16 @@ async def test_a_capabilitys_tool_prefix_names_the_servers_tools_behind_the_brid
     )
     result = await agent.run('hi')
 
-    assert [tool.name for tool in received.tools[0]] == ['kb_call_mcp_46b42b42_tool']
+    # The gate tool is the wrapped `MCP`'s, named for its id: the prefix is on the server's tools.
+    assert [tool.name for tool in received.tools[0]] == ['call_mcp_46b42b42_tool']
     # The catalog lists the name the model must call, which is the one a policy matches.
     assert any('"name": "kb_add"' in str(part.content) for part in statements(result.all_messages()))
-    # ... and the bridge's name as the model sees it, prefix included.
     assert any(
-        '"bridge_tool": "kb_call_mcp_46b42b42_tool"' in str(part.content) for part in statements(result.all_messages())
+        '"bridge_tool": "call_mcp_46b42b42_tool"' in str(part.content) for part in statements(result.all_messages())
     )
     assert ('kb_add', {'a': 1, 'b': 2}) in observer.seen
     assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [
-        ('kb_call_mcp_46b42b42_tool', 3)
+        ('call_mcp_46b42b42_tool', 3)
     ]
 
 
@@ -1235,8 +1235,9 @@ async def test_code_mode_leaves_the_servers_tools_to_the_gate_tool(denied: bool)
     assert ([('add', 3)] if not denied else []) == [(name, r) for name, r in observer.results if name == 'add']
 
 
-async def test_tool_search_defers_and_reveals_the_bridge_as_it_would_a_native_tool():
-    """Tool search defers the bridge, finds it by its own description, and the call then runs the server's tool."""
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_tool_search_reveals_the_servers_tool_through_the_gate_tool():
+    """Tool search defers the server's tool, and once it finds it, the gate tool offers it and the call runs it."""
     received = Received()
     seen: list[set[str]] = []
 
@@ -1245,7 +1246,7 @@ async def test_tool_search_defers_and_reveals_the_bridge_as_it_would_a_native_to
         return tool_defs
 
     responses = [
-        ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['MCP server catalog']}, tool_call_id='s')]),
+        ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['add']}, tool_call_id='s')]),
         bridge_call('add', '{"a": 1, "b": 2}'),
     ]
 
@@ -1265,7 +1266,11 @@ async def test_tool_search_defers_and_reveals_the_bridge_as_it_would_a_native_to
     result = await agent.run('hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == snapshot(
-        [[], ['call_mcp_46b42b42_tool'], ['call_mcp_46b42b42_tool']]
+        [
+            ['search_tools'],
+            ['search_tools', 'call_mcp_46b42b42_tool'],
+            ['search_tools', 'call_mcp_46b42b42_tool'],
+        ]
     )
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
     assert all('add' in names for names in seen)
@@ -1310,7 +1315,16 @@ class RebuildTools(AbstractCapability[None]):
 
 async def test_a_wrapper_that_rebuilds_the_servers_tool_keeps_it_behind_the_gate_tool():
     """The authority is on the definition, so a wrapper that rebuilds the `ToolsetTool` around it can't lose it."""
-    agent, received = bridged_run(RebuildTools())
-    await agent.run('hi')
+    received = Received()
 
-    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']] * 2
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    capabilities: list[AbstractCapability[None]] = [
+        MCP(local=docs_server(), id='docs').with_authority('none'),
+        RebuildTools(),
+    ]
+    await Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities).run('hi')
+
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']]

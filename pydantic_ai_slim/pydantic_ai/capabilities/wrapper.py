@@ -27,6 +27,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._on_event import collect_on_event_methods, marked_listens_to
@@ -309,6 +310,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         self.wrapped._prepare_run_context(ctx)
+
+    def _gate_wording(self) -> GateWording:
+        # The gate tool is the wrapped capability's: `PrefixTools` around an `MCP` still offers an MCP server's tools.
+        return self.wrapped._gate_wording()
 
     def _prepare_event_dispatch(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
         self.wrapped._prepare_event_dispatch(ctx, event)
