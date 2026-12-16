@@ -881,6 +881,18 @@ class TestUserLevelSkills:
         assert _tool_results(requests) == [
             "The instructions of skill 'alpha' follow this result, attached from the user's file."
         ]
+        [loaded_in] = [
+            request
+            for request in requests
+            if any(isinstance(part, ToolReturnPart) and part.tool_name == 'load_skill' for part in request.parts)
+        ]
+        result_at = next(i for i, part in enumerate(loaded_in.parts) if isinstance(part, ToolReturnPart))
+        skill_at = next(
+            i
+            for i, part in enumerate(loaded_in.parts)
+            if any(text.startswith('<skill>') for text in _framed([ModelRequest(parts=[part])]))
+        )
+        assert result_at < skill_at
         messages = result.all_messages()
         listing = _parts_of(messages, SkillListingPart)
         loaded = _parts_of(messages, SkillPart)
