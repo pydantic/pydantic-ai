@@ -5,8 +5,8 @@ from __future__ import annotations
 import importlib.util
 import sys
 from collections.abc import Awaitable, Callable
+from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from functools import cached_property
 from typing import Any, cast
 
 import anyio.to_thread
@@ -15,9 +15,12 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import TextContent, ToolCallPart, ToolReturn
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
+from pydantic_ai_harness._tool_names import SelectorCoverage
+from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -183,6 +186,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'prompt_injection'
+
     defense: PromptDefense | None = None
     """An optional custom `stackone_defender.PromptDefense` to classify with.
 
@@ -207,7 +212,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     Cannot be combined with `defense`; configure Tier 2 on the `PromptDefense` instead.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability classifies. Non-matching tools always pass through."""
 
     on_detection: OnDetection[AgentDepsT] | None = None
@@ -219,7 +224,12 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
+    tool_filter: ToolSelector[AgentDepsT] | None = None
+    """Deprecated: renamed to `tools`."""
+
     _defense: PromptDefense = field(init=False, repr=False)
+    _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
+    _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and `defense`'s
     # `PromptDefense` has no JSON schema, so only the bare `'PromptInjectionDefender'` is published.
@@ -233,9 +243,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         defer_loading: bool = False,
         block_high_risk: bool | None = None,
         semantic_detection: bool = False,
-        tool_filter: SerializableToolSelector = 'all',
+        tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
+        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -245,9 +256,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             defer_loading=defer_loading,
             block_high_risk=block_high_risk,
             semantic_detection=semantic_detection,
-            tool_filter=tool_filter,
+            tools=tools,
             on_detection=on_detection,
             blocked_message=blocked_message,
+            tool_filter=tool_filter,
         )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -255,6 +267,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
+        self.tools, self.tool_filter = (
+            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
+            None,
+        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
@@ -295,16 +311,19 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 enable_tier2=self.semantic_detection,
             )
 
-    @cached_property
+    @property
     def _classifier_runtime_installed(self) -> bool:
         """Whether the optional dependencies the semantic classifier loads with are installed.
 
         Probed on first use rather than at construction, which can happen away from the worker that classifies,
-        and only once, since searching the import path is file I/O.
+        and only once, since searching the import path is file I/O. `_probe` is shared with per-run copies.
         """
-        return _has_onnx_runtime() and all(
-            importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy')
-        )
+        if not self._probe:
+            self._probe.append(
+                _has_onnx_runtime()
+                and all(importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy'))
+            )
+        return self._probe[0]
 
     def get_ordering(self) -> CapabilityOrdering:
         """Classify closest to tool execution, before other capabilities reshape the result."""
@@ -319,6 +338,27 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     async def _warmup(self, ctx: RunContext[AgentDepsT]) -> None:
         await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> PromptInjectionDefender[AgentDepsT]:
+        """Count this run's tools and matches apart from other runs'."""
+        run = copy(self)
+        run._coverage = SelectorCoverage()
+        return run
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Note the tools offered this step, unchanged."""
+        self._coverage.offered.update(tool_def.name for tool_def in tool_defs)
+        return tool_defs
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        """Warn about a listed tool name the run never had, and record the matched count."""
+        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        return result
+
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        """Report a failed run's coverage too, then let the error propagate."""
+        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        raise error
+
     async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -329,8 +369,9 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Classify each model-visible part; withhold the whole result when any part is blocked."""
-        if not await matches_tool_selector(self.tool_filter, ctx, tool_def):
+        if not await matches_tool_selector(self.tools, ctx, tool_def):
             return result
+        self._coverage.matched += 1
         payloads = [_payload(value) for value in _model_visible_values(result)]
         # A supplied defense may run Tier 2 or Tier 3, which can't run in workflow code either.
         if self.semantic_detection or self.defense is not None:

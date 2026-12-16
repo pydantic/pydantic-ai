@@ -1,6 +1,7 @@
 """The `/model add` menu: pick the model for the next prompt, or edit one model's settings."""
 
 import os
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -17,7 +18,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+from pydantic_ai_pax.models import COMPATIBLE, compatible, github_copilot, openrouter
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
@@ -34,12 +35,14 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
-_HINT = 'type to filter - Enter add and use model - Tab settings - Esc close'
+_HINT = 'Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-_CONNECTS = ('github-copilot', 'openrouter', 'vllm')
+_CONNECTS = ('github-copilot', 'openrouter', *COMPATIBLE)
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
 
 
@@ -276,23 +279,19 @@ class ModelMenu:
 
     def build(self, initial: int = 0) -> Menu:
         """The model list, opened on the current model."""
-        return (
+        builder = (
             MenuBuilder('Models')
             .style(markdown_style())
-            .items(self.items())
-            .searchable()
+            .items(self.items() or [MenuItem('No models for this provider.', disabled=True)])
             .initial_index(min(initial, max(len(self.models) - 1, 0)))
             .preview(self.details)
-            .on_key(Key.TAB, self.settings_marker)
-            .on_key('ctrl-s', self.settings_marker)
-            .footer_hint(_HINT)
-            .key_source(menu_key)
-            .build()
         )
+        hotkeys = {Key.TAB: self.settings_marker, 'ctrl-s': self.settings_marker}
+        return slash_search(builder, footer=_HINT, key_source=menu_key, hotkeys=hotkeys)
 
-    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult:
-        """Tab: hand the model back to the loop tagged for its settings editor."""
-        return MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
+    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult | None:
+        """Tab: hand the model back to the loop tagged for its settings editor; a placeholder row has none."""
+        return None if item.disabled else MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
 
     def choose(self, name: str) -> str:
         """Make `name` the model for the next prompt."""
@@ -314,16 +313,13 @@ class ModelMenu:
         """Choose a provider before browsing its models."""
         providers = self.providers()
         current = provider_of(self.current or '')
-        return (
+        builder = (
             MenuBuilder('Providers')
             .style(markdown_style())
             .items([MenuItem(provider, value=provider) for provider in providers])
-            .searchable()
             .initial_index(providers.index(current) if current in providers else 0)
-            .footer_hint('type to filter - Enter browse models - Esc close')
-            .key_source(menu_key)
-            .build()
         )
+        return slash_search(builder, footer='Enter browse models - Esc close', key_source=menu_key)
 
     def for_provider(self, provider: str) -> 'ModelMenu':
         """Browse one provider without changing the active model."""
@@ -427,7 +423,7 @@ async def _connect(
     if provider == 'openrouter':
         result = await openrouter.connect(context, [], console=console)
     else:
-        result = await vllm.connect(context, [])
+        result = await compatible.connect(context, provider)
     if result == 'Connection cancelled.':
         return None
     return '\n'.join([*messages, result])
@@ -464,7 +460,7 @@ class _OpenSettings(Exception):
 async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
     """`/model add` through `Dialogs`: a provider, one of its catalog models, and its account, then select it.
 
-    Providers that connect first (GitHub Copilot, OpenRouter, vLLM) sign in or ask for an address in the
+    Providers that connect first (GitHub Copilot, OpenRouter, OpenAI- and Anthropic-compatible servers) sign in or ask for an address in the
     terminal, so they are left to `/model add` there.
     """
     from pydantic_ai_pax.ui.menus.accounts_menu import account_options
@@ -477,7 +473,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
             title='Add a model: provider',
             options=[Option(value=name, label=name) for name in providers],
             current=provider if provider in providers else None,
-            description='Connect GitHub Copilot, OpenRouter, or vLLM with /model add in the terminal.',
+            description='Connect GitHub Copilot, OpenRouter, or a compatible server with /model add in the terminal.',
         )
         if picked is None:
             return []
@@ -536,11 +532,47 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
+    source = ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True)
     return SettingsMenu(
-        source=ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True),
-        actions={'custom_params': partial(edit_custom_params, store=store, model=model)},
+        source=source,
+        actions={
+            'api_key': key_action(partial(_select_api_key, source)),
+            'custom_params': partial(edit_custom_params, store=store, model=model),
+        },
         searchable=False,
     )
+
+
+async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
+    """Choose a saved key, or create and select one, for this model."""
+    rows = await to_thread.run_sync(source.rows)
+    row = next((row for row in rows if row.key == 'api_key'), None)
+    if row is None:
+        raise ValueError('This model takes no API key from /model settings.')
+    current = await to_thread.run_sync(source.current, row)
+    chosen = await dialogs.choose(
+        title='Choose API Key',
+        options=[
+            *(Option(value=name, label=name) for name in row.choices),
+            Option(value=ADD, label='Add an API key'),
+        ],
+        current=current,
+    )
+    if chosen is None:
+        return ''
+    messages: list[str] = []
+    if chosen == ADD:
+        created = await create_key(dialogs)
+        if created is None:
+            return ''
+        chosen, message = created
+        messages.append(message)
+    try:
+        messages.append(await to_thread.run_sync(source.apply, row, chosen))
+    except (OSError, sqlite3.Error) as exc:
+        messages.append(f'Could not select API key `{chosen}` for `{source.model}`. Try again in `/model settings`.')
+        raise ValueError('\n'.join(messages)) from exc
+    return '\n'.join(messages)
 
 
 def configurable_models(context: CommandContext) -> list[str]:
@@ -554,25 +586,26 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
     """Choose a model to configure without changing the active run model."""
     names = configurable_models(context)
 
-    return (
+    builder = (
         MenuBuilder('Model Settings - Select a Model')
         .style(markdown_style())
         .items(
             [MenuItem(name, value=name) for name in names]
             or [MenuItem('No models added. Use /model add first.', disabled=True)]
         )
-        .searchable()
         .list_width(40)
         .initial_index(names.index(current) if current in names else 0)
         .preview(
-            lambda item: model_settings_summary(
-                store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+            lambda item: (
+                ''
+                if item.disabled
+                else model_settings_summary(
+                    store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+                )
             )
         )
-        .footer_hint('type filter - Enter configure - Esc exit')
-        .key_source(menu_key)
-        .build()
     )
+    return slash_search(builder, footer='Enter configure - Esc close', key_source=menu_key)
 
 
 def model_settings_summary(*, store: SettingsStore, model: str, settings_as: str | None = None) -> str:

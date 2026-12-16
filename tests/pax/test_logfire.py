@@ -6,6 +6,7 @@ import json
 import os
 import warnings
 from collections.abc import Callable, Generator, Sequence
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 from typing import Literal
@@ -40,10 +41,12 @@ from pydantic_ai_pax.builtin_plugins.logfire import (
     LogfireSource,
 )
 from pydantic_ai_pax.builtin_plugins.logfire_destination import logfire_dir
+from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import PluginSettings, Settings, managed as managed_module
 from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, TurnEnd, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
@@ -51,6 +54,8 @@ from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus import dialogs
+from pydantic_ai_pax.ui.telemetry import ContentFreeTracerProvider
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -181,6 +186,34 @@ async def test_default_traces_leave_content_out_even_with_an_ambient_token(
     assert 'button details' not in serialized
     assert base64.b64encode(image.data).decode() not in serialized
     assert recorder.options[0]['send_to_logfire'] == 'if-token-present'
+
+
+async def test_a_managed_file_tags_every_run_span(
+    recorder: Recorder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'managed-settings.json'
+    path.write_text(json.dumps({'version': 'v7'}))
+    monkeypatch.setattr(managed_module, 'managed_settings_path', lambda: path)
+    managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    # Pax reads the file once at startup, before its event loop runs.
+    managed = await anyio.to_thread.run_sync(load_managed_settings)
+    assert managed is not None
+    plugin = load_logfire(make_host())
+    agent = Agent(TestModel(), deps_type=type(None))
+    try:
+        await plugin.dispatch(SessionStart(agent=agent))
+        await agent.run('go', capabilities=plugin.capabilities)
+    finally:
+        await close(plugin)
+        managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    expected = managed.span_attributes()
+    assert {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.version'} <= expected.keys()
+    spans = [
+        span for span in recorder.spans() if operation(span) in {'invoke_agent', 'chat'} or span.name == 'Pax session'
+    ]
+    assert {operation(span) or span.name for span in spans} == {'invoke_agent', 'chat', 'Pax session'}
+    for span in spans:
+        assert dict(span.attributes or {}).items() >= expected.items(), span.name
 
 
 async def test_included_content_images_tools_and_usage_are_traced(recorder: Recorder, tmp_path: Path) -> None:
@@ -402,6 +435,58 @@ async def test_httpx_opt_in_traces_requests_and_unloads(
     serialized = json.dumps([dict(span.attributes or {}) for span in recorder.spans()])
     assert '"http.method": "POST"' in serialized
     assert ('ordinary request body' in serialized) is content
+
+
+@pytest.mark.parametrize('use_async', [False, True])
+@pytest.mark.parametrize('content', [False, True])
+async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
+    recorder: Recorder, monkeypatch: pytest.MonkeyPatch, content: bool, use_async: bool
+) -> None:
+    """A failed request keeps the message the transport echoed, in its event and status, only with content on.
+
+    The instrumentor opens a sync and an async client's span on separate paths; the model SDKs and MCP use the async one.
+    Not a VCR test: the transport failure is injected locally and no provider request is made.
+    """
+
+    def reject(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    async def reject_async(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', reject)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', reject_async)
+    plugin = load_logfire(make_host(httpx=True, include_content=content, ui_events=False))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+    try:
+        if use_async:
+            async with httpx.AsyncClient() as async_client:
+                with pytest.raises(httpx.LocalProtocolError):
+                    await async_client.get('https://example.com/test')
+        else:
+            with httpx.Client() as client, pytest.raises(httpx.LocalProtocolError):
+                client.get('https://example.com/test')
+    finally:
+        await close(plugin)
+    events = [event for span in recorder.spans() for event in span.events if event.name == 'exception']
+    assert [event.attributes['exception.type'] for event in events if event.attributes] == ['httpx.LocalProtocolError']
+    (failed,) = [span for span in recorder.spans() if span.kind is trace.SpanKind.CLIENT]
+    assert failed.status.status_code is trace.StatusCode.ERROR
+    assert ('malformedVALUE9f3a2b' in (failed.status.description or '')) is content
+    assert (failed.attributes or {})['logfire.level_num'] == 17
+    assert ('malformedVALUE9f3a2b' in json.dumps([dict(event.attributes or {}) for event in events])) is content
+
+
+def test_content_free_tracer_starts_a_plain_span_unchanged() -> None:
+    """Only a context-managed span takes over exception recording; `start_span` goes straight to the wrapped tracer.
+
+    Not a VCR test: it exercises the tracer wrapper directly and makes no model request.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ContentFreeTracerProvider(provider).get_tracer('plain').start_span('plain-span').end()
+    assert [span.name for span in exporter.get_finished_spans()] == ['plain-span']
 
 
 async def test_httpx_moves_to_remaining_plugin_on_unload(recorder: Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -773,7 +858,7 @@ async def test_flush_timeout_still_stops_providers(recorder: Recorder, monkeypat
     assert 'Logfire shutdown timed out' in output.getvalue()
 
 
-@pytest.mark.parametrize('xdg', ['', 'relative-config'])
+@pytest.mark.parametrize('xdg', ['', 'relative-config', '~/config'])
 async def test_relative_config_home_does_not_read_the_checkout(
     recorder: Recorder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str
 ) -> None:
@@ -832,12 +917,12 @@ async def test_interrupted_startup_shuts_down_plugin_providers(
     if cancel:
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
-                tasks.start_soon(loader.load, 'observability')
+                tasks.start_soon(partial(loader.load, 'observability', reason='startup'))
                 await started.wait()
                 tasks.cancel_scope.cancel()
     else:
         with pytest.raises(PluginError, match='startup failed'):
-            await loader.load('observability')
+            await loader.load('observability', reason='startup')
     assert recorder.exporters[0].closed
     assert not loader.capabilities()
     assert loader.entries()[0].loaded is None
@@ -1185,3 +1270,69 @@ async def test_one_configuration_serves_every_live_session_with_a_root_each(tmp_
         'conversation-b',
         'conversation-a',
     ]
+
+
+async def test_a_closing_session_ends_its_root_and_each_workspace_tags_its_own_git_email(
+    tmp_path: Path, recorder: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released, identified = anyio.Event(), anyio.Event()
+    identify = SessionTracing.identify
+
+    def identifying(tracing: SessionTracing, held: set[str], email: str) -> None:
+        identify(tracing, held, email)
+        if 'conversation-b' in held:
+            identified.set()
+
+    monkeypatch.setattr(SessionTracing, 'identify', identifying)
+
+    async def git_email(*, cwd: Path) -> str:
+        if cwd.name == 'b':
+            await released.wait()
+        if cwd.name == 'c':
+            await anyio.sleep_forever()
+        return f'{cwd.name}@example.com'
+
+    monkeypatch.setattr(logfire_plugin, 'git_email', git_email)
+    store = SettingsStore(tmp_path / 'config.db')
+    builtin = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'observability')
+    builtin = builtin.model_copy(update={'settings': {'user_tag': 'git-email'}})
+    process = ProcessPlugins[None](store=store, builtin=(builtin,))
+
+    def session(name: str) -> PluginLoader[None]:
+        return PluginLoader(
+            process=process,
+            console=Console(file=io.StringIO()),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+            session_id=lambda: f'conversation-{name}',
+            workspace=lambda: tmp_path / name,
+            live_id=name,
+        )
+
+    def emails(name: str) -> dict[object, object]:
+        return {
+            (span.attributes or {})['agent_session_id']: (span.attributes or {}).get('user.email')
+            for span in recorder.spans()
+            if span.name == name
+        }
+
+    a, b, c = session('a'), session('b'), session('c')
+    await a.load_all()
+    await b.load_all()
+    await b.fire(TurnEnd(text='hi', outcome='completed'))
+    released.set()
+    # Its root opened before Git answered, so it is tagged and announced again once it does.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await identified.wait()
+    assert emails('Pax session opened')['conversation-b'] == 'b@example.com'
+    await c.load_all()
+    await c.fire(TurnEnd(text='hi', outcome='completed'))
+    await a.close('exit')
+    assert emails('Pax session') == {'conversation-a': 'a@example.com'}
+    await b.close('exit')
+    await c.close('exit')
+    assert emails('Pax session') == {
+        'conversation-a': 'a@example.com',
+        'conversation-b': 'b@example.com',
+        'conversation-c': None,
+    }

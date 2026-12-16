@@ -1,5 +1,6 @@
 import { memo, useContext } from 'react'
 import { cell } from '../code'
+import { basename } from '../format'
 import { OpenCardsContext } from '../openCards'
 import { WorkspaceLinkContext } from '../workspaceLink'
 import { highlight } from '../markdown'
@@ -31,7 +32,6 @@ function parseArgs(args: string): Args {
 }
 
 const str = (value: unknown): string => (typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value))
-const base = (path: string) => path.split('/').filter(Boolean).pop() ?? path
 
 export interface Call {
   name: string
@@ -66,7 +66,7 @@ const WORKSPACE_TOOLS: Record<string, [string, string]> = {
 }
 
 /** The workspace an orchestrator tool call works on: its `workspace` argument, or the one `workspace_create` made. */
-export function workspaceOf(item: Item, args: Args): string | null {
+function workspaceOf(item: Item, args: Args): string | null {
   if (!(item.name in WORKSPACE_TOOLS)) return null
   if (typeof args.workspace === 'string' && args.workspace) return args.workspace
   return /^Created workspace (\S+) /.exec(item.text)?.[1] ?? null
@@ -107,13 +107,13 @@ function summarize(item: Item, args: Args, inOrchestrator: boolean): Summary {
     case 'shell':
       return { icon: <TerminalIcon size={14} />, verb: running ? 'Running' : 'Ran', subject: str(args.command), mono: true }
     case 'read_file':
-      return { icon: <FileIcon size={14} />, verb: running ? 'Reading' : 'Read', subject: base(str(args.path)), mono: false }
+      return { icon: <FileIcon size={14} />, verb: running ? 'Reading' : 'Read', subject: basename(str(args.path)), mono: false }
     case 'write_file':
     case 'edit_file':
       return {
         icon: <PencilIcon size={14} />,
         verb: running ? 'Editing' : item.name === 'write_file' ? 'Wrote' : 'Edited',
-        subject: base(str(args.path)),
+        subject: basename(str(args.path)),
         mono: false,
       }
     case 'grep':

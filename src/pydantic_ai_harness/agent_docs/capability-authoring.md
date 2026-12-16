@@ -326,7 +326,9 @@ convenient: a reason like "one per rooted directory" is wrong if the toolset's
 fixed tool names make two unreachable.
 
 The same entry is what the conformance contracts run: a capability whose
-toolset or tool hooks run when a tool is called also declares `calls`, and
+toolset or tool hooks run when a tool is called also declares `calls`, written
+in `pydantic_ai_harness.conformance.CALLS` so third-party durable engines run
+them too, and
 each area in
 [Capability Conformance](../../../agent_docs/capability-conformance.md) says
 what else the entry must pass.
@@ -456,7 +458,7 @@ Names:
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
 - Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `telemetry_namespace`,
   chosen once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
-  `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
+  `pydantic_ai.spend.limit_usd` for `spend_limits`). OpenTelemetry's naming guidance reserves
   bare top-level namespaces for the conventions themselves, so a `telemetry_namespace` whose first segment
   is one of its registry's (`browser`, `db`, `rpc`, `user`, ...) raises a `UserError`.
   A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<namespace>.*`

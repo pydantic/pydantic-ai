@@ -1,15 +1,46 @@
 """Where the `compaction` plugin's `reset` strategy keeps the work log of each conversation a live session runs."""
 
+import hashlib
+import shutil
 from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
+import anyio.to_thread
 from pydantic import TypeAdapter
 
 from pydantic_ai import ModelMessage
-from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry, WorkLogRecord, WorkLogStore
+from pydantic_ai_harness.work_log import (
+    FileWorkLogStore,
+    InMemoryWorkLogStore,
+    WorkLogEntry,
+    WorkLogRecord,
+    WorkLogStore,
+)
+
+WORK_LOGS = 'work-logs'
+"""The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
 
 _RECORD = TypeAdapter(WorkLogRecord)
 """Reads an entry back as a record, without the `seq` its new log assigns again."""
+
+
+def tasks_folder(folder: Path, conversation_id: str) -> Path:
+    """The folder of the work logs of the tasks a conversation started, beside its own log in `folder`."""
+    return folder / hashlib.sha256(conversation_id.encode()).hexdigest()
+
+
+async def delete_work_logs(folder: Path, conversation_id: str) -> None:
+    """Delete a conversation's work log in `folder`, and its tasks': a log holds the full results of its tool calls."""
+    log = Path(FileWorkLogStore(folder).locate(conversation_id))
+    tasks = tasks_folder(folder, conversation_id)
+
+    def delete() -> None:
+        log.unlink(missing_ok=True)
+        if tasks.is_dir():
+            shutil.rmtree(tasks)
+
+    await anyio.to_thread.run_sync(delete)
 
 
 @dataclass
@@ -40,6 +71,8 @@ class SessionWorkLogStore:
     _task_stores: dict[str, WorkLogStore] = field(default_factory=dict[str, WorkLogStore], init=False, repr=False)
     _checked: set[str] = field(default_factory=set[str], init=False, repr=False)
     """Conversations whose log `inherit` has already started, or found needs no start."""
+    _deleted: set[str] = field(default_factory=set[str], init=False, repr=False)
+    """Deleted conversations with tasks this session saw, whose logs from then on stay in memory."""
 
     def _store(self, log_id: str) -> WorkLogStore:
         if log_id not in self._starters:
@@ -47,7 +80,9 @@ class SessionWorkLogStore:
         if (starter := self._starters[log_id]) is None:
             return self.files
         if (store := self._task_stores.get(starter)) is None:
-            store = self._task_stores[starter] = self.task_files(starter)
+            store = self._task_stores[starter] = (
+                InMemoryWorkLogStore() if starter in self._deleted else self.task_files(starter)
+            )
         return store
 
     async def append(self, log_id: str, record: WorkLogRecord) -> int:
@@ -89,12 +124,13 @@ class SessionWorkLogStore:
     def discard(self, conversation_id: str, *, deleted: bool) -> None:
         """Forget what this session keeps of a conversation's log and its tasks' logs.
 
-        A task of a `deleted` conversation can still be running, left behind by `/new`. What it logs from here on
-        stays in memory, since nothing would delete a file it wrote.
+        A task of a `deleted` conversation can still be running, left behind by `/new`, so it stays the conversation's.
+        What it logs from here on stays in memory, since nothing would delete a file it wrote.
         """
         self._starters.pop(conversation_id, None)
         self._checked.discard(conversation_id)
-        if deleted:
-            self._task_stores[conversation_id] = InMemoryWorkLogStore()
+        self._task_stores.pop(conversation_id, None)
+        if deleted and conversation_id in self._starters.values():
+            self._deleted.add(conversation_id)
         else:
-            self._task_stores.pop(conversation_id, None)
+            self._deleted.discard(conversation_id)

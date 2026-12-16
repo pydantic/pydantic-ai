@@ -57,7 +57,9 @@ from pydantic_ai_pax.runtime.git_actions import GitStatus, PullRequestDraft
 from pydantic_ai_pax.runtime.image_codec import decode_images
 
 STATIC = Path(__file__).with_name('static')
-HEADER = 'x-clai-token'
+HEADER = 'x-pax-token'
+FORMER_HEADER = 'x-clai-token'
+"""The token header of pages and clients from before the `pax` name, still accepted."""
 UNBUILT = 'The web UI is not built in this checkout: run `npm ci && npm run build` in src/pydantic_ai_pax/web-ui.'
 
 Scope = MutableMapping[str, object]
@@ -102,7 +104,7 @@ class Guard:
         if kind == 'websocket':
             return headers.get('origin') in self.origins and self._valid(query.get('token', [''])[0])
         if path.startswith('/api/'):
-            return self._valid(headers.get(HEADER, ''))
+            return self._valid(headers.get(HEADER) or headers.get(FORMER_HEADER, ''))
         if path.startswith('/assets/'):
             return True
         return self._valid(query.get('token', [''])[0])
@@ -310,15 +312,16 @@ def create_app(*, service: WebService, token: str, hosts: frozenset[str], static
     assets = Assets(static / 'assets')
     _page(app, token=token, static=static, assets=assets)
     _assets(app, assets)
-    _prompt(app, service)
-    _queue(app, service)
-    _images(app, service)
-    _changes(app, service)
+    router = _SessionRouter(app, service)
+    _prompt(router)
+    _queue(router)
+    _images(router)
+    _changes(router)
     _sessions(app, service)
     _plugins(app, service)
-    _commands(app, service)
+    _commands(router)
     _tasks(app, service)
-    _panels(app, service)
+    _panels(router)
     _workspaces(app, service)
     _git(app, service)
     _orchestrator(app, service.orchestrator)
@@ -416,7 +419,9 @@ def _page(app: FastAPI, *, token: str, static: Path, assets: Assets) -> None:
             return match[0] if found is None else f'{match[1]}?v={found.version}"'
 
         page = _ASSET.sub(link, page)
-        page = page.replace('</head>', f'<meta name="clai-token" content="{token}"></head>', 1)
+        # `clai-token` too, for a committed bundle built before the rename, until the rebuilt one ships.
+        tags = f'<meta name="pax-token" content="{token}"><meta name="clai-token" content="{token}">'
+        page = page.replace('</head>', f'{tags}</head>', 1)
         return HTMLResponse(
             page,
             headers={
@@ -433,15 +438,35 @@ def _page(app: FastAPI, *, token: str, static: Path, assets: Assets) -> None:
         )
 
 
-def _prompt(app: FastAPI, service: WebService) -> None:
-    """What the composer does: enter input, interrupt, complete, find `@` files, pick a model, answer questions.
+@dataclass(frozen=True)
+class _SessionRouter:
+    """Routes that act on a session, each there twice.
 
-    Each route is there twice: under `/api/sessions/ID/` for the live session holding conversation ID,
-    and unprefixed for the default session, as before Pax ran several.
+    Under `/api/sessions/ID/` for the live session holding conversation ID, and unprefixed for the default
+    session, as before Pax ran several.
     """
 
-    def session(conversation_id: str | None) -> SessionChannel:
+    app: FastAPI
+    service: WebService
+
+    def session(self, conversation_id: str | None) -> SessionChannel:
+        service = self.service
         return _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
+
+    def add(
+        self,
+        method: Literal['GET', 'POST', 'PUT', 'DELETE'],
+        path: str,
+        endpoint: Callable[..., Awaitable[object]],
+        status_code: int | None = None,
+    ) -> None:
+        for prefix in ('/api', '/api/sessions/{conversation_id}'):
+            self.app.add_api_route(f'{prefix}{path}', endpoint, methods=[method], status_code=status_code)
+
+
+def _prompt(router: _SessionRouter) -> None:
+    """What the composer does: enter input, interrupt, complete, find `@` files, pick a model, answer questions."""
+    service, session = router.service, router.session
 
     async def state(conversation_id: str | None = None) -> Response:
         return Response(dump(session(conversation_id).snapshot()), media_type='application/json')
@@ -450,7 +475,7 @@ def _prompt(app: FastAPI, service: WebService) -> None:
         channel = session(conversation_id)
         # Off the loop: decoding large images would stall every stream meanwhile.
         images = await _wait(to_thread.run_sync(decode_images, body.images)) if body.images else []
-        return Entered(menu=_run(lambda: channel.send(body.text, images=images)))
+        return Entered(menu=await _wait(channel.send(body.text, images=images)))
 
     async def interrupt(conversation_id: str | None = None) -> Interrupted:
         return Interrupted(interrupted=session(conversation_id).session.interrupt())
@@ -463,7 +488,7 @@ def _prompt(app: FastAPI, service: WebService) -> None:
 
     async def model(body: ModelChoice, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
-        _run(lambda: channel.send(f'/model {body.name}'))
+        await _wait(channel.send(f'/model {body.name}'))
 
     async def switch(body: SwitchChoice, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
@@ -482,41 +507,34 @@ def _prompt(app: FastAPI, service: WebService) -> None:
             session(conversation_id)
         _run(lambda: service.answer_dialog(dialog_id, body.value))
 
-    for prefix in ('/api', '/api/sessions/{conversation_id}'):
-        app.get(f'{prefix}/state')(state)
-        app.post(f'{prefix}/input')(send)
-        app.post(f'{prefix}/interrupt')(interrupt)
-        app.get(f'{prefix}/complete')(complete)
-        app.get(f'{prefix}/files')(files)
-        app.post(f'{prefix}/model', status_code=204)(model)
-        app.post(f'{prefix}/switch', status_code=204)(switch)
-        app.post(f'{prefix}/questions/{{request_id}}', status_code=204)(answer)
-        app.post(f'{prefix}/dialogs/{{dialog_id}}', status_code=204)(answer_dialog)
+    router.add('GET', '/state', state)
+    router.add('POST', '/input', send)
+    router.add('POST', '/interrupt', interrupt)
+    router.add('GET', '/complete', complete)
+    router.add('GET', '/files', files)
+    router.add('POST', '/model', model, 204)
+    router.add('POST', '/switch', switch, 204)
+    router.add('POST', '/questions/{request_id}', answer, 204)
+    router.add('POST', '/dialogs/{dialog_id}', answer_dialog, 204)
 
-    @app.get('/api/models')
+    @router.app.get('/api/models')
     async def models() -> list[str]:
         return await service.models()
 
 
-def _queue(app: FastAPI, service: WebService) -> None:
-    """Steer the running turn, edit, steer, or remove the input queued behind it, or rewind, as the prompt does.
-
-    Each route is there twice, as the composer's are: under `/api/sessions/ID/` for the live session
-    holding conversation ID, and unprefixed for the default session.
-    """
-
-    def session(conversation_id: str | None) -> SessionChannel:
-        return _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
+def _queue(router: _SessionRouter) -> None:
+    """Steer the running turn, edit, steer, or remove the input queued behind it, or rewind, as the prompt does."""
+    session = router.session
 
     async def steer(body: Input, conversation_id: str | None = None) -> Steering:
         channel = session(conversation_id)
         if _run(lambda: channel.steer(body.text)):
             return Steering(steered=True)
-        return Steering(steered=False, menu=_run(lambda: channel.send(body.text)))
+        return Steering(steered=False, menu=await _wait(channel.send(body.text)))
 
     async def edit_queued(input_id: str, body: Input, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
-        _run(lambda: channel.edit_queued(input_id, body.text))
+        await _wait(channel.edit_queued(input_id, body.text))
 
     async def remove_queued(input_id: str, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
@@ -529,23 +547,21 @@ def _queue(app: FastAPI, service: WebService) -> None:
     async def rewind(run_id: str, body: RewindInput, conversation_id: str | None = None) -> None:
         await _wait(session(conversation_id).rewind(run_id, body.text))
 
-    for prefix in ('/api', '/api/sessions/{conversation_id}'):
-        app.post(f'{prefix}/steer')(steer)
-        app.put(f'{prefix}/queue/{{input_id}}', status_code=204)(edit_queued)
-        app.delete(f'{prefix}/queue/{{input_id}}', status_code=204)(remove_queued)
-        app.post(f'{prefix}/queue/{{input_id}}/steer')(steer_queued)
-        app.post(f'{prefix}/rewind/{{run_id}}', status_code=204)(rewind)
+    router.add('POST', '/steer', steer)
+    router.add('PUT', '/queue/{input_id}', edit_queued, 204)
+    router.add('DELETE', '/queue/{input_id}', remove_queued, 204)
+    router.add('POST', '/queue/{input_id}/steer', steer_queued)
+    router.add('POST', '/rewind/{run_id}', rewind, 204)
 
 
-def _images(app: FastAPI, service: WebService) -> None:
+def _images(router: _SessionRouter) -> None:
     """The images of a session's prompts, by the IDs its transcript items list, for the page to show.
 
-    Each route is there twice, as the composer's are. The page fetches them with the token header and
-    shows them as `data:` URLs, which its content policy allows.
+    The page fetches them with the token header and shows them as `data:` URLs, which its content policy allows.
     """
 
     async def image(image_id: str, conversation_id: str | None = None) -> Response:
-        channel = _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
+        channel = router.session(conversation_id)
         # On the loop: the session hashed each image once already, when its transcript listed it.
         found = channel.image(image_id)
         if found is None:
@@ -555,24 +571,19 @@ def _images(app: FastAPI, service: WebService) -> None:
             found.data, media_type=found.media_type, headers={'Cache-Control': 'private, max-age=31536000, immutable'}
         )
 
-    for prefix in ('/api', '/api/sessions/{conversation_id}'):
-        app.get(f'{prefix}/images/{{image_id}}')(image)
+    router.add('GET', '/images/{image_id}', image)
 
 
-def _changes(app: FastAPI, service: WebService) -> None:
-    """The Changes panel: the files a session changed in a scope, each with its diff, or without for `diffs=false`.
-
-    Each route is there twice, as the composer's are.
-    """
+def _changes(router: _SessionRouter) -> None:
+    """The Changes panel: the files a session changed in a scope, each with its diff, or without for `diffs=false`."""
 
     async def changes(
         scope: ChangeScope = 'session', diffs: bool = True, conversation_id: str | None = None
     ) -> Changes:
-        channel = _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
-        return await session_changes(channel.messages, channel.session.workspace, scope=scope, diffs=diffs)
+        channel = router.session(conversation_id)
+        return await session_changes(channel.messages, channel.session.directory, scope=scope, diffs=diffs)
 
-    for prefix in ('/api', '/api/sessions/{conversation_id}'):
-        app.get(f'{prefix}/changes')(changes)
+    router.add('GET', '/changes', changes)
 
 
 def _answer(answer: Answer) -> AskUserAnswer:
@@ -670,15 +681,9 @@ def _plugins(app: FastAPI, service: WebService) -> None:
         await _wait(service.plugin_action(name, action))
 
 
-def _commands(app: FastAPI, service: WebService) -> None:
-    """Commands' own menus, such as `/set`'s, shown in the page instead of the terminal.
-
-    Each route is there twice, as the composer's are: under `/api/sessions/ID/` for the live session
-    holding conversation ID, whose commands build the menu, and unprefixed for the default session.
-    """
-
-    def session(conversation_id: str | None) -> SessionChannel:
-        return _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
+def _commands(router: _SessionRouter) -> None:
+    """Commands' own menus, such as `/set`'s, built by the session's commands and shown in the page."""
+    service, session = router.service, router.session
 
     async def fields(name: str, path: MenuPath = (), conversation_id: str | None = None) -> MenuInfo:
         return await _wait(service.command_menu(session(conversation_id), name, path=path))
@@ -691,10 +696,9 @@ def _commands(app: FastAPI, service: WebService) -> None:
     async def run_action(name: str, key: str, path: MenuPath = (), conversation_id: str | None = None) -> MenuEdited:
         return await _wait(service.run_command_menu_action(session(conversation_id), name, key, path=path))
 
-    for prefix in ('/api', '/api/sessions/{conversation_id}'):
-        app.get(f'{prefix}/commands/{{name}}/fields')(fields)
-        app.post(f'{prefix}/commands/{{name}}/fields/{{key}}')(set_field)
-        app.post(f'{prefix}/commands/{{name}}/fields/{{key}}/action')(run_action)
+    router.add('GET', '/commands/{name}/fields', fields)
+    router.add('POST', '/commands/{name}/fields/{key}', set_field)
+    router.add('POST', '/commands/{name}/fields/{key}/action', run_action)
 
 
 def _tasks(app: FastAPI, service: WebService) -> None:
@@ -718,13 +722,15 @@ def _tasks(app: FastAPI, service: WebService) -> None:
         await _wait(service.task_action(task_id, action))
 
 
-def _panels(app: FastAPI, service: WebService) -> None:
-    """Plugins' side panels, as they are now; the page asks again when a turn starts or ends."""
+def _panels(router: _SessionRouter) -> None:
+    """Plugins' side panels, as they are now in a session; the page asks again when a turn starts or ends."""
+    service = router.service
 
-    @app.get('/api/panels')
-    async def panels(request: Request) -> list[PanelInfo]:
+    async def panels(request: Request, conversation_id: str | None = None) -> list[PanelInfo]:
         # `Guard` admitted only the server's own addresses, so `Host` names the origin this page came from.
-        return await service.panels(origin=f'http://{request.headers["host"]}')
+        return await _wait(service.panels(conversation_id, origin=f'http://{request.headers["host"]}'))
+
+    router.add('GET', '/panels', panels)
 
 
 def _workspaces(app: FastAPI, service: WebService) -> None:
@@ -742,10 +748,13 @@ def _git(app: FastAPI, service: WebService) -> None:
     """
 
     def workspace(conversation_id: str) -> Path:
-        return _run(lambda: service.session(conversation_id)).session.workspace
+        return _run(lambda: service.session(conversation_id)).session.directory
 
-    def model(conversation_id: str) -> git_actions.ModelSource:
-        return _run(lambda: service.session(conversation_id)).session.conversation.resolved_model
+    def conversation(conversation_id: str) -> git_actions.DraftingConversation:
+        return _run(lambda: service.session(conversation_id)).session.conversation
+
+    def record_usage(conversation_id: str) -> git_actions.UsageRecorder:
+        return _run(lambda: service.session(conversation_id)).session.conversation.record_usage
 
     @app.get('/api/sessions/{conversation_id}/git')
     async def status(conversation_id: str) -> GitStatus | None:
@@ -754,7 +763,10 @@ def _git(app: FastAPI, service: WebService) -> None:
     @app.post('/api/sessions/{conversation_id}/git/commit/draft')
     async def draft_commit(conversation_id: str, body: CommitFiles) -> CommitDraft:
         drafted = git_actions.draft_commit_message(
-            workspace(conversation_id), model=model(conversation_id), files=body.files
+            workspace(conversation_id),
+            conversation=conversation(conversation_id),
+            files=body.files,
+            record_usage=record_usage(conversation_id),
         )
         return CommitDraft(message=await _wait(drafted))
 
@@ -772,7 +784,12 @@ def _git(app: FastAPI, service: WebService) -> None:
 
     @app.post('/api/sessions/{conversation_id}/git/pr/draft')
     async def draft_pull_request(conversation_id: str) -> PullRequestDraft:
-        return await _wait(git_actions.draft_pull_request(workspace(conversation_id), model=model(conversation_id)))
+        drafted = git_actions.draft_pull_request(
+            workspace(conversation_id),
+            conversation=conversation(conversation_id),
+            record_usage=record_usage(conversation_id),
+        )
+        return await _wait(drafted)
 
     @app.post('/api/sessions/{conversation_id}/git/pr')
     async def pull_request(conversation_id: str, body: PullRequestRequest) -> PullRequestOpened:

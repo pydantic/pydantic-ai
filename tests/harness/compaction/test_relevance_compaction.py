@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any, get_type_hints
 
+import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
@@ -14,7 +15,12 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent, ModelRequestContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
-from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelContextWindowExceededError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -353,6 +359,21 @@ class TestRelevanceCompaction:
         again = await compact_now(compaction, later, model=TestModel())
         assert _shape(again).count('summary') == 1
         assert '<previous-summary>\nthe summary\n</previous-summary>' in prompts[1]
+
+    async def test_a_note_that_takes_in_an_earlier_summary_is_a_summary(self) -> None:
+        """Without a summarizer, the note replaces the summary ahead of it, so it carries that summary on as one."""
+        compaction = RelevanceCompaction(_Judge().model, target_tokens=2_000, keep_tokens=10)
+        history = _history('GIST a ', 'junk b ', 'last c ')
+        first = history[0]
+        assert isinstance(first, ModelRequest)
+        summary = CompactionPart(content='what happened before', metadata={SUMMARY_METADATA_KEY: True})
+        history[0] = ModelRequest(parts=[*first.parts, summary])
+
+        result = await compact_now(compaction, history, model=TestModel())
+
+        [note] = [part for message in result for part in message.parts if isinstance(part, CompactionPart)]
+        assert note.kind == 'summary'
+        assert (note.content or '').startswith('what happened before\n\n')
 
     async def test_a_summary_recorded_before_its_time_was_kept_still_replays(self) -> None:
         """A durable run recorded `summarize` as a bare `str` before the write time was kept with it.
@@ -698,6 +719,52 @@ Say more.
         )
 
         assert usage == RunUsage(requests=1, input_tokens=30, output_tokens=6)
+
+    async def test_judge_retries_count_toward_the_run_usage(self) -> None:
+        calls: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(info.output_tools[0].name)
+            if len(calls) == 1:
+                # Text instead of the output tool, so the judge request retries.
+                return ModelResponse(parts=[TextPart('relevant')])
+            return ModelResponse(parts=[ToolCallPart(calls[0], {'needed_verbatim': 0.9, 'still_matters': 0.9})])
+
+        usage = RunUsage()
+
+        await compact_now(
+            RelevanceCompaction(FunctionModel(respond), keep_tokens=10),
+            _history('KEEP a ', 'last b '),
+            model=TestModel(),
+            usage=usage,
+        )
+
+        assert len(calls) == 2
+        assert usage.requests == 2
+
+    async def test_retries_of_a_failed_judge_count_beside_one_it_stopped(self) -> None:
+        sent: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = _prompt_of(messages[:1]).split('<earlier_step>')[1]
+            sent.append(step)
+            if 'WAIT' in step:
+                await anyio.Event().wait()
+            return ModelResponse(parts=[TextPart('relevant')])
+
+        usage = RunUsage()
+
+        with pytest.raises(UnexpectedModelBehavior):
+            await compact_now(
+                RelevanceCompaction(FunctionModel(respond), keep_tokens=10),
+                _history('WAIT a ', 'text b ', 'last c '),
+                model=TestModel(),
+                usage=usage,
+            )
+
+        # The waiting judge's one request and the other's first count as the set; the other's retry adds one.
+        assert len(sent) == 3
+        assert usage.requests == 2
 
     async def test_judges_more_steps_than_a_run_allows_requests(self) -> None:
         judge = _Judge()

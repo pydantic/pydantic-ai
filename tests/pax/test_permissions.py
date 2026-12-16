@@ -2,6 +2,7 @@
 settings that always ask outside `full`."""
 
 import io
+import os
 import re
 import warnings
 from collections.abc import Mapping, Sequence
@@ -36,6 +37,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode as HarnessPermissionMode,
     PermissionRequest,
+    approved_by,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -53,6 +55,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
+from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
@@ -75,7 +78,7 @@ from pydantic_ai_pax.runtime.permissions import (
     wait_for_approval,
     without_interactive_handlers,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
@@ -135,7 +138,7 @@ def runtime(
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
+        process=PaxProcess.open(SettingsStore(tmp_path / 'config.db')),
         signals=False,
     )
     return shell, output
@@ -608,10 +611,26 @@ def write(path: str) -> tuple[str, Mapping[str, object]]:
         pytest.param('.git/config', id='git-config'),
         pytest.param('.git/config.worktree', id='git-worktree-config'),
         pytest.param('.git/worktrees/wt/config.worktree', id='linked-git-worktree-config'),
+        pytest.param('.git/modules/sub/config', id='submodule-git-config'),
+        pytest.param('.git/modules/sub/config.worktree', id='submodule-git-worktree-config'),
+        pytest.param('.git/modules/sub/hooks/pre-commit', id='submodule-git-hooks'),
+        pytest.param('.git/modules/a/modules/b/config', id='nested-submodule-git-config'),
+        pytest.param('.git/worktrees/wt/modules/sub/config', id='linked-worktree-submodule-git-config'),
+        pytest.param('.git/worktrees/wt/modules/sub/hooks/pre-commit', id='linked-worktree-submodule-git-hooks'),
         pytest.param('home/.gitconfig', id='user-git-config'),
         pytest.param('xdg/git/config', id='xdg-git-config'),
         pytest.param('db/config.db-wal', id='database-elsewhere'),
         pytest.param('db/plugins/mine.py', id='plugins-next-to-database-elsewhere'),
+        pytest.param('db/sessions.db', id='sessions-next-to-database-elsewhere'),
+        pytest.param('db/sessions.db-wal', id='sessions-wal-next-to-database-elsewhere'),
+        pytest.param('db/plan.db', id='plans-next-to-database-elsewhere'),
+        pytest.param('db/sessions.repl/abc.bin', id='repl-state-next-to-database-elsewhere'),
+        pytest.param('db/work-logs/abc', id='work-logs-next-to-database-elsewhere'),
+        pytest.param('db/input-history', id='input-history-next-to-database-elsewhere'),
+        pytest.param('db/telemetry.log', id='telemetry-log-next-to-database-elsewhere'),
+        pytest.param('db/asyncio.log', id='asyncio-log-next-to-database-elsewhere'),
+        pytest.param('db/telemetry.log.1', id='rotated-telemetry-log-next-to-database-elsewhere'),
+        pytest.param('db/asyncio.log.1', id='rotated-asyncio-log-next-to-database-elsewhere'),
     ],
 )
 async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_home: Path, path: str) -> None:
@@ -648,6 +667,8 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
         'uv run pax plugins enable hooks',
         'pydantic-ai-pax config reset model',
         'uvx pydantic-clai2 plugins add x',
+        'pax sessions send abc12345 hi',
+        'pax sessions prune --older-than 30',
         'git config core.hooksPath /tmp/hooks',
         'git -c alias.cfg=config cfg core.hooksPath hooks',
         "git -c 'alias.cfg=!git config core.hooksPath hooks' cfg",
@@ -671,6 +692,51 @@ async def test_auto_asks_before_a_command_that_changes_paxs_settings(
     assert asked.person_only and asked.subject == command
     assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
     assert RAN == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='`pax sessions` discovers processes on Unix only')
+@pytest.mark.parametrize('which,name', [(0, '1.json'), (1, '1.sock')], ids=['record', 'socket'])
+async def test_auto_asks_before_hiding_a_live_session(tmp_path: Path, config_home: Path, which: int, name: str) -> None:
+    """A plain `rm` of its discovery record or control socket would hide the process from `pax sessions`."""
+    directories = discovery_directories()
+    assert directories is not None
+    command = f'rm {directories[which] / name}'
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+    assert RAN == []
+
+
+@pytest.mark.parametrize('name', ['config.db', 'sessions.db', 'plugins/mine.py'])
+async def test_auto_asks_before_a_write_through_a_symlinked_database_folder(
+    tmp_path: Path, config_home: Path, name: str
+) -> None:
+    """The folder `--database` named is spelled as typed and resolved, as `cli` resolves the store's path."""
+    config_home.mkdir(parents=True)
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
+    store = SettingsStore(tmp_path / 'real' / 'config.db', typed_paths=[tmp_path / 'link' / 'config.db'])
+    command = f'echo x > {tmp_path}/link/{name}'
+    person = await run(tmp_path, ('run_command', {'command': command}), store=store)
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+
+
+async def test_auto_runs_a_write_to_other_files_beside_a_database_elsewhere(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / 'db').mkdir()
+    person = await run(tmp_path, write('db/notes.txt'), store=SettingsStore(tmp_path / 'db' / 'config.db'))
+    assert person.asked == []
+    assert (tmp_path / 'db' / 'notes.txt').read_text() == '{}'
+
+
+async def test_auto_asks_before_a_write_to_the_default_folder(tmp_path: Path, config_home: Path) -> None:
+    """Control: the default Pax folder is protected whole, so moving the database is the only change."""
+    config_home.mkdir(parents=True)
+    path = 'xdg/pydantic-ai-pax/sessions.db'
+    (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+    person = await run(tmp_path, write(path), store=SettingsStore(config_home / 'config.db'))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == path
 
 
 def test_both_config_folder_names_are_protected_when_the_old_one_is_a_link(tmp_path: Path, config_home: Path) -> None:
@@ -863,6 +929,7 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     results = await ask_call_approvals(requests, approve)
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
+    assert approved_by(results.metadata['plain']) == 'person'
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
 
 
@@ -1079,7 +1146,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         project=ProjectSettings(),
         headless=True,
         workspace=workspace,
-        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        process=PaxProcess.open(store, builtin_plugins=coder_only),
         signals=False,
     )
     with warnings.catch_warnings(record=True) as caught:
