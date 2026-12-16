@@ -165,7 +165,7 @@ async def test_rejects_binary_content_without_audio_media_type():
         UploadedFile(file_id='file-123', provider_name='openai'),
     ],
 )
-async def test_rejects_input_that_is_not_audio_content(bad_input: Any):
+async def test_rejects_input_that_is_not_audio_content(bad_input: bytes | UploadedFile):
     """Not a VCR test: pre-request input type check raises `UserError` locally before any HTTP request is sent."""
     with pytest.raises(
         UserError,
