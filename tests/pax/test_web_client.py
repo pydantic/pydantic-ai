@@ -430,6 +430,18 @@ async def test_a_snapshot_after_a_turn_keeps_that_turns_items(tmp_path: Path) ->
     assert view.ended_turn is None and view.turn_items == earlier, 'another conversation has its own turns'
 
 
+async def test_messages_that_wake_a_session_count_as_its_one_turn() -> None:
+    """Two messages delivered before the turn they woke starts are read by that turn, so it alone is waited for."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.sent_message('started')
+    view.sent_message('started')
+    view.sent_message('queued')
+    assert await view.wait(timeout=0) == 'timeout'
+    view.apply(TurnStarted(item=None))
+    view.apply(TurnEnded(outcome='completed'))
+    assert await view.wait(timeout=0) == 'idle'
+
+
 async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
     """An approval with an unknown `action` degrades cleanly instead of ending `messages()` / `SessionView.follow`."""
     questions = Questions(

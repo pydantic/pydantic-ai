@@ -391,9 +391,10 @@ class SessionView:
         """Count a message just delivered to the session, as `LiveSession.send_message` reported it.
 
         One that started a turn counts as queued until that turn starts, so `wait` right after waits for it.
-        A running turn reads the others before it ends, so `wait` already waits for them.
+        Messages that wake the session before that turn starts are all read by it, so they count once. A running
+        turn reads the others before it ends, so `wait` already waits for them.
         """
-        if delivery == 'started':
+        if delivery == 'started' and not any(sent.message for sent in self._queued):
             self._queued.append(_Sent(command=False, message=True))
 
     async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
