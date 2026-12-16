@@ -4379,7 +4379,10 @@ def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
 
 
 def test_a_reveal_pickled_before_removals_existed_loads_with_no_removals():
-    """A durable engine's codec pickles parts, so a reveal a workflow stored before the upgrade has no `tools_removed`."""
+    """A durable engine's codec pickles parts, so a reveal a workflow stored before the upgrade has no `tools_removed`.
+
+    Not a VCR test: unpickling a stored part makes no model request.
+    """
     old = object.__new__(ToolAvailabilityDeltaPart)
     old.__dict__.update({'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'})
 
@@ -4396,7 +4399,10 @@ def test_a_reveal_pickled_before_removals_existed_loads_with_no_removals():
 
 
 def test_tool_removal_is_left_out_of_a_serialized_delta_while_empty():
-    """A delta recorded before removals existed serializes byte for byte as it did, and a removal round trips."""
+    """A delta recorded before removals existed serializes byte for byte as it did, and a removal round trips.
+
+    Not a VCR test: serializing a stored part makes no model request.
+    """
     old = [
         {
             'parts': [{'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'}],

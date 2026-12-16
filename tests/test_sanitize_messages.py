@@ -1377,8 +1377,9 @@ POLICY: dict[type, Fields | Dropped] = {
             ),
             'tools_removed': Rewrite(
                 'reset',
-                'Only the server records a removal, when it unloads a capability, and it can be rendered as a '
-                'system-voice notice naming the tools, so it is stripped with the system prompts.',
+                'Only the server records a removal, when it unloads a capability. Like an unload, it is the '
+                "framework's record, which a client trusted with the system prompt doesn't own either, so it is "
+                'reset whatever the options.',
                 (
                     Sentinel(
                         before=[
@@ -1386,7 +1387,14 @@ POLICY: dict[type, Fields | Dropped] = {
                             _LAST,
                         ],
                         after=[_request(ToolAvailabilityDeltaPart(tools_added=['look'])), _LAST],
-                        kept_with=SanitizeOptions(strip_system_prompts=False),
+                    ),
+                    Sentinel(
+                        before=[
+                            _request(ToolAvailabilityDeltaPart(tools_added=['look'], tools_removed=['old'])),
+                            _LAST,
+                        ],
+                        after=[_request(ToolAvailabilityDeltaPart(tools_added=['look'])), _LAST],
+                        options=SanitizeOptions(strip_system_prompts=False),
                     ),
                 ),
             ),

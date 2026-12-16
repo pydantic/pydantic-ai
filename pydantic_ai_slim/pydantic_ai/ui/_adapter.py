@@ -639,22 +639,6 @@ class _ServerHeldTurn:
     """
 
 
-def _drop_tool_removals(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """Drop `tools_removed` from client-supplied `ToolAvailabilityDeltaPart`s.
-
-    Only the server records a removal, as part of an unload it made, and a removal renders to the model as a
-    system-role notice that a tool is unavailable, which a client mustn't be able to forge. The part keeps its reveals.
-    """
-    result: list[ModelMessage] = []
-    for message in messages:
-        if isinstance(message, ModelRequest) and any(
-            isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed for part in message.parts
-        ):
-            message = replace(message, parts=[without_tool_removals(part) for part in message.parts])
-        result.append(message)
-    return result
-
-
 def _revoked_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
     """The capabilities the application unloaded for good in `messages`, which neither the model nor a client can load."""
     return {id_ for id_, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable}
@@ -1515,9 +1499,6 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 frontend_messages = _drop_revoked_capability_loads(
                     frontend_messages, _revoked_capability_ids(message_history), message_history
                 )
-            # A tool removal is the server's record of an unload, so a client-supplied one is forged, with or without
-            # trusted history, as it renders to the model as a system-role notice.
-            frontend_messages = _drop_tool_removals(frontend_messages)
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after

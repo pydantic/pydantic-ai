@@ -491,9 +491,13 @@ async def test_the_model_is_told_about_an_unload_in_a_note_appended_to_history()
 
         before, after = script.seen[1], script.seen[2]
         assert after[: len(before) - 1] == before[:-1]
+        # The last request is rendered again, so the notes rendered into it are stamped anew; what it says is unchanged.
+        assert [(type(part), getattr(part, 'content', None)) for part in after[len(before) - 1].parts] == [
+            (type(part), getattr(part, 'content', None)) for part in before[-1].parts
+        ]
         notes[reloadable] = '\n'.join(
             part.content
-            for message in after[len(before) - 1 :]
+            for message in after[len(before) :]
             if isinstance(message, ModelRequest)
             for part in message.parts
             if isinstance(part, UserPromptPart) and isinstance(part.content, str) and 'unloaded' in part.content
