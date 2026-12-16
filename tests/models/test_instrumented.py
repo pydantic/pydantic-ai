@@ -2010,6 +2010,24 @@ def test_message_with_thinking_parts():
     )
 
 
+def test_message_with_thinking_parts_v6():
+    """Version 6 renders thinking parts with the OTel GenAI `reasoning` part type.
+
+    Unit test because a cassette holds the request a provider served, not the trace it ends.
+    """
+    response = ModelResponse(parts=[ThinkingPart('thinking')])
+    messages: list[ModelMessage] = [response]
+    assert response.otel_message_parts(InstrumentationSettings(version=6)) == snapshot(
+        [{'type': 'reasoning', 'content': 'thinking'}]
+    )
+    assert InstrumentationSettings(version=6, include_content=True).messages_to_otel_messages(messages) == snapshot(
+        [{'role': 'assistant', 'parts': [{'type': 'reasoning', 'content': 'thinking'}]}]
+    )
+    assert InstrumentationSettings(version=6, include_content=False).messages_to_otel_messages(messages) == snapshot(
+        [{'role': 'assistant', 'parts': [{'type': 'reasoning'}]}]
+    )
+
+
 async def test_response_cost_error(capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch):
     model = InstrumentedModel(MyModel())
 
@@ -3685,7 +3703,7 @@ _RESPONSE_PARTS: dict[type, Rendered[ModelResponsePart] | Silent[ModelResponsePa
         lambda: ThinkingPart('The user wants the current weather.'),
         v5='assistant',
         v6='assistant',
-        reason='A `thinking` part.',
+        reason='A `thinking` part in version 5, a `reasoning` part in version 6.',
     ),
     CompactionPart: Silent(
         # Built with content, as Anthropic's are: a part without content would render nothing even if the response

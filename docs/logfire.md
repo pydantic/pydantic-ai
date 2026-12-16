@@ -364,7 +364,7 @@ Pydantic AI follows the [OpenTelemetry Semantic Conventions for Generative AI sy
 
 Versions 2, 3, and 4 are deprecated compatibility formats. Passing one of these versions to [`InstrumentationSettings`][pydantic_ai.models.instrumented.InstrumentationSettings] emits a [`PydanticAIDeprecationWarning`][pydantic_ai.agent.PydanticAIDeprecationWarning]; use version 5 unless you are temporarily preserving an older telemetry pipeline.
 
-Version 6 is opt-in: it changes the role of messages you already receive, so pass it explicitly once your telemetry consumer is ready for the new role.
+Version 6 is opt-in: it changes the role and part type of messages you already receive, so pass it explicitly once your telemetry consumer is ready for the new representation.
 
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 
@@ -432,6 +432,11 @@ Builds on version 5 by giving tool results the message role the [GenAI semantic 
 - New (v6): it moves to a `{"role": "tool"}` message
 
 This applies to tool returns and to retries that answer a tool call. A request whose parts span both roles is emitted as consecutive messages in part order rather than one merged message.
+
+Thinking content also uses the OTel GenAI [`ReasoningPart`](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/model/gen-ai/gen-ai-input-messages.json) type:
+
+- Old (v2-5): a `ThinkingPart` is serialized as `{"type": "thinking"}`
+- New (v6): it is serialized as `{"type": "reasoning"}`
 
 Pydantic AI's own [retry feedback](retries.md#feedback-that-belongs-to-no-tool-call) — a [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart], the retry that answers no tool call — moves on the same version, for the same reason:
 

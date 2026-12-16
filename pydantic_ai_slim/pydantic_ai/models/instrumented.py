@@ -193,10 +193,11 @@ class InstrumentationSettings:
                     as UNSET, since deferrals are control flow, not errors.
                 Version 6 is the same as version 5, but tool results are emitted in a message with
                     `role='tool'` rather than `role='user'`, which is the role the GenAI semantic
-                    conventions pair with the `tool_call_response` parts they carry, and retry feedback
+                    conventions pair with the `tool_call_response` parts they carry; retry feedback
                     that answers no tool call moves from `role='user'` to `role='system'`, the voice it
-                    reaches the model in. Opt in to it when your telemetry consumer keys on the message
-                    role; it is not the default.
+                    reaches the model in; and `ThinkingPart` is serialized as an OTel `ReasoningPart`
+                    (`{"type": "reasoning"}`) instead of `{"type": "thinking"}`. Opt in to it when your
+                    telemetry consumer is ready for the new message role and part type; it is not the default.
             use_aggregated_usage_attribute_names: Whether to use `gen_ai.aggregated_usage.*` attribute names
                 for token usage on agent run spans instead of the standard `gen_ai.usage.*` names.
                 Defaults to True to prevent double-counting in observability backends that aggregate span

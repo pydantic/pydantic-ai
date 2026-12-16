@@ -6746,12 +6746,7 @@ class ModelResponse:
             if isinstance(part, TextPart):
                 parts.append(_otel_messages.text_part(part.content, include_content=settings.include_content))
             elif isinstance(part, ThinkingPart):
-                parts.append(
-                    _otel_messages.ThinkingPart(
-                        type='thinking',
-                        **({'content': part.content} if settings.include_content else {}),
-                    )
-                )
+                parts.append(_thinking_part_otel_part(part, settings))
             elif isinstance(part, FilePart):
                 parts.append(
                     _convert_binary_to_otel_part(part.content.media_type, lambda p=part: p.content.base64, settings)
@@ -6777,6 +6772,20 @@ class ModelResponse:
         return parts
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def _thinking_part_otel_part(
+    part: ThinkingPart, settings: InstrumentationSettings
+) -> _otel_messages.ThinkingPart | _otel_messages.ReasoningPart:
+    """The OTel part for thinking content, which version 6 calls reasoning."""
+    otel_part: _otel_messages.ThinkingPart | _otel_messages.ReasoningPart
+    if settings.version >= 6:
+        otel_part = _otel_messages.ReasoningPart(type='reasoning')
+    else:
+        otel_part = _otel_messages.ThinkingPart(type='thinking')
+    if settings.include_content:
+        otel_part['content'] = part.content
+    return otel_part
 
 
 def _tool_call_otel_part(part: BaseToolCallPart, settings: InstrumentationSettings) -> _otel_messages.ToolCallPart:
