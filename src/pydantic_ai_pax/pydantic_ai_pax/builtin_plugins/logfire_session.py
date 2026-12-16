@@ -39,7 +39,7 @@ class SessionTracing(AbstractCapability[None]):
     session_id: Callable[[], str | None]
     email: Callable[[], str | None] = lambda: None
     """The current session's user email, when known, which identifies the user on roots only."""
-    id: str | None = 'clai2_session_tracing'
+    id: str | None = 'pax_session_tracing'
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
     """The loop the session started on, while it is active."""
     _rotation: asyncio.TimerHandle | None = field(default=None, init=False)

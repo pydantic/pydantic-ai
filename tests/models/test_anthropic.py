@@ -14770,12 +14770,14 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     assert result.output == 'Done.'
     assert calls == []
     requests = get_mock_chat_completion_kwargs(mock_client)
-    for request in requests:
-        assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
-        )
-    # The gated tool is declared from the first turn with its schema withheld, so `tools` is
-    # byte-identical across the reveal and the cached prefix survives it.
+    first_request, request_after_load = requests
+    assert [tool.get('name') or tool.get('type') for tool in first_request['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools']
+    )
+    assert [tool.get('name') or tool.get('type') for tool in request_after_load['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
+    )
+    # The gated tool is declared, with its schema withheld, once its capability's toolset is entered at the load.
     assert all(
         tool.get('defer_loading') is True
         for request in requests
@@ -15394,7 +15396,6 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 True,
                 'Placeholder that lets deferred tools be added later; never callable.',
             ),
-            ('lookup_refund_policy', True, ''),
         ]
     )
     assert request_capture.body()['system'] == snapshot(
@@ -15421,12 +15422,15 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert not any(
             tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
-    initial_tools = json_objects(request_bodies[0]['tools'])
-    [initial_lookup] = [tool for tool in initial_tools if tool.get('name') == 'lookup_refund_policy']
-    assert initial_lookup['defer_loading'] is True
-    for request_body in request_bodies[1:]:
+    # The capability's toolset waits for the load, so its tool is declared (deferred) from the request after it.
+    assert not any(tool.get('name') == 'lookup_refund_policy' for tool in json_objects(request_bodies[0]['tools']))
+    [declared] = [
+        tool for tool in json_objects(request_bodies[1]['tools']) if tool.get('name') == 'lookup_refund_policy'
+    ]
+    assert declared['defer_loading'] is True
+    for request_body in request_bodies[2:]:
         tools = json_objects(request_body['tools'])
-        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [initial_lookup]
+        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [declared]
     assert any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -15481,7 +15485,6 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 True,
                 'Placeholder that lets deferred tools be added later; never callable.',
             ),
-            ('lookup_refund_policy', True, ''),
         ]
     )
     expected_system: list[dict[str, Any]] = [
@@ -15501,16 +15504,22 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         expected_system.insert(0, {'type': 'text', 'text': lookalike_note_announcement(system_role=False, sealed=True)})
     assert request_capture.body()['system'] == expected_system
 
-    request_bodies = [json.loads(request.body) for request in vcr.requests]
+    # Read off the wire, not `vcr.requests`: the cassette is frozen and matched without reference to the body.
+    request_bodies = request_capture.bodies()
     assert len(request_bodies) >= 2
-    for request_body in request_bodies:
+    for index, request_body in enumerate(request_bodies):
+        tools = json_objects(request_body['tools'])
         has_search_surface = any(
-            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'}
-            for tool in request_body['tools']
+            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
         assert not has_search_surface
-        [lookup_tool] = [tool for tool in request_body['tools'] if tool.get('name') == 'lookup_refund_policy']
-        assert lookup_tool['defer_loading'] is True
+        lookup_tools = [tool for tool in tools if tool.get('name') == 'lookup_refund_policy']
+        if index == 0:
+            # The capability's toolset waits for the load, so its tool isn't declared before it.
+            assert lookup_tools == []
+        else:
+            [lookup_tool] = lookup_tools
+            assert lookup_tool['defer_loading'] is True
     called_revealed_tool = any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)

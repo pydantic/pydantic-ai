@@ -12,7 +12,6 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, fields, replace
 from typing import (
     TYPE_CHECKING,
-    Literal,
     NamedTuple,
     TypeAlias,
     TypeGuard,
@@ -171,9 +170,6 @@ def resolve_token_trigger(
 # Tracing
 # ---------------------------------------------------------------------------
 
-BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
-"""What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
-
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `pydantic_ai.compaction.strategy` attribute rather than the span name to keep cardinality low."""
@@ -186,9 +182,10 @@ _pending_span_attributes: ContextVar[dict[str, AttributeValue] | None] = Context
 
 
 def record_span_attributes(attributes: Mapping[str, AttributeValue]) -> None:
-    """Record *attributes* for the enclosing `compact_with_span`'s span; a no-op outside one."""
+    """Record *attributes* for the enclosing `compact_with_span`'s span, ignored outside one."""
     pending = _pending_span_attributes.get()
-    if pending is not None:
+    # Strategies record them only inside `traced_compaction`.
+    if pending is not None:  # pragma: no branch
         pending.update(attributes)
 
 
@@ -223,7 +220,6 @@ async def compact_with_span(
     compact: Callable[[], Awaitable[list[ModelMessage]]],
     tokenizer: Callable[[str], int] | None = None,
     model_requested: bool = False,
-    background: BackgroundOutcome | None = None,
 ) -> list[ModelMessage]:
     """Run *compact* and emit a `compact_messages` span when it changes the history.
 
@@ -241,8 +237,6 @@ async def compact_with_span(
             uses the same text estimate as `estimate_token_count`.
         model_requested: Whether the model asked for this compaction, recorded as
             `pydantic_ai.compaction.model_requested` (set only when `True`).
-        background: What became of a background compaction, recorded as `pydantic_ai.compaction.background`
-            when there was one.
     """
     recorded_attributes: dict[str, AttributeValue] = {}
     attributes_token = _pending_span_attributes.set(recorded_attributes)
@@ -267,8 +261,6 @@ async def compact_with_span(
             )
             if model_requested:
                 span.set_attribute('pydantic_ai.compaction.model_requested', True)
-            if background is not None:
-                span.set_attribute('pydantic_ai.compaction.background', background)
             span.set_attributes(recorded_attributes)
     return compacted
 
@@ -293,15 +285,6 @@ def record_failed_compaction(
                 'pydantic_ai.compaction.tokens_before': estimate_token_count(messages, tokenizer),
             }
         )
-
-
-def strategy_id(strategy: object) -> str:
-    """The stable identifier *strategy*'s span attributes, receipts and compaction records carry."""
-    declared = getattr(strategy, 'strategy_id', None)
-    if isinstance(declared, str) and declared:
-        return declared
-    name = type(strategy).__name__.removesuffix('Compaction') or type(strategy).__name__
-    return ''.join(f'_{c.lower()}' if c.isupper() else c for c in name).lstrip('_')
 
 
 # ---------------------------------------------------------------------------

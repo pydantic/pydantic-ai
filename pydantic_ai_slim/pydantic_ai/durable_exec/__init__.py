@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .._durable_replay import record_durable_unit, replay_scope
     from ..external_events import ExternalEventError, ExternalEventWaiter, external_event_scope
-    from ._base import BaseDurabilityCapability, conversation_id_from_run_id
+    from ._base import BaseDurabilityCapability, UnitRunner, conversation_id_from_run_id
     from ._capability_operation import (
         CapabilityMethodDeclaration,
         CapabilityOperationParams,
@@ -71,6 +71,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'BaseDurabilityCapability',
+    'UnitRunner',
     'conversation_id_from_run_id',
     'ToolsetCallToolId',
     'CallableOperationBackend',
@@ -134,6 +135,7 @@ __all__ = [
 
 _exports = {
     'BaseDurabilityCapability': ('._base', 'BaseDurabilityCapability'),
+    'UnitRunner': ('._base', 'UnitRunner'),
     'record_durable_unit': ('.._durable_replay', 'record_durable_unit'),
     'replay_scope': ('.._durable_replay', 'replay_scope'),
     'conversation_id_from_run_id': ('._base', 'conversation_id_from_run_id'),
