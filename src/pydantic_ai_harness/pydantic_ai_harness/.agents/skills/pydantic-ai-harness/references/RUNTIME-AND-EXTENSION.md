@@ -143,9 +143,10 @@ asyncio.run(main())
 
 Key parameters: `store` (default `InMemoryStepStore()`), `agent_name` (prefix for the derived run id),
 `run_id` (explicit, single-use), `parent_run_id` (auto-filled when a tool of one persisted agent runs
-another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the prompt
-and the model's proposed tool calls before execution, so a first-request failure or a kill mid-tool-cycle
-keeps them).
+another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the initial
+prompt, any later request whose history changed after the preceding `CallToolsNode` save, and the model's
+response before tool execution). Regardless of `capture_frontier`, a snapshot whose state and messages
+match the last save is skipped (neither re-saved nor re-announced via `SnapshotSavedEvent`).
 
 Stores, all in `pydantic_ai_harness.step_persistence`, all async, all accepting
 `max_snapshots_per_run=None` (unbounded by default):
@@ -220,7 +221,9 @@ Gotchas:
 - The default `id` is `'step_persistence'`, and store writes are durable operations, so it works
   alongside a durability capability. Pass `id=` only for a second instance.
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
-  ..., 'max_snapshots_per_run': ...}}`. Any other `backend` raises `ValueError`. Mongo is Python-only.
+  ..., 'max_snapshots_per_run': ...}}`, plus the capability's own fields (`agent_name`, `run_id`,
+  `capture_frontier`, `defer_loading`, ...). Any other `backend`, or a `directory`/`database` the backend
+  doesn't use, raises `ValueError`. Mongo is Python-only.
 
 ## Conversation stores
 
@@ -230,7 +233,7 @@ store takes the same connection arguments as the matching step store and can sha
 | Store | Connection |
 | --- | --- |
 | `SqliteConversationStore` | `database=` path or `connection=` |
-| `PostgresConversationStore` | asyncpg-compatible `pool` |
+| `PostgresConversationStore` | asyncpg-compatible `pool`, or `connection=` |
 | `MongoConversationStore` | `client=` or `db_url=`, plus `database=`; needs `[mongodb]` |
 
 - They implement core's `pydantic_ai.conversation_store.ConversationStore`. Use them to keep a conversation between runs:
@@ -240,6 +243,10 @@ store takes the same connection arguments as the matching step store and can sha
   (it checks `Conversation.revision`, which `load` sets and a run carries through). Load it again, and run the
   turn again only if repeating its tool calls is safe.
   `save` advances that revision on the conversation it's given, so keep that object to save again.
+- With `connection=` (a caller-owned `sqlite3.Connection` or asyncpg-compatible connection), every call joins the
+  transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a
+  savepoint: a `ConversationConflict` leaves the transaction usable. Postgres holds a history's lock until that
+  transaction ends, so keep it short, and after a rollback load the conversation again before saving it.
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.
@@ -267,8 +274,8 @@ whose code is in core until v3, but support is per capability:
   `YouResearch`, `Researcher`, `PydanticAIDocs`, `LocalStack`, `Macroscope`, and `BrowserUse` (either
   `session_scope`): their toolsets carry
   no stable id, and passing `id=` to the capability does not reach the toolset.
-- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability (a live
-  browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
+- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability, and when a
+  deprecated wrapper agent such as `TemporalAgent` wraps the agent (a live browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
   workflow.
 - `CodeMode` runs but skips its `speculate=` early tool launches. `BackgroundTools`, guardrails,
   `SpendLimits`, `Memory`, `Planning`, `SubAgents`, the sandboxes, and the hosted integrations build
@@ -420,7 +427,8 @@ Gotchas:
   `NonDeterministicExecutionError`; SDK 1.x does not detect a mismatch. Deploy a new published
   version.
 - Checkpoints hold model responses, tool results, and step error messages for the retention period.
-- `ctx.enqueue()` is unavailable inside a durable step. Do not detach work with `asyncio.create_task()`.
+- `ctx.enqueue()` from a tool is carried by its step's checkpoint; inside other durable steps (such as an
+  `event_stream_handler`) it raises. Do not detach work with `asyncio.create_task()`.
 - Budget: 30,000 operations and 100 MB of checkpointed state. Return references, not blobs.
 
 ## AbsurdDurability
@@ -460,10 +468,15 @@ Gotchas:
   `UserError`.
 - The agent needs a `name` (or `name=`), and every function, MCP, or dynamic toolset needs a unique
   `id`. Both are part of every step name, so renaming either makes in-flight tasks re-run those steps.
-- Tool return values are stored as JSON. `ModelRetry`, `ToolFailed`, `CallDeferred`, and
-  `ApprovalRequired` are not checkpointed, and `DynamicToolset`s are not wrapped, so that work re-runs.
+- Tool return values are stored as JSON. A tool call that ends in `ModelRetry`, `ToolFailed`,
+  `CallDeferred`, or `ApprovalRequired` is checkpointed too, so a replay serves that outcome. Only a
+  call whose `ToolReturn.content` holds items that aren't `UserContent`, and tools from a
+  `DynamicToolset`, are not checkpointed and re-run.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
+- A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet
+  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result. Only the
+  arguments as sent are compared, so adding an optional parameter doesn't fail in-flight tasks.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
 
 ## PGTaskDurability
@@ -502,6 +515,9 @@ Gotchas:
   `id`. Both are part of every step name, so renaming either makes in-flight tasks re-run those steps.
 - Tool results are stored as JSON, `ModelRetry` and `ToolFailed` included; `DynamicToolset` calls are checkpointed too.
   A checkpoint that no longer decodes raises `CheckpointDecodeError` instead of re-running the tool.
+- A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet
+  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result. Only the
+  arguments as sent are compared, so adding an optional parameter doesn't fail in-flight tasks.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
@@ -599,6 +615,43 @@ code before it runs, add `ToolGuardrail(guard=lambda call: GuardrailResult.appro
 tools=['author_capability'])` with `output_type=[str, DeferredToolRequests]`. `guidance=''` drops the
 built-in system-prompt guidance. `CapabilityCreation` is not spec-serializable.
 
+## DynamicOutput
+
+Requires the `dynamic-output` extra (`uv add "pydantic-ai-harness[dynamic-output]"`). Gives the model
+`author_output_schema(name, json_schema)`, `list_output_schemas()`, and `deactivate_output_schema(name)`.
+Drafts are lint-checked (valid JSON Schema, root `type: 'object'`, no external `$ref`/`$dynamicRef`
+or extension keywords), compiled into a Pydantic v2 `BaseModel`, verified against an AST allowlist,
+saved to `<directory>/<name>.v<version>.py`, indexed in `manifest.json`, and activated immediately in
+the same run when the agent carries `dynamic_output.placeholder_output_type()` (`ToolOutput[BaseModel]`):
+
+```python {test="skip"}
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import DynamicOutput
+
+dynamic_output = DynamicOutput(directory=Path('.output_models'))
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), dynamic_output],
+    output_type=[str, dynamic_output.placeholder_output_type()],
+)
+```
+
+Gotchas: layers on tool output mode only via `dynamic_output.placeholder_output_type()` (`NativeOutput` and
+`PromptedOutput` have no output tools). Only that instance's placeholder slot is hidden while inactive or
+rewritten to the active model's `snake_case` schema; other output types stay untouched, runs are isolated from
+each other so concurrent runs over one directory do not overwrite each other's in-flight output slot, validation
+errors surface as normal output retries, and other capabilities' output hooks still run. Re-authoring under the
+same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up on the next
+load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
+`await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
+each selected `.py` module (and its symlink target) `'operator'` authority (loading via
+`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
+
 ## Harness capabilities in agent specs
 
 Core resolves spec capability names from a closed built-in registry. A harness class loads only when
@@ -625,17 +678,17 @@ agent = Agent.from_spec(spec, custom_capability_types=[Planning, StepPersistence
 `pydantic-ai-slim[spec]` for YAML). Capability entries take the forms `Name`, `{Name: positional_arg}`,
 or `{Name: {kwargs}}`, and each class's `from_spec` builds the instance. Opted out (they hold callables
 or live agents, and raise `ValueError` if listed): `AWSLambdaDurability`, `AbsurdDurability`,
-`PGTaskDurability`, `CapabilityCreation`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
+`PGTaskDurability`, `CapabilityCreation`, `DynamicOutput`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
 `SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. A spec can set `AskUser`'s
 `answerer`, and with it `timeout`, only to `null`, which pauses the run for the host's answer; an
-`AskUser` with an answerer callable is passed in code. `CompactOnRequest`, `DeduplicateFileReads`,
+`AskUser` with an answerer callable is passed in code. `DeduplicateFileReads`,
 `FallbackCompaction` and `TieredCompaction` have spec names too, but each requires strategies or a
 `file_key` callable that JSON cannot express, so the spec schema leaves them out and they are
 Python-only. Pass those instances with the
 `capabilities=` keyword of `Agent.from_spec`/`Agent.from_file`, which adds them to the spec's list.
 Keep secrets out of spec files and let capabilities read their env vars.
 
-`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string and `tools` is
+`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string (or, for `ApprovalReviewer`, omitted) and `tools` is
 `'all'`, a name list, or a metadata match. A live model, predicate selector, and the `on_verdict` or
 `on_review` callback are code-only.
 
@@ -644,8 +697,9 @@ agent is built. In tests, pass `defer_model_check=True` and run under `agent.ove
 
 ## ACP server (experimental)
 
-Serves any `Agent` over the Agent Client Protocol on stdio, so Zed and other ACP clients can drive it
-with streamed text, diffs, tool approval, and sessions. It lives under
+Serves any `Agent` over the Agent Client Protocol on stdio with dual-stack ACP v1/v2 negotiation
+(`ACPRouter` via `create_acp_router`), so Zed and other ACP clients can drive it with
+streamed text, diffs, live terminal streaming (on v2), tool approval, and sessions. It lives under
 `pydantic_ai_harness.experimental` and may change or be removed in any release, without deprecation.
 Importing it emits `HarnessExperimentalWarning`.
 
@@ -686,18 +740,32 @@ if __name__ == '__main__':
 `ACPSessionConfig` requires only `deps` (`None` for no deps); `capabilities`, `toolsets`, and
 `workspace` default to `None`, so an agent without file or shell tools needs no workspace.
 
-Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Tools marked
-`requires_approval=True` become client approval prompts. `acp_filesystem(session)` and
-`acp_terminal(session)` return editor-backed tools, or `None` when the client does not offer them, so use
-`acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
+Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Pass
+`v2_session_config` alongside `session_config` when you want the native `ACPv2Session` and
+`ACPv2Client` on ACP v2 connections (or build `PydanticAIACPv2Agent` directly for a v2-only server);
+otherwise `session_config` is bridged across v2 with `client_capabilities=None` and a stub
+`session.client` that raises `RuntimeError` on v1 client RPC calls; a bridged v2 session that calls
+`acp_filesystem` or `acp_terminal` is refused. Embedders that depend on v1 client
+RPCs (`fs/*`, `terminal/*`, or direct `session.client` calls) can keep v1-only behavior by passing
+`PydanticAIACPAgent(...)` directly to `acp.run_agent(...)` instead of `run_acp_stdio`. Tools marked
+`requires_approval=True` become client approval prompts.
+`acp_filesystem(session)` and `acp_terminal(session)` return editor-backed tools on ACP v1, or `None`
+when unsupported (including on a native `ACPv2Session`, since ACP v2 removed client-side `fs/*` and
+`terminal/*` RPCs), so
+use `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
 `session_config` to connect them, the session is rejected. Prompt content is text-only unless you pass
-`prompt_capabilities`. `models=[...]` exposes a model picker. Use async `run_acp_stdio` inside a running
+`prompt_capabilities`. `models=[...]` exposes a model picker. `session_store` enables `session/load`
+on v1 and durable `session/resume` replay across restarts on v2 (persisted sessions with committed
+turns stay bound to their protocol version so cross-protocol reopen fails with `invalid_params`;
+without a store, v2 `session/resume` still reattaches and replays resident sessions on the same
+connection). Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent through this adapter, each session rooted at the folder the client opens and every file write and
-command sent to the client for approval.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax over
+dual-stack ACP v1/v2 with each session rooted at the folder the client opens. User plugins load by
+default (`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells
+go to the client for approval, while other plugin tools run without a prompt.
 
 ## GitHub Agentic Workflows
 

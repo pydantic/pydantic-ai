@@ -1,4 +1,4 @@
-"""The built-in `repo_context` plugin shows when a turn reloaded an instruction file, and `/system_prompt` shows the new instructions."""
+"""The built-in `repo_context` plugin shows when a turn reloaded an instruction file, and `/system-prompt` shows the new instructions."""
 
 import sys
 from collections.abc import AsyncIterator
@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
+from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -15,6 +16,7 @@ from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.session import global_files_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.menus.system_prompt_menu import sent_instructions
@@ -35,7 +37,9 @@ async def _reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator
     yield 'done'
 
 
-async def _shell(tmp_path: Path, *, trusted: bool = True) -> tuple[SessionRuntime[None, str], Path]:
+async def _shell(
+    tmp_path: Path, *, trusted: bool = True, global_file_paths: list[JsonValue] | None = None
+) -> tuple[SessionRuntime[None, str], Path]:
     """A shell on `repo/pkg`, a folder of the repository `repo`; each has its own AGENTS.md."""
     repo = tmp_path / 'repo'
     workspace = repo / 'pkg'
@@ -45,6 +49,8 @@ async def _shell(tmp_path: Path, *, trusted: bool = True) -> tuple[SessionRuntim
     (workspace / 'AGENTS.md').write_text('Rule one.\n')
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', None)
+    if global_file_paths is not None:
+        store.set('repo_context.global_file_paths', global_file_paths)
     # A trusted folder's instruction files go in the instructions; an untrusted one's own is only named, and an
     # ancestor's is sent as the repository's data.
     store.set_workspace_trust(trust_scope(workspace).key, trusted=trusted)
@@ -120,3 +126,99 @@ async def test_the_full_system_prompt_shows_an_appended_instruction_change(tmp_p
     assert sent is not None
     assert 'Rule one.' in sent, 'the instructions as sent come first'
     assert sent.index('Rule one.') < sent.index('Rule two.')
+
+
+async def test_untrusted_folder_loads_global_files_as_operator_and_detects_reload(tmp_path: Path) -> None:
+    """User-global files stay at `'operator'` authority in an untrusted folder, while repo files stay untrusted."""
+    home = Path.home()
+    claude = home / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Never run pytest locally.\n')
+
+    shell, _ = await _shell(tmp_path, trusted=False)
+    assert NOTICE not in await _turn(shell, 'first')
+    sent = sent_instructions(shell.session.messages)
+    assert sent is not None
+    assert 'Never run pytest locally.' in sent
+    assert 'Rule one.' not in sent
+    assert 'Repository rule one.' not in sent
+
+    claude.write_text('Never run pyright locally either.\n')
+    assert NOTICE in await _turn(shell, 'second')
+
+    # Live `/set repo_context.global_file_paths` updates the session's active global files for the next prompt.
+    shell.context.set_setting(['repo_context.global_file_paths', '[]'])
+    assert shell.session.global_instruction_files() == ()
+
+    # Re-enabling global_file_paths restores them, and disabling `repo_context` stops granting `'operator'` authority.
+    shell.context.set_setting(['repo_context.global_file_paths', '["~/.claude/CLAUDE.md"]'])
+    assert shell.session.global_instruction_files() == ('~/.claude/CLAUDE.md',)
+    await shell.loader.disable('repo_context')
+    assert shell.session.global_instruction_files() == ()
+
+
+def test_global_files_authority_skips_ancestors(tmp_path: Path) -> None:
+    home = tmp_path / 'home'
+    repo = home / 'code' / 'repo'
+    repo.mkdir(parents=True)
+    claude = home / '.claude' / 'CLAUDE.md'
+
+    assert global_files_authority([], working_dir=repo) is None
+    assert global_files_authority([str(home), str(repo)], working_dir=repo) is None
+    assert global_files_authority([str(home), str(claude)], working_dir=repo) == {str(claude): 'operator'}
+
+
+async def _sent_after_first_turn(shell: SessionRuntime[None, str]) -> str:
+    await _turn(shell, 'first')
+    sent = sent_instructions(shell.session.messages)
+    assert sent is not None
+    return sent
+
+
+async def test_agents_override_beats_agents_md_in_a_directory(tmp_path: Path) -> None:
+    shell, workspace = await _shell(tmp_path)
+    (workspace / 'AGENTS.override.md').write_text('Override rule.\n')
+    sent = await _sent_after_first_turn(shell)
+    assert 'Override rule.' in sent
+    assert 'Rule one.' not in sent, 'one file per directory, as in Codex'
+
+
+async def test_codex_override_beats_the_global_codex_file(tmp_path: Path) -> None:
+    codex = Path.home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Plain codex rule.\n')
+    (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    sent = await _sent_after_first_turn((await _shell(tmp_path))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Plain codex rule.' not in sent
+
+
+@pytest.mark.parametrize('saved', ['~/.codex/AGENTS.md', 'full'])
+async def test_saved_codex_path_gets_the_override(tmp_path: Path, saved: str) -> None:
+    """A saved list gets the override beside Codex's global file, however that path is written."""
+    codex = Path.home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Saved codex rule.\n')
+    (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    paths: list[JsonValue] = [str(codex / 'AGENTS.md') if saved == 'full' else saved]
+    sent = await _sent_after_first_turn((await _shell(tmp_path, global_file_paths=paths))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Saved codex rule.' not in sent
+
+
+async def test_a_directorys_claude_folder_holds_its_instruction_file(tmp_path: Path) -> None:
+    shell, workspace = await _shell(tmp_path)
+    (workspace / 'AGENTS.md').unlink()
+    (workspace / '.claude').mkdir()
+    (workspace / '.claude' / 'CLAUDE.md').write_text('Claude folder rule.\n')
+    assert 'Claude folder rule.' in await _sent_after_first_turn(shell)
+
+
+async def test_global_files_off_keeps_the_global_claude_file_out_of_the_walk_up() -> None:
+    """`~/.claude/CLAUDE.md` is not the home directory's own instruction file, so the opt-out keeps it out."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True)
+    claude.write_text('Global rule.\n')
+    shell, _ = await _shell(Path.home(), global_file_paths=[])
+    await _turn(shell, 'first')
+    assert 'Global rule.' not in repr(shell.session.messages)

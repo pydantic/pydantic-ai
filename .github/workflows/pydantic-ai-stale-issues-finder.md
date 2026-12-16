@@ -7,11 +7,6 @@ description: "Find open issues that are likely already resolved, obsolete, or ti
 on:
   schedule: weekly on monday
   workflow_dispatch:
-    inputs:
-      recovery_issue:
-        type: string
-        required: false
-        description: 'Open workflow incident to verify with this run'
 permissions:
   contents: read
   issues: read
@@ -20,6 +15,8 @@ permissions:
 # referenced in open issues. fetch-depth: 0 gives the full commit history.
 checkout:
   fetch-depth: 0
+  # As in `shared/checkout.md`.
+  pull-request: false
 concurrency:
   group: ${{ github.workflow }}-stale-issues-finder
   cancel-in-progress: true
@@ -29,11 +26,11 @@ network:
     # Python/PyPI ecosystem — the harness installs its deps via `uv` at agent
     # time; allow them through the AWF firewall.
     - python
-    # ANTHROPIC_BASE_URL is a compile-time literal (below) so gh-aw already
+    # OPENAI_BASE_URL is a compile-time literal (in shared/engine-refuseless.md) so gh-aw already
     # auto-allowlists the host; this explicit entry is a harmless safety net.
-    - api.z.ai
+    - api.refuseless.com
 engine:
-  model: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
+  model: openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}
 tools:
   github:
     mode: gh-proxy
@@ -71,7 +68,6 @@ env:
   # never reaches the agent container, hence this duplicate; `agentic_workflow_guard.py`
   # fails the build if the two ever diverge.
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: "60"
-if: ${{ needs.provider_health.outputs.ready == 'true' }}
 # Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
 max-daily-ai-credits: -1
 imports:
@@ -80,8 +76,7 @@ imports:
   - shared/tool-hints.md
   - shared/repo-context.md
   - shared/rigor.md
-  - shared/engine-zai.md
-  - shared/provider-health.md
+  - shared/engine-refuseless.md
 pre-agent-steps:
   - name: Install repository workflow policy
     id: workflow-policy
@@ -126,7 +121,4 @@ jobs:
           logfire-read-key: ${{ secrets.LOGFIRE_PROMPT_TOKEN }}
           logfire-base-url: ${{ secrets.LOGFIRE_URL || vars.LOGFIRE_URL || 'https://logfire-eu.pydantic.dev' }}
 ---
-<!-- provider_health must run before activation: ${{ needs.provider_health.outputs.ready }} -->
-
-
 ${{ needs.fetch_dynamic_prompt.outputs.dynamic_prompt }}

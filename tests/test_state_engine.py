@@ -4,11 +4,25 @@ The fold's key order and restate/withdraw/forget behaviour are pinned directly. 
 appended in is pinned through an `Agent` run in `test_loaded_capability_instructions.py`; recording a statement or
 skipping an unchanged one is covered through `Agent` runs there, in `test_lowered_instructions.py` and in
 `test_instruction_updates.py`.
+
+These are unit tests, not VCR tests: what `apply` returns, where `forget` moves a key, and that a withdrawal is kept
+are the fold's own contract, which callers rely on, while a recorded request only shows the text they render to.
 """
 
 from __future__ import annotations as _annotations
 
 from pydantic_ai import _state
+from pydantic_ai._instructions import LoadedInstructionValues, LoweredInstructions
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    CapabilitySource,
+    InstructionDeltaPart,
+    InstructionId,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    ModelRequest,
+    ModelResponse,
+)
 
 
 def test_fold_applies_in_order_and_returns_the_replaced_statement():
@@ -37,17 +51,22 @@ def test_fold_withdrawal_is_kept_and_forget_moves_a_key_to_the_end():
 
 
 def test_folded_instructions_show_their_statements_in_repr():
-    from pydantic_ai._instructions import LoadedInstructionValues, LoweredInstructions
-    from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
-
     lowered = LoweredInstructions()
     lowered.apply(
         InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('a')), content='lowered text', authority='user'
+            id=InstructionId(CapabilityInstructionSource('a')),
+            content='lowered text',
+            source=CapabilitySource(capability_id='a', authority='user'),
         )
     )
     assert "Statement(text='lowered text', authority='user')" in repr(lowered)
 
-    loaded = LoadedInstructionValues()
-    loaded._fold.apply('b', 'loaded text', 'operator')  # pyright: ignore[reportPrivateUsage]
+    loaded = LoadedInstructionValues.of(
+        [
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'b'}, tool_call_id='load_b')]),
+            ModelRequest(
+                parts=[LoadCapabilityReturnPart(tool_call_id='load_b', content={'instructions': 'loaded text'})]
+            ),
+        ]
+    )
     assert "Statement(text='loaded text', authority='operator')" in repr(loaded)

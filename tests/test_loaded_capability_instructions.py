@@ -325,7 +325,10 @@ async def test_hooks_see_and_shape_loaded_instructions():
 
 
 async def test_loaded_changes_in_one_step_are_stated_in_the_order_the_capabilities_were_loaded():
-    """Two capabilities loaded in the reverse of their configured order state a shared change in the load order."""
+    """Two capabilities loaded in the reverse of their configured order state a shared change in the load order.
+
+    A cassette can't show the order the statements are appended to one request in, so this run pins it directly.
+    """
     received = Received()
 
     def capability(id: str) -> Capability[Counter]:

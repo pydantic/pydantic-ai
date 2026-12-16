@@ -4,24 +4,22 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.capabilities import AbstractCapability, on_event
+from pydantic_ai.messages import AgentStreamEvent, CompactionEndEvent, ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._events import ContextUsageMeasuredEvent
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
-    get_compaction_reclaim,
-    has_context_usage_anchor,
-    reset_compaction_reclaim,
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
 
 
 @dataclass(frozen=True)
@@ -54,6 +52,13 @@ class ContextUsage:
         return self.used_tokens / self.window_tokens
 
 
+_parameters: ContextVar[ModelRequestParameters | None] = ContextVar(
+    'pydantic_ai_harness.compaction.report_context_usage.parameters', default=None
+)
+"""The parameters of the request last measured, for the reading after it's compacted: its tool definitions count."""
+
+
+@positional_args_deprecated('on_usage', 'context_window', 'fallback_context_window', 'tokenizer')
 @dataclass
 class ReportContextUsage(AbstractCapability[AgentDepsT]):
     """Report context usage to the application before each model request.
@@ -65,26 +70,29 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
 
     It only observes -- it never edits the history.
 
-    Order matters: register it *after* a compaction capability to see the compacted history,
-    or before it to see what triggered the compaction. After a preceding compactor rewrites
-    anchored history, the reading subtracts that compactor's heuristic reclaim while retaining
-    the anchor's fixed provider overhead.
+    It measures in `before_model_request`, which runs before the history is compacted for the
+    request, so a reading taken when compaction runs is the size that triggered it; the next
+    response's reported usage measures the compacted history. Set `measure_after_compaction`
+    to also measure the compacted history as soon as it's compacted.
 
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import ReportContextUsage, SummarizingCompaction
 
         agent = Agent(
             'anthropic:claude-sonnet-4-6',
             capabilities=[
-                SummarizingCompaction(max_fraction=0.9, keep_messages=20),
+                CompactionThreshold(fraction=0.9),
+                SummarizingCompaction(keep_messages=20),
                 ReportContextUsage(),
             ],
         )
         ```
     """
 
+    _: KW_ONLY
     on_usage: Callable[[ContextUsage], None | Awaitable[None]] | None = None
     """Deprecated callback with a fresh reading before every model request.
 
@@ -101,6 +109,14 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
     tokenizer: Callable[[str], int] | None = None
     """Optional tokenizer, matching the one your compaction strategy uses."""
 
+    measure_after_compaction: bool = False
+    """Also measure the history once a compaction ends, so a gauge shows the compacted size right away.
+
+    The reading is taken by listening for `CompactionEndEvent`, and a run with an event listener
+    streams every model request, so leave this off for a model that can't stream. With it off, the
+    reading taken when a compaction runs is the size that triggered it, until the next request.
+    """
+
     def __post_init__(self) -> None:
         if self.on_usage is not None:
             warnings.warn(
@@ -114,38 +130,31 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         if self.fallback_context_window < 1:
             raise ValueError('fallback_context_window must be positive.')
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reset the request correction even when the caller reuses a run ID."""
-        reset_compaction_reclaim()
-
     def _measure(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> ContextUsage:
         """Build a reading for the request as it stands."""
-        messages: list[ModelMessage] = list(request_context.messages)
-        used = estimate_context_tokens(
-            messages,
-            self.tokenizer,
-            model_request_parameters=request_context.model_request_parameters,
+        return self._reading(
+            list(request_context.messages), request_context.model, request_context.model_request_parameters
         )
-        if has_context_usage_anchor(messages):
-            used = max(used - get_compaction_reclaim(ctx), 0)
+
+    def _reading(
+        self,
+        messages: list[ModelMessage],
+        model: AbstractModel,
+        parameters: ModelRequestParameters | None,
+    ) -> ContextUsage:
+        used = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=parameters)
         if self.context_window is not None:
             return ContextUsage(used_tokens=used, window_tokens=self.context_window, resolved=True)
         # Resolved from the request's model rather than the run's: a capability may replace
         # `ModelRequestContext.model`, and the gauge should track where the request goes.
-        window = resolve_context_window(request_context.model)
+        window = resolve_context_window(model)
         return ContextUsage(
             used_tokens=used,
             window_tokens=window if window is not None else self.fallback_context_window,
             resolved=window is not None,
         )
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Measure the pending history, emit it, and invoke the compatibility callback."""
-        reading = self._measure(ctx, request_context)
+    async def _report(self, ctx: RunContext[AgentDepsT], reading: ContextUsage) -> None:
         await ctx.emit(
             ContextUsageMeasuredEvent(
                 used_tokens=reading.used_tokens,
@@ -158,4 +167,28 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
             outcome = self.on_usage(reading)
             if isinstance(outcome, Awaitable):
                 await outcome
+
+    async def before_model_request(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        """Measure the pending history, emit it, and invoke the compatibility callback."""
+        if self.measure_after_compaction:
+            _parameters.set(request_context.model_request_parameters)
+        await self._report(ctx, self._measure(ctx, request_context))
         return request_context
+
+    # The listener is registered only with `measure_after_compaction` on: a run with any event
+    # listener streams every model request, which a model that can't stream doesn't support.
+    @property
+    def has_on_event(self) -> bool:
+        return self.measure_after_compaction
+
+    def listens_to(self, event: AgentStreamEvent) -> bool:
+        return self.measure_after_compaction and super().listens_to(event)
+
+    @on_event(CompactionEndEvent)
+    async def _after_compaction(self, ctx: RunContext[AgentDepsT], event: CompactionEndEvent) -> None:
+        """Measure the compacted history, which replaces the reading taken before it was compacted."""
+        await self._report(ctx, self._reading(list(ctx.messages), ctx.model, _parameters.get()))
