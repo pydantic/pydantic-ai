@@ -15,7 +15,7 @@ import json
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import FrozenInstanceError, dataclass, fields
+from dataclasses import FrozenInstanceError, dataclass, fields, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Self
@@ -29,9 +29,17 @@ from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, UsageLimitExceeded
-from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai import (
+    Agent,
+    CallToolsNode,
+    DeferredToolRequests,
+    ModelRequestNode,
+    RunContext,
+    Tool,
+    UsageLimitExceeded,
+)
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, Capability, Hooks, RaiseContentFilterError
+from pydantic_ai.exceptions import ApprovalRequired, ContentFilterError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     BinaryContent,
@@ -51,8 +59,15 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models import CompletedStreamedResponse, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingCalls,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
@@ -855,6 +870,18 @@ class TestStreaming:
         assert approval.usage.output_tokens > baseline.usage.output_tokens
 
 
+@dataclass
+class _RefuseWhenNoText(AbstractCapability[None]):
+    """Mark a response with no text and no tool calls as a refusal, so the run ends in `ContentFilterError`."""
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.text or response.tool_calls:
+            return response
+        return replace(response, finish_reason='content_filter')
+
+
 class TestStopReason:
     """`_finish_reason_to_stop_reason` maps a completed run's finish reason to the ACP stop reason."""
 
@@ -1018,6 +1045,278 @@ class TestStopReason:
             prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
         )
         assert follow_up.stop_reason == 'end_turn'
+
+    @pytest.mark.parametrize(
+        'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
+    )
+    async def test_refusal_without_text_ends_the_turn_with_refusal(
+        self, chunks: list[str | dict[int, DeltaThinkingPart]]
+    ) -> None:
+        """A refusal with no text ends the turn with `refusal` and commits nothing of the turn.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+
+        async def refuse(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+                return
+            for chunk in chunks:
+                yield chunk
+
+        agent = Agent(FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+
+        assert response.stop_reason == 'refusal'
+        assert response.usage is not None and response.usage.input_tokens > 0
+        # The refused response, which the run's error carries, never reaches the client.
+        assert not any('content_filter' in str(update) for update in client.updates)
+        # The refused prompt is rolled back with the refusal, so the session carries on and the model
+        # is never sent an empty or reasoning-only assistant turn.
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(message, ModelResponse) for message in follow_up_messages)
+        prompts = [
+            part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == [['next']]
+
+    @pytest.mark.parametrize('after_tool_call', [False, True], ids=['second-turn', 'after-tool-call'])
+    async def test_raised_refusal_keeps_the_history_it_did_not_append(self, after_tool_call: bool) -> None:
+        """`RaiseContentFilterError` raises before the refused response reaches history: nothing is dropped.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+            prompt = _last_prompt(messages)
+            if prompt == 'three':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            elif prompt == 'two' or (
+                isinstance(messages[-1], ModelRequest)
+                and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
+            ):
+                yield {0: DeltaThinkingPart(content='I should refuse.')}
+            elif after_tool_call:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+            else:
+                yield 'ok'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[RaiseContentFilterError(), _RefuseWhenNoText()],
+        )
+
+        @agent.tool_plain
+        def spin() -> str:
+            return 'again'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        if not after_tool_call:
+            await adapter.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session_id, message_id='m1'
+            )
+        first = 'go' if after_tool_call else 'two'
+
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text=first)], session_id=session_id, message_id='m2'
+        )
+        assert refused.stop_reason == 'refusal'
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='three')], session_id=session_id, message_id='m3'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+
+        calls = {part.tool_call_id for m in follow_up_messages for part in m.parts if isinstance(part, ToolCallPart)}
+        returns = {
+            part.tool_call_id for m in follow_up_messages for part in m.parts if isinstance(part, ToolReturnPart)
+        }
+        assert calls == returns
+        responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
+        assert len(responses) == 1
+        assert bool(calls) == after_tool_call
+        prompts = [
+            part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == ([['go'], ['three']] if after_tool_call else [['one'], ['three']])
+
+    @pytest.mark.parametrize('response', ['text', 'tool-call'])
+    async def test_raised_refusal_on_a_response_with_content_ends_the_turn_with_refusal(self, response: str) -> None:
+        """`RaiseContentFilterError` ends the turn with `refusal` for a response with text or tool calls too.
+
+        The turn is stored without the response, so there is no orphan tool call. The client sees the content
+        the response streamed before the raise, never its serialized body in an error. Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        refusing = True
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            elif response == 'text':
+                yield 'I cannot help with that.'
+            else:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        @dataclass
+        class MarkContentFilter(AbstractCapability[None]):
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                return replace(response, finish_reason='content_filter') if refusing else response
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[RaiseContentFilterError(), MarkContentFilter()],
+        )
+
+        @agent.tool_plain
+        def spin() -> str:
+            # The refusal is raised before the tool call runs.
+            return 'again'  # pragma: no cover
+
+        store = InMemorySessionStore()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, session_store=store)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+
+        assert refused.stop_reason == 'refusal'
+        assert not any('content_filter' in str(update) for update in client.updates)
+        stored = await store.load(session_id)
+        assert stored is not None
+        assert stored.messages == adapter.session_history(session_id)
+        assert stored.messages == []
+
+        refusing = False
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(part, ToolCallPart) for m in follow_up_messages for part in m.parts)
+        assert not any(isinstance(m, ModelResponse) for m in follow_up_messages)
+
+    async def test_refusal_raised_before_the_request_keeps_the_earlier_response(self) -> None:
+        """A `ContentFilterError` raised before the turn's request is built drops no earlier response.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        armed = False
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if _last_prompt(messages) == 'three':
+                follow_up_messages.extend(messages)
+            yield 'ok'
+
+        @dataclass
+        class RaiseBeforeRequest(AbstractCapability[None]):
+            async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+                if armed and isinstance(node, ModelRequestNode):
+                    raise ContentFilterError('blocked before the request')
+                return node
+
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                return response if armed else replace(response, finish_reason='content_filter')
+
+        agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[RaiseBeforeRequest()])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        first = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session_id, message_id='m1'
+        )
+        assert first.stop_reason == 'refusal'  # a refusal with text, which the success path reports
+        armed = True
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='two')], session_id=session_id, message_id='m2'
+        )
+        assert refused.stop_reason == 'refusal'
+        armed = False
+        await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='three')], session_id=session_id, message_id='m3'
+        )
+
+        responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
+        assert [(m.text, m.finish_reason) for m in responses] == [('ok', 'content_filter')]
+        prompts = [part.content for m in follow_up_messages for part in m.parts if isinstance(part, UserPromptPart)]
+        # The refused prompt never reached the request, so it is not committed (as for a usage limit there).
+        assert prompts == [['one'], ['three']]
+
+    async def test_refusal_raised_after_a_tool_call_response_commits_no_orphan_calls(self) -> None:
+        """A `ContentFilterError` raised before a response's tool calls run commits nothing of the turn.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is raised from a
+        capability hook, as an application guardrail would.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        armed = True
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            else:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        @dataclass
+        class RaiseOnToolCalls(AbstractCapability[None]):
+            async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+                if armed and isinstance(node, CallToolsNode):
+                    raise ContentFilterError('blocked before the tool calls ran')
+                return node
+
+        agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[RaiseOnToolCalls()])
+
+        @agent.tool_plain
+        def spin() -> str:
+            # The refusal is raised before the tool call runs.
+            return 'again'  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        refused = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
+        )
+        assert refused.stop_reason == 'refusal'
+        assert adapter.session_history(session_id) == []
+
+        armed = False
+        follow_up = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='next')], session_id=session_id, message_id='m2'
+        )
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(part, ToolCallPart) for m in follow_up_messages for part in m.parts)
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""
