@@ -7,6 +7,8 @@ agent run (e.g. the path-traversal guard on `FileStepStore`).
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import json
 import logging
 import sqlite3
@@ -66,6 +68,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr, legacy_retry_prompt_part
 from tests.harness._tool_calls import call_tools
 from tests.harness.step_persistence._histories import (
@@ -2499,6 +2502,70 @@ class TestRunIdIsPerCall:
         assert effect is not None
         assert effect.status == 'completed'
 
+    @pytest.mark.parametrize('backend', ['file', 'sqlite'])
+    async def test_concurrent_explicit_run_id_reuse_raises(
+        self, backend: Literal['file', 'sqlite'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stores: tuple[StepStore, StepStore]
+        if backend == 'file':
+            stores = FileStepStore(tmp_path), FileStepStore(tmp_path)
+        else:
+            database = tmp_path / 'steps.db'
+            stores = SqliteStepStore(database=database), SqliteStepStore(database=database)
+        first_store, second_store = stores
+        read_run = first_store.get_run
+        assert await first_store.get_run(run_id='shared') is None
+        assert await second_store.get_run(run_id='shared') is None
+
+        both_read = anyio.Event()
+        missing_reads = 0
+
+        async def overlapping_read(*, run_id: str) -> RunRecord | None:
+            nonlocal missing_reads
+            record = await read_run(run_id=run_id)
+            if record is None:
+                missing_reads += 1
+                if missing_reads == 2:
+                    both_read.set()
+                await both_read.wait()
+            return record
+
+        first: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=first_store, run_id='shared')])
+        second: Agent[None, str] = Agent(
+            TestModel(), capabilities=[StepPersistence(store=second_store, run_id='shared')]
+        )
+        with monkeypatch.context() as patch, anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            patch.setattr(first_store, 'get_run', overlapping_read)
+            patch.setattr(second_store, 'get_run', overlapping_read)
+            outcomes = await asyncio.gather(
+                first.run('first', conversation_id='first'),
+                second.run('second', conversation_id='second'),
+                return_exceptions=True,
+            )
+
+        assert missing_reads == 2
+        [winner] = [outcome for outcome in outcomes if isinstance(outcome, AgentRunResult)]
+        [loser] = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+        assert isinstance(loser, ValueError), repr(loser)
+        assert "run_id 'shared' is already in the store" in str(loser)
+
+        record = await read_run(run_id='shared')
+        assert record is not None
+        conversation_id = 'first' if winner is outcomes[0] else 'second'
+        assert record.conversation_id == conversation_id
+        events = await first_store.list_events(run_id='shared')
+        assert [event.kind for event in events] == [
+            'run_started',
+            'model_request_started',
+            'model_request_completed',
+            'run_completed',
+        ]
+        assert {event.conversation_id for event in events} == {conversation_id}
+        [snapshot] = await first_store.list_snapshots(run_id='shared')
+        assert snapshot.conversation_id == conversation_id
+        assert snapshot.messages == winner.all_messages()
+        assert not list(tmp_path.rglob('*.tmp'))
+
     async def test_same_registration_identity_is_an_idempotent_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         registration_id = UUID('00000000-0000-0000-0000-000000000001')
         monkeypatch.setattr('pydantic_ai_harness.step_persistence._capability.uuid4', lambda: registration_id)
@@ -2510,6 +2577,28 @@ class TestRunIdIsPerCall:
         await agent.run('retry')
 
         assert await store.get_run(run_id='shared') == original
+
+    @pytest.mark.parametrize('backend', ['file', 'sqlite'])
+    async def test_retry_recognizes_same_registration_after_empty_read(
+        self, backend: Literal['file', 'sqlite'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        registration_id = UUID('00000000-0000-0000-0000-000000000001')
+        monkeypatch.setattr('pydantic_ai_harness.step_persistence._capability.uuid4', lambda: registration_id)
+        store = FileStepStore(tmp_path) if backend == 'file' else SqliteStepStore(database=tmp_path / 'steps.db')
+        original = RunRecord(run_id='shared', registration_id=str(registration_id))
+        read_run = store.get_run
+
+        async def read_just_before_registration(*, run_id: str) -> RunRecord | None:
+            record = await read_run(run_id=run_id)
+            if record is None:
+                await store.register_run(original)
+            return record
+
+        monkeypatch.setattr(store, 'get_run', read_just_before_registration)
+        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='shared')])
+        await agent.run('retry')
+
+        assert await read_run(run_id='shared') == original
 
 
 # ---------------------------------------------------------------------------
@@ -2943,6 +3032,43 @@ class TestAtomicFileWrites:
     @staticmethod
     def _residue(root: Path) -> list[Path]:
         return sorted(root.rglob('*.tmp'))
+
+    async def test_register_run_without_hard_links_in_existing_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = FileStepStore(tmp_path)
+        snapshot = ContinuableSnapshot(run_id='r1', step_index=0, messages=[])
+        await store.save_snapshot(snapshot)
+
+        def reject_link(src: object, dst: object) -> None:
+            raise OSError(errno.ENOTSUP, 'hard links unsupported')
+
+        monkeypatch.setattr('os.link', reject_link)
+        record = RunRecord(run_id='r1', conversation_id='c1')
+        await store.register_run(record)
+
+        assert await store.get_run(run_id='r1') == record
+        assert await store.list_runs() == [record]
+        assert await store.list_snapshots(run_id='r1') == [snapshot]
+
+    async def test_failed_registration_leaves_no_record_and_allows_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = FileStepStore(tmp_path)
+        record = RunRecord(run_id='r1')
+
+        def reject_publish(src: object, dst: object) -> None:
+            raise PermissionError(errno.EACCES, 'publication denied')
+
+        with monkeypatch.context() as patch:
+            patch.setattr('os.replace', reject_publish)
+            with pytest.raises(PermissionError, match='publication denied'):
+                await store.register_run(record)
+
+        assert await store.get_run(run_id='r1') is None
+        assert self._residue(tmp_path) == []
+        await store.register_run(record)
+        assert await store.get_run(run_id='r1') == record
 
     async def test_writes_leave_no_temporary_residue(self, tmp_path: Path) -> None:
         store = FileStepStore(tmp_path, media_store=None)

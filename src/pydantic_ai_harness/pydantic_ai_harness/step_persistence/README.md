@@ -379,8 +379,12 @@ compacted history, and retention may delete older ones.
 ## Backends
 
 - `InMemoryStepStore`: process-local; for tests.
-- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`:
-    - `run.json`: the `RunRecord` (lineage)
+- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`.
+  Registration raises `ValueError` if the run record already exists. When
+  writers share the directory, its filesystem must coordinate file locks
+  across those writers.
+    - `run.json`: the `RunRecord` (lineage), published atomically on registration
+    - `.register.lock`: an empty file used to serialize registration
     - `events.jsonl`: append-only `StepEvent`s
     - `tool_effects.jsonl`: append-only `ToolEffectRecord`s
     - `snapshot-keys.jsonl`: replay-suppression keys, kept through snapshot

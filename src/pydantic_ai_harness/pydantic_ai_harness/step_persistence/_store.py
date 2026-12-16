@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
@@ -47,6 +48,11 @@ from pydantic_ai_harness.step_persistence._types import (
     ToolEffectStatus,
 )
 
+if sys.platform == 'win32':
+    import msvcrt
+else:
+    import fcntl
+
 _logger = logging.getLogger(__name__)
 
 _BUSY_TIMEOUT_SECONDS = 30.0
@@ -55,6 +61,10 @@ _BUSY_TIMEOUT_SECONDS = 30.0
 SQLite allows one writer at a time, and on a database shared by several processes a snapshot
 write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` default.
 """
+
+
+class RunAlreadyRegistered(ValueError):
+    """A file store already holds a record for this run ID."""
 
 
 def _atomic_write_text(path: Path, text: str) -> os.stat_result:
@@ -779,13 +789,27 @@ class FileStepStore:
             return index
 
     async def register_run(self, record: RunRecord) -> None:
+        """Publish the run record once. A duplicate `run_id` raises `ValueError`."""
         await anyio.to_thread.run_sync(self._sync_register_run, record)
 
     def _sync_register_run(self, record: RunRecord) -> None:
         run_dir = self._run_dir(record.run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / 'snapshots').mkdir(exist_ok=True)
-        _atomic_write_text(run_dir / 'run.json', json.dumps(_run_to_dict(record)))
+        path = run_dir / 'run.json'
+        # Keep the lock file in place so waiting registrars and new openers lock the same file.
+        with (run_dir / '.register.lock').open('a+b') as lock:
+            if sys.platform == 'win32':
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                _atomic_write_text(path, json.dumps(_run_to_dict(record)))
+            else:
+                raise RunAlreadyRegistered(f'run_id {record.run_id!r} is already in the store')
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)
@@ -1349,9 +1373,8 @@ class SqliteStepStore:
       for content-addressed dedup.
 
     The `runs.run_id` PK enforces the "explicit `run_id` is single-shot"
-    contract -- `register_run` raises `sqlite3.IntegrityError` on reuse,
-    which `StepPersistence.before_run` converts to a friendlier
-    `ValueError` via its own pre-check.
+    contract. Direct `register_run` calls raise `sqlite3.IntegrityError` on a
+    duplicate. `StepPersistence` reports a distinct registration as `ValueError`.
 
     `max_snapshots_per_run` (default `None`, unbounded) bounds per-run
     snapshot growth: after each write, one indexed `DELETE` prunes rows

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import sqlite3
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
@@ -34,7 +35,12 @@ from pydantic_ai_harness.step_persistence._context import (
 )
 from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
 from pydantic_ai_harness.step_persistence._helpers import is_provider_valid
-from pydantic_ai_harness.step_persistence._store import InMemoryStepStore, SqliteStepStore, StepStore
+from pydantic_ai_harness.step_persistence._store import (
+    InMemoryStepStore,
+    RunAlreadyRegistered,
+    SqliteStepStore,
+    StepStore,
+)
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     EventKind,
@@ -377,23 +383,35 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         registration_id: str,
     ) -> None:
         existing = await self.store.get_run(run_id=run_id)
+        if existing is None:
+            try:
+                await self.store.register_run(
+                    RunRecord(
+                        run_id=run_id,
+                        conversation_id=conversation_id,
+                        parent_run_id=parent_run_id,
+                        agent_name=agent_name,
+                        metadata=metadata,
+                        registration_id=registration_id,
+                    )
+                )
+            except (RunAlreadyRegistered, sqlite3.IntegrityError) as exc:
+                if isinstance(exc, sqlite3.IntegrityError) and (
+                    not isinstance(self.store, SqliteStepStore)
+                    or getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+                    or str(exc) != 'UNIQUE constraint failed: runs.run_id'
+                ):
+                    raise
+                # The record was published after the initial read. A durable retry can own it.
+                existing = await self.store.get_run(run_id=run_id)
+            else:
+                return
         if existing is not None and existing.registration_id == registration_id:
             return
-        if existing is not None:
-            raise ValueError(
-                f'StepPersistence: run_id {run_id!r} is already in the store. '
-                '`run_id` is single-shot; pass `conversation_id=` to '
-                '`Agent.run` for multi-turn grouping instead.'
-            )
-        await self.store.register_run(
-            RunRecord(
-                run_id=run_id,
-                conversation_id=conversation_id,
-                parent_run_id=parent_run_id,
-                agent_name=agent_name,
-                metadata=metadata,
-                registration_id=registration_id,
-            )
+        raise ValueError(
+            f'StepPersistence: run_id {run_id!r} is already in the store. '
+            '`run_id` is single-shot; pass `conversation_id=` to '
+            '`Agent.run` for multi-turn grouping instead.'
         )
 
     @durable_operation('registration_id')
