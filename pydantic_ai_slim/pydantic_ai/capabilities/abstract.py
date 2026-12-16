@@ -881,7 +881,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Validate what `Agent.override(capabilities=...)` keeps of the agent's own capabilities.
 
         Called on the agent's own capabilities with the leaves of the replacement's items taken unchanged from
-        `root_capability.capabilities`, before anything in the replacement is bound. Private for the same reason
+        `effective_root_capability.capabilities`, before anything in the replacement is bound. Private for the same reason
         as `_validate_runtime_capabilities`.
         """
 
