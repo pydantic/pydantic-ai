@@ -81,7 +81,8 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
     claude_agent_extra_env: dict[str, str]
     """Set `CLAUDE_CONFIG_DIR` to an absolute directory trusted by the application.
 
-    No other environment overrides are accepted. Changing directories starts a separate Claude Code session.
+    No other environment overrides are accepted. Changing directories starts a separate Claude Code session
+    but does not isolate user data. Claude Code receives any history the application supplies to the new session.
     """
 
     claude_agent_inherit_mcp_servers: bool | list[str]

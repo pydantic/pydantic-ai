@@ -49,8 +49,6 @@ class ClaudeAgentProvider(AnthropicProvider):
                 Use Claude Code 2.1.248 or later. Older versions ignore the setting that keeps the text they're
                 sent verbatim, so an `@path` mention in a prompt or tool result puts that local file's contents in
                 the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
-                Claude Code uses the selected configuration directory. Changing it does not isolate user data:
-                any history supplied by the application is replayed in the new session.
             cwd: The working directory Claude Code runs in, which it tells the model about. Defaults to the current
                 working directory.
         """

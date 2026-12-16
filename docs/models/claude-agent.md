@@ -23,7 +23,7 @@ This installs the [`claude-agent-sdk`](https://pypi.org/project/claude-agent-sdk
 
 ## Usage
 
-Claude Code uses its configuration directory. To select one for a request, pass `ClaudeAgentModelSettings(claude_agent_extra_env={'CLAUDE_CONFIG_DIR': '/absolute/trusted/path'})`. Only this key is accepted. Choose the directory in trusted application code, not from user input. Trust both the directory and its contents: untrusted users must not be able to change the directory, configuration files, or symlink targets, including those read during MCP discovery. Switching directories starts a separate session. If enabled, inherited MCP discovery reads the selected directory's configuration. It does not isolate accounts: Claude Code receives any supplied history in the new session. The adapter clears alternative routing and authentication settings: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, an `ant` CLI profile or workload identity (`ANTHROPIC_PROFILE`, `ANTHROPIC_IDENTITY_TOKEN`) and the `CLAUDE_CODE_USE_*` variables that switch it to a cloud provider don't reach it. Network proxies from the environment (`HTTPS_PROXY` and the like) are used as by any other program. Then use the `claude-agent:` prefix:
+Use the `claude-agent:` prefix:
 
 ```python {title="claude_agent.py" test="skip - requires a Claude Code sign-in"}
 from pydantic_ai import Agent
@@ -51,6 +51,8 @@ agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider)
 
 ## How it works
 
+The adapter clears alternative routing and authentication settings: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, an `ant` CLI profile or workload identity (`ANTHROPIC_PROFILE`, `ANTHROPIC_IDENTITY_TOKEN`) and the `CLAUDE_CODE_USE_*` variables that switch it to a cloud provider don't reach it. Network proxies from the environment (`HTTPS_PROXY` and the like) are used as by any other program.
+
 Each request goes to a Claude Code process. Your agent's [instructions](../agent.md#instructions) replace Claude Code's own coding-agent system prompt, after the identity line and billing block Claude Code always puts first (see [what Claude Code adds](#what-claude-code-adds-to-the-request)), and its [function tools](../tools.md) reach Claude Code as tools of an in-process MCP server: when the model calls one, Pydantic AI runs it, as with any other model. Claude Code's own tools, settings files, `CLAUDE.md` files, skills, hooks, side requests, telemetry, memory and automatic compaction are turned off, and so are your MCP servers and claude.ai connectors unless you [bring them](#your-own-mcp-servers-and-connectors). Settings your organization manages for Claude Code still apply, including any hooks they set.
 
 Claude Code reads your instructions from a temporary file that only your user can read, rather than from its command line, where other users on the machine could see them. Pydantic AI deletes the file when the process ends; if your program crashes first, the file stays behind in the system's temporary directory.
@@ -75,6 +77,14 @@ A request that no live process can continue, such as the next run without `async
 Pydantic AI sends each process the history it needs, so by default Claude Code keeps no transcript of its sessions, and an agent that makes many requests leaves no files behind. To keep them, as Claude Code does for its own sessions, and so that a new process can start warm from an earlier one's transcript, set [`claude_agent_keep_transcripts`][pydantic_ai.models.claude_agent.ClaudeAgentModelSettings.claude_agent_keep_transcripts] to `True`: each session's transcript then goes in Claude Code's configuration directory, under `~/.claude/projects/` by default, and shows up in `claude --resume` in the directory it ran in. Claude Code deletes transcripts once they're older than its `cleanupPeriodDays` setting, 30 days by default, but only when it reads that setting from your user settings, which Pydantic AI doesn't enable for this provider: on a worker that only runs this provider, delete old transcripts yourself. Claude Code writes its prompt cache entries for 5 minutes, as the [`anthropic` provider](anthropic.md) asks for, rather than the hour it uses by default on a plan.
 
 Under [durable execution](../durable_execution/overview.md), an agent run holds no model across its model requests, which the engine runs as activities, steps or tasks, so each request starts its own Claude Code process. To keep each conversation's process across them, enter the agent or the model where they run, for as long as they run: around a DBOS workflow's body, or around the worker's lifetime, as for [Responses WebSocket connections on Temporal](../durable_execution/temporal.md#responses-websocket-connections). Otherwise, with `claude_agent_keep_transcripts` on, a request's new process on the worker that ran the request before it forks the earlier one's transcript and reads from the prompt cache; on another worker it's sent the whole history. Tools from [your own MCP servers](#your-own-mcp-servers-and-connectors) run inside the model request, so a retried request runs them again.
+
+## Choosing a configuration directory
+
+Claude Code uses its usual configuration directory by default. To select a different one for a request, pass `ClaudeAgentModelSettings(claude_agent_extra_env={'CLAUDE_CONFIG_DIR': '/absolute/trusted/path'})`. [`claude_agent_extra_env`][pydantic_ai.models.claude_agent.ClaudeAgentModelSettings.claude_agent_extra_env] accepts only this key.
+
+Choose the directory in trusted application code, not from user input. Untrusted users must not be able to change the directory, configuration files, or symlink targets, including those read during MCP discovery. If you enable MCP inheritance, Claude Code discovers servers using the selected configuration.
+
+Switching directories starts a separate session but does not isolate accounts. Claude Code receives any history your application supplies to the new session.
 
 ## Your own MCP servers and connectors
 
