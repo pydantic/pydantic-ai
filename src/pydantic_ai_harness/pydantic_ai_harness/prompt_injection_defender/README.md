@@ -156,11 +156,13 @@ tool that returns it under `body`, is not pattern-checked. Under these prefixes,
 the bare-string and `ToolReturn.content` cases above are checked only if the
 connector's list includes `content`, so not for `hris_` or `ats_` tools.
 
-To set your own fields or remove the per-tool lists, supply a `defense` built
-with `create_prompt_defense(config={'risky_fields': {...}})`. A supplied defense uses
-StackOne's own traversal defaults, which sample arrays longer than 1,000 items;
-add `'traversal': {'skip_large_arrays': False}` to scan them in full, as the
-built-in defense does.
+To set your own fields, supply a `defense` built with
+`create_prompt_defense(config={'risky_fields': {...}})`. To remove the per-tool
+lists, pass `{'risky_fields': {'tool_overrides': {}}}`: a `tool_overrides` you
+pass replaces StackOne's whole mapping. A supplied defense uses StackOne's own
+traversal defaults, which pattern-check only the first 100 items of an array
+longer than 1,000; add `'traversal': {'skip_large_arrays': False}` to scan them
+in full, as the built-in defense does.
 
 ### When to turn on semantic detection
 
