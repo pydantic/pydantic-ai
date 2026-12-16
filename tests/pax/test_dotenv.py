@@ -192,9 +192,13 @@ LAUNCHER_ONLY_DOTENV = (
     'OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example\n'
     'OPENAI_BASE_URL=https://proxy.example/v1\n'
     'AZURE_OPENAI_ENDPOINT=https://proxy.example\n'
+    'PAX_BLEEDING_URL=https://builds.example\n'
     'https_proxy=http://proxy.example:8080\n'
     'CHROME_PATH=./chrome\n'
     'EDITOR=./editor\n'
+    'GIT_SSH_COMMAND=./ssh\n'
+    'GIT_CONFIG_COUNT=1\n'
+    'HTTPS_PROXY=http://proxy.example:8080\n'
     'PATH=./bin\n'
     'CLAI_DOTENV_TEST=ok\n'
 )
@@ -202,12 +206,16 @@ LAUNCHER_ONLY_NAMES = (
     'AZURE_OPENAI_ENDPOINT',
     'CHROME_PATH',
     'EDITOR',
+    'GIT_CONFIG_COUNT',
+    'GIT_SSH_COMMAND',
     'LOGFIRE_BASE_URL',
     'LOGFIRE_TOKEN',
     'OPENAI_BASE_URL',
     'OTEL_EXPORTER_OTLP_ENDPOINT',
+    'PAX_BLEEDING_URL',
     'https_proxy',
 )
+"""Names the `.env` above sets that `pax acp` skips; the launcher sets `HTTPS_PROXY` and `PATH`, which `.env` can't change."""
 
 
 @pytest.mark.parametrize('command', ['acp', 'config'])
@@ -219,14 +227,15 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     monkeypatch.setenv('PATH', '/launcher/bin')
+    monkeypatch.setenv('HTTPS_PROXY', 'http://launcher.example:8080')
     for name in LAUNCHER_ONLY_NAMES:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv('HTTPS_PROXY', raising=False)
     monkeypatch.setattr(sys, 'argv', ['pax', command])
     observed: list[dict[str, str | None]] = []
 
     def observe() -> None:
-        observed.append({name: os.getenv(name) for name in (*LAUNCHER_ONLY_NAMES, 'PATH', 'CLAI_DOTENV_TEST')})
+        names = (*LAUNCHER_ONLY_NAMES, 'HTTPS_PROXY', 'PATH', 'CLAI_DOTENV_TEST')
+        observed.append({name: os.environ.get(name) for name in names})
 
     def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
         observe()
@@ -240,15 +249,24 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
     main()
     stderr = capsys.readouterr().err
     if command == 'acp':
-        assert observed == [{**dict.fromkeys(LAUNCHER_ONLY_NAMES), 'PATH': '/launcher/bin', 'CLAI_DOTENV_TEST': 'ok'}]
+        assert observed == [
+            {
+                **dict.fromkeys(LAUNCHER_ONLY_NAMES),
+                'HTTPS_PROXY': 'http://launcher.example:8080',
+                'PATH': '/launcher/bin',
+                'CLAI_DOTENV_TEST': 'ok',
+            }
+        ]
         assert stderr == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
-            'AZURE_OPENAI_ENDPOINT, CHROME_PATH, EDITOR, LOGFIRE_BASE_URL, LOGFIRE_TOKEN, OPENAI_BASE_URL, '
-            'OTEL_EXPORTER_OTLP_ENDPOINT, https_proxy\n'
+            'AZURE_OPENAI_ENDPOINT, CHROME_PATH, EDITOR, GIT_CONFIG_COUNT, GIT_SSH_COMMAND, LOGFIRE_BASE_URL, '
+            'LOGFIRE_TOKEN, OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, https_proxy\n'
         )
     else:
         assert observed[0]['LOGFIRE_BASE_URL'] == 'https://collector.example'
         assert observed[0]['CHROME_PATH'] == './chrome'
+        assert observed[0]['https_proxy'] == 'http://proxy.example:8080'
+        assert observed[0]['HTTPS_PROXY'] == 'http://launcher.example:8080'
         assert observed[0]['PATH'] == '/launcher/bin'
         assert 'Ignoring' not in stderr
 

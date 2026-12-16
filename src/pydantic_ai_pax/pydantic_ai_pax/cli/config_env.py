@@ -2,7 +2,7 @@
 
 An editor launches `pax acp` in whatever checkout is open, so that checkout's `.env` must not move the plugin folder
 (the config-directory variables), choose where telemetry, credentials and model requests go (endpoint, proxy and
-certificate variables), or name a program Pax runs (executable variables). The snapshot travels from
+certificate variables), or choose a program or code Pax runs (executable, Git and loader variables). The snapshot travels from
 `__main__.main()` to `cli._launch` as an argument, so a `python -m` launch shares it without module state.
 """
 
@@ -20,19 +20,32 @@ LAUNCHER_ONLY_ENV_VARS = (
     'SSL_CERT_FILE',
     'SSL_CERT_DIR',
     'REQUESTS_CA_BUNDLE',
+    'DOCKER_HOST',
+    'CONTAINER_HOST',
     'CHROME_PATH',
     'BROWSER',
     'EDITOR',
     'VISUAL',
     'PATH',
     'PATHEXT',
+    'GIT_SSH',
+    'GIT_SSH_COMMAND',
+    'GIT_PROXY_COMMAND',
+    'GIT_ASKPASS',
+    'SSH_ASKPASS',
+    'GIT_EXEC_PATH',
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'PYTHONPATH',
+    'PYTHONSTARTUP',
+    'PYTHONHOME',
 )
 """Variables a checkout `.env` may not set for `pax acp`, matched case-insensitively."""
 
-LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_')
-"""Prefixes of telemetry variables a checkout `.env` may not set for `pax acp`."""
+LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_', 'GIT_CONFIG', 'DYLD_')
+"""Prefixes of telemetry, Git configuration and loader variables a checkout `.env` may not set for `pax acp`."""
 
-LAUNCHER_ONLY_ENV_SUFFIXES = ('_BASE_URL', '_ENDPOINT', '_ENDPOINT_URL')
+LAUNCHER_ONLY_ENV_SUFFIXES = ('_URL', '_API_BASE', '_ENDPOINT')
 """Suffixes of endpoint variables a checkout `.env` may not set for `pax acp`."""
 
 
