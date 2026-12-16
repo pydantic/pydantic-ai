@@ -67,7 +67,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit, listing queued input and unread steering, which are not saved; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
+| `/exit` | Quit, listing unsaved queued input; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/workspace` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -960,8 +960,8 @@ Use Ctrl+J there, or a terminal that supports modified-key reporting, such as
 Kitty or xterm. Pax enables xterm and Kitty keyboard reporting only while the
 editor is active and releases it for menus and on exit.
 Ctrl+R searches history; Enter accepts a search
-result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, queued messages and steering the
-model has not read are not saved, and Pax lists them as it quits. Ctrl+C at
+result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, Pax lists unsaved queued messages
+as it quits. It reports undelivered steering when the turn ends, before any queued prompt starts. Ctrl+C at
 input clears the line; during a run it cancels the turn and returns to input. No cancelled run is automatically retried.
 
 ## Models and accounts
@@ -3710,7 +3710,10 @@ an open question or approval, or carry your approvals. It prints how the session
   late for a turn that completes starts the next; after a failed or interrupted turn it
   waits for your next turn instead. `/clear`, `/new`, `/fork` and `/resume` drop unread
   messages, as closing the session does, which lists them.
-- `steered`: with `--steer`, the running turn reads it at its next model request.
+- `steered`: with `--steer`, the session accepts it for the next feasible model request.
+
+These replies confirm acceptance, not inclusion in history or provider acknowledgment.
+Use `pax sessions` to check status without starting a turn.
 
 The transcript shows each message as a muted `message from NAME: ...` row when the session
 takes it, and again after `/resume`.

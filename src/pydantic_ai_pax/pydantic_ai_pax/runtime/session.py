@@ -1525,6 +1525,8 @@ class Session(Generic[DepsT, OutputT]):
         self._pending_steering: list[ModelRequest] = []
         self._steering_ids: set[str] = set()
         self._delivered_steering = 0
+        self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
+        self.steering_reported = False
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
@@ -2877,6 +2879,9 @@ class Session(Generic[DepsT, OutputT]):
             # Name held steering for close while pending and the last run context are still
             # readable; `prompt`'s teardown clears them after this.
             self.unread_steering = self._unread_steering()
+            self.steering_reported = bool(
+                self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
+            )
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.

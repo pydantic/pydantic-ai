@@ -1243,7 +1243,8 @@ async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Pa
         tasks.cancel_scope.cancel()
     await shell.close('exit')
     dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
-    assert 'also the parser (steering)' in dropped and 'then the\\x1bc lexer and tests' in dropped
+    assert transcript.getvalue().count('Steering not delivered: also the parser') == 1
+    assert 'also the parser' not in dropped and 'then the\\x1bc lexer and tests' in dropped
     assert '\x1b' not in dropped, 'queued text is made inert'
 
 
@@ -1264,9 +1265,10 @@ async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Pa
         assert shell.steer('early')
         assert shell.session.steer('', images=[BinaryContent(b'png', media_type='image/png')])
         tasks.cancel_scope.cancel()
+    assert 'Steering not delivered: early, [image]' in transcript.getvalue()
+    assert 'Not delivered: 2' in shell.session.steering_status()
     await shell.close('exit')
-    dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
-    assert 'early (steering)' in dropped and '[image] (steering)' in dropped
+    assert transcript.getvalue().count('[image]') == 1
 
 
 @pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])

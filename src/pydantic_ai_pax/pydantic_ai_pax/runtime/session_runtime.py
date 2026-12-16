@@ -1302,6 +1302,28 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.tasks.join()
         self.process.live.add(self)
 
+    def _dropped_console(self) -> tuple[Console, str]:
+        shown = self.process.live.shown_console
+        out = self.console if self.terminal is not None or shown is None else shown
+        where = '' if out is self.console else f' in session {self.session.conversation_id}'
+        return out, where
+
+    def _report_unread_steering(self, unread: Sequence[str]) -> bool:
+        out, where = self._dropped_console()
+        preview = ', '.join(one_line(text) for text in unread[:_DROPPED_SHOWN])
+        if len(unread) > _DROPPED_SHOWN:
+            preview += f' (+{len(unread) - _DROPPED_SHOWN} more)'
+        with suppress(UnicodeError, OSError):
+            out.print(
+                f'Steering not delivered{where}: {preview}',
+                style=theme.color(theme.WARNING),
+                markup=False,
+                highlight=False,
+            )
+            # Keep the divider until the next prompt. Only suppress a repeat at close after a successful print.
+            return True
+        return False
+
     async def close(self, reason: SessionEndReason) -> None:
         """Name the input this drops, end this session's plugins, and leave the process's live sessions.
 
@@ -1309,14 +1331,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
+        unread = () if self.session.steering_reported else self.session.unread_steering
         dropped = [
-            *((text, ' (steering)') for text in self.session.unread_steering),
+            *((text, ' (steering)') for text in unread),
             *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
-        shown = self.process.live.shown_console
-        out = self.console if self.terminal is not None or shown is None else shown
-        where = '' if out is self.console else f' in session {self.session.conversation_id}'
+        out, where = self._dropped_console()
         if dropped:
             lines = [
                 f'Input that never ran{where} is dropped:',
@@ -1453,6 +1474,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
+        self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
         self.refresh_cost()
