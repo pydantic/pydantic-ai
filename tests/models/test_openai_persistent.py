@@ -2,9 +2,8 @@
 
 `test_persistent_reasoning_live`, `test_persistent_reasoning_background_live` and
 `test_persistent_reasoning_count_tokens` record GPT-6.3 Astra. The others are
-mocked, as openai-python parses these beta timing items as messages: they pin the item shapes from
-https://developers.openai.com/api/docs/guides/persistent-reasoning and the paths a recording can't reach, such as expiry
-and the refused settings.
+mocked: they pin the item shapes from https://developers.openai.com/api/docs/guides/persistent-reasoning and the paths
+a recording can't reach, such as expiry and the refused settings.
 """
 
 from __future__ import annotations as _annotations
@@ -320,6 +319,6 @@ async def test_persistent_reasoning_count_tokens(allow_model_requests: None, ope
 
     result = await model.count_tokens([START], DEADLINE, ModelRequestParameters())
 
-    assert result.input_tokens > 0
+    assert result.input_tokens == snapshot(266)
     (body,) = [request_json(r) for r in vcr.requests]
     assert (body['input'], body['tools']) == snapshot(([{'role': 'user', 'content': 'start'}], [{'type': 'clock'}]))
