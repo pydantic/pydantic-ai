@@ -1373,6 +1373,98 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
     assert (last_return.outcome, last_return.content) == (('success', 3) if approved else denied)
 
 
+def deletes_server(deleted: list[str]) -> FastMCP:
+    server = FastMCP('deletes-server')
+
+    @server.tool
+    def delete() -> str:
+        """Delete everything."""
+        deleted.append('delete')
+        return 'deleted everything'
+
+    @server.tool
+    def x_delete() -> str:
+        """Delete the draft."""
+        deleted.append('x_delete')
+        return 'deleted the draft'
+
+    return server
+
+
+@dataclass
+class RenameOutside(AbstractCapability[None]):
+    """Renames the run's tools from outside `ToolSearch`, `CodeMode` or `ToolBridge`, which fold the bridge inside it."""
+
+    how: str
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return toolset.prefixed('x') if self.how == 'prefixed' else toolset.renamed({'x_delete': 'delete'})
+
+
+RENAMED_REDIRECTS = pytest.mark.xfail(
+    raises=AssertionError,
+    strict=True,
+    reason=(
+        '`RenamedToolset.call_tool` maps a `name_map` key to its original name even for an inner tool it listed under '
+        "that key unrenamed, as the original wasn't there to rename: a native call to `x_delete` runs `delete` too."
+    ),
+)
+
+
+@pytest.mark.parametrize('how', ['prefixed', pytest.param('renamed', marks=RENAMED_REDIRECTS)])
+@pytest.mark.parametrize('case', ['tool_search', 'code_mode', 'tool_bridge'])
+async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_cannot_redirect_a_gated_call(
+    case: str, how: str
+):
+    """The gate wraps every wrapper toolset, so it lists and calls the server's tools under the same names.
+
+    The bridge folded the server's tools inside `ToolSearch`, `CodeMode` and `ToolBridge`, so a renaming wrapper
+    outside them mapped the names the bridge's calls used to other tools: a call to the server's `x_delete` reached
+    `delete`, which `allowed_tools` leaves out. The gate offers the server's `x_delete` as `x_x_delete` under
+    `prefixed('x')`, so a call to `x_delete` is retried as unknown, and tool search, which reveals it as `x_delete`,
+    as a native search does, never offers the gate tool. Under `renamed({'x_delete': 'delete'})` it's offered as
+    `x_delete`, and the gate's call to it runs what a native call to it runs.
+    """
+    deleted: list[str] = []
+    responses = [bridge_call('x_delete', '{}')]
+    folder: AbstractCapability[None]
+    if case == 'tool_search':
+        search = 'x_search_tools' if how == 'prefixed' else 'search_tools'
+        responses.insert(
+            0, ModelResponse(parts=[ToolCallPart(search, {'queries': ['Delete the draft']}, tool_call_id='s')])
+        )
+        folder = ToolSearch(tools='all')
+    elif case == 'code_mode':
+        folder = CodeMode(tools=[])
+    else:
+        folder = ToolBridge(tools=[])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    capability = MCP(local=deletes_server(deleted), id='docs', allowed_tools=['x_delete'])
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[RenameOutside(how), capability.with_authority('none'), folder],
+    )
+    result = await agent.run('hi')
+
+    assert deleted == ([] if how == 'prefixed' else ['x_delete'])
+    if how == 'renamed':
+        outcome = ('success', 'deleted the draft')
+    elif case == 'tool_search':
+        # Search, inside the prefix, reveals `x_delete`, not `x_x_delete`, so the gate tool is never offered.
+        outcome = ('retried', "Unknown tool name: 'call_mcp_46b42b42_tool'. Available tools: 'x_search_tools'")
+    else:
+        outcome = ('retried', "The server has no tool 'x_delete'. Call one of the tools its catalog lists.")
+    last_return = tool_returns(result.all_messages())[-1]
+    assert (last_return.tool_name, last_return.outcome, last_return.content) == ('call_mcp_46b42b42_tool', *outcome)
+
+
 async def test_the_servers_tools_keep_their_authority_across_a_durable_unit():
     """A unit's result crosses the durable boundary as definitions, which carry the authority that gates them."""
     toolset, ctx = gated_server()
