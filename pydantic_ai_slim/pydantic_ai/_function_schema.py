@@ -511,9 +511,13 @@ def _schema_validator(
         core_config,
         plugin_settings,
     )
-    # PluggableSchemaValidator is api compatible with SchemaValidator. `_ToolArgsValidator` is only with
-    # `SchemaValidatorProt`, its `validate_python` and `validate_json`, which are all that tool validation calls.
-    return cast(SchemaValidator, _ToolArgsValidator(validator) if tool_args else validator)
+    # PluggableSchemaValidator is api compatible with SchemaValidator
+    schema_validator = cast(SchemaValidator, validator)
+    if not tool_args:
+        return schema_validator
+    # `_ToolArgsValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and `validate_json`,
+    # which are all that tool validation calls.
+    return cast(SchemaValidator, _ToolArgsValidator(schema_validator))
 
 
 @dataclass(frozen=True)
