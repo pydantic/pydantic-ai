@@ -1343,8 +1343,10 @@ async def test_dbos_workflow_that_accepted_a_streamed_response_before_the_patch_
     async def before_the_patch(patch_name: str) -> bool:
         return False
 
-    async def judging_streamed_responses(self: DBOSDurability[object]) -> bool:
-        return True
+    real_patched = DBOSDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def judging_streamed_responses(self: DBOSDurability[object], patch_id: str) -> bool:
+        return patch_id == 'pydantic_ai:model_fallback_judges_streamed_responses' or await real_patched(self, patch_id)
 
     async def start_before_the_patch_and_crash() -> str:
         workflow_id = f'reattempt-recovery-{uuid.uuid4()}'
@@ -1369,7 +1371,7 @@ async def test_dbos_workflow_that_accepted_a_streamed_response_before_the_patch_
         ['reattempt_stream_agent__model.request_stream', '_keep_output']
     )
 
-    monkeypatch.setattr(DBOSDurability, '_model_fallback_judges_streamed_responses', judging_streamed_responses)
+    monkeypatch.setattr(DBOSDurability, '_patched', judging_streamed_responses)
     handle = await DBOS.resume_workflow_async(ungated_id)
     with pytest.raises(DBOSUnexpectedStepError):
         await handle.get_result()
