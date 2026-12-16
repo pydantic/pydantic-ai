@@ -4,7 +4,6 @@ import hashlib
 import os
 import re
 import sqlite3
-import stat
 from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
+from pydantic_ai_pax.config.private_files import read_regular_file
 
 # Re-exported: plugins imported them from here before `paths` existed.
 from pydantic_ai_pax.paths import (
@@ -27,7 +27,7 @@ _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _CHAIN: TypeAdapter[list[str]] = TypeAdapter(list[str])
 # Keep the original IDs on disk so older builds share the same preferences, without loading a second plugin.
-_PLUGIN_NAMES = {'logfire': 'observability'}
+_PLUGIN_NAMES = {'logfire': 'observability', 'workspaces': 'worktrees', 'sandbox': 'workspace'}
 _STORED_PLUGIN_NAMES = {name: stored for stored, name in _PLUGIN_NAMES.items()}
 _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 """Factories are stored under `pydantic_clai2`, which older builds import too; `PluginSettings` renames it on read."""
@@ -115,16 +115,8 @@ class StoredAccount:
     """The plugin `/login` name that signed it in, such as `claude`; `None` when Pax keeps its credentials."""
 
 
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
-"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
-
-
-def read_regular_file(path: Path) -> bytes:
-    """The bytes of the regular file at `path`, through symlinks; an `OSError` for anything else."""
-    with os.fdopen(os.open(path, _OPEN_FLAGS), 'rb') as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise OSError(f'{path} is not a regular file')
-        return file.read()
+def _approved_key(path: Path, scope: str | None) -> str:
+    return str(path) if scope is None else f'{scope}\0{path}'
 
 
 def file_sha256(path: Path) -> str:
@@ -143,9 +135,14 @@ def setting_json(value: JsonValue) -> str:
 class SettingsStore:
     """Persist overrides, never credentials or conversation messages."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        """Open or initialize a settings database at an explicit or user path."""
+    def __init__(self, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
+        """Open or initialize a settings database at an explicit or user path.
+
+        `typed_paths` are the other spellings of `path` a command can name, such as a symlinked folder as the user
+        typed it: only `protected_paths` reads them.
+        """
         self.path: Path = path or config_dir() / 'config.db'
+        self.typed_paths: tuple[Path, ...] = tuple(typed_paths)
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
@@ -545,18 +542,25 @@ class SettingsStore:
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
-    def approved_sha256(self, path: Path) -> str | None:
-        """The SHA-256 of the file at `path` as `/plugins enable` last approved it, or `None` if it never did."""
-        with self._connect() as connection:
-            row = connection.execute('SELECT sha256 FROM approved_files WHERE path = ?', (str(path),)).fetchone()
-        return row[0] if row else None
+    def approved_sha256(self, path: Path, scope: str | None = None) -> str | None:
+        """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did.
 
-    def approve_files(self, digests: Mapping[Path, str]) -> None:
-        """Remember each file's SHA-256 as approved now, by its absolute path."""
+        A `scope` falls back to the file's unscoped approval, which hook files had before they got their own scope.
+        """
+        keys = (_approved_key(path, scope), str(path))
+        with self._connect() as connection:
+            rows = dict(connection.execute('SELECT path, sha256 FROM approved_files WHERE path IN (?, ?)', keys))
+        return next((rows[key] for key in keys if key in rows), None)
+
+    def approve_files(self, digests: Mapping[Path, str], scope: str | None = None) -> None:
+        """Remember each file's SHA-256 as approved now, by its absolute path and `scope`.
+
+        A `scope`, such as the hooks plugin's, keeps its approvals apart: they never approve a plugin's own file.
+        """
         with self._connect() as connection:
             connection.executemany(
                 'INSERT INTO approved_files VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256',
-                [(str(path), digest) for path, digest in digests.items()],
+                [(_approved_key(path, scope), digest) for path, digest in digests.items()],
             )
 
     def approved_project_settings(self, root: Path) -> dict[str, str]:
@@ -604,6 +608,12 @@ class SettingsStore:
         with self._connect() as connection:
             row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
         return _JSON_OBJECT.validate_json(row[0]) if row else {}
+
+    def all_model_settings(self) -> dict[str, dict[str, JsonValue]]:
+        """Saved overrides for every model that has any."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT model, settings_json FROM model_settings ORDER BY model').fetchall()
+        return {model: _JSON_OBJECT.validate_json(settings) for model, settings in rows}
 
     def save_model_settings(self, model: str, settings: dict[str, JsonValue]) -> None:
         """Replace one model's overrides; an empty dict removes the row."""

@@ -47,7 +47,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   models=...) values from get_logins to add /login NAME and save those models
   once it succeeds. ModelProvider(settings_from='anthropic') gives its models
   Anthropic's /model settings controls.
-- Give the model standing instructions without a plugin: /system_prompt edits
+- Give the model standing instructions without a plugin: /system-prompt edits
   run.instructions, which Pax sends after its built-in, AGENTS.md, and plugin
   instructions, and shows the full system prompt read-only. A plugin adds
   instructions with get_capabilities instead.
@@ -65,7 +65,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
 
 Use the user-only `worktrees.remove_commands` setting to replace confirmed
 exit-time cleanup, not a plugin contribution. Automatic removal
-and `/workspaces destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
+and `/worktrees destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
 for repository-scoped argv configuration, placeholders, and shell functions.
 The exit picker defaults to keeping the checkout. **No, don't ask again for this
 worktree** saves that choice for this checkout in the settings database; a new
@@ -137,7 +137,7 @@ class. For a bare capability class, the optional JSON supplies constructor
 keyword arguments; for a Plugin, it is validated against its settings model:
 
 ```text
-/plugins add coder pydantic_ai_harness.coder:Coder '{"unrestricted_filesystem": true}'
+/plugins add search my_package.search
 /plugins list
 /plugins disable search
 /plugins enable search
@@ -145,31 +145,32 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 /plugins remove search
 ```
 
-The coding tools are themselves the built-in plugin named coder, shown by
-/plugins list as pydantic_ai_harness.coder:Coder (built-in). Do not add a
-second Coder under another name. To change its options, declare coder again
-with the same name and different JSON; that replaces the built-in. Keep
-"repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads the instruction files from the
-launch directory, and Coder's bundled RepoContext would load it again. Pax
-enables task delegation in the stock Coder plugin. When the active plugin
-capabilities change, Pax rebuilds its stock agent before the next prompt with
-those capabilities bound to it. A delegated task gets a fresh conversation with
-the same plugin tools, instructions, and guardrails. Supplied agents are unchanged
-and still receive plugins per run; self-delegation on them requires capabilities
-bound at agent construction. Saved Coder declarations that omit "sub_agents"
-still default to false; set "sub_agents": true in /plugins configure coder to
-opt in. An explicit false remains an opt-out. To run without coding tools,
-/plugins disable coder; to stop reading the instruction file,
-/plugins disable repo_context. /plugins remove coder resets the
-built-in to its defaults rather than removing it. A repository's
+The coding tools are the built-in plugin coder, listed as
+pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
+plus Agent Skills, /skill-name commands, conversation search, sub-agent models,
+Review, and cache notices. Edit it with /plugins configure coder. Never replace
+it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
+second Coder. /plugins add coder replaces all its settings, so keep
+"repo_context": false there; the repo_context built-in already reads the
+instruction files from the launch directory, and Coder's bundled RepoContext
+would load it again. Pax enables task delegation in the stock Coder plugin. When
+the active plugin capabilities change, Pax rebuilds its stock agent before the
+next prompt with those capabilities bound to it. A delegated task gets a fresh
+conversation with the same plugin tools, instructions, and guardrails. Supplied
+agents are unchanged and still receive plugins per run; self-delegation on them
+requires capabilities bound at agent construction. Old
+pydantic_ai_harness.coder:Coder declarations that omit "sub_agents" keep
+delegation off; /plugins configure coder turns it on. To run without coding
+tools, /plugins disable coder; to stop reading the instruction file,
+/plugins disable repo_context. /plugins remove coder resets the built-in to its
+defaults rather than removing it. A repository's
 .pax/settings.json (or .clai/) declares plugins; they show as (project), rank
 above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
 project plugin project_hooks, approved the same way; any change to the table,
-or to a program inside the project that a list command runs, such as
-["./scripts/check.sh"],
-needs approval again (a string command is approved as written), and so does
+or to a file inside the project that a command runs, such as
+["./scripts/check.sh"] or "sh scripts/check.sh",
+needs approval again, and so does
 any change to a project plugin's file. The user's own table is the settings of
 the built-in hooks plugin (pydantic_ai_pax.builtin_plugins.hooks). Outside a session,
 pax plugins only lists declarations, since the agent can run pax too.
@@ -318,7 +319,7 @@ Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
 restarting Python. Conversation history, the agent and its dependencies, and the
 settings the session runs with, `/set` changes included, are kept. A setting saved
-since the session applied it, such as with `/config set`, applies as it would at a
+since the session applied it, such as with `pax config set`, applies as it would at a
 restart: a launch flag or the project file still wins. Enabled plugins unload and
 load again against the refreshed shell types; disabled and unapproved project
 plugins stay off. Plugin instances and their contributions are recreated, but
@@ -349,7 +350,7 @@ The Pax moments are async methods returning None:
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace, repository) | Drop state (`deleted`/`reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, directory, repository) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -568,7 +569,7 @@ from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 class Where(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
-        return (lambda: self.host.workspace.name,)
+        return (lambda: self.host.directory.name,)
 ```
 
 Fragments form the main footer's `plugins` group and are painted muted. Users
@@ -662,7 +663,7 @@ Pass ahead=True for a command that queued prompts should run after, as /compact
 and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
-For named validated fields, reuse FieldSource, FieldMenu and run_flow in
+For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
 inject Runners with scripted widget results (tests/menu_script.py). These are

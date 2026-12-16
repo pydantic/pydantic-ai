@@ -102,7 +102,7 @@ def load(folder: Path, settings: Mapping[str, JsonValue] | None = None) -> Loade
         console=Console(file=io.StringIO()),
         settings=dict(settings or {}),
         conversation=Transcript(),
-        workspace=lambda: folder,
+        directory=lambda: folder,
         setting={PERMISSIONS_SETTING: 'auto'}.__getitem__,
     )
     return load_plugin(SandboxPlugin, host)
@@ -387,13 +387,13 @@ async def test_shell_lines_run_in_bubblewrap(
     assert f'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n{folder}\nDone (' in text
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
-    assert saved_prompts(shell) == [
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ pwd -P',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ touch made',
-    ]
+    assert saved_prompts(shell) == [], 'no unframed preamble'
     outputs = saved_shell_outputs(shell)
+    assert [part.command for part in outputs] == [
+        'pwd -P',
+        'echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
+        'touch made',
+    ]
     assert all(part.source.authority == 'none' for part in outputs)
     assert [part.content for part in outputs] == [
         f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
@@ -647,7 +647,7 @@ def test_what_this_machine_lacks(
 
 
 def sandbox_loader(store: SettingsStore, commands: Commands, folder: Path) -> PluginLoader[None]:
-    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     return PluginLoader[None](
         store=store,
         console=Console(file=io.StringIO()),
@@ -758,7 +758,7 @@ async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, mon
 async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     plugins = sandbox_loader(store, Commands(), folder)
-    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     try:
         await plugins.load_all()
         for saved, expected in (
@@ -776,7 +776,7 @@ async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, 
 async def test_a_build_without_the_feature_uses_the_default(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     store.save_plugin(
-        next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox').model_copy(
+        next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace').model_copy(
             update={'settings': {'bubblewrap': True}}
         ),
         requires={'bubblewrap': frozenset({'sandbox-bubblewrap'})},

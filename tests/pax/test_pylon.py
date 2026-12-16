@@ -2,8 +2,10 @@
 
 import inspect
 import io
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -36,6 +38,7 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
 
@@ -115,9 +118,8 @@ async def built(loaded: LoadedPlugin[None]) -> Pylon[None]:
     return result
 
 
-def config(settings: pylon.PylonSettings | None = None) -> pylon.PylonSource:
-    saved: list[pylon.PylonSettings] = []
-    return pylon.PylonSource(settings or pylon.PylonSettings(), saved.append)
+def config(settings: dict[str, JsonValue] | None = None) -> pylon.PylonSource[None]:
+    return pylon.PylonSource(make_plugin(settings).host)
 
 
 def reset(key: str) -> MenuResult:
@@ -174,7 +176,7 @@ class TestDeclarationAndConnection:
         capability = await built(make_plugin({'read_only': True, 'include_instructions': False}))
         assert capability.client is None and capability.read_only and not capability.include_instructions
 
-    async def test_shared_key_is_referenced_and_resolved_each_run(self) -> None:
+    async def test_shared_key_is_referenced_and_resolved_each_run(self, store: SettingsStore) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='first')
         assert await pylon.pick_key(ScriptedDialogs([Pick(value='SHARED_PYLON')])) == [
             'Pylon connects with SHARED_PYLON from /keys.'
@@ -186,7 +188,7 @@ class TestDeclarationAndConnection:
             'replacing the key in /keys reaches the next run without a reload'
         )
         with pytest.raises(ValueError, match='used by pylon'):
-            api_keys.rename_key(name='SHARED_PYLON', new_name='OTHER')
+            api_keys.rename_key(name='SHARED_PYLON', new_name='OTHER', store=store)
 
     def test_deleted_key_fails_the_run_closed(self) -> None:
         api_keys.save_key(name='PYLON_ACCESS_TOKEN', value='secret')
@@ -286,7 +288,7 @@ class TestKeyAction:
 class TestSettingsMenu:
     def test_rows_follow_the_sign_in_mode(self) -> None:
         assert [row.key for row in config().rows()] == ['auth', 'key', 'read_only', 'include_instructions']
-        browser = config(pylon.PylonSettings(auth='browser'))
+        browser = config({'auth': 'browser'})
         assert [row.key for row in browser.rows()] == ['auth', 'read_only', 'include_instructions']
         [auth, key, read_only, _] = config().rows()
         assert auth.choices == ('key', 'browser') and not auth.allow_custom
@@ -300,7 +302,9 @@ class TestSettingsMenu:
     def test_declares_its_rows_and_the_sign_in_and_key_actions(self) -> None:
         loaded = make_plugin()
         declared = menu(loaded)
-        assert isinstance(loaded.plugin, pylon.PylonPlugin) and declared.source is loaded.plugin.config
+        loaded.host.save_settings(pylon.PylonSettings(read_only=False))
+        [read_only] = [row for row in declared.source.rows() if row.key == 'read_only']
+        assert declared.source.current(read_only) == 'false', 'the menu reads the plugin host'
         assert set(declared.actions) == {'auth', 'key'} and declared.searchable
 
     async def test_choosing_the_browser_signs_in_through_the_dialogs(self) -> None:
@@ -384,7 +388,9 @@ class TestSettingsMenu:
         assert await make_plugin(terminal=True).plugin.configure() == 'Pylon settings: nothing changed.'
 
     async def test_configure_outside_a_terminal_explains_how(self) -> None:
-        assert await command(make_plugin()) == 'Configure Pylon settings from a terminal: /plugins configure pylon'
+        assert await make_plugin().plugin.configure() == (
+            'Configure Pylon settings from a terminal: /plugins configure pylon'
+        )
 
     async def test_menu_edits_reach_the_running_capability(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
@@ -392,8 +398,15 @@ class TestSettingsMenu:
         loaded = make_plugin(terminal=True)
         script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
-        assert await command(loaded) == 'Pylon read-only tools: false. Applies from the next run.'
+        assert await loaded.plugin.configure() == 'Pylon read-only tools: false. Applies from the next run.'
         assert not (await built(loaded)).read_only, 'no reload needed'
+
+    async def test_settings_saved_elsewhere_reach_the_next_run(self) -> None:
+        api_keys.save_key(name='SHARED_PYLON', value='secret')
+        save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
+        loaded = make_plugin()
+        loaded.host.save_settings(pylon.PylonSettings(read_only=False))
+        assert not (await built(loaded)).read_only
 
 
 class TestShellIntegration:
@@ -445,6 +458,7 @@ class TestShellIntegration:
     async def test_command_key_status_and_help(self, monkeypatch: pytest.MonkeyPatch) -> None:
         loaded = make_plugin()
         assert 'no key yet' in await command(loaded, 'status')
+        assert await command(loaded) == await command(loaded, 'status'), 'bare /pylon reports, as /posthog does'
         script = Script(lists=[], choices=[], texts=[TextInputResult(cancelled=True), typed('secret')])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert await command(loaded, 'key') == 'Pylon key unchanged.'
@@ -495,7 +509,26 @@ class TestShellIntegration:
         assert await for_run(loaded) is None
 
 
+async def test_the_key_is_resolved_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def resolve() -> None:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+
+    monkeypatch.setattr(pylon, '_KEY_SLOT', SimpleNamespace(resolve=resolve))
+    assert await for_run(make_plugin({'auth': 'key'})) is None
+    assert on_loop == [False]
+
+
 def test_tools_default_to_read_only() -> None:
     """Not a VCR test: it pins a local settings default and the menu row that shows it."""
     assert pylon.PylonSettings().read_only
     assert [row.default for row in config().rows() if row.key == 'read_only'] == ['true']
+
+
+async def test_key_command_asks_through_the_web_ui() -> None:
+    api_keys.save_key(name='SHARED_PYLON', value='secret')
+    asked = ScriptedDialogs([Pick(value='SHARED_PYLON')])
+    with without_terminal('/pylon key', dialogs=asked):
+        assert await command(make_plugin(), 'key') == 'Pylon connects with SHARED_PYLON from /keys.'
+    assert asked.unused == []

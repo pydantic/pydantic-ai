@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -39,7 +39,9 @@ class SessionTracing(AbstractCapability[None]):
     session_id: Callable[[], str | None]
     email: Callable[[], str | None] = lambda: None
     """The current session's user email, when known, which identifies the user on roots only."""
-    id: str | None = 'clai2_session_tracing'
+    id: str | None = 'pax_session_tracing'
+    attributes: Mapping[str, str] = field(default_factory=dict[str, str])
+    """Session-wide attributes, such as the managed settings file's: baggage in every run, so on each of its spans."""
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
     """The loop the session started on, while it is active."""
     _rotation: asyncio.TimerHandle | None = field(default=None, init=False)
@@ -86,6 +88,7 @@ class SessionTracing(AbstractCapability[None]):
                         'agent_session_id': session_id,
                         'logfire.msg': 'Pax session',
                         'logfire.tags': _tags(email),
+                        **self.attributes,
                         **_user(email),
                     },
                 )
@@ -215,7 +218,7 @@ class SessionTracing(AbstractCapability[None]):
             self._turns[session_id] = run
 
     async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        with parent_span(self.root()):
+        with parent_span(self.root()), logfire.set_baggage(**self.attributes):
             try:
                 return await handler()
             except Exception as exc:
