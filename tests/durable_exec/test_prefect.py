@@ -4196,6 +4196,29 @@ def _run_state_with_notes(lines: list[str]) -> CapabilityStateValues:
     return run_state
 
 
+class _Seen(AbstractCapability[None]):
+    ids: ClassVar[CapabilityState[set[int]]] = CapabilityState(set[int], tool_access='copy')
+
+
+def test_cache_key_capability_state_ignores_set_order():
+    """A set in copied capability state is keyed by its items, not the order it iterates them in.
+
+    That order depends on how the set was built, and for strings on `PYTHONHASHSEED`, so a flow retried on another
+    worker would otherwise miss the cache. Two ints that land in the same hash slot iterate in insertion order, which
+    shows the same thing in one process.
+    """
+    first, second = {1, 9}, {9, 1}
+    assert first == second and list(first) != list(second)
+
+    def projected(ids: set[int]) -> Any:
+        run_state = CapabilityStateValues()
+        run_state.set(_Seen(), _Seen.ids, ids)
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _run_state=run_state)
+        return projected_cache_inputs({'ctx': ctx})['ctx']['_capability_state']
+
+    assert projected(first) == projected(second) == snapshot({'_Seen.ids': [1, 9]})
+
+
 async def test_repeated_run_hits_cache():
     """Same prompt across two separate flow runs must only call the model once.
 

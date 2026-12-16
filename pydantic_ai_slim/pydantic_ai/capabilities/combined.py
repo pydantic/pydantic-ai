@@ -35,7 +35,7 @@ from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
-from ._deactivation import raise_deactivation_errors
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -745,11 +745,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 activated[id(capability)] = capability
                 newly_activated.append(capability)
         except BaseException as error:
-            # Also a cancellation: what this call activated is deactivated either way, shielded so the cancellation
-            # can't skip it.
-            rollback_errors: list[Exception] = []
-            with anyio.CancelScope(shield=True):
-                rollback_errors = await _deactivate_in_order(reversed(newly_activated), ctx)
+            rollback_errors = await _roll_back_failed_activation(newly_activated, ctx, error)
             if rollback_errors and isinstance(error, Exception):
                 raise ExceptionGroup(
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
@@ -1580,6 +1576,21 @@ async def deactivate_departed(ctx: RunContext[AgentDepsT]) -> None:
     with anyio.CancelScope(shield=True):
         errors = await _deactivate_in_order(departed, ctx)
     raise_deactivation_errors(errors)
+
+
+async def _roll_back_failed_activation(
+    newly_activated: list[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT], error: BaseException
+) -> list[Exception]:
+    """Deactivate what an activation that raised `error` had activated, returning what their `on_deactivate` raised.
+
+    Also on a cancellation, shielded so the cancellation can't skip it. Not when a durable engine suspends the run,
+    which isn't over: the resumed run deactivates them at its end.
+    """
+    errors: list[Exception] = []
+    if not suspends_run(ctx, error):
+        with anyio.CancelScope(shield=True):
+            errors = await _deactivate_in_order(reversed(newly_activated), ctx)
+    return errors
 
 
 async def _deactivate_in_order(
