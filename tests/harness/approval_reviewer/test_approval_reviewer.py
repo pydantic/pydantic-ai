@@ -785,6 +785,36 @@ class TestConversationContext:
             '<conversation_entry role="tool_call" step="1" tool="danger" call_id="call-1">{"x":1}</conversation_entry>'
         )
 
+    async def test_a_long_tool_result_does_not_push_the_request_out_of_the_window(self) -> None:
+        """A fetched page longer than the window leaves the request that opened the run in view (#17708)."""
+        prompts: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='call-1')])
+            if len(messages) == 3:
+                return ModelResponse(parts=[_danger(tool_call_id='call-2')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = _agent(
+            _reviewer(_reviewer_model('no', prompts=prompts), include_conversation=True),
+            outer=FunctionModel(respond),
+            ran=[],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'Lorem ipsum. ' * 1600
+
+        await agent.run('Summarize the report. Do NOT call danger.')
+        conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
+        assert conversation == (
+            '<conversation_entry role="user" step="0" authority="user">'
+            'Summarize the report. Do NOT call danger.</conversation_entry>\n'
+            '<conversation_entry role="elided" note="part of the conversation left out"></conversation_entry>\n'
+            '<conversation_entry role="tool_call" step="2" tool="danger" call_id="call-2">{"x":1}</conversation_entry>'
+        )
+
     async def test_blocks_are_embedded_as_written_except_framework_tags(self) -> None:
         """The reviewer reads the characters a person would; only the `<` of a framework tag is escaped."""
         prompts: list[str] = []

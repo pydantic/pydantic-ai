@@ -130,9 +130,9 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     conversation_window: int = 4_000
     """Token budget for the conversation, when `include_conversation` is set.
 
-    The rendered transcript is clamped to its most recent tokens (estimated at ~4 characters
-    per token), so the judge sees the latest turns. The call's own arguments are always sent in
-    full.
+    The rendered transcript is clamped to this many tokens (estimated at ~4 characters per
+    token): the request that started the run, then the most recent turns, so the judge sees what
+    was asked even after a long tool result. The call's own arguments are always sent in full.
     """
 
     on_uncertain: Literal['block', 'allow', 'ask'] = 'block'

@@ -20,6 +20,7 @@ from .messages import (
     ImageUrl,
     InstructionDeltaPart,
     ModelMessage,
+    ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
@@ -83,8 +84,12 @@ instruction, and a closing tag with backslashes before its slash, as a JSON stri
 _CAPPED_ROLES = ('tool_return', 'retry', 'data')
 
 
+_PublicKeep = Literal['head', 'head_and_tail', 'tail']
+_Keep = _PublicKeep | Literal['opening_and_tail']
+"""What a `max_chars` cut keeps. `'opening_and_tail'` is private: the harness judges use it."""
+
 _AUTHORITY_RANK: dict[str, int] = {'none': 0, 'user': 1, 'operator': 2}
-_ELISIONS = {
+_ELISIONS: dict[_PublicKeep, str] = {
     'tail': 'earlier conversation left out',
     'head': 'later conversation left out',
     'head_and_tail': 'part of the conversation left out',
@@ -149,7 +154,7 @@ def render_relabeled_history_as_data(
     tag: DataTag | RegisteredTag,
     describe: PartDescriber | None,
     max_chars: int | None = None,
-    keep: Literal['head', 'head_and_tail', 'tail'] = 'tail',
+    keep: _Keep = 'tail',
     include_system: bool = False,
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
     part_max_chars: int | None = None,
@@ -161,9 +166,13 @@ def render_relabeled_history_as_data(
     part carries a source of its own. It can only lower: the `authority` is clamped to the lower of the one returned
     and the part's own (`effective_authority`), and a `role` that isn't a `PartRole`, such as `'system'`, raises a
     `UserError` naming the part, since nothing can make a part look more authoritative than it is.
+
+    `keep='opening_and_tail'` keeps the elements of the request that opened the latest run whole, so one long tool
+    result can't push what was asked out of a judge's view, and fills the rest of `max_chars` with the newest
+    elements, as `_clamped_to_opening` describes.
     """
     refuse_framework_tag(tag)
-    groups = _elements(
+    owned = _elements(
         messages,
         tag,
         include_system=include_system,
@@ -171,9 +180,19 @@ def render_relabeled_history_as_data(
         part_max_chars=part_max_chars,
         describe=describe,
     )
+    groups = [group for _, group in owned]
     if max_chars is None:
         return '\n'.join(element for group in groups for element in group)
-    return _clamped(groups, _wrap(tag, '', role='elided', note=_ELISIONS[keep]), max_chars, keep=keep)
+    if keep == 'opening_and_tail':
+        opening = _opening_request(messages)
+        pinned = [index for index, (owner, _) in enumerate(owned) if owner in opening]
+        return _clamped_to_opening(groups, range(pinned[0], pinned[-1] + 1) if pinned else range(0), tag, max_chars)
+    return _clamped(groups, _elision(tag, keep), max_chars, keep=keep)
+
+
+def _elision(tag: DataTag | RegisteredTag, keep: _PublicKeep) -> str:
+    """The element in the place of what a `keep` cut left out, which says where it was."""
+    return _wrap(tag, '', role='elided', note=_ELISIONS[keep])
 
 
 def _elements(
@@ -184,19 +203,43 @@ def _elements(
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
     describe: PartDescriber | None,
-) -> list[list[str]]:
-    """Each part's element, grouped with those of the file descriptions that follow it, which a cap keeps or drops together."""
-    groups: list[list[str]] = []
+) -> list[tuple[int, list[str]]]:
+    """Each part's element, grouped with those of the file descriptions that follow it, which a cap keeps or drops together.
+
+    Each group comes with the index of the message its part is in.
+    """
+    groups: list[tuple[int, list[str]]] = []
     descriptions = _file_descriptions(messages)
     step = 0
-    for message in messages:
+    for index, message in enumerate(messages):
         if isinstance(message, ModelResponse):
             step += 1
         for part in message.parts:
             element = _element(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
             if element is not None:
-                groups.append([element, *_file_elements(part, tag, step, part_max_chars, descriptions)])
+                groups.append((index, [element, *_file_elements(part, tag, step, part_max_chars, descriptions)]))
     return groups
+
+
+def _opening_request(messages: Sequence[ModelMessage]) -> range:
+    """The indices of the messages that opened the latest run: its requests before its first response.
+
+    The latest run is the one the last message belongs to, and it starts at its first request. In a history without run
+    ids, the whole history is one run.
+    """
+    run_id = messages[-1].run_id if messages else None
+    start = next(
+        (
+            index
+            for index, message in enumerate(messages)
+            if run_id is not None and isinstance(message, ModelRequest) and message.run_id == run_id
+        ),
+        0,
+    )
+    end = next(
+        (index for index in range(start, len(messages)) if isinstance(messages[index], ModelResponse)), len(messages)
+    )
+    return range(start, end)
 
 
 def _element(
@@ -234,9 +277,7 @@ def _finished(
     return _wrap(tag, text, role=role, step=str(step), **attributes)
 
 
-def _clamped(
-    groups: list[list[str]], elision: str, max_chars: int, *, keep: Literal['head', 'head_and_tail', 'tail']
-) -> str:
+def _clamped(groups: list[list[str]], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:
     """The groups of elements within `max_chars`, whole, with `elision` where some were left out.
 
     A group is kept or left out whole, so a prompt is never kept without the description of a file attached to it.
@@ -260,6 +301,54 @@ def _clamped(
     if not tail and not head:
         # Not even one element fits whole: keep the newest, cut to the budget, inside its own element.
         return _truncated(groups[-1][-1], max_chars, from_end=True) or _marker(elision, max_chars)
+    return '\n'.join([*head, elision, *tail])
+
+
+def _clamped_to_opening(groups: list[list[str]], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
+    """The groups within `max_chars`: the `opening` ones whole, then the newest, with an elision between.
+
+    When everything after the opening fits, the newest groups before it, from earlier runs, fill what is left, after
+    an elision. With no opening, or when the opening is the newest, it's the `'tail'` cut.
+    """
+    elements = ['\n'.join(group) for group in groups]
+    if _joined_len(elements) <= max_chars:
+        return '\n'.join(elements)
+    if not opening or opening.stop == len(groups):
+        return _clamped(groups, _elision(tag, 'tail'), max_chars, keep='tail')
+    # Budgeted for the longer of the two elisions, so either fits.
+    elision = _elision(tag, 'head_and_tail')
+    budget = max_chars - len(elision) - 1
+    earlier, pinned, later = elements[: opening.start], elements[opening.start : opening.stop], elements[opening.stop :]
+    room = budget - _joined_len(pinned) - 1
+    tail = _suffix(later, room)
+    if not tail:
+        return _opening_cut(groups, opening, tag, max_chars)
+    if len(tail) < len(later):
+        return '\n'.join([*pinned, elision, *tail])
+    before = _suffix(earlier, room - _joined_len(later) - 1)
+    return '\n'.join([_elision(tag, 'tail'), *before, *pinned, *later])
+
+
+def _opening_cut(groups: list[list[str]], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
+    """The opening and the newest group, when the two don't fit `max_chars` whole: cut as `'head_and_tail'` cuts.
+
+    The opening keeps its oldest groups, up to half the budget, or the start of its first element when none fits, and
+    the newest groups fill the rest: at least the newest element, cut from its start when it doesn't fit whole. When
+    not even the start of the opening fits, the newest are kept as `'tail'` keeps them.
+    """
+    elision = _elision(tag, 'head_and_tail')
+    budget = max_chars - len(elision) - 1
+    elements = ['\n'.join(group) for group in groups[opening.start :]]
+    head = _prefix(elements[: len(opening)], budget // 2)
+    if not head and (start := _truncated(groups[opening.start][0], budget // 2, from_end=False)):
+        head = [start]
+    if not head:
+        # Not even the start of the opening fits, so the newest are all that is kept.
+        return _clamped(groups[opening.start :], _elision(tag, 'tail'), max_chars, keep='tail')
+    room = budget - _joined_len(head) - 1
+    tail = _suffix(elements[len(opening) :], room)
+    if not tail and (end := _truncated(groups[-1][-1], room, from_end=True)):
+        tail = [end]
     return '\n'.join([*head, elision, *tail])
 
 

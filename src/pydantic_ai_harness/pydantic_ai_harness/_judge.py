@@ -71,7 +71,10 @@ def tool_call_prompt(
     include_conversation: bool,
     conversation_window: int,
 ) -> str:
-    """Build the prompt: the call, and the conversation clamped to its most recent tokens when asked for.
+    """Build the prompt: the call, and the conversation clamped to `conversation_window` tokens when asked for.
+
+    The clamp keeps the request that opened the run whole, so a long tool result can't push what was asked out of
+    view, and fills the rest of the window with the most recent elements.
 
     The arguments go in as JSON and the transcript as rendered, with nothing HTML-escaped, so `>`
     and `&` in a command reach the second model as they would reach a person. Only the `<` of an
@@ -87,7 +90,7 @@ def tool_call_prompt(
         messages,
         tag=CONVERSATION_ENTRY,
         max_chars=conversation_window * CHARS_PER_TOKEN,
-        keep='tail',
+        keep='opening_and_tail',
         # What a capability added, such as a memory snapshot, and a compaction summary never went to the judge's
         # provider and still don't.
         include=lambda part: is_parent_message(part) or not isinstance(part, CapabilityPart | CompactionPart),
