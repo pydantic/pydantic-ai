@@ -17,7 +17,7 @@ from rich.text import Text
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, TextContent, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
@@ -303,6 +303,67 @@ def test_a_full_queue_refuses_more() -> None:
         peers.put(peer_message('hi', sender='bob', recipient='x'), steer=False)
     with pytest.raises(ValueError, match='unread messages'):
         peers.put(peer_message('hi', sender='bob', recipient='x'), steer=False)
+
+
+async def test_checkpoint_and_peer_reply_arrive_before_deferred_work(tmp_path: Path) -> None:
+    started, release = anyio.Event(), anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(list(messages))
+        if len(seen) <= 2:
+            yield {0: DeltaToolCall(name='work', json_args='{}')}
+        else:
+            yield 'ok'
+
+    agent = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
+
+    @agent.tool_plain
+    async def work() -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = agent
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            for _ in range(3):
+                assert (await listing())[0].sessions[0].status == 'idle'
+            assert not seen
+            home.send_input('go')
+            await started.wait()
+            home.send_input('first')
+            home.send_input('second')
+            assert runtime.send_message('later', sender='bob') == 'queued'
+            assert runtime.send_message('reply', sender='bob', steer=True) == 'steered'
+            assert runtime.steer('correction')
+            assert len(seen) == 1 and runtime.session.steering_status() == 'Checkpoint queued: 1'
+            release.set()
+            await until(fleet.live, lambda: runtime.idle and not home.queued)
+    initial, checkpoint, continued, deferred, first, second = seen
+    assert prompts(initial) == ['go'] and not peer_parts(initial)
+    assert any(isinstance(p, ToolReturnPart) and p.content == 'done' for m in checkpoint for p in m.parts)
+
+    # The model sees rendered peer frames. Only the session history retains typed peer parts.
+    def replies(messages: Sequence[ModelMessage]) -> list[str]:
+        return [
+            item.content
+            for m in messages
+            for part in m.parts
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+            for item in part.content
+            if isinstance(item, TextContent) and item.content in ('reply', 'later')
+        ]
+
+    assert replies(checkpoint) == replies(continued) == ['reply']
+    assert replies(deferred) == ['reply', 'later']
+    assert prompts(checkpoint).count('correction') == prompts(deferred).count('correction') == 1
+    assert prompts(first)[-1:] == ['first'] and prompts(second)[-2:] == ['first', 'second']
+    assert peer_parts(runtime.session.messages) == [('bob', 'reply'), ('bob', 'later')]
+    assert prompts(runtime.session.messages) == ['go', 'correction', 'first', 'second']
 
 
 async def test_a_failed_run_keeps_undelivered_messages() -> None:
