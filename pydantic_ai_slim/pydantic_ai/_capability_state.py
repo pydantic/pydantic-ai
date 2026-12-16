@@ -198,7 +198,7 @@ class CapabilityState(Generic[StateT]):
         The items of each set are sorted, so the same value dumps the same in every process.
         """
         assert self._adapter is not None, "only `tool_access='copy'` state is serialized"
-        return _sorted_sets(self._adapter.dump_python(value, mode='json'), self._adapter.dump_python(value))
+        return _sorted_sets(self._adapter.dump_python(value, mode='json'), value)
 
     def _load(self, data: Any) -> StateT:
         """A new value from what `_dump` returned."""
@@ -241,30 +241,40 @@ def _copy_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
         ) from error
 
 
-def _sorted_sets(data: Any, shape: Any) -> Any:
-    """`data`, a value dumped in JSON mode, with the items of each set sorted.
+def _sorted_sets(data: Any, value: Any) -> Any:
+    """`data`, `value` dumped in JSON mode, with the items of each set sorted.
 
     Pydantic dumps a `set` or `frozenset` in iteration order, which for strings depends on `PYTHONHASHSEED`, so the same
     value would dump differently in another process, and a Prefect cache key holding it would differ between a run and
-    its retry on another worker. `shape` is the same value dumped in Python mode, where sets stay sets, so it tells
-    which lists in `data` hold one. Both dumps list a dict's items, and a dataclass's or model's fields, in the same
-    order. The items of a set nested in another set aren't sorted: they can't be matched to their Python-mode dumps.
+    its retry on another worker. Walking `value` alongside its dump tells which lists in `data` hold a set: a mapping's
+    items and a dataclass's or model's fields are dumped under their keys and names. The items of a set nested in
+    another set, under a key that isn't a string, or in a field dumped under an alias, aren't sorted: they can't be
+    matched to the value they came from.
     """
-    if isinstance(shape, set | frozenset) and is_list(data):
+    if _is_set(value) and is_list(data):
         return sorted(data, key=partial(json.dumps, sort_keys=True))
-    # A Python-mode dict can have keys of other types, but only its values are read.
-    if is_str_dict(shape) and is_str_dict(data) and len(shape) == len(data):
-        return {
-            key: _sorted_sets(item, item_shape)
-            for (key, item), item_shape in zip(data.items(), shape.values(), strict=True)
-        }
-    if _is_list_or_tuple(shape) and is_list(data) and len(shape) == len(data):
-        return [_sorted_sets(item, item_shape) for item, item_shape in zip(data, shape, strict=True)]
+    if is_str_dict(data):
+        if _is_mapping(value):
+            return {key: _sorted_sets(item, value.get(key)) for key, item in data.items()}
+        # A dataclass or model, whose fields are dumped under their names.
+        return {key: _sorted_sets(item, getattr(value, key, None)) for key, item in data.items()}
+    if _is_list_or_tuple(value) and is_list(data) and len(value) == len(data):
+        return [_sorted_sets(item, item_value) for item, item_value in zip(data, value, strict=True)]
     return data
 
 
+def _is_set(value: Any) -> TypeGuard[set[Any] | frozenset[Any]]:
+    """Whether `value` is a set, which Pydantic dumps to a list in iteration order."""
+    return isinstance(value, set | frozenset)
+
+
+def _is_mapping(value: Any) -> TypeGuard[Mapping[Any, Any]]:
+    """Whether `value` is a mapping, whose items are dumped under their keys."""
+    return isinstance(value, Mapping)
+
+
 def _is_list_or_tuple(value: Any) -> TypeGuard[list[Any] | tuple[Any, ...]]:
-    """Whether a Python-mode dump is a list or a tuple, which dump to a list in JSON mode."""
+    """Whether `value` is a list or a tuple, which dump to a list in JSON mode."""
     return isinstance(value, list | tuple)
 
 
