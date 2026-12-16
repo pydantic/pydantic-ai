@@ -212,6 +212,10 @@ async def test_a_managed_file_tags_the_session_root_and_run_span(
     assert {operation(span) or span.name for span in spans} == {'invoke_agent', 'Pax session'}
     for span in spans:
         assert dict(span.attributes or {}).items() >= expected.items(), span.name
+    chats = [span for span in recorder.spans() if operation(span) == 'chat']
+    assert chats
+    for span in chats:
+        assert not expected.keys() & (span.attributes or {}).keys(), span.name
 
 
 async def test_included_content_images_tools_and_usage_are_traced(recorder: Recorder, tmp_path: Path) -> None:

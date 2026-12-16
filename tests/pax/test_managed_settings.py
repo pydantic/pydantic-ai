@@ -18,6 +18,7 @@ import pytest
 from acp import schema
 from logfire.testing import TestExporter
 from opentelemetry import baggage, propagate
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
 
@@ -261,15 +262,25 @@ def test_windows_tries_the_writes_since_os_access_ignores_acls(
     assert managed.locked_down is (admin or not (file_writable or folder_writable))
 
 
-def test_the_write_tries_report_what_this_user_can_do(tmp_path: Path) -> None:
+def test_a_windows_probe_that_can_write_leaves_the_file_and_folder_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = write_managed(tmp_path, {})
     before = path.read_bytes()
-    assert managed_module._can_open_for_writing(path)  # pyright: ignore[reportPrivateUsage]
-    assert managed_module._can_create_in(path.parent)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: False)
+    managed = load_managed_settings(path)
+    assert managed is not None
+    assert not managed.locked_down
     assert path.read_bytes() == before
     assert list(path.parent.iterdir()) == [path]
-    assert not managed_module._can_open_for_writing(tmp_path / 'missing' / 'file')  # pyright: ignore[reportPrivateUsage]
-    assert not managed_module._can_create_in(tmp_path / 'missing')  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_windows_probe_that_cannot_write_reports_false(tmp_path: Path) -> None:
+    """Called directly: a missing path never reaches the probes through the loader, which returns `None` first."""
+    missing = tmp_path / 'missing'
+    assert not managed_module._can_open_for_writing(missing / 'file')  # pyright: ignore[reportPrivateUsage]
+    assert not managed_module._can_create_in(missing)  # pyright: ignore[reportPrivateUsage]
 
 
 def test_a_user_writable_windows_file_is_reported_as_not_locked_down(
@@ -913,15 +924,18 @@ async def test_a_run_span_carries_the_managed_attributes_and_no_baggage_leaves_t
         instance.shutdown(timeout_millis=3000)
     assert seen
     assert not attributes.keys() & seen[0].keys()
-    run_spans = [
-        span
-        for span in exporter.exported_spans
-        if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
-        and (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    finished = [
+        span for span in exporter.exported_spans if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
     ]
-    assert run_spans
-    for span in run_spans:
+
+    def named(operation: str) -> list[ReadableSpan]:
+        return [span for span in finished if (span.attributes or {}).get('gen_ai.operation.name') == operation]
+
+    assert named('invoke_agent') and named('chat') and named('execute_tool')
+    for span in named('invoke_agent'):
         assert dict(span.attributes or {}).items() >= attributes.items()
+    for span in [*named('chat'), *named('execute_tool')]:
+        assert not attributes.keys() & (span.attributes or {}).keys(), span.name
 
 
 def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(
