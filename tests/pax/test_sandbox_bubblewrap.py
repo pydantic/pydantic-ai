@@ -574,7 +574,7 @@ async def test_a_shell_line_makes_no_environment_that_no_run_records(folder: Pat
 
     shell, output = bang_shell(load(folder), folder, tmp_path, agent)
     shell.session.agent_folder = folder
-    for line in ('!echo early', 'hello', '!echo later', '/exit'):
+    for line in ('!touch early', 'hello', '!echo later', '/exit'):
         shell.send_input(line)
     assert await shell.run() == 'exit'
 
@@ -584,7 +584,7 @@ async def test_a_shell_line_makes_no_environment_that_no_run_records(folder: Pat
     )
     assert remote.backend.create_calls == 1
     assert remote.backend.commands == ['echo later']
-    assert not (folder / 'ran').exists()
+    assert not (folder / 'early').exists(), 'the refused line did not run in the launch folder instead'
 
 
 @pytest.mark.parametrize('resolves', [False, True], ids=['name-core-infers', 'name-pax-resolves'])
