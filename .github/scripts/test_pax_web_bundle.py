@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 WORKFLOWS = Path(__file__).parents[1] / 'workflows'
-BUILD_ACTION = './.github/actions/build-pax-web-ui'
+BUILD_ACTION = '$/.github/actions/build-pax-web-ui'
 STATIC = 'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static'
 STATIC_PATHS = (STATIC, '${{ env.STATIC }}')
 SOURCE = 'src/pydantic_ai_pax/web-ui/src/App.tsx'

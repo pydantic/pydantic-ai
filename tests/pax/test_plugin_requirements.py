@@ -36,6 +36,7 @@ from pydantic_ai_pax.config import PluginSettings, features
 from pydantic_ai_pax.config.features import check_feature_name
 from pydantic_ai_pax.config.plugin_requirements import (
     UNREADABLE,
+    Requirements,
     apply_requirements,
     declared_requirements,
     ignored_notice,
@@ -51,6 +52,8 @@ from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
+
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
 
 FANCY = """
 from pydantic import BaseModel
@@ -428,6 +431,47 @@ def test_host_rejects_bad_requirement_declarations() -> None:
     assert host.requirements == {'Mode': frozenset({'fancy-mode'})}
 
 
+def test_host_tags_the_settings_being_saved() -> None:
+    """A function of the settings decides their tags again on every save; a save that fails keeps the old ones."""
+
+    class Model(BaseModel):
+        mode: str = 'plain'
+
+    def requires(settings: Model) -> dict[str, list[str]]:
+        return {'fancy': {'mode': ['fancy-mode']}, 'broken': {'colour': ['fancy-mode']}}.get(settings.mode, {})
+
+    saved: list[tuple[JsonValue, Requirements]] = []
+
+    def save(settings: dict[str, JsonValue]) -> None:
+        if settings['mode'] == 'refused':
+            raise OSError('read-only database')
+        saved.append((settings['mode'], host.requirements))
+
+    host = PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={}, save_settings=save)
+    assert host.settings(Model, requires=requires).mode == 'plain'
+    assert host.requirements == {}
+    for mode in ('fancy', 'plain', 'fancy'):
+        host.save_settings(Model(mode=mode))
+    tagged: Requirements = {'mode': frozenset({'fancy-mode'})}
+    assert saved == [('fancy', tagged), ('plain', {}), ('fancy', tagged)]
+
+    with pytest.raises(OSError, match='read-only database'):
+        host.save_settings(Model(mode='refused'))
+    with pytest.raises(ValueError, match='has no setting colour'):
+        host.save_settings(Model(mode='broken'))
+    assert (len(saved), host.settings(Model).mode, host.requirements) == (3, 'fancy', tagged)
+
+    # Without a loader, nothing reads the tags as it saves.
+    unsaved = PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={})
+    unsaved.settings(Model, requires=requires)
+    with pytest.raises(ValueError, match='has no setting colour'):
+        unsaved.save_settings(Model(mode='broken'))
+    assert unsaved.requirements == {}
+    broken = PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={'mode': 'broken'})
+    with pytest.raises(ValueError, match='has no setting colour'):
+        broken.settings(Model, requires=requires)
+
+
 GATE = """
 from pydantic_ai.capabilities import Capability, Hooks
 from pydantic_ai.exceptions import UserError
@@ -596,7 +640,7 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
-    await older.load('repo_context')
+    await older.load('repo_context', reason='enabled')
     entry = next(entry for entry in older.entries() if entry.name == 'repo_context')
     assert entry.loaded is not None
     assert (

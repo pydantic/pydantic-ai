@@ -229,11 +229,39 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   malformed call that sets `run_in_background` is retried instead of repaired. A repaired call runs
   in the foreground.
 
-## Tracing
+## Telemetry
 
-`BackgroundTools` does not add tracing spans. Pydantic AI's tool span ends when the started message
-is returned, so it does not cover the tool's work or record a failure. The completed result remains in
-the agent's message history.
+Pydantic AI's `execute_tool {tool_name}` span for a background call ends when the started message is
+returned. `BackgroundTools` records the tool's actual work as a `background_tools execute {tool_name}`
+span. It goes under the run's span, as the work outlives the call's span, and links to the call's
+`execute_tool` span; `gen_ai.tool.call.id` also matches the two. Spans the tool opens are children
+of the new span.
+
+| Attribute | Value |
+| --- | --- |
+| `gen_ai.tool.name` | The tool's name. |
+| `gen_ai.tool.call.id` | The call's ID, the same as on the `execute_tool` span and the result's `tool_call_id`. |
+| `pydantic_ai.background_tools.outcome` | How the call ended: `success`, `retried`, `failed`, `interrupted` or `error`. |
+
+`retried` is a `ModelRetry` or a validation error: the call asked for a retry, which reaches the model
+as a failed result and counts toward the tool's `max_retries`, unless that budget is spent and the run
+ends. `failed` is a `ToolFailed`, or an `ApprovalRequired` or `CallDeferred`, which can't defer a call
+that is already running. `interrupted` means the task was cancelled before the tool finished, usually
+because the run stopped it. A tool that raises `CancelledError` itself is also recorded as
+`interrupted`, though it ends the run. `error` is any other exception, which ends the run.
+
+`retried`, `failed` and `error` set the span's status to error; `interrupted` leaves it unset, since the
+run stopped the tool rather than the tool failing. A `BaseException` that isn't an `Exception` also
+leaves it unset, and only `pydantic_ai.background_tools.outcome` says the call failed. An `Exception`'s
+message is recorded only when the run includes content in traces, since it can quote the tool's
+arguments or results. The span has no retry attempt attributes, which a foreground call's span
+carries: a background retry is charged when its result is delivered, after this span ends, so the
+attempt number isn't known yet. A call cancelled before it started has no `background_tools execute`
+span.
+
+The tool's result isn't on this span. When the run includes content in traces, it appears in the
+input of the `chat` span of the model request that delivers it, which follows all of the run's
+content settings. `BackgroundTools` makes no model or network calls of its own.
 
 ## Durable execution
 
@@ -249,14 +277,14 @@ and lose its result. So inside an Absurd or pgtask task with
 tools and one would run in the background: usually before its first model request, or later if a
 background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
 
-With DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so
+With DBOS, `ctx.in_flight` is unavailable (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), so
 background tools run in the foreground there, with one `UserWarning` per run and no background instructions for the
-model. Put durable work in an explicit DBOS step and call that step from the tool. A DBOS workflow that started on
+model. Put durable work in an explicit DBOS step and call that step from the tool. With a workspace attached, such a
+call runs alongside the response's other tool calls, each in a [workflow of its own](../durable_execution/dbos.md#parallel-tool-execution), so recovery
+replays its steps. A DBOS workflow that started on
 `pydantic-ai-harness` 0.80 or earlier, which ran such tools in the background, records its steps in a different
 order, so let it finish on workers still running 0.80 or earlier, for example by deploying the newer version under a
-new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls. DBOS also runs tools
-sequentially when a workspace is attached and no toolset runs in a child workflow, and with child-workflow
-toolsets it marks every other tool `sequential`, which runs those tools in the foreground without the warning.
+new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls.
 
 A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
 recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,

@@ -3,11 +3,12 @@
 import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
+from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.settings import CacheRetention, ModelSettings
 from pydantic_ai_pax.models.custom_params import expand_params
 from pydantic_ai_pax.models.profiles import KEY_NAME, base_model, provider_of
@@ -32,6 +33,12 @@ ULTRAFAST_CODEX_MODELS = frozenset(
 
 CodexSpeed = Literal['standard', 'fast', 'ultrafast']
 """A Codex speed, as the Codex CLI's `/fast` and `/ultrafast` select it."""
+
+GlmReasoningEffort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+"""GLM chain-of-thought effort levels (GLM-5.2 and newer)."""
+
+GLM_REASONING_EFFORTS: tuple[GlmReasoningEffort, ...] = get_args(GlmReasoningEffort)
+"""Supported GLM reasoning effort choices, derived from `GlmReasoningEffort`."""
 
 _CODEX_SERVICE_TIERS: dict[CodexSpeed, Literal['default', 'priority', 'ultrafast']] = {
     'standard': 'default',
@@ -148,7 +155,7 @@ class ModelSettingsForm(BaseModel):
     glm_clear_thinking: bool | None = Field(
         default=None, description='GLM: true clears earlier reasoning; false preserves it (GLM-4.5 and newer).'
     )
-    glm_reasoning_effort: Literal['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'] | None = Field(
+    glm_reasoning_effort: GlmReasoningEffort | None = Field(
         default=None, description='GLM chain-of-thought effort (GLM-5.2 and newer).'
     )
 
@@ -347,14 +354,14 @@ def chosen_codex_speed(saved: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 def model_defaults(*, model: str, saved: Mapping[str, JsonValue] | None = None) -> dict[str, JsonValue]:
-    """Pax's prompt caching default for every model, reasoning defaults for GPT families, and Codex speeds.
+    """Pax's prompt caching default for every model, thinking defaults for Claude and GPT families, and Codex speeds.
 
     Caching uses the unified `cache` setting, which providers without configurable caching ignore. A
     saved `anthropic_cache*` override still applies, since provider-specific cache settings take
     precedence over it. A Codex model's speed follows a `service_tier` in `saved` that `/fast` writes,
     as older Pax builds also read it; without a saved tier, the Codex models that offer ultrafast use it.
     """
-    defaults: dict[str, JsonValue] = {'cache': True, **gpt_defaults(model=model)}
+    defaults: dict[str, JsonValue] = {'cache': True, **claude_defaults(model=model), **gpt_defaults(model=model)}
     if provider_of(model) == 'openai-codex':
         tier = (saved or {}).get('service_tier')
         if isinstance(tier, str) and tier in _TIER_SPEEDS:
@@ -364,10 +371,21 @@ def model_defaults(*, model: str, saved: Mapping[str, JsonValue] | None = None) 
     return defaults
 
 
+def claude_defaults(*, model: str) -> dict[str, JsonValue]:
+    """Adaptive thinking for Claude models that support it, on Anthropic's own APIs.
+
+    Generic `thinking`, which core sends as adaptive thinking on these models, so a capability's own
+    thinking or effort still applies and Anthropic's default effort is used otherwise.
+    """
+    if provider_of(model) not in ('anthropic', 'gateway/anthropic', 'claude-code'):
+        return {}
+    claude = anthropic_model_profile(_model_name(model)) or {}
+    return {'thinking': True} if claude.get('anthropic_supports_adaptive_thinking', False) else {}
+
+
 def gpt_defaults(*, model: str) -> dict[str, JsonValue]:
     """Pax's reasoning defaults for GPT-6 and GPT-5.6 families, whichever provider serves them."""
-    name = model.partition(':')[2] if ':' in model else model
-    name = name.rsplit('/', 1)[-1]
+    name = _model_name(model)
     if not re.match(r'^gpt-(?:6(?:\.\d+)?|5\.6)(?:$|[-:])', name):
         return {}
     return {
@@ -398,6 +416,12 @@ def default_model_settings(
     return ModelSettingsForm.model_validate(defaults).to_model_settings()
 
 
+def _model_name(model: str) -> str:
+    """The name without provider or namespace: `openrouter:openai/gpt-6` gives `gpt-6`."""
+    name = model.partition(':')[2] if ':' in model else model
+    return name.rsplit('/', 1)[-1]
+
+
 def model_settings_from_json(values: dict[str, JsonValue], *, model: str | None = None) -> ModelSettingsForm:
     """Read shared preferences, ignoring keys from newer versions without changing the store.
 
@@ -406,6 +430,13 @@ def model_settings_from_json(values: dict[str, JsonValue], *, model: str | None 
     """
     defaults = model_defaults(model=model, saved=values) if model is not None else {}
     return ModelSettingsForm.model_validate({**defaults, **chosen_codex_speed(values)}, extra='ignore')
+
+
+def full_model_settings(
+    store: 'SettingsStore', model: str, *, account: Mapping[str, JsonValue], settings_as: str
+) -> ModelSettings | None:
+    """Family defaults for `settings_as`, `account` settings, then saved overrides: what Pax applies to `model`."""
+    return model_settings_from_json({**account, **store.model_settings(model)}, model=settings_as).to_model_settings()
 
 
 def saved_model_overrides(store: 'SettingsStore', model: str) -> ModelSettings | None:

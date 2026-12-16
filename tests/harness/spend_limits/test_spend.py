@@ -208,7 +208,7 @@ def _spec_budgets(*entries: Any) -> list[Any]:
 
 
 async def _gate(guard: SpendLimits[Any], *, ctx: RunContext[Any] | None = None) -> None:
-    await guard.before_model_request(ctx if ctx is not None else _run_ctx(), _request_context())
+    await guard.before_model_request(_guard_ctx(guard, ctx), _request_context())
 
 
 def _recording_tracer() -> tuple[Tracer, InMemorySpanExporter]:
@@ -1488,9 +1488,24 @@ class TestObservability:
 class TestTracing:
     """Only a refusal is worth a span."""
 
-    async def test_a_refusal_records_a_span(self):
+    @pytest.mark.parametrize(
+        ('budget', 'expected'),
+        [
+            pytest.param(
+                Budget(usd=Decimal('0.001')),
+                {'pydantic_ai.spend.limit_usd': 0.001, 'pydantic_ai.spend.spent_usd': 1.0},
+                id='usd',
+            ),
+            pytest.param(
+                Budget(tokens=1000),
+                {'pydantic_ai.spend.limit_tokens': 1000, 'pydantic_ai.spend.spent_tokens': 1100},
+                id='tokens',
+            ),
+        ],
+    )
+    async def test_a_refusal_records_a_span(self, budget: Budget, expected: dict[str, object]):
         tracer, exporter = _recording_tracer()
-        guard = SpendLimits(budgets=[Budget(usd=Decimal('0.001'), window='day')], price=lambda r: Decimal('1'))
+        guard = SpendLimits(budgets=[budget], price=lambda r: Decimal('1'))
         await _record(guard)
 
         with pytest.raises(SpendLimitExceeded):
@@ -1498,7 +1513,13 @@ class TestTracing:
 
         span = _only_span(exporter)
         assert span.name == 'spend budget exhausted'
-        assert dict(span.attributes or {}) == {'spend.budget': 'default', 'spend.window': 'day'}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.id': 'spend_limits',
+            'pydantic_ai.capability.namespace': 'spend',
+            'pydantic_ai.spend.budget': 'default',
+            'pydantic_ai.spend.window': 'day',
+            **expected,
+        }
 
     async def test_the_scope_key_is_content(self):
         tracer, exporter = _recording_tracer()
@@ -1511,7 +1532,7 @@ class TestTracing:
         with pytest.raises(SpendLimitExceeded):
             await _gate(guard, ctx=_run_ctx(deps='acme', tracer=tracer, trace_include_content=True))
 
-        assert dict(_only_span(exporter).attributes or {})['spend.scope'] == 'acme'
+        assert dict(_only_span(exporter).attributes or {})['pydantic_ai.spend.scope'] == 'acme'
 
     async def test_accrual_records_nothing(self):
         tracer, exporter = _recording_tracer()
@@ -3699,7 +3720,7 @@ class TestToolset:
             offered.append(sorted(tool.name for tool in info.function_tools))
             return ModelResponse(parts=[TextPart(content='done')])
 
-        guard = SpendLimits(budgets=[Budget(window='total')], expose_tools=True)
+        guard = SpendLimits(budgets=[Budget(window='total')], tools=['get_spend'])
         agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[guard])
         await agent.run('hi')
 
@@ -3709,7 +3730,7 @@ class TestToolset:
         guard = SpendLimits[None](
             budgets=[Budget(name='daily', usd=Decimal('10'), window='day'), Budget(name='lifetime', window='total')],
             price=lambda r: Decimal('2'),
-            expose_tools=True,
+            tools=['get_spend'],
         )
 
         report = await _call_get_spend(guard)
@@ -3718,7 +3739,7 @@ class TestToolset:
         assert 'lifetime (total): $2 spent, no limit' in report
 
     async def test_the_tool_says_so_when_nothing_is_budgeted(self):
-        assert await _call_get_spend(SpendLimits[None](expose_tools=True)) == 'No budgets are configured.'
+        assert await _call_get_spend(SpendLimits[None](tools=['get_spend'])) == 'No budgets are configured.'
 
 
 class TestExhaustedGate:
@@ -3780,7 +3801,7 @@ class TestNegativeCells:
         with pytest.raises(SpendLimitExceeded):
             await _gate(guard, ctx=_run_ctx(deps='acme', tracer=tracer))
 
-        assert 'spend.scope' not in dict(_only_span(exporter).attributes or {})
+        assert 'pydantic_ai.spend.scope' not in dict(_only_span(exporter).attributes or {})
 
     async def test_a_budget_below_its_warning_fraction_does_not_warn(self):
         """Only the crossed case was asserted, so `warning=True` for every budget also passed."""
@@ -3961,7 +3982,7 @@ class TestSpec:
 
         assert '"budgets"' in schema
         assert '"on_unpriced"' in schema
-        assert '"expose_tools"' in schema
+        assert '"tools"' in schema
         # The four runtime-only fields take callables or a live store and have no spec form.
         for runtime_only in ('"store"', '"price"', '"on_spend"', '"clock"', '"scope"'):
             assert runtime_only not in schema, runtime_only
@@ -4070,3 +4091,8 @@ def test_spend_composition_warning_is_a_deprecated_alias() -> None:
 
     with pytest.raises(AttributeError, match='has no attribute'):
         _ = spend.NotAnExport
+
+
+def test_a_later_tools_replaces_an_earlier_one() -> None:
+    merged = SpendLimits[None].combine([SpendLimits[None](tools=['get_spend']), SpendLimits[None](tools=[])])
+    assert isinstance(merged, SpendLimits) and list(merged.tools) == []

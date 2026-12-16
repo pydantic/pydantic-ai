@@ -64,7 +64,8 @@ from ._commands import client_scope, prepare_command, run_command
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SANDBOX_TIMEOUT = 3_600
+# The most Render allows, as for `ModalSandbox`, so a long run is not cut off with its files.
+DEFAULT_SANDBOX_TIMEOUT = 86_400
 _READINESS_TIMEOUT = 60.0
 _OPERATION_TIMEOUT = 30.0
 # Render allows 100 API requests a minute; readiness polling stays well under that.
