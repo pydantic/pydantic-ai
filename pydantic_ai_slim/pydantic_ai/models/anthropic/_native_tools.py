@@ -239,18 +239,20 @@ def build_tool_search_replay_block(
 
     Reads the cross-provider
     [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent] off
-    `content` and any error fields the parse-time mapper stashed on `provider_details`.
-    History recorded before failed searches became failed returns keeps the error on a
-    successful `NativeToolSearchReturnPart`, so the error is read from `provider_details`
-    for both. Returns `None` for a failed return without an error code, whose call is then
-    dropped as unpaired.
+    `content`, and a failed return's error off its `content`. History recorded before failed
+    searches became failed returns keeps the error in the `provider_details` of a successful
+    `NativeToolSearchReturnPart`. Returns `None` for a failed return without an error code,
+    whose call is then dropped as unpaired.
 
     `declared_tool_names` filters references against the tools currently in
     `function_tools` on the wire — Anthropic rejects `tool_reference` entries for
     tools not in the request's `tools` list (e.g. an MCP server that failed to
     register this turn).
     """
-    err = response_part.provider_details or {}
+    if isinstance(response_part, NativeToolSearchReturnPart):
+        err = response_part.provider_details or {}
+    else:
+        err = response_part.content if _utils.is_str_dict(response_part.content) else {}
     inner: BetaToolSearchToolResultErrorParam | BetaToolSearchToolSearchResultBlockParam
     if err.get('error_code') is not None:
         # `BetaToolSearchToolResultErrorParam` only carries `error_code` (no
@@ -522,7 +524,7 @@ def map_tool_search_tool_result_block(
     """Map a tool-search result block into a typed [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart].
 
     A search error becomes a failed [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that keeps
-    the tool-search kind, with the error fields in `content` and in `provider_details`, which replay reads.
+    the tool-search kind, with the error fields in `content`, which replay reads.
     """
     block = item.content
     if block.type == 'tool_search_tool_result_error':
@@ -533,7 +535,6 @@ def map_tool_search_tool_result_block(
             tool_kind=TOOL_SEARCH_KIND.id,
             outcome='failed',
             provider_name=provider_name,
-            provider_details={'error_code': block.error_code, 'error_message': block.error_message},
         )
     matches: list[ToolSearchMatch] = [{'name': ref.tool_name} for ref in block.tool_references]
     return NativeToolSearchReturnPart(

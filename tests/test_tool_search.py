@@ -2214,10 +2214,6 @@ async def test_anthropic_native_tool_search_error(
                                 timestamp=IsDatetime(),
                                 outcome='failed',
                                 provider_name='anthropic',
-                                provider_details={
-                                    'error_code': 'invalid_tool_input',
-                                    'error_message': 'Invalid regular expression pattern: missing ): (',
-                                },
                             ),
                             TextPart(
                                 content="""\
@@ -2281,10 +2277,6 @@ The likely cause is that `(` is an unbalanced parenthesis, so it isn't a valid P
                                 timestamp=IsDatetime(),
                                 outcome='failed',
                                 provider_name='anthropic',
-                                provider_details={
-                                    'error_code': 'invalid_tool_input',
-                                    'error_message': 'Invalid regular expression pattern: missing ): (',
-                                },
                             ),
                             TextPart(
                                 content="""\
@@ -2339,6 +2331,20 @@ The likely cause is that `(` is an unbalanced parenthesis, so it isn't a valid P
                 },
             }
         ]
+    )
+
+    content_off = InstrumentationSettings(include_content=False).messages_to_otel_messages(result.all_messages())
+    assert [part for message in content_off for part in message['parts'] if part['type'] == 'tool_call_response'] == (
+        snapshot(
+            [
+                {
+                    'type': 'tool_call_response',
+                    'id': IsStr(),
+                    'name': 'tool_search',
+                    'builtin': True,
+                }
+            ]
+        )
     )
 
     await agent.run('Thanks.', message_history=result.all_messages())
@@ -4088,7 +4094,6 @@ async def test_live_fallback_failover_capability_load_and_recovery(
                     timestamp=IsDatetime(),
                     outcome='failed',
                     provider_name='anthropic',
-                    provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
                 )
             ),
             id='error',
@@ -4137,7 +4142,6 @@ _SEARCH_ERROR_BLOCK = {
                 tool_kind='tool-search',
                 outcome='failed',
                 provider_name='anthropic',
-                provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
             ),
             _SEARCH_ERROR_BLOCK,
             id='failed',
@@ -4228,7 +4232,6 @@ async def test_failed_native_search_replays_as_failed_local_search() -> None:
                     tool_kind='tool-search',
                     outcome='failed',
                     provider_name='anthropic',
-                    provider_details=error,
                 ),
                 TextPart(content='The search failed.'),
             ],

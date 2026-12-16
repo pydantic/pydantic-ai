@@ -474,7 +474,7 @@ def _synthesize_local_response(
             unanswered_call_ids[part.tool_call_id] = None
             translated_call_ids.add(part.tool_call_id)
             changed = True
-        elif _is_native_tool_search_return(part) and (keeps_native is None or not keeps_native(msg, part)):
+        elif is_native_tool_search_return(part) and (keeps_native is None or not keeps_native(msg, part)):
             # Flush the buffered parts as a `ModelResponse` (skip if empty), then
             # emit the search return as its own `ModelRequest`. Subsequent parts
             # start a fresh buffer that becomes the next `ModelResponse`.
@@ -499,7 +499,7 @@ def _synthesize_local_response(
     return out
 
 
-def _is_native_tool_search_return(part: ModelResponsePart) -> TypeIs[NativeToolReturnPart]:
+def is_native_tool_search_return(part: ModelResponsePart) -> TypeIs[NativeToolReturnPart]:
     """Whether `part` is a native tool-search return, including a failed one, which stays a base part."""
     return isinstance(part, NativeToolSearchReturnPart) or (
         isinstance(part, NativeToolReturnPart) and part.tool_kind == TOOL_SEARCH_KIND.id
