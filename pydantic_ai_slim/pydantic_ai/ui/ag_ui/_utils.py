@@ -19,6 +19,7 @@ from ...messages import (
     ThinkingPart,
     ToolPartKind,
     ToolRetryCause,
+    _replay_provider_details,  # pyright: ignore[reportPrivateUsage]
     _tool_return_text,  # pyright: ignore[reportPrivateUsage]
     parse_tool_kind,
     tool_return_content_ta,
@@ -180,8 +181,8 @@ def thinking_encrypted_metadata(part: ThinkingPart, *, canonical_system: str | N
         encrypted['signature'] = part.signature
     if part.provider_name is not None:
         encrypted['provider_name'] = part.provider_name
-    if part.provider_details is not None:
-        encrypted['provider_details'] = part.provider_details
+    if provider_details := _replay_provider_details(part.provider_details):
+        encrypted['provider_details'] = provider_details
     if canonical_system is not None:
         encrypted['canonical_system'] = canonical_system
     return encrypted

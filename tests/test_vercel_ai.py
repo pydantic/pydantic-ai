@@ -1654,7 +1654,6 @@ Want me to tailor\
                     'pydantic_ai': {
                         'id': IsStr(),
                         'provider_name': 'openai',
-                        'provider_details': {'citations': IsList(length=(1, ...))},
                         'canonical_system': 'openai',
                         'citations': IsList(length=(1, ...)),
                     }
@@ -2290,36 +2289,20 @@ def _openai_responses_parts() -> list[TextPart]:
     ]
 
 
-def _joined_raw_citations(parts: list[TextPart]) -> list[dict[str, Any]]:
-    return [raw for part in parts for raw in (part.provider_details or {}).get('citations', [])]
-
-
 @pytest.mark.parametrize(
-    'parts,expected_raw_citations',
+    'parts',
     [
-        pytest.param(
-            _anthropic_web_search_parts(), _joined_raw_citations(_anthropic_web_search_parts()), id='anthropic'
-        ),
-        pytest.param(_bedrock_document_parts(), _joined_raw_citations(_bedrock_document_parts()), id='bedrock'),
-        pytest.param(
-            _openai_responses_parts(),
-            # The second message's annotations move by the first message's length, 41.
-            [
-                {'type': 'url_citation', 'url': 'https://a.com', 'title': 'Source', 'start_index': 17, 'end_index': 41},
-                {'type': 'file_citation', 'file_id': 'file-1', 'index': 0},
-                {'type': 'url_citation', 'url': 'https://b.com', 'title': 'Source', 'start_index': 63, 'end_index': 87},
-                {'type': 'file_citation', 'file_id': 'file-1', 'index': 41},
-            ],
-            id='openai',
-        ),
+        pytest.param(_anthropic_web_search_parts(), id='anthropic'),
+        pytest.param(_bedrock_document_parts(), id='bedrock'),
+        pytest.param(_openai_responses_parts(), id='openai'),
     ],
 )
-async def test_merged_text_parts_round_trip(parts: list[TextPart], expected_raw_citations: list[dict[str, Any]]):
+async def test_merged_text_parts_round_trip(parts: list[TextPart]):
     """Consecutive text parts are shown as one UI text part and load back as one text part with every citation,
     whether the message was dumped or streamed.
 
-    Our citations' anchors and OpenAI's raw positions are moved onto the merged text, so each still selects the text
-    it did before; other providers' raw citations point into the cited document and are joined unchanged.
+    Our citations' anchors are moved onto the merged text, so each still selects the text it did before. The
+    provider's raw citations stay server-side: they aren't in the UI part's `provider_details`.
 
     Unit test: merging is the adapter's own transformation, and no recorded response has merged text parts with both
     providers' citation shapes.
@@ -2338,7 +2321,7 @@ async def test_merged_text_parts_round_trip(parts: list[TextPart], expected_raw_
     # The first part may have no provider name; the cited parts' provider is the one replay sends citations back to.
     assert loaded.provider_name == next(part.provider_name for part in parts if part.citations)
     assert loaded.id == parts[0].id
-    assert (loaded.provider_details or {})['citations'] == expected_raw_citations
+    assert loaded.provider_details is None
 
     expected_selections = [
         part.content[citation.anchor.start : citation.anchor.end]
@@ -2580,7 +2563,7 @@ async def test_event_stream_thinking_end_with_full_metadata():
             id='thinking_456',
             signature='sig_xyz789',
             provider_name='anthropic',
-            provider_details={'model': 'claude-3', 'tokens': 100},
+            provider_details={'phase': 'final_answer'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -2613,7 +2596,7 @@ async def test_event_stream_thinking_end_with_full_metadata():
                         'signature': 'sig_xyz789',
                         'provider_name': 'anthropic',
                         'id': 'thinking_456',
-                        'provider_details': {'model': 'claude-3', 'tokens': 100},
+                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -2626,7 +2609,7 @@ async def test_event_stream_thinking_end_with_full_metadata():
                         'signature': 'sig_xyz789',
                         'provider_name': 'anthropic',
                         'id': 'thinking_456',
-                        'provider_details': {'model': 'claude-3', 'tokens': 100},
+                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -2637,7 +2620,7 @@ async def test_event_stream_thinking_end_with_full_metadata():
                     'pydantic_ai': {
                         'signature': 'sig_xyz789',
                         'provider_name': 'anthropic',
-                        'provider_details': {'model': 'claude-3', 'tokens': 100},
+                        'provider_details': {'phase': 'final_answer'},
                         'id': 'thinking_456',
                     }
                 },
@@ -7623,14 +7606,14 @@ async def test_adapter_dump_messages_with_builtin_tools():
                     args={'query': 'test'},
                     tool_call_id='tool_456',
                     provider_name='openai',
-                    provider_details={'tool_type': 'web_search_preview'},
+                    provider_details={'type': 'web_search_preview'},
                 ),
                 NativeToolReturnPart(
                     tool_name='web_search',
                     content={'status': 'completed'},
                     tool_call_id='tool_456',
                     provider_name='openai',
-                    provider_details={'execution_time_ms': 150},
+                    provider_details={'index': 150},
                 ),
             ]
         ),
@@ -7664,11 +7647,11 @@ async def test_adapter_dump_messages_with_builtin_tools():
                             'pydantic_ai': {
                                 'call_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'tool_type': 'web_search_preview'},
+                                    'provider_details': {'type': 'web_search_preview'},
                                 },
                                 'return_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'execution_time_ms': 150},
+                                    'provider_details': {'index': 150},
                                 },
                             }
                         },
@@ -9811,7 +9794,7 @@ async def test_adapter_dump_messages_thinking_with_metadata():
                     id='thinking_123',
                     signature='sig_abc',
                     provider_name='anthropic',
-                    provider_details={'model': 'claude-3'},
+                    provider_details={'phase': 'final_answer'},
                 ),
                 TextPart(content='Here is my answer.'),
             ]
@@ -9837,7 +9820,7 @@ async def test_adapter_dump_messages_thinking_with_metadata():
                                 'id': 'thinking_123',
                                 'signature': 'sig_abc',
                                 'provider_name': 'anthropic',
-                                'provider_details': {'model': 'claude-3'},
+                                'provider_details': {'phase': 'final_answer'},
                             }
                         },
                     },
@@ -9953,7 +9936,7 @@ async def test_adapter_text_part_with_provider_metadata():
                     content='Hello with metadata',
                     id='text_123',
                     provider_name='openai',
-                    provider_details={'model': 'gpt-4', 'finish_reason': 'stop'},
+                    provider_details={'phase': 'final_answer'},
                 ),
             ]
         ),
@@ -9977,7 +9960,7 @@ async def test_adapter_text_part_with_provider_metadata():
                             'pydantic_ai': {
                                 'id': 'text_123',
                                 'provider_name': 'openai',
-                                'provider_details': {'model': 'gpt-4', 'finish_reason': 'stop'},
+                                'provider_details': {'phase': 'final_answer'},
                             }
                         },
                     }
@@ -10312,7 +10295,7 @@ async def test_adapter_file_part_with_provider_metadata():
                     content=BinaryImage(data=b'file_data', media_type='image/png'),
                     id='file_123',
                     provider_name='openai',
-                    provider_details={'generation_id': 'gen_abc'},
+                    provider_details={'phase': 'final_answer'},
                 ),
             ]
         ),
@@ -10337,7 +10320,7 @@ async def test_adapter_file_part_with_provider_metadata():
                             'pydantic_ai': {
                                 'id': 'file_123',
                                 'provider_name': 'openai',
-                                'provider_details': {'generation_id': 'gen_abc'},
+                                'provider_details': {'phase': 'final_answer'},
                             }
                         },
                     }
@@ -10559,14 +10542,14 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
                     tool_call_id='bt_123',
                     id='call_456',
                     provider_name='openai',
-                    provider_details={'tool_type': 'web_search_preview'},
+                    provider_details={'type': 'web_search_preview'},
                 ),
                 NativeToolReturnPart(
                     tool_name='web_search',
                     content='{"results":[]}',  # JSON string for roundtrip compatibility
                     tool_call_id='bt_123',
                     provider_name='openai',
-                    provider_details={'execution_time_ms': 150},
+                    provider_details={'index': 150},
                 ),
             ]
         ),
@@ -10601,11 +10584,11 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
                                 'call_meta': {
                                     'id': 'call_456',
                                     'provider_name': 'openai',
-                                    'provider_details': {'tool_type': 'web_search_preview'},
+                                    'provider_details': {'type': 'web_search_preview'},
                                 },
                                 'return_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'execution_time_ms': 150},
+                                    'provider_details': {'index': 150},
                                 },
                             }
                         },
@@ -10636,14 +10619,14 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
                     tool_call_id='bt_err_123',
                     id='call_err_456',
                     provider_name='openai',
-                    provider_details={'tool_type': 'web_search_preview'},
+                    provider_details={'type': 'web_search_preview'},
                 ),
                 NativeToolReturnPart(
                     tool_name='web_search',
                     content='Search failed: rate limit exceeded',
                     tool_call_id='bt_err_123',
                     provider_name='openai',
-                    provider_details={'error_code': 'RATE_LIMIT'},
+                    provider_details={'index': 429},
                     outcome='failed',
                 ),
             ]
@@ -10680,11 +10663,11 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
                                 'call_meta': {
                                     'id': 'call_err_456',
                                     'provider_name': 'openai',
-                                    'provider_details': {'tool_type': 'web_search_preview'},
+                                    'provider_details': {'type': 'web_search_preview'},
                                 },
                                 'return_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'error_code': 'RATE_LIMIT'},
+                                    'provider_details': {'index': 429},
                                 },
                             }
                         },
@@ -10900,7 +10883,7 @@ async def test_adapter_dump_messages_tool_error_with_provider_metadata():
                     tool_call_id='tc_fail',
                     id='call_fail_id',
                     provider_name='google',
-                    provider_details={'attempt': 1},
+                    provider_details={'phase': 'final_answer'},
                 ),
             ]
         ),
@@ -10944,7 +10927,7 @@ async def test_adapter_dump_messages_tool_error_with_provider_metadata():
                             'pydantic_ai': {
                                 'id': 'call_fail_id',
                                 'provider_name': 'google',
-                                'provider_details': {'attempt': 1},
+                                'provider_details': {'phase': 'final_answer'},
                                 'outcome': 'retried',
                             }
                         },
@@ -10972,7 +10955,7 @@ async def test_event_stream_text_with_provider_metadata():
             content='Hello with details',
             id='text_event_id',
             provider_name='openai',
-            provider_details={'model': 'gpt-4', 'tokens': 10},
+            provider_details={'phase': 'final_answer'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11004,7 +10987,7 @@ async def test_event_stream_text_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'text_event_id',
                         'provider_name': 'openai',
-                        'provider_details': {'model': 'gpt-4', 'tokens': 10},
+                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -11016,7 +10999,7 @@ async def test_event_stream_text_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'text_event_id',
                         'provider_name': 'openai',
-                        'provider_details': {'model': 'gpt-4', 'tokens': 10},
+                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -11027,7 +11010,7 @@ async def test_event_stream_text_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'text_event_id',
                         'provider_name': 'openai',
-                        'provider_details': {'model': 'gpt-4', 'tokens': 10},
+                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -11051,7 +11034,7 @@ async def test_event_stream_tool_input_error_with_provider_metadata():
             args={'key': 'value'},
             id='tool_call_id_err',
             provider_name='anthropic',
-            provider_details={'tool_index': 0},
+            provider_details={'index': 0},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11087,7 +11070,7 @@ async def test_event_stream_tool_input_error_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'tool_call_id_err',
                         'provider_name': 'anthropic',
-                        'provider_details': {'tool_index': 0},
+                        'provider_details': {'index': 0},
                     }
                 },
             },
@@ -11101,7 +11084,7 @@ async def test_event_stream_tool_input_error_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'tool_call_id_err',
                         'provider_name': 'anthropic',
-                        'provider_details': {'tool_index': 0},
+                        'provider_details': {'index': 0},
                     }
                 },
                 'errorText': 'Validation failed: bad arg',
@@ -11537,7 +11520,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v5():
             args={'key': 'value'},
             id='tool_call_id_123',
             provider_name='anthropic',
-            provider_details={'tool_index': 0},
+            provider_details={'index': 0},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11574,7 +11557,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v5():
                     'pydantic_ai': {
                         'id': 'tool_call_id_123',
                         'provider_name': 'anthropic',
-                        'provider_details': {'tool_index': 0},
+                        'provider_details': {'index': 0},
                     }
                 },
             },
@@ -11595,7 +11578,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v6():
             args={'key': 'value'},
             id='tool_call_id_123',
             provider_name='anthropic',
-            provider_details={'tool_index': 0},
+            provider_details={'index': 0},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11629,7 +11612,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v6():
                     'pydantic_ai': {
                         'id': 'tool_call_id_123',
                         'provider_name': 'anthropic',
-                        'provider_details': {'tool_index': 0},
+                        'provider_details': {'index': 0},
                     }
                 },
             },
@@ -11643,7 +11626,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v6():
                     'pydantic_ai': {
                         'id': 'tool_call_id_123',
                         'provider_name': 'anthropic',
-                        'provider_details': {'tool_index': 0},
+                        'provider_details': {'index': 0},
                     }
                 },
             },
@@ -11664,7 +11647,7 @@ async def test_event_stream_builtin_tool_call_end_with_provider_metadata_v5():
             args={'query': 'test'},
             id='builtin_call_id_456',
             provider_name='openai',
-            provider_details={'tool_type': 'web_search_preview'},
+            provider_details={'type': 'web_search_preview'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11699,7 +11682,7 @@ async def test_event_stream_builtin_tool_call_end_with_provider_metadata_v5():
                 'providerExecuted': True,
                 'providerMetadata': {
                     'pydantic_ai': {
-                        'provider_details': {'tool_type': 'web_search_preview'},
+                        'provider_details': {'type': 'web_search_preview'},
                         'provider_name': 'openai',
                         'id': 'builtin_call_id_456',
                     }
@@ -11722,7 +11705,7 @@ async def test_event_stream_builtin_tool_call_end_with_provider_metadata_v6():
             args={'query': 'test'},
             id='builtin_call_id_456',
             provider_name='openai',
-            provider_details={'tool_type': 'web_search_preview'},
+            provider_details={'type': 'web_search_preview'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11756,7 +11739,7 @@ async def test_event_stream_builtin_tool_call_end_with_provider_metadata_v6():
                     'pydantic_ai': {
                         'id': 'builtin_call_id_456',
                         'provider_name': 'openai',
-                        'provider_details': {'tool_type': 'web_search_preview'},
+                        'provider_details': {'type': 'web_search_preview'},
                     }
                 },
             },
@@ -11769,7 +11752,7 @@ async def test_event_stream_builtin_tool_call_end_with_provider_metadata_v6():
                 'providerExecuted': True,
                 'providerMetadata': {
                     'pydantic_ai': {
-                        'provider_details': {'tool_type': 'web_search_preview'},
+                        'provider_details': {'type': 'web_search_preview'},
                         'provider_name': 'openai',
                         'id': 'builtin_call_id_456',
                     }
@@ -11791,7 +11774,7 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
             id='think_delta',
             signature='initial_sig',
             provider_name='anthropic',
-            provider_details={'model': 'claude'},
+            provider_details={'phase': 'final_answer'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartDeltaEvent(
@@ -11800,7 +11783,7 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
                 content_delta='thinking...',
                 signature_delta='updated_sig',
                 provider_name='anthropic',
-                provider_details={'chunk': 1},
+                provider_details={'index': 1},
             ),
         )
         yield PartEndEvent(
@@ -11841,7 +11824,7 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
                         'id': 'think_delta',
                         'signature': 'initial_sig',
                         'provider_name': 'anthropic',
-                        'provider_details': {'model': 'claude'},
+                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -11853,7 +11836,7 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
                     'pydantic_ai': {
                         'provider_name': 'anthropic',
                         'signature': 'updated_sig',
-                        'provider_details': {'chunk': 1},
+                        'provider_details': {'index': 1},
                     }
                 },
             },
@@ -12302,22 +12285,22 @@ class TestDumpProviderMetadata:
         assert result is None
 
         # Some values
-        result = dump_provider_metadata(id='test_id', provider_name=None, provider_details={'key': 'val'})
-        assert result == {'pydantic_ai': {'id': 'test_id', 'provider_details': {'key': 'val'}}}
+        result = dump_provider_metadata(id='test_id', provider_name=None, provider_details={'phase': 'x'})
+        assert result == {'pydantic_ai': {'id': 'test_id', 'provider_details': {'phase': 'x'}}}
 
         # All values
         result = dump_provider_metadata(
             id='full_id',
             signature='sig',
             provider_name='provider',
-            provider_details={'detail': 1},
+            provider_details={'phase': 'x'},
         )
         assert result == {
             'pydantic_ai': {
                 'id': 'full_id',
                 'signature': 'sig',
                 'provider_name': 'provider',
-                'provider_details': {'detail': 1},
+                'provider_details': {'phase': 'x'},
             }
         }
 
@@ -12325,17 +12308,17 @@ class TestDumpProviderMetadata:
         """Test that dump_provider_metadata includes the wrapper key."""
 
         result = dump_provider_metadata(
-            wrapper_key='test', id='test_id', provider_name='test_provider', provider_details={'test_detail': 1}
+            wrapper_key='test', id='test_id', provider_name='test_provider', provider_details={'phase': 'x'}
         )
         assert result == {
-            'test': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}
+            'test': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'x'}}
         }
 
         # Test with None wrapper key
         result = dump_provider_metadata(
-            None, id='test_id', provider_name='test_provider', provider_details={'test_detail': 1}
+            None, id='test_id', provider_name='test_provider', provider_details={'phase': 'x'}
         )
-        assert result == {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}
+        assert result == {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'x'}}
 
 
 class TestLoadProviderMetadata:
@@ -12343,10 +12326,10 @@ class TestLoadProviderMetadata:
         """Test that load_provider_metadata loads provider metadata."""
 
         provider_metadata = {
-            'pydantic_ai': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}
+            'pydantic_ai': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'x'}}
         }
         result = load_provider_metadata(provider_metadata)
-        assert result == {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}
+        assert result == {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'x'}}
 
     async def test_load_provider_metadata_loads_provider_metadata_incorrect_key(self):
         """Test that load_provider_metadata fails to load provider metadata if the wrapper key is not present."""
@@ -17278,3 +17261,73 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind():
     tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
     assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
+
+
+_PRIVATE_CHUNK_TEXT = 'PRIVATE-CHUNK-TEXT'
+_RETRIEVAL_CITATIONS = {'citations': [{'grounding_chunks': [{'retrieved_context': {'text': _PRIVATE_CHUNK_TEXT}}]}]}
+
+
+def _answer_beside_private_search() -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart('q')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'file_search', {'q': 'x'}, tool_call_id='fs-1', provider_name='google', ui_visibility='private'
+                ),
+                NativeToolReturnPart(
+                    'file_search',
+                    {'chunks': [_PRIVATE_CHUNK_TEXT]},
+                    tool_call_id='fs-1',
+                    provider_name='google',
+                    ui_visibility='private',
+                ),
+                TextPart(
+                    'The answer.',
+                    provider_name='google',
+                    provider_details={**_RETRIEVAL_CITATIONS, 'thought_signature': 'sig'},
+                ),
+            ],
+            provider_name='google',
+        ),
+    ]
+
+
+def test_dump_messages_keeps_only_replay_keys_of_part_provider_details():
+    """Retrieval data a provider puts in a part's `provider_details` doesn't reach the client; the keys replay needs do.
+
+    Not VCR-backed: `ui_visibility='private'` is set by a capability, and no model returns this shape offline.
+    """
+    dumped = VercelAIAdapter.dump_messages(_answer_beside_private_search(), default_ui_visibility='private')
+    payload = json.dumps([message.model_dump(mode='json', by_alias=True, exclude_none=True) for message in dumped])
+    assert _PRIVATE_CHUNK_TEXT not in payload
+    [text_part] = [part for part in dumped[1].parts if isinstance(part, TextUIPart)]
+    assert text_part.provider_metadata == snapshot(
+        {
+            'pydantic_ai': {
+                'provider_name': 'google',
+                'provider_details': {'thought_signature': 'sig'},
+            }
+        }
+    )
+
+
+async def test_event_stream_keeps_only_replay_keys_of_part_provider_details():
+    """The stream's text chunks carry the same replay keys as `dump_messages`, including the `text-end` metadata.
+
+    Not VCR-backed: see `test_dump_messages_keeps_only_replay_keys_of_part_provider_details`.
+    """
+    [_, response] = _answer_beside_private_search()
+    assert isinstance(response, ModelResponse)
+    text = response.parts[2]
+
+    async def events():
+        yield PartStartEvent(index=0, part=text)
+        yield PartEndEvent(index=0, part=text)
+
+    chunks = [chunk async for chunk in VercelAIEventStream().transform_stream(events())]
+    assert _PRIVATE_CHUNK_TEXT not in json.dumps([chunk.model_dump(mode='json', by_alias=True) for chunk in chunks])
+    [text_end] = [chunk for chunk in chunks if isinstance(chunk, TextEndChunk)]
+    assert text_end.provider_metadata == snapshot(
+        {'pydantic_ai': {'provider_name': 'google', 'provider_details': {'thought_signature': 'sig'}}}
+    )

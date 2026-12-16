@@ -3122,7 +3122,7 @@ async def test_reasoning_events_with_all_metadata() -> None:
         id='thinking-123',
         signature='sig_xyz',
         provider_name='anthropic',
-        provider_details={'model': 'claude-sonnet-4-5'},
+        provider_details={'index': 0},
     )
 
     events: list[BaseEvent] = []
@@ -3141,7 +3141,7 @@ async def test_reasoning_events_with_all_metadata() -> None:
                 'type': 'REASONING_ENCRYPTED_VALUE',
                 'subtype': 'message',
                 'entity_id': IsStr(),
-                'encrypted_value': '{"id": "thinking-123", "signature": "sig_xyz", "provider_name": "anthropic", "provider_details": {"model": "claude-sonnet-4-5"}}',
+                'encrypted_value': '{"id": "thinking-123", "signature": "sig_xyz", "provider_name": "anthropic", "provider_details": {"index": 0}}',
             },
             {'type': 'REASONING_END', 'message_id': IsStr()},
         ]
@@ -3475,7 +3475,7 @@ def test_dump_load_roundtrip_thinking() -> None:
                     id='think-001',
                     signature='sig_xyz',
                     provider_name='anthropic',
-                    provider_details={'model': 'claude-sonnet-4-5'},
+                    provider_details={'index': 0},
                 ),
                 TextPart(content='Conclusion'),
             ]
@@ -4430,7 +4430,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                             content=BinaryImage(data=b'generated file content', media_type='image/png'),
                             id='file-001',
                             provider_name='openai',
-                            provider_details={'model': 'gpt-image'},
+                            provider_details={'index': 0},
                         ),
                         TextPart(content='Here is your generated image.'),
                     ]
@@ -14457,3 +14457,55 @@ async def test_resent_run_input_run_id_fails_the_run():
 
     errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
     assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
+
+
+_PRIVATE_CHUNK_TEXT = 'PRIVATE-CHUNK-TEXT'
+_RETRIEVAL_DETAILS = {
+    'citations': [{'grounding_chunks': [{'retrieved_context': {'text': _PRIVATE_CHUNK_TEXT}}]}],
+    'thought_signature': 'sig',
+}
+
+
+@requires_ag_ui('0.1.19')
+def test_dump_messages_keeps_only_replay_keys_of_thinking_and_file_provider_details() -> None:
+    """Retrieval data a provider puts in a part's `provider_details` doesn't reach the client; the keys replay needs do.
+
+    Not VCR-backed: no model returns this shape offline, and the claim is about the dumped carriers.
+    """
+    dumped = AGUIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('q')]),
+            ModelResponse(
+                parts=[
+                    ThinkingPart('hmm', provider_name='google', provider_details=_RETRIEVAL_DETAILS),
+                    FilePart(
+                        BinaryImage(data=b'img', media_type='image/png'),
+                        provider_name='google',
+                        provider_details=_RETRIEVAL_DETAILS,
+                    ),
+                ],
+                provider_name='google',
+            ),
+        ],
+        ag_ui_version='0.1.19',
+        preserve_file_data=True,
+    )
+    payload = json.dumps([message.model_dump(mode='json', by_alias=True, exclude_none=True) for message in dumped])
+    assert _PRIVATE_CHUNK_TEXT not in payload
+    assert payload.count('thought_signature') == 2
+
+
+@requires_ag_ui('0.1.11')
+async def test_reasoning_events_keep_only_replay_keys_of_provider_details() -> None:
+    """The streamed `REASONING_ENCRYPTED_VALUE` carries the same replay keys as `dump_messages`.
+
+    Not VCR-backed: see `test_dump_messages_keeps_only_replay_keys_of_thinking_and_file_provider_details`.
+    """
+    event_stream = AGUIEventStream(create_input(UserMessage(id='msg_1', content='q')), ag_ui_version='0.1.11')
+    part = ThinkingPart('hmm', provider_name='google', provider_details=_RETRIEVAL_DETAILS)
+    events = [e async for e in event_stream.handle_thinking_start(part)]
+    events += [e async for e in event_stream.handle_thinking_end(part)]
+    [encrypted] = [e for e in events if e.type == 'REASONING_ENCRYPTED_VALUE']
+    assert encrypted.model_dump(exclude_none=True)['encrypted_value'] == snapshot(
+        '{"provider_name": "google", "provider_details": {"thought_signature": "sig"}}'
+    )

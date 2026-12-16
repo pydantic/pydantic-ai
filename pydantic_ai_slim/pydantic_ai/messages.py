@@ -8477,11 +8477,19 @@ def _part_without_provider_state(part: _PartWithProviderStateT) -> _PartWithProv
     """An untrusted response part without its provider `id` and the `provider_details` keys we drop."""
     # A client can send any JSON as the id, so check it's a string before the set lookup, which hashes it.
     keeps_id = isinstance(part, ThinkingPart) and isinstance(part.id, str) and part.id in _KIND_THINKING_PART_IDS
-    details = part.provider_details or {}
-    provider_details = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
+    return replace(
+        part, id=part.id if keeps_id else None, provider_details=_replay_provider_details(part.provider_details)
+    )
+
+
+def _replay_provider_details(details: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The `details` keys models send back, which are the only ones a client needs to see or may send."""
+    if not details:
+        return None
+    kept = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
     if _is_thought_signature_extra_content(details.get('extra_content')):
-        provider_details['extra_content'] = details['extra_content']
-    return replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
+        kept['extra_content'] = details['extra_content']
+    return kept or None
 
 
 def _tool_search_part_without_provider_state(

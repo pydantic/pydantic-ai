@@ -1171,6 +1171,10 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         Consecutive `TextPart`s come back as one, with the first part's `id` and `provider_details` and all of
         their citations, anchored in the merged text.
 
+        A part's `provider_details` keep only the keys a provider needs to continue its response, such as
+        Gemini's `thought_signature`; the rest, which can hold retrieval or citation data, never reach the client.
+        A provider's raw `provider_details['citations']` is among what is dropped.
+
         A response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system] rides in the
         `providerMetadata` of each part with the response's `provider_name`, and comes back on the loaded response
         together with that `provider_name`, so its signed and encrypted data is still sent only to the system that
