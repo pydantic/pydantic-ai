@@ -130,9 +130,9 @@ class Skills(AbstractCapability[AgentDepsT]):
     workspace its library is read from, such as one in a repository the operator doesn't control, is not in the
     catalog, since the model reads the catalog as the operator's instructions: the model calls `list_skills` for
     such skills' names and descriptions, and `load_skill` for one's instructions, which it receives as tool output.
-    A skill at `'user'` authority, such as one in the user's own workspace, is also listed in the conversation as a
-    `SkillListingPart`, and `load_skill` adds its instructions after its result as a `SkillPart`: framed data
-    attributed to the user's file, never in the instructions, a tool definition or a tool result.
+    A skill at `'user'` authority, such as one in the user's own workspace, is also listed in the conversation, and
+    `load_skill` adds its instructions after its result: framed data attributed to the user's file, never in the
+    instructions, a tool definition or a tool result.
 
     `load` reads the same skills outside a run, for a host that lets a person invoke a skill
     itself; render one with `SkillDefinition.render`.

@@ -241,8 +241,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     read at the start of each run through the run's workspace (`ctx.workspace`),
     or through `workspace` when set. A definition file at `'none'`
     [authority][pydantic_ai.workspaces.Workspace.authority_of] in that workspace is skipped with a warning. One at
-    `'user'` is listed in the parent's conversation as a `SubAgentListingPart` rather than in its instructions, and
-    its body goes in the sub-agent's user turn as a `SubAgentDefinitionPart` rather than in the sub-agent's instructions.
+    `'user'` is listed in the parent's conversation as framed data rather than in its instructions, and its body goes
+    in the sub-agent's user turn rather than in the sub-agent's instructions.
 
     - a folder-name `str` (`'agents'` is the conventional layout): load
       from `.agents/<name>/`, `.claude/<name>/`, and `.codex/<name>/` under the workspace's working
