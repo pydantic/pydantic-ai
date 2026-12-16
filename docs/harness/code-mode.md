@@ -169,7 +169,7 @@ Tools or whole toolsets marked `defer_loading=True` ([Tool Search](../tools-adva
 
 With the default `dynamic_catalog=True`, the signatures of sandboxed tools live in the instructions, not in `run_code`'s description. Each discovery appends to them ([`on_change='append'`](../agent.md#appending-instruction-changes)) and sends the model a short note naming the new functions, so earlier messages stay as sent and the prompt cache survives. A deferred tool that `run_code` will take over isn't declared to the model until found, and is then callable only from `run_code`.
 
-The catalog puts tool definitions, including MCP-supplied names, descriptions, and schemas, into the instructions. The model already receives tool definitions with the same authority, so this grants nothing new; connect only MCP servers you trust.
+The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them, and the instructions give it the application's authority. A tool whose definition was written below `'operator'`, such as one from an [`MCP`](../capabilities/mcp.md#lowering-an-untrusted-server) capability lowered with `with_authority()`, stays native and out of the catalog: the agent offers it through the server's gate tool, which sends its catalog as data. An MCP server at the default `'operator'` authority, or a non-MCP capability lowered with `with_authority()`, still has its tool definitions in the catalog as written, as the model already receives them in its tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 

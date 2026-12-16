@@ -1,16 +1,20 @@
 """Tools whose definitions were written below `'operator'` authority stay out of the code and bridge wrappers.
 
-`run_code`'s description and `ToolBridge`'s listing are the application's text, so nothing a lower authority wrote goes
-in them: those tools pass through as native definitions, which the agent's gate tool then offers.
+`run_code`'s description, `CodeMode`'s catalog instructions and `ToolBridge`'s listing are the application's text, so
+nothing a lower authority wrote goes in them: those tools pass through as native definitions, which the agent's gate
+tool then offers.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
+import pytest
+
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.capabilities import MCP, AbstractCapability, Toolset
+from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -60,6 +64,59 @@ def test_code_mode_leaves_a_below_operator_tool_out_of_run_code() -> None:
     assert sorted(offered) == sorted([DOCS_GATE, 'run_code'])
     assert 'lookup' not in (offered['run_code'].description or '')
     assert EVIL not in ''.join(str(tool) for tool in offered.values())
+
+
+def mcp_docs() -> MCP[None]:
+    fastmcp = pytest.importorskip('fastmcp')
+    server = fastmcp.FastMCP('docs-server')
+    server.tool(lookup)
+    return MCP[None](local=server, id='docs')
+
+
+def toolset_docs() -> Toolset[None]:
+    return Toolset[None](FunctionToolset[None]([lookup], id='docs'))
+
+
+def code_mode_instructions(capability: AbstractCapability[None]) -> str:
+    """The instructions `CodeMode`'s default `dynamic_catalog` sends beside `capability` and the application's tool."""
+    sent: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), tools=[own], capabilities=[capability, CodeMode()])
+    agent.run_sync('Hi')
+    (instructions,) = sent
+    assert instructions is not None and 'def own(' in instructions
+    return instructions
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+@pytest.mark.parametrize(
+    'docs',
+    [
+        pytest.param(mcp_docs, id='mcp'),
+        pytest.param(
+            toolset_docs,
+            id='toolset',
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason=(
+                    "#18185: `with_authority()` doesn't lower a non-MCP capability's tool definitions, so `CodeMode` "
+                    'sandboxes its tools and lists their descriptions in its catalog instructions.'
+                ),
+            ),
+        ),
+    ],
+)
+def test_code_mode_leaves_a_lowered_capabilitys_tool_out_of_its_catalog(
+    docs: Callable[[], AbstractCapability[None]], authority: Authority
+) -> None:
+    instructions = code_mode_instructions(docs().with_authority(authority))
+
+    assert 'lookup' not in instructions
+    assert EVIL not in instructions
 
 
 def test_tool_bridge_leaves_a_below_operator_tool_out_of_its_listing() -> None:
