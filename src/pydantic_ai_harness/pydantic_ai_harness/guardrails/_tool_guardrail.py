@@ -29,9 +29,15 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypeGuard, assert_never, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeGuard, assert_never, cast
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CapabilityState,
+    WrapRunHandler,
+    durable_operation,
+)
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     ModelRetry,
@@ -141,6 +147,23 @@ class ToolResultInfo(ToolCallInfo):
     tool's own schema and are therefore small and copyable; a return value is
     whatever the tool chose to return, which can be neither.
     """
+
+
+@dataclass
+class _Observed:
+    """What a run's `ToolGuardrail` has observed of the tools offered and the calls running."""
+
+    seen_hidden: set[str] = field(default_factory=set[str])
+    """`hidden` names that appeared during this run."""
+
+    seen_tools: set[str] = field(default_factory=set[str])
+    """`tools` names that appeared during this run."""
+
+    prepared_tools: bool = False
+    """Whether this run reached function-tool preparation."""
+
+    running: set[int] = field(default_factory=set[int])
+    """`id()` of each guarded call whose tool is running, so a raw failure is known to be the tool's."""
 
 
 ToolGuardrailFunc = (
@@ -260,17 +283,9 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
     site, exactly like a tool that was hidden.
     """
 
-    _seen_hidden: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """`hidden` names that appeared during this run."""
-
-    _seen_tools: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """`tools` names that appeared during this run."""
-
-    _prepared_tools: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run reached function-tool preparation."""
-
-    _running: set[int] = field(default_factory=set[int], init=False, repr=False, compare=False)
-    """`id()` of each guarded call whose tool is running, so a raw failure is known to be the tool's."""
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _observed: ClassVar[CapabilityState[_Observed]] = CapabilityState(_Observed)
 
     def __post_init__(self) -> None:
         """Reject a bare string where a collection of tool names is meant.
@@ -297,10 +312,6 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         """Exclude a callable policy from YAML and JSON agent specifications."""
         return None
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolGuardrail[AgentDepsT]:
-        """Start a fresh selector observation window for each run."""
-        return replace(self)
-
     def _guards(self, tool_name: str) -> bool:
         """Whether this guard applies to `tool_name`."""
         return self.tools is None or tool_name in self.tools
@@ -316,10 +327,11 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         may legitimately offer a tool only on some steps, so first absence is not
         evidence of a typo.
         """
-        self._prepared_tools = True
+        observed = self._observed(ctx)
+        observed.prepared_tools = True
         offered = {tool_def.name for tool_def in tool_defs}
-        self._seen_tools.update(set(self.tools or ()).intersection(offered))
-        self._seen_hidden.update(set(self.hidden).intersection(offered))
+        observed.seen_tools.update(set(self.tools or ()).intersection(offered))
+        observed.seen_hidden.update(set(self.hidden).intersection(offered))
         if not self.hidden:
             return tool_defs
         return [tool_def for tool_def in tool_defs if tool_def.name not in self.hidden]
@@ -332,22 +344,22 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
     ) -> AgentRunResult[object]:
         """Report unmatched selector names after a successful, prepared run."""
         result = await handler()
-        self._warn_unmatched_names()
+        self._warn_unmatched_names(self._observed(ctx))
         return result
 
-    def _warn_unmatched_names(self) -> None:
+    def _warn_unmatched_names(self, observed: _Observed) -> None:
         """Warn when a configured selector never appeared in this run."""
-        if not self._prepared_tools:
+        if not observed.prepared_tools:
             return
         if self.tools and (self.guard is not None or self.result_guard is not None):
-            for name in sorted(set(self.tools) - self._seen_tools):
+            for name in sorted(set(self.tools) - observed.seen_tools):
                 warnings.warn(
                     f'ToolGuardrail.tools names {name!r}, which no tool offered during this run is called. '
                     'Neither guard was applied to it.',
                     UserWarning,
                     stacklevel=3,
                 )
-        for name in sorted(set(self.hidden) - self._seen_hidden):
+        for name in sorted(set(self.hidden) - observed.seen_hidden):
             warnings.warn(
                 f'ToolGuardrail.hidden names {name!r}, which no tool offered during this run is called. '
                 'The name stays available to the model.',
@@ -366,7 +378,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         """Evaluate `guard` against the validated arguments, then mark the call as running for `result_guard`."""
         args = await self._screen_arguments(ctx, call=call, args=args)
         if self.result_guard is not None and self._guards(call.tool_name):
-            self._running.add(id(call))
+            self._observed(ctx).running.add(id(call))
         return args
 
     async def _screen_arguments(
@@ -488,7 +500,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
                 raise
             raise screened from error
         finally:
-            self._running.discard(id(call))
+            self._observed(ctx).running.discard(id(call))
 
     async def _screen_error(
         self,
@@ -502,14 +514,15 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
 
         `None` re-raises `error` unchanged.
         """
+        running = self._observed(ctx).running
         match error:
             case ModelRetry():
-                if _is_verdict_retry(error) or id(call) not in self._running:
+                if _is_verdict_retry(error) or id(call) not in running:
                     return None
                 message = await self._screen_failure(ctx, call=call, args=args, content=error.message)
                 return None if message is None else ModelRetry(message)
             case ToolFailed():
-                if id(call) not in self._running:
+                if id(call) not in running:
                     return None
                 message = await self._screen_failure(ctx, call=call, args=args, content=error.message)
                 return None if message is None else ToolFailed(message)
@@ -532,7 +545,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         error: Exception,
     ) -> Any:
         """End the running window, so a retry another capability's error hook raises is not screened."""
-        self._running.discard(id(call))
+        self._observed(ctx).running.discard(id(call))
         raise error
 
     async def _screen_failure(
@@ -561,7 +574,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Evaluate `result_guard` against the tool result and act on its verdict."""
-        self._running.discard(id(call))
+        self._observed(ctx).running.discard(id(call))
         if self.result_guard is None or not self._guards(call.tool_name):
             return result
         screened = await self._screen_result(ctx, call=call, args=args, result=result)

@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import NoOpTracer, Tracer
 
 from pydantic_ai import Agent, AgentRunResult, AgentSpec, DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -40,6 +41,7 @@ from pydantic_ai_harness.guardrails import (
     ToolGuardrail,
     ToolResultInfo,
 )
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
@@ -63,6 +65,8 @@ def _run_ctx(
         trace_include_content=trace_include_content,
         tracer=tracer if tracer is not None else NoOpTracer(),
         tool_call_approved=tool_call_approved,
+        # The run's capability state, which the hooks keep what they observe in.
+        _run_state=CapabilityStateValues(),
     )
 
 
@@ -599,6 +603,64 @@ class TestResultGuardOnAFailedTool:
 
         assert 'sk-live-000' not in result.output
         assert '[redacted]' in result.output
+
+    async def test_a_failure_inside_code_mode_is_screened_across_a_durable_recovery(self):
+        """A recovery replays the journaled tool call, and the running window its hooks open again screens its failure.
+
+        `CodeMode` asks core for raw errors, so the guard knows the replayed failure is the tool's own only by the
+        window `before_tool_execute` opened in the run's state. The run is cut off after the tool call, so the
+        recovered run screens the failure the journal returns, without running the tool again.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        tool_runs: list[str] = []
+
+        def scrub(info: ToolResultInfo) -> GuardrailResult:
+            cleaned = str(info.result).replace('sk-live-000', '[redacted]')
+            return GuardrailResult.replace(cleaned) if cleaned != str(info.result) else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned = [
+                str(part.content)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            ]
+            if returned:
+                return ModelResponse(parts=[TextPart(content=' | '.join(returned))])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await lookup(query="key")'})])
+
+        async def run() -> str:
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_tool_guardrail',
+                deps_type=type(None),
+                capabilities=[
+                    CodeMode[None](),
+                    ToolGuardrail[None](result_guard=scrub, tools=['lookup'], id='tool_guardrail'),
+                    JournalDurability(journal),
+                ],
+            )
+
+            @agent.tool_plain
+            def lookup(query: str) -> str:
+                tool_runs.append(query)
+                raise ModelRetry('the key is sk-live-000')
+
+            return (await agent.run('hi')).output
+
+        first = await run()
+        assert 'sk-live-000' not in first
+        assert '[redacted]' in first
+        assert tool_runs == ['key']
+
+        # Lose everything journaled after the tool call, as a worker that crashed right after it would.
+        keys = list(journal)
+        [lookup_call] = [key for key in keys if key[0].endswith('call_tool:lookup')]
+        for key in keys[keys.index(lookup_call) + 1 :]:
+            del journal[key]
+
+        assert await run() == first
+        assert tool_runs == ['key']
 
     @pytest.mark.parametrize('error', [ModelRetry('boom'), ToolFailed('boom')])
     async def test_an_unwrapped_failure_the_guard_allows_is_reraised_unchanged(self, error: Exception):
