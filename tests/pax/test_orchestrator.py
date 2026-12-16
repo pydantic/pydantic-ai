@@ -381,13 +381,19 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,), 'one per session, queued input included'
 
         await tools.session_start(made.ctx, second, 'say hi')
+        [second_turn] = [work for work in in_flight.live(kind=tools_module.TURN_KIND) if work.name == second]
         waited = await tools.session_wait(made.ctx, second, timeout=10)
         assert waited.startswith(f'Workspace {second} is idle;')
         assert waited.endswith(f'\nStill running: workspaces {first}.')
+        # `session_wait` gives settling only `SETTLE_GRACE`, which a loaded runner can exceed (#18115).
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await second_turn.wait()
         assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,)
 
         await tools.session_interrupt(first)
         assert 'Hello from the workspace: say hi.' in await tools.session_wait(made.ctx, first, timeout=10)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await turn.wait()
         assert in_flight.live() == () and turn.state == 'succeeded', 'settled once idle, after the queued input'
 
         await tools.session_send(made.ctx, first, 'ask')
@@ -422,6 +428,8 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         assert 'asks:' in await tools.session_wait(later, first, timeout=10)
         assert await tools.session_interrupt(first) == 'Interrupted.'
         assert 'last turn: cancelled' in await tools.session_wait(later, first, timeout=10)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await replaced.wait()
         assert replaced.state == 'succeeded' and later.in_flight.live() == ()
 
         await tools.session_send(later, second, 'block')
