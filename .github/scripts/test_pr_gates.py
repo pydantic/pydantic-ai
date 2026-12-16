@@ -3752,3 +3752,38 @@ def test_a_push_to_a_lockfile_that_a_later_push_renamed_still_excludes_its_pushe
         (PUSHED, BRANCHED): {'old/uv.lock'},
     }
     assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+INDEX = '\n[[tool.uv.index]]\nname = "override"\nurl = "https://pypi.org/simple"\n'
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (pyproject(), pyproject() + INDEX + 'exclude-newer = false\n', True),
+        (pyproject(), pyproject() + INDEX + 'exclude-newer = "30 days"\n', True),
+        (
+            pyproject() + INDEX + 'exclude-newer = "7 days"\n',
+            pyproject() + INDEX + 'exclude-newer = "30 days"\n',
+            False,
+        ),
+        (pyproject() + INDEX + 'exclude-newer = "30 days"\n', pyproject() + INDEX + 'exclude-newer = "7 days"\n', True),
+        (pyproject() + INDEX + 'exclude-newer = "7 days"\n', pyproject(), False),
+        (pyproject(), pyproject() + INDEX + 'exclude-newer-package = {xx = "2026-12-09T00:00:00Z"}\n', True),
+        (pyproject(termflow__md='2026-12-16T00:00:00Z'), pyproject(termflow__md='2026-12-16'), True),
+        (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='2026-12-16T00:00:00Z'), False),
+    ],
+    ids=[
+        'index-disabled',
+        'index-new-cutoff',
+        'index-tightened',
+        'index-loosened',
+        'index-removed',
+        'index-package',
+        'timestamp-to-date',
+        'date-to-timestamp',
+    ],
+)
+def test_an_index_cutoff_or_a_bare_date_is_judged_like_any_other_cutoff(base: str, head: str, triggers: bool) -> None:
+    github = cooldown_github(base, head, reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers

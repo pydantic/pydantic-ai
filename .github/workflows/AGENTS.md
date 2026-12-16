@@ -299,10 +299,12 @@ window. An exemption lets a release that is hours old into the lock, and from th
   install reads the lock alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the
   other files. A directory with both files uses `uv.toml`, so adding a `uv.toml` without the global cutoff lifts it.
   It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
-  cutoff moving later, to `false` or being removed. Removing or tightening an exemption does not trigger it. A cutoff
-  it cannot order against the old one counts as later. A changed file that does not parse fails this gate only, and
-  the job. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta`
-  holds) are in the docstrings and tests of `cooldown_exemption`.
+  cutoff moving later, to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry (its own and its
+  `exclude-newer-package`) count the same way, since they replace the global cutoff for that index. Removing or
+  tightening an exemption does not trigger it. A cutoff it cannot order against the old one counts as later, and a
+  bare date counts as its latest possible instant, because uv reads it in the machine's time zone. A changed file
+  that does not parse fails this gate only, and the job. Edge cases (renames, moves between directories, non-UTF-8
+  text, durations no `timedelta` holds) are in the docstrings and tests of `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
   requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
@@ -310,7 +312,8 @@ window. An exemption lets a release that is hours old into the lock, and from th
   pushed a change to one of the widened keys that the head still carries: the walk of
   `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened key and recording every account. The
   log must trace the branch back to its base, or the gate fails.
-- **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The gate
+- **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The
+  lockfile's per-index cutoffs, if it records any, are not read. The gate
   reads no inline metadata of a script (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer`
   guards it. The pusher walk compares each push's changed paths (one compare read, trusted only when the push's
   `before` is an ancestor of its `after`) and reads a cutoff file only when a push touched one, so a long branch costs

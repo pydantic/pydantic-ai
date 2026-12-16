@@ -478,6 +478,17 @@ def head_pushers(
     return pushed
 
 
+class _UvIndex(BaseModel):
+    """The cutoffs of one `[[tool.uv.index]]` entry, which replace the global cutoff for packages from that index."""
+
+    name: str | None = None
+    url: str | None = None
+    exclude_newer: bool | datetime | date | str | None = Field(default=None, validation_alias='exclude-newer')
+    exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
+        default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
+    )
+
+
 class _Uv(BaseModel):
     """The `[tool.uv]` keys that set a dependency cooldown. A value is a timestamp, a duration or `false`."""
 
@@ -485,6 +496,19 @@ class _Uv(BaseModel):
     exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
         default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
     )
+    index: list[_UvIndex] = Field(default_factory=list[_UvIndex])
+
+    def cutoffs(self) -> dict[str, Cutoff]:
+        """Every cutoff set, by key: the global one, each package's, and each index's own and per-package ones."""
+        found: dict[str, Cutoff] = dict(self.exclude_newer_package)
+        if self.exclude_newer is not None:
+            found[GLOBAL_CUTOFF] = self.exclude_newer
+        for entry in self.index:
+            where = f'index {entry.name or entry.url}'
+            if entry.exclude_newer is not None:
+                found[f'{where} exclude-newer'] = entry.exclude_newer
+            found |= {f'{where} {package}': cutoff for package, cutoff in entry.exclude_newer_package.items()}
+        return found
 
 
 class _UvTool(BaseModel):
@@ -541,16 +565,20 @@ def _duration(cutoff: Cutoff) -> timedelta | None:
 
 
 def _instant(cutoff: Cutoff) -> datetime | None:
-    """The moment an absolute cutoff names, a bare date as midnight UTC; `None` for anything else."""
+    """The moment an absolute cutoff names; `None` for anything else.
+
+    uv reads a bare date in the machine's time zone and counts it through that day, so its latest instant is the end of
+    the day in UTC-12. Taking the latest instant never orders a date earlier than it may be.
+    """
     if isinstance(cutoff, bool):
         return None
     if isinstance(cutoff, str):
         try:
-            cutoff = datetime.fromisoformat(cutoff)
+            cutoff = date.fromisoformat(cutoff) if len(cutoff) == 10 else datetime.fromisoformat(cutoff)
         except ValueError:
             return None
     if not isinstance(cutoff, datetime):
-        cutoff = datetime(cutoff.year, cutoff.month, cutoff.day)
+        return datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=UTC) + timedelta(days=1, hours=12)
     return cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=UTC)
 
 
@@ -601,16 +629,17 @@ def _uv_config(path: str, text: str | None) -> _Uv:
 
 
 def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
-    """What `new` adds to or widens in `old`: a package's new entry or later cutoff, and the global cutoff moved later.
+    """What `new` adds to or widens in `old`: a new entry or a later cutoff of a package or an index, and the global cutoff.
 
     Removing the global cutoff widens it. Removing an entry, or moving a cutoff earlier, does not.
     """
+    before, after = old.cutoffs(), new.cutoffs()
     names = [
-        package
-        for package, cutoff in sorted(new.exclude_newer_package.items())
-        if package not in old.exclude_newer_package or _later(old.exclude_newer_package[package], cutoff)
+        key
+        for key, cutoff in sorted(after.items())
+        if key != GLOBAL_CUTOFF and (key not in before or _later(before[key], cutoff))
     ]
-    if old.exclude_newer is not None and (new.exclude_newer is None or _later(old.exclude_newer, new.exclude_newer)):
+    if GLOBAL_CUTOFF in before and (GLOBAL_CUTOFF not in after or _later(before[GLOBAL_CUTOFF], after[GLOBAL_CUTOFF])):
         names.insert(0, GLOBAL_CUTOFF)
     return names
 
@@ -785,7 +814,7 @@ def cooldown_exemption(
                 state |= {f'{directory}:{name}': f'unreadable {error.digest}' for name in names}
                 continue
             for name in names:
-                cutoff = config.exclude_newer if name == GLOBAL_CUTOFF else config.exclude_newer_package.get(name)
+                cutoff = config.cutoffs().get(name)
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
         return state
 
