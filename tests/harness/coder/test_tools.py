@@ -71,6 +71,10 @@ _DELEGATION_RULE = (
     "Don't spawn sub-agents with `delegate_task` unless the user or AGENTS.md asks, "
     'whatever other instructions say about delegating.'
 )
+_DELEGATION_USER_ONLY = (
+    "At this workspace's authority, AGENTS.md isn't loaded as instructions, so it can't ask you to spawn "
+    'sub-agents with `delegate_task`: only the user can.'
+)
 _FINISH = 'You are running a delegated task. Choose sensible defaults and finish.'
 _MISREAD_TEXT = (
     'If inputs seem inconsistent or goals impossible, assume you misread. '
@@ -1020,6 +1024,75 @@ Available sub-agents:
         assert first_instructions.startswith(guidance.rstrip('\n') + '\n\n')
         assert 'loaded as instructions' not in first_instructions
         assert '<pyai:context' not in first_instructions
+
+    @pytest.mark.parametrize('authority', ['user', 'none'])
+    async def test_a_run_below_operator_authority_is_told_only_the_user_can_ask_for_delegation(
+        self, tmp_path: Path, authority: Authority
+    ) -> None:
+        """Below `'operator'`, `RepoContext` withholds `AGENTS.md` or sends it as data, so it can't authorize delegation.
+
+        The rule stays as it is, and the note follows it in a block of its own.
+        """
+        model = TestModel(call_tools=[], profile={'delegates_unprompted': True})
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority=authority)
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        assert [part.content for part in parts if part.name == 'delegation'] == [_DELEGATION_RULE]
+        [note] = [part.content for part in parts if part.name == 'delegation_authority']
+        assert _DELEGATION_USER_ONLY in note
+
+    async def test_a_model_without_the_delegation_rule_gets_no_delegation_note(self, tmp_path: Path) -> None:
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert _DELEGATION_RULE not in text
+        assert _DELEGATION_USER_ONLY not in text
+
+    async def test_an_operator_run_keeps_the_delegation_rule_byte_identical(self, tmp_path: Path) -> None:
+        """At `'operator'`, the rule names `AGENTS.md` and no note follows it, so the instructions are unchanged."""
+        sent: list[list[InstructionPart]] = []
+        for workspace in (
+            LocalWorkspaceBackend(tmp_path),
+            AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator'),
+        ):
+            model = TestModel(call_tools=[], profile={'delegates_unprompted': True})
+            await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+            assert model.last_model_request_parameters is not None
+            sent.append(model.last_model_request_parameters.instruction_parts or [])
+        assert sent[1] == sent[0]
+        assert [part.content for part in sent[1] if part.name == 'delegation'] == [_DELEGATION_RULE]
+        assert _DELEGATION_USER_ONLY not in '\n'.join(part.content for part in sent[1])
+
+    async def test_a_change_of_authority_between_runs_appends_the_delegation_note(self, tmp_path: Path) -> None:
+        """One conversation, stored as JSON between runs, at `'operator'`, then `'user'`, then `'operator'` again.
+
+        The instructions are stated once, and the delegation note and its withdrawal are appended to the history.
+        """
+        backend = LocalWorkspaceBackend(tmp_path)
+        agent = Agent(TestModel(call_tools=[], profile={'delegates_unprompted': True}), capabilities=[Coder()])
+        stored = b'[]'
+        for authority in ('operator', 'user', 'operator'):
+            result = await agent.run(
+                'go',
+                workspace=AuthorityWorkspace(Workspace(backend), authority=authority),
+                message_history=ModelMessagesTypeAdapter.validate_json(stored),
+            )
+            stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
+        messages = ModelMessagesTypeAdapter.validate_json(stored)
+        assert len(_instruction_records(messages, InstructionBaselinePart)) == 1
+        assert [
+            part.content
+            for part in _instruction_records(messages, InstructionDeltaPart)
+            if isinstance(part, InstructionDeltaPart)
+            and str(part.id) == 'capability:coder_instructions:delegation_authority'
+        ] == [_DELEGATION_USER_ONLY, None]
+        first = messages[0]
+        assert isinstance(first, ModelRequest) and first.instructions is not None
+        assert _DELEGATION_RULE in first.instructions
+        assert _DELEGATION_USER_ONLY not in first.instructions
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
