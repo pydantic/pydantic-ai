@@ -2808,7 +2808,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             parts.extend([part, *notes] if after else [*notes, part])
         framed.extend(tool_notes)
         parts = _with_tool_notes(parts, tool_notes, precede_tool_results=precede_tool_results)
-        parts = self._system_prompts_placed_for_notes(parts, leading=leading)
+        parts = self._system_prompts_placed_for_notes(parts, leading=leading, first_request=first_request)
         return parts, self._announcement_index(
             parts, framed, tool_notes, first_request=first_request, precede_tool_results=precede_tool_results
         )
@@ -2895,7 +2895,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         ]
 
     def _system_prompts_placed_for_notes(
-        self, parts: list[ModelRequestPart], *, leading: int
+        self, parts: list[ModelRequestPart], *, leading: int, first_request: bool
     ) -> list[ModelRequestPart]:
         """`parts` with the request's own system prompts placed for its notes.
 
@@ -2909,13 +2909,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if self._system_entries_follow_user_turn:
                 return _system_prompts_after_notes(parts, leading=leading)
             return parts
-        parts = self._keeping_native_prompts(parts, _system_prompts_before_notes(parts), leading=leading)
+        parts = self._keeping_native_prompts(
+            parts, _system_prompts_before_notes(parts), leading=leading, first_request=first_request
+        )
         if self._seals_system_blocks:
             parts = _system_prompts_after_user_words(parts, leading=leading)
         return parts
 
     def _keeping_native_prompts(
-        self, parts: list[ModelRequestPart], moved: list[ModelRequestPart], *, leading: int
+        self, parts: list[ModelRequestPart], moved: list[ModelRequestPart], *, leading: int, first_request: bool
     ) -> list[ModelRequestPart]:
         """`moved`, the request's `parts` with its system prompts placed for its notes, unless that would send one natively.
 
@@ -2928,7 +2930,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return moved
 
         def native(request_parts: list[ModelRequestPart]) -> set[int]:
-            indices = _native_system_prompt_indices(ModelRequest(parts=request_parts), leading, enabled=True)
+            indices = _native_system_prompt_indices(
+                ModelRequest(parts=request_parts), leading, enabled=True, first_request=first_request
+            )
             return {id(request_parts[i]) for i in indices}
 
         return moved if native(moved) <= native(parts) else parts
@@ -3415,7 +3419,7 @@ def _has_content(part: UserPromptPart) -> bool:
 
 
 def _native_system_prompt_indices(
-    message: ModelMessage, standing_prompt_count: int, *, enabled: bool, first_request: bool = False
+    message: ModelMessage, standing_prompt_count: int, *, enabled: bool, first_request: bool
 ) -> frozenset[int]:
     """The positions of the request's mid-conversation system prompts that an API taking one only before a user turn takes.
 
