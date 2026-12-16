@@ -22,9 +22,10 @@ except ImportError as _import_error:
     ) from _import_error
 
 from pydantic_ai import BinaryContent, RunContext
+from pydantic_ai._file_input import file_content, with_file_content
 from pydantic_ai._utils import gather
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, FileUnderstanding, durable_operation
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart
 from pydantic_ai.tools import AgentDepsT
 
 if TYPE_CHECKING:
@@ -143,15 +144,8 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
     def _convert_part(
         self, part: ModelRequestPart, supported: frozenset[str], converted: dict[str, tuple[bytes, str] | None]
     ) -> ModelRequestPart:
-        if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-            content = _substitute(part.content, supported, converted)
-            return part if content is None else replace(part, content=content)
-        if isinstance(part, ToolReturnPart) and part.files:
-            items = _substitute(part.content_items(), supported, converted)
-            if items is None:
-                return part
-            return replace(part, content=items if isinstance(part.content, (list, tuple)) else items[0])
-        return part
+        items = _substitute(file_content(part), supported, converted)
+        return part if items is None else with_file_content(part, items)
 
     async def _convert(
         self, ctx: RunContext[AgentDepsT], digest: str, item: BinaryContent, target: str
@@ -221,24 +215,15 @@ def _digest(item: BinaryContent) -> str:
 
 
 def _images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """The images in the user prompts and tool results of `messages`."""
+    """The images in the request parts of `messages` that can hold a file, as `file_content` finds them."""
     return [
         item
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        for item in _content(part)
+        for item in file_content(part)
         if isinstance(item, BinaryContent) and item.is_image
     ]
-
-
-def _content(part: ModelRequestPart) -> Sequence[object]:
-    """The items of a user prompt or tool result that can hold an image."""
-    if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-        return part.content
-    if isinstance(part, ToolReturnPart) and part.files:
-        return part.content_items()
-    return ()
 
 
 def _substitute(

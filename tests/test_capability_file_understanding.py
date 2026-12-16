@@ -25,14 +25,15 @@ from pydantic_ai import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
     VideoUrl,
 )
 from pydantic_ai._framing import lookalike_frame_note
-from pydantic_ai.capabilities import FileUnderstanding, Instrumentation, ModelFallback
+from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
-from pydantic_ai.messages import sanitize_messages
+from pydantic_ai.messages import CapabilityPart, CapabilitySource, TextContent, sanitize_messages
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -186,6 +187,58 @@ A description of purr.
         ]
     )
     assert describer.calls == 2
+
+
+async def test_files_from_a_none_authority_capabilitys_tool_are_described_as_its_data():
+    """A `'none'` capability's tool files reach the hook as that capability's content, not as a user prompt.
+
+    The description takes the file's place inside that content, so the model still reads it as the capability's data,
+    and the history keeps the file.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('take_screenshot', {})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    image = BinaryContent(b'\x89PNG', media_type='image/png', identifier='shot')
+
+    def take_screenshot() -> ToolReturn:
+        return ToolReturn('taken', content=[image])
+
+    describer = Describer()
+    agent = Agent(
+        FunctionModel(model, profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describer)),
+            Capability[object](id='plugin', tools=[take_screenshot]).with_authority('none'),
+        ],
+    )
+    result = await agent.run('Take a screenshot')
+
+    assert describer.calls == 1
+    assert [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)] == snapshot(
+        [
+            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+            [
+                TextContent(content='<capability_content>\n'),
+                TextContent(
+                    content="""\
+-----BEGIN FILE id="shot" type="text/plain"-----
+A description of shot.
+-----END FILE id="shot"-----\
+"""
+                ),
+                TextContent(content='\n</capability_content>'),
+            ],
+        ]
+    )
+    [kept] = [part for part in result.all_messages()[-2].parts if isinstance(part, CapabilityPart)]
+    assert kept.kind == 'pydantic_ai.capability_content'
+    assert kept.source == CapabilitySource('plugin', authority='none')
+    assert kept.model_content() == [image]
 
 
 async def test_urls_without_an_inferable_media_type_are_described():

@@ -3,6 +3,7 @@
 from __future__ import annotations as _annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from ._utils import format_inlined_text_file, is_text_like_media_type
@@ -16,11 +17,15 @@ from .messages import (
     FileUrl,
     ImageMediaType,
     ImageUrl,
+    ModelRequestPart,
     MultiModalContent,
+    StructuredContent,
     ToolReturnPart,
     UploadedFile,
+    UserPromptPart,
     VideoMediaType,
     VideoUrl,
+    _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -159,6 +164,33 @@ def inferred_media_type(item: SendableFile) -> str | None:
             # A URL whose extension says nothing about its media type, and none was given.
             return None
     return item.media_type
+
+
+def file_content(part: ModelRequestPart) -> Sequence[object]:
+    """The items of `part` that can hold a file for the model, or none when `part` can't hold one.
+
+    That's the content of a user prompt, of a tool result that carries files, and of the user content a capability
+    with `'none'` authority sent: `within_ceiling` turns that into a `_CapabilityContentPart`, which is what a
+    `prepare_model_request` hook sees, since capability parts are rendered after it runs.
+    """
+    if isinstance(part, UserPromptPart | _CapabilityContentPart) and not isinstance(
+        part.content, str | StructuredContent
+    ):
+        return part.content
+    if isinstance(part, ToolReturnPart) and part.files:
+        return part.content_items()
+    return ()
+
+
+def with_file_content(part: ModelRequestPart, items: Sequence[object]) -> ModelRequestPart:
+    """`part` with `items` in place of its `file_content`.
+
+    A capability's content stays a part of the same kind, with its source and attribution, so what replaces a file in
+    it still reaches the model as that capability's data.
+    """
+    if isinstance(part, ToolReturnPart):
+        return replace(part, content=list(items) if isinstance(part.content, list | tuple) else items[0])
+    return replace(part, content=list(items))
 
 
 def files_outside_media_types(
