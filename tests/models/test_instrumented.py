@@ -3223,8 +3223,124 @@ class _PagePart(DataCapabilityPart, namespace='test_instrumented', name='page', 
     pass
 
 
-@pytest.mark.parametrize('include_content', [False, True])
-async def test_a_capability_part_records_who_it_came_from(include_content: bool, tmp_path: Path):
+@pytest.mark.parametrize(
+    'include_content, expected',
+    [
+        pytest.param(
+            False,
+            snapshot(
+                [
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.reminder',
+                        'capability_id': 'reminders',
+                        'source': {'source_kind': 'operator', 'authority': 'operator'},
+                        'authority': 'operator',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.reminder',
+                        'capability_id': 'judge',
+                        'source': {'source_kind': 'model', 'authority': 'none'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': None,
+                        'source': {
+                            'source_kind': 'tool-result',
+                            'authority': 'none',
+                            'tool_name': 'fetch',
+                            'tool_call_id': 'call_1',
+                        },
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': None,
+                        'source': {'source_kind': 'workspace', 'authority': 'user'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': None,
+                        'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': '[REDACTED]',
+                        'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': '[REDACTED]'},
+                        'authority': 'none',
+                    },
+                ]
+            ),
+            id='without-content',
+        ),
+        pytest.param(
+            True,
+            snapshot(
+                [
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.reminder',
+                        'capability_id': 'reminders',
+                        'source': {'source_kind': 'operator', 'authority': 'operator'},
+                        'authority': 'operator',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.reminder',
+                        'capability_id': 'judge',
+                        'source': {'source_kind': 'model', 'authority': 'none', 'author': 'trajectory judge'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': None,
+                        'source': {
+                            'source_kind': 'tool-result',
+                            'authority': 'none',
+                            'tool_name': 'fetch',
+                            'tool_call_id': 'call_1',
+                        },
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': None,
+                        'source': {'source_kind': 'workspace', 'authority': 'user', 'path': 'notes.md'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': None,
+                        'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': '[REDACTED]',
+                        'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': '[REDACTED]'},
+                        'authority': 'none',
+                    },
+                ]
+            ),
+            id='with-content',
+        ),
+    ],
+)
+async def test_a_capability_part_records_who_it_came_from(
+    include_content: bool, expected: list[object], tmp_path: Path
+):
     """Each part names its kind, capability, source and effective authority, with or without content.
 
     A workspace path and a model's author label can quote content, so they're recorded only with it, and the id of
@@ -3252,59 +3368,7 @@ async def test_a_capability_part_records_who_it_came_from(include_content: bool,
         messages, mcp_url_ids=frozenset({'mcp:example.com'})
     )
     identities = [part.get('pydantic_ai.part') for message in otel_messages for part in message['parts']]
-    assert identities == [
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.reminder',
-            'capability_id': 'reminders',
-            'source': {'source_kind': 'operator', 'authority': 'operator'},
-            'authority': 'operator',
-        },
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.reminder',
-            'capability_id': 'judge',
-            'source': {'source_kind': 'model', 'authority': 'none', 'author': 'trajectory judge'}
-            if include_content
-            else {'source_kind': 'model', 'authority': 'none'},
-            'authority': 'none',
-        },
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.page',
-            'capability_id': None,
-            'source': {
-                'source_kind': 'tool-result',
-                'authority': 'none',
-                'tool_name': 'fetch',
-                'tool_call_id': 'call_1',
-            },
-            'authority': 'none',
-        },
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.page',
-            'capability_id': None,
-            'source': {'source_kind': 'workspace', 'authority': 'user', 'path': 'notes.md'}
-            if include_content
-            else {'source_kind': 'workspace', 'authority': 'user'},
-            'authority': 'none',
-        },
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.page',
-            'capability_id': None,
-            'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
-            'authority': 'none',
-        },
-        {
-            'part_kind': 'capability',
-            'kind': 'test_instrumented.page',
-            'capability_id': '[REDACTED]',
-            'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': '[REDACTED]'},
-            'authority': 'none',
-        },
-    ]
+    assert identities == expected
 
 
 def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_span(capfire: CaptureLogfire):

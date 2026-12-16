@@ -377,14 +377,14 @@ Instructions are recorded under `gen_ai.system_instructions` as one text part pe
 ]
 ```
 
-A part a capability enqueued, a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart], carries `pydantic_ai.part` on each message part it renders to, saying who it came from:
+Each message part a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] renders to carries `pydantic_ai.part`, saying who the capability part came from:
 
 - its `kind`
 - the `capability_id` of the capability that enqueued it, or `null` if the application created it
 - its `source`: the `source_kind` and the source's own `authority`, plus the `tool_name` and `tool_call_id` of a tool result, the `capability_id` of a capability source, or the `harness` of an imported one. The source's `authority` says why a part was lowered, such as by a capability's authority ceiling or a workspace file's authority.
 - the `authority` it reached the model with, the lower of its source's and the one its kind asks for
 
-It holds ids rather than text, so it's recorded whether or not `include_content` is enabled. A workspace file's `path`, and a model source's `author`, which the capability sets and can name a person or a peer agent, are added to `source` only with `include_content`. The id of an MCP server derived from its URL is replaced with `[REDACTED]`. It's on the stored history in `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` records the history as sent, where a capability part has usually been rendered into plain prompt parts that don't carry it.
+It holds ids rather than text, so it's recorded whether or not `include_content` is enabled. A workspace file's `path`, and a model source's `author`, which the capability sets and can name a person or a peer agent, are added to `source` only with `include_content`. The id of an MCP server derived from its URL is replaced with `[REDACTED]`. It's on the stored history in `pydantic_ai.all_messages`, and on a model request span's `gen_ai.input.messages` when the request still holds the capability part, as it does on a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel]. Most models render it into plain prompt parts before the request, and those don't carry it.
 
 ```json
 {
