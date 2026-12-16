@@ -70,6 +70,7 @@ from pydantic_ai.capabilities import (
     Capability,
     CompactionRequest,
     CompactionResult,
+    ContextState,
     Hooks,
     LocalWorkspace,
 )
@@ -84,9 +85,11 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     OperatorSource,
     OperatorText,
+    StatePart,
     ToolResultSource,
     ToolReturnPart,
     UploadedFile,
+    UserSource,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
@@ -144,6 +147,8 @@ SECRETS = {
     'capability_instruction': 'SENTINEL-capability-instruction',
     'capability_data': 'SENTINEL-capability-data',
     'capability_description': 'SENTINEL-capability-description',
+    'state': 'SENTINEL-state',
+    'enqueued_state': 'SENTINEL-enqueued-state',
     'conversation': 'SENTINEL-conversation',
     'spec': 'SENTINEL-spec',
     'toolset_instructions': 'SENTINEL-toolset-instructions',
@@ -1211,6 +1216,44 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_state(include_content: bool) -> None:
+    """A capability's state from its `get_state` hook, in full and then as a change, and a `StatePart` a tool enqueues."""
+    settings, exporter = redacted_setup(include_content)
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        if len(received) == 1:
+            return ModelResponse(parts=[ToolCallPart('learn', {})])
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    def ui_state(ctx: RunContext[object]) -> str:
+        return '\n'.join([SECRETS['state'], *(f'line {i}' for i in range(20)), f'step {ctx.run_step}'])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[ContextState(key='ui', value=ui_state, authority='user'), Instrumentation(settings=settings)],
+    )
+
+    @agent.tool
+    def learn(ctx: RunContext[object]) -> str:
+        ctx.enqueue(StatePart(key='page', content=SECRETS['enqueued_state'], source=UserSource()))
+        return 'ok'
+
+    result = await agent.run(SECRETS['user_prompt'])
+    # The state has to have reached the model, the second time as a change, or the sentinels prove nothing.
+    statements = [part for message in result.all_messages() for part in message.parts if isinstance(part, StatePart)]
+    assert [(part.key, part.statement_type) for part in statements] == [
+        ('ui', 'baseline'),
+        ('ui', 'delta'),
+        ('page', 'baseline'),
+    ]
+    assert SECRETS['state'] in str(received[0]) and SECRETS['enqueued_state'] in str(received[1])
+
+    check(exporter, include_content, {'user_prompt', 'state', 'enqueued_state', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
     """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
     settings, exporter = redacted_setup(include_content)
@@ -1846,9 +1889,10 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
     ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
-        channels=('capability_instruction', 'capability_data', 'capability_description'),
-        reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
-        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog`.',
+        channels=('capability_instruction', 'capability_data', 'capability_description', 'state', 'enqueued_state'),
+        reason='In `test_no_content_reaches_telemetry_from_capability_parts`, '
+        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog` and '
+        '`test_no_content_reaches_telemetry_from_state`.',
     ),
     ('run', 'user_prompt'): Swept(channels=('user_prompt',), reason='In every scenario.'),
     ('run', 'conversation'): Swept(
