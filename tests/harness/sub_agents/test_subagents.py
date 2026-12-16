@@ -1155,7 +1155,7 @@ steer: decide\
         assert any("Delegate budget for 'worker' is exhausted" in r for r in returns)
 
     async def test_max_calls_counts_each_run_on_its_own_when_runs_share_a_run_id(self) -> None:
-        """Two runs given the same `run_id`, such as a business key, each get the delegate's whole budget.
+        """Two runs given the same `run_id`, such as a client-supplied AG-UI `runId`, each get the delegate's whole budget.
 
         Each delegation waits until the other run's has started, so both runs are in flight when they charge it.
         """

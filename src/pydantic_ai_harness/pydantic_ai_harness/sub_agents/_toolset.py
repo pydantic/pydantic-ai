@@ -25,7 +25,7 @@ from pydantic_ai._tool_call_reservations import reserved_tool_calls
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
-from pydantic_ai.durable_exec._toolset import UnitCapabilityState
+from pydantic_ai.durable_exec._toolset import UnitCapabilityState  # Private core waiver, #18151.
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -919,6 +919,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         from their own copy. There they stay in `call_counts` under the run's ID, in the memory of the worker that
         runs the unit, as before the run's state existed (see https://github.com/pydantic/pydantic-ai/issues/16809).
         """
+        # Private core waiver, #18151: no public check says whether this run's state is readable here.
         run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
         readable = run_state is not None and not isinstance(run_state, UnitCapabilityState)
         if self._run_delegations is not None and readable:

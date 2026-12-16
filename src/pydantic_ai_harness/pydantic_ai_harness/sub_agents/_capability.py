@@ -416,7 +416,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         default_factory=dict[str, 'dict[str, int]'], init=False, repr=False, compare=False
     )
     """Delegation counts (run_id -> name -> count) of delegations charged inside a durable unit, which can't read
-    `_run_delegations`, shared with the toolset and cleared per run in `wrap_run`. Backs `SubAgent.max_calls`."""
+    `_run_delegations`, shared with the toolset. `wrap_run` drops a run's entry only when its units ran in
+    this process; a worker in another process keeps its own count (#16809). Backs `SubAgent.max_calls`."""
 
     # The delegate tools read and change it in the run's own code: `create_agent` and a delegation to a created agent
     # run there under every durable engine `dynamic_agents` supports, so the default `tool_access='refuse'` keeps the
