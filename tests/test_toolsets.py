@@ -322,8 +322,8 @@ class InspectingFunctionToolset(FunctionToolset[None]):
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
-# These tests drive a shared toolset's async context directly to control entry and teardown.
-# A VCR cassette records model requests made inside that context.
+# These tests drive async contexts directly because child entry and teardown happen
+# outside the model requests VCR records.
 class TrackingToolset(FunctionToolset[None]):
     def __init__(self) -> None:
         super().__init__()
@@ -343,6 +343,20 @@ async def test_combined_toolset_nested_entries():
 
     async with combined:
         async with combined:
+            assert child.active_entries == 2
+        assert child.active_entries == 1
+    assert child.active_entries == 0
+
+
+async def test_combined_toolset_shared_by_nested_agent_contexts():
+    child = TrackingToolset()
+    combined = CombinedToolset([child])
+    first = Agent(TestModel(), deps_type=type(None), toolsets=[combined])
+    second = Agent(TestModel(), deps_type=type(None), toolsets=[combined])
+
+    async with first:
+        assert child.active_entries == 1
+        async with second:
             assert child.active_entries == 2
         assert child.active_entries == 1
     assert child.active_entries == 0
