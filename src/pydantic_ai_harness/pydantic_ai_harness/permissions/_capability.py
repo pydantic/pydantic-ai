@@ -79,12 +79,22 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     r'\bgit\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
+    r'(?:^|[;&|(`\n!])[^\S\n]*(ping6?|dig|nslookup|host|drill|(?i:Resolve-DnsName))(?=[^\S\n]+[^\s=])',
     r'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get)\s+(install|add)\b',
     r'\buv\s+(add|pip\s+install|tool\s+install)\b',
     r'\b(mkfs|dd)\b',
+    r'\b(terraform|pulumi)\s+destroy\b',
+    r'\bkubectl\s+delete\b',
+    r'\bhelm\s+(uninstall|delete)\b',
+    r'\baws\s+s3\s+(rm|rb)\b',
+    r'\b(gcloud|az)(\s+[a-z][\w-]*){1,4}\s+delete\b',
+    r'\bdocker\s+(rm|rmi|system\s+prune)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
-history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
+history rewrites, `sudo`, network clients and DNS lookups, package installs, and infrastructure deletes such as
+`terraform destroy` and `kubectl delete`. Each is searched for anywhere in the command; the DNS lookup tools
+only where a command starts and is followed by an argument, so `--host`, `host: db` or a commit message
+naming `ping` doesn't ask."""
 
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',

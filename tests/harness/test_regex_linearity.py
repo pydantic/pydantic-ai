@@ -26,6 +26,7 @@ import pytest
 import pydantic_ai_harness
 from pydantic_ai_harness.artifact_scanning import DEFAULT_ARTIFACT_PATTERNS
 from pydantic_ai_harness.guardrails.detectors import DEFAULT_PII_PATTERNS, DEFAULT_SECRET_PATTERNS
+from pydantic_ai_harness.permissions import DEFAULT_ASK_COMMANDS
 from pydantic_ai_harness.require_verification import DEFAULT_EDIT_COMMANDS, DEFAULT_VERIFICATION_COMMANDS
 from tests._regex_call_sites import PackageScan
 from tests._regex_steps import GROWTH_LIMIT, Method, StepCounter, linearity_failure
@@ -40,9 +41,10 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
         str(index): (pattern, 0) for index, pattern in enumerate(DEFAULT_VERIFICATION_COMMANDS)
     },
     'DEFAULT_EDIT_COMMANDS': {str(index): (pattern, 0) for index, pattern in enumerate(DEFAULT_EDIT_COMMANDS)},
+    'DEFAULT_ASK_COMMANDS': {str(index): (pattern, 0) for index, pattern in enumerate(DEFAULT_ASK_COMMANDS)},
 }
 """Every `DEFAULT_*_PATTERNS` table the package defines, and the default command patterns `RequireVerification`
-compiles, with the flags the package compiles them with."""
+and `Permissions` compile, with the flags the package compiles them with."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
@@ -58,7 +60,9 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'guardrails/detectors.py::_keyword_patterns.compile_keyword': (
         'an escaped `blocked_keywords` keyword or its fold, with optional word-boundary lookarounds',
     ),
-    'permissions/_capability.py::Permissions.__post_init__': ("the user's `ask_commands`",),
+    'permissions/_capability.py::Permissions.__post_init__': (
+        "a `DEFAULT_ASK_COMMANDS` entry, or the user's `ask_commands`",
+    ),
     'playwright/_toolset.py::_without_endpoint_credentials': (
         'an alternation of the escaped `cdp_url` credential values',
     ),

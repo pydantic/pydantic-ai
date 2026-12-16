@@ -455,9 +455,9 @@ Gotchas:
 
 Holds the `FileSystem` writes, the ACP editor's `write_file`, `Shell` commands and `IPythonCodeMode` cells a permission
 mode asks about by raising `ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands and
-cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
-`'read-only'` asks about every write, command and cell, and downgrades `CodeMode` `'read-write'` mounts to `'read-only'`
-(`'overlay'` mounts stay writable), as `PlanMode` does. A cell asks as a command does, since it can write files and run
+cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, DNS lookups,
+installs, infrastructure deletes), and `'read-only'` asks about every write, command and cell, and downgrades
+`CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay writable), as `PlanMode` does. A cell asks as a command does, since it can write files and run
 `!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it.
 `ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
 lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
