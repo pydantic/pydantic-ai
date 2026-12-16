@@ -23,7 +23,7 @@ import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeVar, overload
 
 import pydantic_core
 
@@ -152,16 +152,17 @@ def json_patch(old: Any, new: Any, *, limit: int | None = None) -> str | None:
     operations so far add up to more than that, so a patch that repeats a long pointer over many changed elements costs
     no more than the full value it would be stated instead of.
 
-    Each node of the two values is visited once. A value nested too deeply to walk on the remaining stack is replaced
-    whole, at the root.
+    Each node of the two values is visited once, and a pointer is only built for an operation, so an unchanged subtree
+    costs no more than comparing it. A value nested too deeply to walk on the remaining stack is replaced whole, at the
+    root.
     """
     patch = _Patch(limit=limit)
     try:
         try:
-            _diff(old, new, '', patch)
+            _diff(old, new, [], patch)
         except RecursionError:
             patch = _Patch(limit=limit)
-            patch.add({'op': 'replace', 'path': '', 'value': new})
+            patch.add('replace', [], new)
     except _PatchTooLong:
         return None
     return json_text(patch.operations)
@@ -179,7 +180,11 @@ class _Patch:
     operations: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     length: int = 0
 
-    def add(self, operation: dict[str, Any]) -> None:
+    def add(self, op: Literal['add', 'remove', 'replace'], path: Sequence[str | int], *value: Any) -> None:
+        """Add an operation at the pointer `path`'s tokens make, with its `value` unless it's a `remove`."""
+        operation: dict[str, Any] = {'op': op, 'path': _pointer(path)}
+        if value:
+            operation['value'] = value[0]
         if self.limit is not None:
             self.length += len(operation['path']) + len(json_text(operation.get('value'))) + 32
             if self.length > self.limit:
@@ -187,42 +192,49 @@ class _Patch:
         self.operations.append(operation)
 
 
-def _pointer(parent: str, token: str | int) -> str:
-    return f'{parent}/{str(token).replace("~", "~0").replace("/", "~1")}'
+def _pointer(path: Sequence[str | int]) -> str:
+    return ''.join(f'/{str(token).replace("~", "~0").replace("/", "~1")}' for token in path)
 
 
-def _diff(old: Any, new: Any, path: str, patch: _Patch) -> None:
+def _diff(old: Any, new: Any, path: list[str | int], patch: _Patch) -> None:
     """Add the operations that turn `old` into `new` at `path`, none when they're equal.
 
     Two containers of the same kind are recursed into rather than compared first, so equal subtrees add nothing and
     every node is compared once, not once per ancestor. Other values are equal only with the same type, so `1`, `1.0`
     and `True` all differ.
+
+    `path` is the tokens of the pointer to `old`, pushed and popped as the walk goes, so it's only joined into a
+    pointer for an operation.
     """
     if isinstance(old, dict) and isinstance(new, dict):
         _diff_object(old, new, path, patch)  # pyright: ignore[reportUnknownArgumentType]
     elif isinstance(old, list) and isinstance(new, list):
         _diff_array(old, new, path, patch)  # pyright: ignore[reportUnknownArgumentType]
     elif type(old) is not type(new) or old != new:  # pyright: ignore[reportUnknownArgumentType]
-        patch.add({'op': 'replace', 'path': path, 'value': new})
+        patch.add('replace', path, new)
 
 
-def _diff_object(old: dict[str, Any], new: dict[str, Any], path: str, patch: _Patch) -> None:
+def _diff_object(old: dict[str, Any], new: dict[str, Any], path: list[str | int], patch: _Patch) -> None:
     for key in old:
         if key not in new:
-            patch.add({'op': 'remove', 'path': _pointer(path, key)})
+            patch.add('remove', [*path, key])
     for key, value in new.items():
         if key in old:
-            _diff(old[key], value, _pointer(path, key), patch)
+            path.append(key)
+            _diff(old[key], value, path, patch)
+            path.pop()
     for key, value in new.items():
         if key not in old:
-            patch.add({'op': 'add', 'path': _pointer(path, key), 'value': value})
+            patch.add('add', [*path, key], value)
 
 
-def _diff_array(old: list[Any], new: list[Any], path: str, patch: _Patch) -> None:
+def _diff_array(old: list[Any], new: list[Any], path: list[str | int], patch: _Patch) -> None:
     shared = min(len(old), len(new))
     for index in range(shared):
-        _diff(old[index], new[index], _pointer(path, index), patch)
+        path.append(index)
+        _diff(old[index], new[index], path, patch)
+        path.pop()
     for index in range(shared, len(new)):
-        patch.add({'op': 'add', 'path': _pointer(path, index), 'value': new[index]})
+        patch.add('add', [*path, index], new[index])
     for index in range(len(old) - 1, shared - 1, -1):
-        patch.add({'op': 'remove', 'path': _pointer(path, index)})
+        patch.add('remove', [*path, index])

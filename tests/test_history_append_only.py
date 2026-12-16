@@ -265,7 +265,7 @@ def _changing_cart(authority: Authority, *, items: int = 15) -> Fixture:
     """
 
     def build(_: Path) -> list[AbstractCapability[Any]]:
-        cart: dict[str, Any] = {'items': [f'item {i}' for i in range(items)]}
+        cart: dict[str, list[str]] = {'items': [f'item {i}' for i in range(items)]}
 
         def add_to_cart(item: str) -> str:
             """Add an item to the cart."""

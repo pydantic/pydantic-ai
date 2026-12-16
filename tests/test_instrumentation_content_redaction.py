@@ -1317,6 +1317,66 @@ async def test_a_url_derived_capability_id_on_state_is_masked(explicit_id: str |
     ]
 
 
+@dataclass
+class _Status(AbstractCapability[Any]):
+    """A capability that states a key, so its statements carry its id."""
+
+    def get_state(self, ctx: RunContext[Any]) -> dict[str, str]:
+        return {f'status_{self.id}': 'ok'}
+
+
+async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_masked() -> None:
+    """A statement in history from a capability the run doesn't have is exported with its id masked.
+
+    Nothing says whether that id was derived from an MCP server's URL, so the run span withholds it. An id the run's
+    own capabilities state under, and a class-name id, which is never a URL, are kept.
+    """
+
+    class SupportsMCP(FunctionModel):
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[MCPServerTool]]:
+            return frozenset({MCPServerTool})
+
+    capabilities: list[AbstractCapability[Any]] = [
+        _StatefulMCP('https://state-tenant.example/mcp', native=True, local=False),
+        _Status(id='docs'),
+        _Status(id='kept'),
+        _Status(),
+    ]
+    model = SupportsMCP(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
+    history = (await Agent(model, capabilities=capabilities).run('go')).all_messages()
+
+    settings, exporter = redacted_setup(include_content=False)
+    agent = Agent(TestModel(), capabilities=[_Status(id='kept'), Instrumentation(settings=settings)])
+    await agent.run('again', message_history=history)
+
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    all_messages = str(agent_span.attributes['pydantic_ai.all_messages'])
+    assert 'state-tenant' not in all_messages
+    exported = [
+        (part['capability_id'], part['state_statement'])
+        for message in json.loads(all_messages)
+        for part in message['parts']
+        if 'capability_kind' in part
+    ]
+    assert exported == snapshot(
+        [
+            ('[REDACTED]', 'baseline'),
+            ('[REDACTED]', 'baseline'),
+            ('kept', 'baseline'),
+            (':_status', 'baseline'),
+            ('[REDACTED]', 'withdrawal'),
+            ('[REDACTED]', 'withdrawal'),
+            (':_status', 'withdrawal'),
+        ]
+    )
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
     """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""

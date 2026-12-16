@@ -26,7 +26,6 @@ from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
     capability_statements,
     default_change,
-    drop_rewritten_state,
     project_state,
     statement_content,
 )
@@ -223,6 +222,39 @@ def test_json_patch_compares_each_leaf_once():
     patch = json_patch(old, new)
     assert json.loads(patch) == [{'op': 'replace', 'path': f'/{width}' * depth + '/0', 'value': 'new'}]
     assert _CountedStr.comparisons == depth * width + 1
+
+
+class _CountedKey(str):
+    """A string that counts how often it's turned into text, to count the pointer tokens a JSON Patch writes."""
+
+    renders: ClassVar[int] = 0
+
+    def __str__(self) -> str:
+        _CountedKey.renders += 1
+        return str.__str__(self)
+
+    __hash__ = str.__hash__
+
+
+def test_json_patch_writes_pointers_only_for_operations():
+    """An unchanged sibling costs a comparison, not a pointer: only the operations' pointers are written.
+
+    A large client-supplied value with one change deep inside would otherwise copy its long parent pointer once per
+    unchanged sibling.
+    """
+    depth, width = 50, 20
+
+    def nested(leaf: str) -> dict[str, Any]:
+        value: dict[str, Any] = {_CountedKey('leaf'): leaf}
+        for level in range(depth):
+            value = {**{_CountedKey(f'{level}.{index}'): index for index in range(width)}, _CountedKey('next'): value}
+        return value
+
+    old, new = nested('old'), nested('new')
+    _CountedKey.renders = 0
+    patch = json_patch(old, new)
+    assert json.loads(patch) == [{'op': 'replace', 'path': '/next' * depth + '/leaf', 'value': 'new'}]
+    assert _CountedKey.renders == depth + 1
 
 
 def test_json_patch_replaces_a_value_too_deep_to_walk_whole():
@@ -902,28 +934,27 @@ async def test_rewrite_of_a_withdrawn_key_sends_nothing():
     assert not any(isinstance(part, StatePart) for message in received.messages[1] for part in message.parts)
 
 
-def test_a_rewrite_withdrawal_ends_the_append_statements_before_it():
+async def test_a_rewrite_withdrawal_ends_the_append_statements_before_it():
+    """A realtime session's seeded history leaves them out the same way: see `tests/realtime/test_openai.py`."""
+
     def request(prompt: str, part: StatePart) -> ModelRequest:
         return ModelRequest(parts=[UserPromptPart(prompt), part])
 
     history: list[ModelMessage] = [
-        request('One', StatePart(key='doc', content='first', source=UserSource())),
+        request('One', StatePart(key='doc', content='first draft', source=UserSource())),
         ModelResponse(parts=[TextPart('Ok.')]),
         request('Two', StatePart(key='doc', content='', withdrawn=True, on_change='rewrite', source=UserSource())),
         ModelResponse(parts=[TextPart('Ok.')]),
-        request('Three', StatePart(key='doc', content='third', source=UserSource())),
+        request('Three', StatePart(key='doc', content='third draft', source=UserSource())),
+        ModelResponse(parts=[TextPart('Ok.')]),
     ]
+    received = Received()
+    await Agent(recording_model(received)).run('Four', message_history=history)
 
-    projected = [
-        part for message in project_state(history) if isinstance(message, ModelRequest) for part in message.parts
-    ]
-    # The withdrawal ended `first`, and the model is never sent it, even though a later append follows the withdrawal.
-    assert [part.content for part in projected if isinstance(part, StatePart)] == ['third']
-    # A realtime session's seeded history leaves them out the same way.
-    seeded = [
-        part for message in drop_rewritten_state(history) if isinstance(message, ModelRequest) for part in message.parts
-    ]
-    assert [part.content for part in seeded if isinstance(part, StatePart)] == ['third']
+    [sent] = received.messages
+    # The withdrawal ended `first draft`, and the model is never sent it, even though a later append follows it.
+    assert 'first draft' not in repr(sent)
+    assert 'third draft' in repr(sent)
 
 
 @pytest.mark.moves_cache_prefix(reason='sanitizing a client-held history drops the statements an earlier request sent')

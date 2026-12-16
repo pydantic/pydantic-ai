@@ -1808,7 +1808,10 @@ async def test_connect_seeds_each_state_statement_in_full_with_a_withdrawal_kept
 
 
 async def test_connect_seeds_only_the_latest_statement_of_a_rewrite_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A statement of an `on_change='rewrite'` key that a later one replaces isn't seeded, nor is its withdrawal."""
+    """A statement of an `on_change='rewrite'` key that a later one replaces isn't seeded, nor is its withdrawal.
+
+    A rewrite withdrawal also ends the append statements before it, even when a later append follows it.
+    """
     ws = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
@@ -1819,6 +1822,9 @@ async def test_connect_seeds_only_the_latest_statement_of_a_rewrite_key(monkeypa
                 StatePart(key='token', content='new secret', source=OperatorSource(), on_change='rewrite'),
                 StatePart(key='gone', content='withdrawn secret', source=OperatorSource(), on_change='rewrite'),
                 StatePart(key='gone', content='', withdrawn=True, source=OperatorSource(), on_change='rewrite'),
+                StatePart(key='doc', content='first draft', source=OperatorSource()),
+                StatePart(key='doc', content='', withdrawn=True, source=OperatorSource(), on_change='rewrite'),
+                StatePart(key='doc', content='third draft', source=OperatorSource()),
             ]
         ),
         ModelResponse(parts=[TextPart(content='hello')]),
@@ -1832,8 +1838,9 @@ async def test_connect_seeds_only_the_latest_statement_of_a_rewrite_key(monkeypa
         pass
 
     sent = [content['text'] for item in map(json.loads, ws.sent[1:]) for content in item['item']['content']]
-    assert not any('old secret' in text or 'state:gone' in text for text in sent)
+    assert not any('old secret' in text or 'state:gone' in text or 'first draft' in text for text in sent)
     assert any('new secret' in text for text in sent)
+    assert any('third draft' in text for text in sent)
 
 
 async def test_seed_items_drop_answered_request_scoped_system_prompts() -> None:

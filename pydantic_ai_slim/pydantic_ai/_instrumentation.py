@@ -810,6 +810,29 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
     return frozenset(ids)
 
 
+def unowned_state_capability_ids(messages: Iterable[ModelMessage], owned_ids: Iterable[str]) -> frozenset[str]:
+    """The `capability_id`s of `StatePart`s in `messages` that no capability in `owned_ids` produced.
+
+    A statement stays in history after the capability that made it is gone, and so does its id, which may be
+    URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says whether it
+    is, so the trace withholds it, as `withhold_unowned_toolset_ids` does for toolset instruction ids. An id starting
+    with `:` is a class name, never a URL, so it's kept.
+    """
+    from pydantic_ai.messages import ModelRequest, StatePart
+
+    owned = set(owned_ids)
+    return frozenset(
+        part.capability_id
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+        and part.capability_id is not None
+        and not part.capability_id.startswith(':')
+        and part.capability_id not in owned
+    )
+
+
 def _redact_model_request_parameters(serialized_parameters: Any) -> dict[str, Any] | None:
     """Drop the prompt text the user wrote, or `None` when the shape cannot be redacted.
 
