@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
-from pydantic_ai.messages import InstructionPart, ToolCallPart
+from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -201,29 +201,31 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         note = ''
         if self.instruction_file_notes is not None:
             not_loaded, some_loaded = self.instruction_file_notes
-            if ctx.workspace.authority != 'operator':
-                note = not_loaded
-            elif self._withholds(ctx.workspace):
-                note = some_loaded
+            zones = self._zone_authorities(ctx.workspace)
+            if ctx.workspace.authority == 'operator':
+                note = some_loaded if zones - {'operator'} else ''
+            else:
+                # A zone raised to `'operator'` can hold an instruction file `RepoContext` loads as instructions.
+                note = some_loaded if 'operator' in zones else not_loaded
         delegate = delegation_depth() > 1
         if not note and not delegate:
             return self
         return replace(self, instruction_file_note=note, delegate=delegate)
 
-    def _withholds(self, workspace: Workspace) -> bool:
-        """Whether the workspace is configured with a `path_authority` zone below `'operator'`.
+    def _zone_authorities(self, workspace: Workspace) -> set[Authority]:
+        """The levels the workspace's `path_authority` zones set.
 
         Decided from configuration alone: no file is looked up and no workspace method is called, since `for_run`
-        runs before the run is authorized and a call could provision a sandbox. Such a zone may or may not cover an
-        instruction file, so the note only says the files may be kept out, which is true either way. The
-        configured zones are read from the workspace's private layers: the public `lowest_authority_under` is async
-        and resolves paths in the workspace, which is the call this avoids.
+        runs before the run is authorized and a call could provision a sandbox. A zone at another level than the
+        workspace's may or may not cover an instruction file, so the note then only says the files may be kept out,
+        which is true either way. The configured zones are read from the workspace's private layers: the public
+        `lowest_authority_under` is async and resolves paths in the workspace, which is the call this avoids.
         """
-        return any(
-            level != 'operator'
+        return {
+            level
             for _, path_authority in workspace._authority_layers()  # pyright: ignore[reportPrivateUsage]
             for level in path_authority.values()
-        )
+        }
 
 
 _FALLBACK_MODEL_WARNING = (

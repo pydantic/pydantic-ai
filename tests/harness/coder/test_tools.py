@@ -958,6 +958,28 @@ Available sub-agents:
             case instructions:  # pragma: no cover
                 raise AssertionError(f'expected the guidance and then the note, got {instructions!r}')
 
+    async def test_a_run_below_operator_authority_with_a_zone_raised_to_operator_is_told_only_some_are_loaded(
+        self, tmp_path: Path
+    ) -> None:
+        """A `path_authority` zone at `'operator'` lets `RepoContext` load `AGENTS.md` as instructions, so the note
+        qualifies the sentence rather than saying no instruction file is loaded."""
+        model = TestModel(call_tools=[])
+        (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='none',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        assert any(
+            'Be terse.' in part.content for part in parts if part.id is not None and 'repo_context' in str(part.id)
+        )
+        text = '\n'.join(part.content for part in parts)
+        assert _SOME_LOADED in text
+        assert _NOT_LOADED not in text
+
     async def test_a_workspace_without_a_path_authority_zone_below_operator_gets_no_note(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
         workspace = AuthorityWorkspace(
