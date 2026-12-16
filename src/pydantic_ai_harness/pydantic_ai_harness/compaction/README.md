@@ -644,12 +644,14 @@ agent = Agent(
 )
 ```
 
-Reach for it when the summary would come from the conversation's own model anyway, and the
-threshold leaves headroom below the context window, since the record request carries the whole
-history plus the instruction and the record. In our measurement on a synthetic conversation of
-about 100,000 tokens, the compaction call cost about a thirteenth of a separate summarizer call
-with the same model while the cache was warm, and as much as that call with a cold cache. The
-summaries recalled the same planted facts and corrections (one conversation per model, every
+Reach for it when the summary would come from the conversation's own model anyway, and the threshold
+leaves headroom below the context window, since the record request carries the whole history plus
+the instruction and the record. In our measurement on a synthetic conversation of about 100,000
+tokens, with GPT-6.3 Astra, GPT-6.2 Sol and Claude Opus 5.5, the compaction call cost about a
+thirteenth of a separate summarizer call with the same model while the cache was warm, and as much
+as that call with a cold cache. The saving follows the provider's discount on cached input, so it's
+smaller with a provider that discounts cache reads less, and there's none without prompt caching.
+The summaries recalled the same planted facts and corrections (one conversation per model, every
 summary at full recall: no sign of a quality loss, not proof of equivalence). A
 `SummarizingCompaction` is still the better fit when it uses a cheaper model than the
 conversation's, since a warm cache only helps a call on the conversation's own model, and as the
