@@ -667,17 +667,18 @@ def _check_args(rule: PermissionRule[Any], applying: Sequence[ToolDefinition]) -
 
 
 def _takes_string(tool_def: ToolDefinition, name: str) -> bool:
-    """Whether `tool_def` declares a parameter `name` that may be a string, as `PermissionRule.args` globs need."""
+    """Whether `tool_def` takes an argument `name` that may be a string, as `PermissionRule.args` globs need."""
     schema = tool_def.parameters_json_schema
     properties = schema.get('properties')
     if is_str_keyed_dict(properties) and name in properties:
         return _may_be_string(properties[name])
-    extra = schema.get('additionalProperties')
-    return extra is True or _may_be_string(extra)
+    return _may_be_string(schema.get('additionalProperties'))
 
 
 def _may_be_string(schema: object) -> bool:
     """Whether a JSON schema may accept a string; one without a `type`, such as a `$ref`, counts as possibly one."""
+    if schema is True:
+        return True
     if not is_str_keyed_dict(schema):
         return False
     variants = [variant for key in ('anyOf', 'oneOf') if is_object_list(found := schema.get(key)) for variant in found]

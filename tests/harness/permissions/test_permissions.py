@@ -974,6 +974,7 @@ class TestPermissionRules:
             PermissionRule('deny', tools=['refund'], args={'currency': 'x*'}),
             PermissionRule('deny', tools=['refund'], args={'ref': 'x*'}),
             PermissionRule('deny', tools=['tag'], args={'label': 'x*'}),
+            PermissionRule('deny', tools=['raw'], args={'value': 'x*'}),
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
             PermissionRule('deny', args={'reason': 'x*'}),
         ],
@@ -996,7 +997,12 @@ class TestPermissionRules:
         agent = Agent[None, str](
             _calls(),
             deps_type=type(None),
-            tools=[_SHELL_TOOL, Tool(refund), Tool(tag)],
+            tools=[
+                _SHELL_TOOL,
+                Tool(refund),
+                Tool(tag),
+                Tool.from_schema(tag, 'raw', None, {'type': 'object', 'properties': {'value': True}}),
+            ],
             capabilities=[Permissions(rules=[rule])],
         )
 
