@@ -413,7 +413,8 @@ for the directory it is sent to. Agent folders load as before, regardless of fol
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
-`.mcp.json` files from the session folder up to the repository root. If you haven't
+`.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
+session folder up to the repository root. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).

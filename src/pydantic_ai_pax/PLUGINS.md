@@ -270,8 +270,9 @@ Where a server is configured only caps its `authority`, and never raises it. You
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json`
-files from the session folder up to the repository root, Pax uses the session
+in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
+`.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
+up to the repository root, Pax uses the session
 folder's trust level, even when a `/workspace` conversation runs in a sandbox.
 Outside a Git repository, a file Pax finds in a parent
 folder is also capped by that folder's own trust decision. Trusting a subfolder

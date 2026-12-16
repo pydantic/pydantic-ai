@@ -268,7 +268,7 @@ async def main():
     print(result.output)
 ```
 
-The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself. To treat a server's instructions as data, wrap its toolset from `load_mcp_toolsets()` with `MCP(local=toolset).with_authority('none')`. This leaves the server's tool names and descriptions unchanged.
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself. `load_mcp_toolsets()` leaves server instructions out. If you want the model to read them as data, construct an `MCPToolset` with `include_instructions=True` and wrap it with `MCP(local=toolset).with_authority('none')`. This leaves the server's tool names and descriptions unchanged.
 
 | Where the server is configured | Authority |
 |---|---|
