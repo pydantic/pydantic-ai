@@ -192,6 +192,8 @@ try:
     )
     from openai.types.shared import ReasoningEffort
     from websockets.asyncio.client import ClientConnection
+
+    from . import _websocket
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install `openai>=3.12` and `websockets` to use the OpenAI GPT-Live model, '
@@ -2301,12 +2303,13 @@ def _text_part(text: str | TextContent) -> ResponseInputTextContentParam:
     return {'type': 'input_text', 'text': text if isinstance(text, str) else text.content}
 
 
-async def _tool_result_media(
-    item: MultiModalContent, *, provider_name: str
-) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+_LiveMediaPart = ResponseInputImageContentParam | ResponseInputFileContentParam
+
+
+async def _tool_result_media(item: MultiModalContent, *, provider_name: str) -> _LiveMediaPart:
     """One media item of a tool result as a Responses content part, mapped as `OpenAIResponsesModel` maps it.
 
-    Only images and documents are carried: a Responses input message has no part for audio or video.
+    Only images and documents are carried: the delegated backend reads neither audio nor video.
     """
     if isinstance(item, (AudioUrl, VideoUrl)):
         kind = f'`{type(item).__name__}` content'
@@ -2320,12 +2323,14 @@ async def _tool_result_media(
         # An opaque Files-API id reports `application/octet-stream` and goes as `input_file`, as it does on
         # `OpenAIResponsesModel`: the backend reads what the id actually holds.
         _utils.validate_uploaded_file_provider(item, system=provider_name, model_type_name='OpenAILiveModel')
-        return uploaded_file_to_response_content(item)
+        return cast(_LiveMediaPart, uploaded_file_to_response_content(item))
     else:
-        # The checks above already refuse the audio and video this mapper would raise a feature error for with
-        # `model_name`, so it can't be reached; `provider_name` is only what the signature asks for.
-        return await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
-            item, 'tool returns', model_name=provider_name
+        # Audio and video were refused above; `provider_name` is only what the signature asks for.
+        return cast(
+            _LiveMediaPart,
+            await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
+                item, 'tool returns', model_name=provider_name
+            ),
         )
     raise UserError(
         f'OpenAI GPT-Live cannot send {kind} in a tool result to its delegated backend, which takes only text, '
@@ -2837,7 +2842,7 @@ class OpenAILiveModel(RealtimeModel):
                 await previous.__aexit__(None, None, None)
             headers = await openai_websocket_auth_headers(self.client)
             inject_trace_context(headers)
-            opening = websockets.connect(self._sideband_url(session.session_id), additional_headers=headers)
+            opening = _websocket.RealtimeConnect(self._sideband_url(session.session_id), additional_headers=headers)
             ws = await opening.__aenter__()
             cm = opening
             return ws
@@ -2917,7 +2922,7 @@ class OpenAILiveModel(RealtimeModel):
             # resolved authentication and the current trace context itself.
             headers = await openai_websocket_auth_headers(self.client)
             inject_trace_context(headers)
-            opening = websockets.connect(url, additional_headers=headers)
+            opening = _websocket.RealtimeConnect(url, additional_headers=headers)
             ws = await opening.__aenter__()
             cm = opening
             await ws.send(to_json({'type': 'session.start', 'session': session}).decode())

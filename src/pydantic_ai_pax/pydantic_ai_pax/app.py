@@ -22,14 +22,14 @@ from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
+from pydantic_ai_pax.config.project_settings import ProjectSettings, opened_project, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
@@ -243,6 +243,7 @@ async def chat(
         async with AsyncExitStack() as stack:
             stack.push_async_callback(lambda: shell.process.aclose())
             await stack.enter_async_context(agent)
+            stack.callback(lambda: _stop_warming(warming))
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -312,7 +313,6 @@ async def chat(
                         )
                 assert warming is not None, 'a finished run started warming'
                 if not last.reload_requested:
-                    warming.stop()
                     break
                 last.reload_requested = False
                 warming.join()
@@ -345,6 +345,12 @@ async def chat(
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
+
+
+def _stop_warming(warming: warm_imports.Warming | None) -> None:
+    """Stop the import warm-up however the run ends, so exiting waits only for the module being imported."""
+    if warming is not None:
+        warming.stop()
 
 
 def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
@@ -481,20 +487,15 @@ async def _start_session(
     # Apply launch options first, so plugins start with the conversation they name. The browser waits for
     # plugins, whose models may name its sessions, and until it picks one, telemetry has no session to assign.
     browse = resume == ''
-    restored = bool(resume)
-    notice = ''
-    if not browse and (resume is not None or session_id is not None):
-        notice = await shell.sessions.start(
-            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
-        )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh, before=before)
-        _report_project_plugins(shell.loader, console)
-        _report_own_plugins(shell.loader, console)
-        await _serve_again(shell.loader, web, console=console)
-        # Now that observability has subscribed, renderers have loaded, and plugins can hear startup events.
-        await shell.sessions.finish_start()
-        if restored:
+        async with shell.sessions.launching(
+            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork
+        ) as notice:
+            await shell.loader.load_all(fresh=fresh, before=before)
+            _report_project_plugins(shell.loader, console)
+            _report_own_plugins(shell.loader, console)
+            await _serve_again(shell.loader, web, console=console)
+        if resume:
             await shell.sessions.show_resumed()
         if browse:
             notice = await shell.sessions.start(resume='', resume_from=resume_from, session_id=session_id, fork=fork)
@@ -546,7 +547,7 @@ def _reload_shell(
 ) -> SessionRuntime[DepsT, OutputT]:
     """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
 
-    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    A setting saved since `last` applied it, such as with `pax config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
     settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
@@ -575,7 +576,7 @@ def _reload_shell(
             usage_limits=usage_limits,
             console=console,
             settings=settings,
-            store=SettingsStore(shell.context.store.path),
+            store=SettingsStore(shell.context.store.path, typed_paths=shell.context.store.typed_paths),
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),
@@ -598,7 +599,7 @@ def _reload_shell(
         rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
         return rebuilt
 
-    return reload_clai(rebuild)
+    return reload_pax(rebuild)
 
 
 def _continued_conversation(
@@ -645,10 +646,8 @@ def _opener(
     launched_in, launch_project = Path(shell.session.workspace), shell.context.project
 
     def build(directory: Path | None) -> SessionRuntime[DepsT, OutputT]:
-        project = (
-            with_current_approvals(launch_project, store=shell.context.store)
-            if directory in (None, launched_in)
-            else load_project_settings(directory, store=shell.context.store)
+        workspace, project = opened_project(
+            directory, launched_in=launched_in, launch_project=launch_project, store=shell.context.store
         )
         return create_shell(
             agent(),
@@ -662,7 +661,7 @@ def _opener(
             project=project,
             headless=True,
             load_plugins=load_plugins,
-            workspace=directory or launched_in,
+            workspace=workspace,
             agent_folder=shell.session.agent_folder,
             process=shell.process,
             signals=False,

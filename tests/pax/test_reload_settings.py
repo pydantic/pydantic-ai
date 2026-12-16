@@ -28,7 +28,7 @@ from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
 from tests.pax.test_app_edges import inputs
@@ -55,6 +55,8 @@ class Case:
     expected: object
     flag: str | None = None
     """The `--model` flag Pax was launched with."""
+    saved: dict[str, str | bool | int] = field(default_factory=dict[str, str | bool | int])
+    """Settings saved outside the session, as `pax config set` from a shell saves them."""
     project: dict[str, bool] = field(default_factory=dict[str, bool])
     """What the project file sets, all of it safe display keys, which apply without approval."""
     request_limit: int | None = None
@@ -77,15 +79,17 @@ CASES = [
         expected=('openai-codex:gpt-6-astra', False),
     ),
     Case(
-        id='config-set-request-limit-applies',
-        commands=['/config set run.request_limit 7'],
+        id='saved-request-limit-applies',
+        saved={'run.request_limit': 7},
+        commands=[],
         read=_request_limit,
         expected=7,
     ),
     Case(
-        id='config-set-request-limit-applies-without-usage-limits',
+        id='saved-request-limit-applies-without-usage-limits',
         usage_limits=False,
-        commands=['/config set run.request_limit 7'],
+        saved={'run.request_limit': 7},
+        commands=[],
         read=_request_limit,
         expected=7,
     ),
@@ -99,7 +103,8 @@ CASES = [
     Case(
         id='launch-flag-beats-saved',
         flag='anthropic:claude-sonnet-4-5',
-        commands=['/config set model openai:gpt-5'],
+        saved={'model': 'openai:gpt-5'},
+        commands=[],
         read=_model,
         expected=('anthropic:claude-sonnet-4-5', True),
     ),
@@ -113,7 +118,8 @@ CASES = [
     Case(
         id='project-beats-saved',
         project={'display.thinking': True},
-        commands=['/config set display.thinking false'],
+        saved={'display.thinking': False},
+        commands=[],
         read=_thinking,
         expected=True,
     ),
@@ -136,7 +142,7 @@ def rebuilt(monkeypatch: pytest.MonkeyPatch) -> list[SessionRuntime[None, str]]:
         shells.append(build())
         return shells[-1]
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     return shells
 
 
@@ -150,6 +156,8 @@ async def test_reload_applies_saved_settings(
     project = ProjectSettings(overrides={**case.project})
     settings_for = cli._settings_for(store, model=case.flag, request_limit=None)  # pyright: ignore[reportPrivateUsage]
     settings = settings_for(project)
+    for key, value in case.saved.items():
+        store.set(key, value)
     await app.chat(
         Agent(TestModel()),
         deps=None,
@@ -171,13 +179,15 @@ async def test_reload_keeps_the_settings_a_caller_supplied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
 ) -> None:
     """Without `settings_for`, Pax does not know what a restart would start with, so `/reload` keeps the session's."""
-    inputs(monkeypatch, ['/config set model openai:gpt-5', '/reload', '/exit'])
+    inputs(monkeypatch, ['/reload', '/exit'])
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('model', 'openai:gpt-5')
     await app.chat(
         Agent(TestModel()),
         deps=None,
         settings=Settings(model='test'),
         console=Console(file=io.StringIO()),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         builtin_plugins=[],
     )
     [shell] = rebuilt
@@ -225,14 +235,14 @@ async def test_exit_stops_import_warming_and_reload_does_not(
 
     monkeypatch.setattr(warm_imports, 'start', recorded)
     stopped_at_reload: list[bool] = []
-    rebuild = app.reload_clai
+    rebuild = app.reload_pax
 
     def reload(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
         [warming] = warmings
         stopped_at_reload.append(warming.stopped.is_set())
         return rebuild(build)
 
-    monkeypatch.setattr(app, 'reload_clai', reload)
+    monkeypatch.setattr(app, 'reload_pax', reload)
     inputs(monkeypatch, ['/reload', '/exit'])
     await app.chat(
         Agent(TestModel()),
@@ -243,6 +253,33 @@ async def test_exit_stops_import_warming_and_reload_does_not(
         builtin_plugins=[],
     )
     assert stopped_at_reload == [False]
+    [warming] = warmings
+    assert warming.stopped.is_set()
+
+
+async def test_a_failed_run_stops_import_warming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: it checks local import warming after the run raises, with no model request."""
+    warmings: list[warm_imports.Warming] = []
+    start = warm_imports.start
+
+    def recorded(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        warmings.append(warming := start(()))
+        return warming
+
+    async def broken(self: SessionRuntime[None, str]) -> str:
+        raise RuntimeError('broken run')
+
+    monkeypatch.setattr(warm_imports, 'start', recorded)
+    monkeypatch.setattr(SessionRuntime, 'run', broken)
+    with pytest.raises(RuntimeError, match='broken run'):
+        await app.chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test'),
+            console=Console(file=io.StringIO()),
+            store=SettingsStore(tmp_path / 'config.db'),
+            builtin_plugins=[],
+        )
     [warming] = warmings
     assert warming.stopped.is_set()
 
@@ -258,17 +295,17 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
     monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
     store = SettingsStore(tmp_path / 'config.db')
     providers: list[OpenAICodexProvider] = []
-    real_open = ClaiProcess.open
+    real_open = PaxProcess.open
 
     @classmethod
-    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
+    def capturing_open(cls: type[PaxProcess[None]], *args: object, **kwargs: object) -> PaxProcess[None]:
         process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
         providers.append(
             CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
         )
         return process
 
-    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
+    monkeypatch.setattr(PaxProcess, 'open', capturing_open)
     attempts = 0
     closed_after_failed_reload: list[bool] = []
     closed_after_good_reload: list[bool] = []
@@ -281,7 +318,7 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
         closed_after_failed_reload.append(providers[0].client.is_closed())
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', reload_once_after_failure)
+    monkeypatch.setattr(app, 'reload_pax', reload_once_after_failure)
     real_start = app._start_session  # pyright: ignore[reportPrivateUsage]
 
     async def observe_start(shell: SessionRuntime[object, object], **kwargs: object) -> None:
@@ -333,7 +370,7 @@ async def test_reload_keeps_the_write_diffs_of_earlier_turns(tmp_path: Path, mon
         seeded.append(sorted(rebuilt[-1].session.write_diff_entries()))
         return rebuilt[-1]
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, ['write a.py', '/reload', 'write b.py', '/exit'])
     await app.chat(
         Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path)]),

@@ -5,14 +5,14 @@ from __future__ import annotations
 import hashlib
 import html
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic_ai._framing import neutralize_tags
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._workspace import stat_or_none, workspace_path
@@ -355,6 +355,7 @@ async def discover_autoload_files(
     resolved_extras: Sequence[ResolvedExtraSource] = (),
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
+    exclude_files: Collection[Path] = (),
 ) -> tuple[list[LoadedContextFile], set[str]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
@@ -377,7 +378,7 @@ async def discover_autoload_files(
         loaded_extra_dirs=loaded_extra_dirs,
     )
     for directory in directories_up_to(working_dir, home_dir):
-        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots)
+        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, exclude_files)
         if candidate is None:
             continue
         target, label = candidate
@@ -409,27 +410,38 @@ async def discover_autoload_files(
 
 
 async def _dir_context_file(
-    workspace: Workspace, directory: Path, filenames: Sequence[str], autoload_symlink_roots: Sequence[Path] = ()
+    workspace: Workspace,
+    directory: Path,
+    filenames: Sequence[str],
+    autoload_symlink_roots: Sequence[Path] = (),
+    exclude: Collection[Path] = (),
 ) -> tuple[Path, Path] | None:
-    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts."""
+    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts.
+
+    A file whose resolved target is in `exclude` counts as absent.
+    """
     for filename in filenames:
         candidate = await _real_file(
             workspace, directory, filename, filenames, autoload_symlink_roots=autoload_symlink_roots
         )
-        if candidate is not None:
+        if candidate is not None and candidate[0] not in exclude:
             return candidate
     return None
 
 
-async def dir_context_file_path(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> Path | None:
-    """Return the path of the first existing instruction file in `directory`, without reading it."""
-    candidate = await _dir_context_file(workspace, directory, filenames)
+async def dir_context_file_path(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> Path | None:
+    """Return the path of the first existing instruction file in `directory` not in `exclude`, without reading it."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
     return None if candidate is None else candidate[1]
 
 
-async def find_dir_context_file(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> ContextFile | None:
-    """Return the first existing instruction file in `directory`, or `None`."""
-    candidate = await _dir_context_file(workspace, directory, filenames)
+async def find_dir_context_file(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> ContextFile | None:
+    """Return the first existing instruction file in `directory` not in `exclude`, or `None`."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
     if candidate is None:
         return None
     target, path = candidate

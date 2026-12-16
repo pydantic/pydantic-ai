@@ -5,18 +5,18 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
 
 import anyio
 import pydantic_core
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     CompactionPart,
@@ -45,7 +45,7 @@ from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 from pydantic_ai_harness._warn import warn_deferred_control
 
 if TYPE_CHECKING:
@@ -259,8 +259,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     """Optional observability callback invoked with each verdict after it is processed
     (after any steering has been enqueued)."""
 
-    _durable_operations_need_id: ClassVar[bool] = False
-    """An id-less judge binds no durable operation; `before_run` rejects it inside a workflow or flow instead."""
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(operations_need_id=False)
 
     _judge: Agent[None, object] = field(init=False, repr=False, compare=False)
     _steps: int = field(default=0, init=False, repr=False, compare=False)
@@ -622,13 +622,13 @@ def _render_transcript(
 
     This run starts at the first request carrying `run_id`. Messages before it come from earlier
     runs passed as history; when no message carries `run_id` (history without run ids), the whole
-    history is treated as this run. The request is the user prompts and user speech sent before
-    the agent's first response or tool activity in this run, including responses that render
-    nothing (thinking only). System prompts and thinking parts are omitted: the judge evaluates
-    observable behavior (what was asked, said, called, and returned), not the agent's
-    configuration or private reasoning. A judge's steering is found by its type or metadata and
-    rendered as steering rather than as a user message, so the judge can tell whether the agent
-    followed it.
+    history is treated as this run. The request is the user prompts and user speech, and a
+    sub-agent's task in the delegating agent's words, sent before the agent's first response or
+    tool activity in this run, including responses that render nothing (thinking only). System
+    prompts and thinking parts are omitted: the judge evaluates observable behavior (what was
+    asked, said, called, and returned), not the agent's configuration or private reasoning. A
+    judge's steering is found by its type or metadata and rendered as steering rather than as a
+    user message, so the judge can tell whether the agent followed it.
     """
     start = _run_start(messages, run_id)
     earlier_request, earlier_rest = _render_entries(messages[:start])
@@ -686,6 +686,9 @@ def _part_entry(part: ModelRequestPart | ModelResponsePart) -> _Entry | None:
             return {'native_tool_call': {'name': part.tool_name, 'args': part.args_as_dict()}}
         case SpeechPart() if part.transcript:
             return {part.speaker: part.transcript}
+        case _ if is_parent_message(part):
+            # Keyed as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+            return {'delegating_agent': part.content} if part.content else None
         case CompactionPart():
             return {'compaction': part.content or ''}
         case _:
@@ -721,5 +724,7 @@ def _render_part_entry(
     # A tool return or retry is the agent's activity, so it ends the opening request.
     if isinstance(part, ToolReturnPart | RetryFeedbackPart | RetryPromptPart):  # pyright: ignore[reportDeprecated]
         user_entries = entries
-    (user_entries if isinstance(part, SpeechPart) and part.speaker == 'user' else entries).append(entry)
+    # The delegating agent's task for a sub-agent is part of what it was asked to do, in that agent's words.
+    opens = (isinstance(part, SpeechPart) and part.speaker == 'user') or is_parent_message(part)
+    (user_entries if opens else entries).append(entry)
     return user_entries
