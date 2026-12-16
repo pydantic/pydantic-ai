@@ -3961,6 +3961,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
+        # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
+        # `_patched` always answers `True`, so a refused call is refused in flow code and never reaches a task.
+        '_tool_refusal',
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
