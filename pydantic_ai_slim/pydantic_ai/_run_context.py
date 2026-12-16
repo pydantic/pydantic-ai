@@ -1810,7 +1810,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import unload_capability
 
-        return unload_capability(capability, self, reloadable=reloadable)
+        # Inside a durable unit, the guarded context refuses it.
+        return unload_capability(capability, self._in_unit(), reloadable=reloadable)
 
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.

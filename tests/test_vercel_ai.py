@@ -14109,7 +14109,7 @@ async def test_a_client_supplied_unload_or_revocation_has_no_effect(
     guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
     agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
     load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
-    unload: dict[str, Any] = {'loaded': [], 'unloaded': ['guardrail']}
+    unload: dict[str, list[str] | bool] = {'loaded': [], 'unloaded': ['guardrail']}
     if reloadable is not None:
         unload['reloadable'] = reloadable
     revocation = DataUIPart(type='data-capability-load-delta', data=unload)
@@ -14325,7 +14325,7 @@ async def test_server_held_history_loads_a_capability_the_same_with_or_without_a
     with_client_return = await loaded(
         [*stored, ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')])]
     )
-    assert with_client_return == await loaded(stored)
+    assert with_client_return == await loaded(stored) == {'guardrail'}
 
 
 async def test_compaction_stream_matches_dumped_data_part() -> None:
