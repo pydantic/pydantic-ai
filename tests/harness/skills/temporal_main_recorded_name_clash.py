@@ -8,16 +8,24 @@ before the first model request. `test_a_name_clash_recorded_before_operator_skil
 break shows up as a non-determinism error. Regenerate the history only from a checkout of the code it should stand
 for, with `python -m tests.harness.skills.temporal_main_recorded_name_clash`, and say in the commit which commit it was
 recorded at.
+
+The history is saved with `urlsafe_bytes`, which spells its bytes fields in URL-safe Base64: protobuf decodes them
+with `base64.urlsafe_b64decode`, which warns about the `+` and `/` of the standard alphabet `to_json` writes from
+Python 3.15. The same bytes decode either way. The checked-in history was recorded with `to_json` alone and then
+rewritten with `urlsafe_bytes`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import timedelta
 from pathlib import Path
 
+from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from temporalio import workflow
+from temporalio.api.history.v1 import History
 from temporalio.common import RetryPolicy
 from temporalio.workflow import ActivityConfig
 
@@ -103,7 +111,42 @@ async def _record() -> None:  # pragma: no cover
             print(await handle.result())
             history = await handle.fetch_history()
     MAIN_RECORDED_NAME_CLASH_HISTORY.parent.mkdir(exist_ok=True)
-    MAIN_RECORDED_NAME_CLASH_HISTORY.write_text(history.to_json() + '\n')
+    MAIN_RECORDED_NAME_CLASH_HISTORY.write_text(urlsafe_bytes(history.to_json()) + '\n')
+
+
+_Json = dict[str, '_Json'] | list['_Json'] | str | int | float | bool | None
+
+
+def urlsafe_bytes(history_json: str) -> str:  # pragma: no cover
+    """`history_json`, a `WorkflowHistory.to_json()`, with its bytes fields in URL-safe Base64."""
+    history: _Json = json.loads(history_json)
+    return json.dumps(_urlsafe_message(History.DESCRIPTOR, history), indent=2)
+
+
+def _urlsafe_message(descriptor: Descriptor, message: _Json) -> _Json:  # pragma: no cover
+    if not isinstance(message, dict):
+        return message  # A well-known type with a JSON form of its own, like a timestamp.
+    fields = {field.json_name: field for field in descriptor.fields}
+    return {key: _urlsafe_field(fields[key], value) if key in fields else value for key, value in message.items()}
+
+
+def _urlsafe_field(field: FieldDescriptor, value: _Json) -> _Json:  # pragma: no cover
+    if field.message_type is not None and field.message_type.GetOptions().map_entry:
+        assert isinstance(value, dict)
+        entry_value = field.message_type.fields_by_name['value']
+        return {key: _urlsafe_value(entry_value, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_urlsafe_value(field, item) for item in value]
+    return _urlsafe_value(field, value)
+
+
+def _urlsafe_value(field: FieldDescriptor, value: _Json) -> _Json:  # pragma: no cover
+    if field.type == FieldDescriptor.TYPE_BYTES:
+        assert isinstance(value, str)
+        return value.replace('+', '-').replace('/', '_')
+    if field.type == FieldDescriptor.TYPE_MESSAGE:
+        return _urlsafe_message(field.message_type, value)
+    return value
 
 
 if __name__ == '__main__':  # pragma: no cover
