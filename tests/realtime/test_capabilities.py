@@ -3114,7 +3114,14 @@ async def _session_calling(agent: Agent[None, str], tool_name: str) -> tuple[lis
 
     class _Model(_RecordingModel):
         @asynccontextmanager
-        async def connect(self, **kwargs: Any) -> AsyncGenerator[RealtimeConnection]:
+        async def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AsyncGenerator[RealtimeConnection]:
+            del messages, model_settings, model_request_parameters
             yield connection
 
     async with agent.realtime(_Model()).session() as session:
