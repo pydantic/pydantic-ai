@@ -38,8 +38,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
@@ -195,6 +195,53 @@ class TestIPythonCodeMode:
             p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code'
         ]
         assert (returned.content, returned.ui_visibility) == ('secret', 'private')
+
+    async def test_run_code_is_attributed_to_ipython_code_mode_under_another_wrapper(self) -> None:
+        """`run_code` carries `IPythonCodeMode`'s run id inside another capability's wrapper; the tools it folds don't.
+
+        Not a VCR test: `capability_id` is in-process run state, which a recorded provider exchange doesn't carry. The
+        model never calls `run_code`, so no kernel starts.
+        """
+        seen: dict[str, Any] = {}
+
+        @dataclass
+        class Outer(WrapperToolset[None]):
+            async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+                seen['outer'] = ctx.attributed_capability_id
+                [seen['code_mode']] = [
+                    run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, IPythonCodeMode)
+                ]
+                return await super().get_tools(ctx)
+
+        @dataclass
+        class OuterCapability(AbstractCapability[None]):
+            id: str | None = 'outer'
+
+            def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+                return Outer(toolset)
+
+        async def prepare(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+            seen['folded_tool'] = ctx.attributed_capability_id
+            return tool_def
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen['run_code'] = next(t.capability_id for t in info.function_tools if t.name == 'run_code')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn), deps_type=type(None), capabilities=[OuterCapability(), IPythonCodeMode()]
+        )
+
+        @agent.tool_plain(prepare=prepare)
+        def lookup() -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('go')
+
+        assert seen['outer'] == 'outer'
+        # `IPythonCodeMode` has no `id`, so it's attributed under the run id it was registered under.
+        assert seen['run_code'] == seen['code_mode'] != 'outer'
+        assert seen['folded_tool'] is None
 
     async def test_results_follow_the_code_mode_return_shapes(self, kernel: IPythonKernel) -> None:
         assert await _run(

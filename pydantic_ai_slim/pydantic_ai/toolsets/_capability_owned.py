@@ -90,10 +90,6 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
     def _context(self, ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
         return ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
 
-    @property
-    def label(self) -> str:
-        return self.wrapped.label
-
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         return await super().for_run(self._context(ctx))
 

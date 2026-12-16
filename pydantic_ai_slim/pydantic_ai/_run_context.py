@@ -1327,14 +1327,16 @@ class RunContext(Generic[RunContextAgentDepsT]):
     def attributed_capability_id(self) -> str | None:
         """The run id of the capability this context is attributed to: the one whose hook, tool or toolset is using it.
 
-        A capability's toolsets include the one its
-        [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] returns, but not the
-        toolset that one wraps.
-
         During a run, that's the id the capability is registered under in
         [`capabilities`][pydantic_ai.tools.RunContext.capabilities]: its own `id`, or the one the run gave it. A
         capability that runs code it doesn't register, like a strategy it delegates to, can use it to attribute what
         that code records to the capability whose hook is running.
+
+        A capability's toolsets include the one its
+        [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] returns, but not the
+        toolset that one wraps. A capability the run registers only as the
+        [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] around it, such as the one in
+        [`PrefixTools`][pydantic_ai.capabilities.PrefixTools], is attributed to the wrapper.
 
         If the run hasn't registered the capability, this property returns the capability's own `id`, which may be
         `None`. For example, you might call [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] in a unit

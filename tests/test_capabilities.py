@@ -5349,3 +5349,171 @@ async def test_attributed_capability_id_in_instructions_and_for_run() -> None:
         'instructions:None': unnamed,
     }
     assert unnamed not in (None, 'probe')
+
+
+async def test_attributed_capability_id_in_a_capabilitys_wrapper_toolset() -> None:
+    """The toolset a capability's `get_wrapper_toolset` returns sees the capability's run id; the tools it wraps don't.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+
+    @dataclass
+    class Probing(WrapperToolset[None]):
+        async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            seen.setdefault('for_run', ctx.attributed_capability_id)
+            return await super().for_run(ctx)
+
+        async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            seen.setdefault('for_run_step', ctx.attributed_capability_id)
+            return await super().for_run_step(ctx)
+
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            seen.setdefault('get_tools', ctx.attributed_capability_id)
+            return await super().get_tools(ctx)
+
+        async def get_instructions(self, ctx: RunContext[None]) -> str:
+            seen.setdefault('instructions', ctx.attributed_capability_id)
+            return 'probing'
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return Probing(toolset)
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.setdefault('hook', ctx.attributed_capability_id)
+            return request_context
+
+    async def prepare(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+        seen.setdefault('app_tool_prepare', ctx.attributed_capability_id)
+        return tool_def
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('app_tool', {})])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[Probe()])
+
+    @agent.tool(prepare=prepare)
+    def app_tool(ctx: RunContext[None]) -> str:
+        seen['app_tool'] = ctx.attributed_capability_id
+        return 'ok'
+
+    await agent.run('go')
+
+    # `Probe` has no `id`, so its hooks and its wrapper toolset see the run id it was registered under.
+    hook = seen.pop('hook')
+    assert hook is not None
+    assert seen == {
+        'for_run': hook,
+        'for_run_step': hook,
+        'get_tools': hook,
+        'instructions': hook,
+        'app_tool_prepare': None,
+        'app_tool': None,
+    }
+
+
+@pytest.mark.parametrize('grouped', [False, True], ids=['deferred_capability', 'deferred_group_member'])
+async def test_attributed_capability_id_in_a_loaded_capabilitys_wrapper_toolset(grouped: bool) -> None:
+    """The wrapper toolset of a capability loaded with `load_capability` sees the run id its hooks see.
+
+    A member of a deferred group is registered on its own, so it sees its own id, not the group's.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+
+    @dataclass
+    class Probing(WrapperToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            seen.setdefault('get_tools', ctx.attributed_capability_id)
+            return await super().get_tools(ctx)
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        id: str | None = 'probe'
+
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return Probing(toolset)
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.setdefault('hook', ctx.attributed_capability_id)
+            return request_context
+
+    deferred: AbstractCapability[None] = (
+        CombinedCapability([Probe(id='member')], id='deferred', defer_loading=True, description='A probe.')
+        if grouped
+        else Probe(id='deferred', defer_loading=True, description='A probe.')
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'deferred'})])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[deferred])
+    await agent.run('go')
+
+    expected = 'member' if grouped else 'deferred'
+    assert seen == {'get_tools': expected, 'hook': expected}
+
+
+async def test_attributed_capability_id_under_a_wrapper_with_its_own_id() -> None:
+    """A capability under a wrapper with its own `id` sees the wrapper's id in its hooks, `for_run` and instructions.
+
+    The run registers only the wrapper, so that's the id the wrapped capability's code is attributed to. The parts
+    its instructions produce keep its own id.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+    part_ids: list[str] = []
+
+    @dataclass
+    class Inner(AbstractCapability[None]):
+        id: str | None = 'inner'
+
+        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+            seen.setdefault('for_run', ctx.attributed_capability_id)
+            return self
+
+        def get_instructions(self) -> AgentInstructions[None]:
+            def instructions(ctx: RunContext[None]) -> str:
+                seen.setdefault('instructions', ctx.attributed_capability_id)
+                return 'inner'
+
+            return instructions
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.setdefault('hook', ctx.attributed_capability_id)
+            seen.setdefault('registered', 'inner' if 'inner' in ctx.capabilities else None)
+            part_ids.extend(str(part.id) for part in request_context.model_request_parameters.instruction_parts or [])
+            return request_context
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[WrapperCapability(id='outer', wrapped=Inner())])
+    await agent.run('go')
+
+    assert seen == {'for_run': 'outer', 'instructions': 'outer', 'hook': 'outer', 'registered': None}
+    assert part_ids == ['capability:inner']
+
+    # In a container, the run registers it itself, so it keeps its own id under any wrapper.
+    seen.clear()
+    part_ids.clear()
+    nested = WrapperCapability(id='outer', wrapped=WrapperCapability(wrapped=CombinedCapability([Inner()])))
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[nested])
+    await agent.run('go')
+
+    assert seen == {'for_run': 'inner', 'instructions': 'inner', 'hook': 'inner', 'registered': 'inner'}
+    assert part_ids == ['capability:inner']

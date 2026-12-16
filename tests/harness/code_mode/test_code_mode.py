@@ -3222,7 +3222,10 @@ class TestCodeMode:
         Agent(TestModel(), capabilities=[CodeMode[object]()])
 
     async def test_run_code_is_attributed_to_code_mode_under_another_wrapper(self) -> None:
-        """`run_code` carries `CodeMode`'s run id inside another capability's wrapper; the tools it folds don't."""
+        """`run_code` carries `CodeMode`'s run id inside another capability's wrapper; the tools it folds don't.
+
+        Not a VCR test: `capability_id` is in-process run state, which a recorded provider exchange doesn't carry.
+        """
         seen: dict[str, Any] = {}
 
         @dataclass
@@ -3256,9 +3259,44 @@ class TestCodeMode:
         await agent.run('go')
 
         assert seen['outer'] == 'outer'
-        # `CodeMode` has no `id`, so it's attributed under the run id it was registered under.
+        # `run_code` names the run id `CodeMode` was registered under, not the wrapper's.
         assert seen['run_code'] == seen['code_mode'] != 'outer'
         assert seen['folded_tool'] is None
+
+    async def test_run_code_under_prefix_tools_is_attributed_to_the_wrapper(self) -> None:
+        """Under `PrefixTools`, `run_code` carries the wrapper's run id, the one `CodeMode`'s hooks see.
+
+        The run registers only `PrefixTools`, so that's the capability `CodeMode`'s code runs as.
+
+        Not a VCR test: `capability_id` is in-process run state, which a recorded provider exchange doesn't carry.
+        """
+        seen: dict[str, Any] = {}
+
+        @dataclass
+        class ProbingCodeMode(CodeMode[None]):
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                seen['hook'] = ctx.attributed_capability_id
+                [seen['registered']] = [
+                    run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, PrefixTools)
+                ]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen['run_code'] = next(t.capability_id for t in info.function_tools if t.name == 'run_code')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[PrefixTools(ProbingCodeMode(), prefix='sandboxed')],
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('go')
+
+        assert seen['run_code'] == seen['hook'] == seen['registered']
 
     # ---------------------------------------------------------------------------
     # Tool name sanitization
