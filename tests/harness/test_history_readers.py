@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import ast
 import re
-from functools import cache
 from pathlib import Path
+
+import pytest
+
+# Keep both scans on one worker so they share the parsed source trees.
+pytestmark = pytest.mark.xdist_group(name='history-readers')
 
 ROOT = Path(__file__).parents[2]
 SOURCES = [
@@ -87,8 +91,8 @@ ROLE_LINES: dict[str, str] = {
 }
 
 
-@cache
-def _modules() -> list[tuple[str, ast.Module]]:
+@pytest.fixture(scope='module')
+def modules() -> list[tuple[str, ast.Module]]:
     """Every module in `SOURCES`, parsed once for both tests."""
     return [
         (f'{source.name}/{path.relative_to(source).as_posix()}', ast.parse(path.read_text()))
@@ -97,10 +101,10 @@ def _modules() -> list[tuple[str, ast.Module]]:
     ]
 
 
-def _functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+def _functions(modules: list[tuple[str, ast.Module]]) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     return [
         (relative, node)
-        for relative, tree in _modules()
+        for relative, tree in modules
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
     ]
@@ -122,8 +126,8 @@ def _reads_history_as_text(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     return bool(_names(node) & _PART_NAMES)
 
 
-def test_every_reader_that_turns_a_history_into_text_is_listed() -> None:
-    found = {f'{path}:{node.name}' for path, node in _functions() if _reads_history_as_text(node)}
+def test_every_reader_that_turns_a_history_into_text_is_listed(modules: list[tuple[str, ast.Module]]) -> None:
+    found = {f'{path}:{node.name}' for path, node in _functions(modules) if _reads_history_as_text(node)}
 
     assert sorted(found - READERS.keys()) == [], (
         'A function turns messages into text. If it hands the text to a model, render the history with '
@@ -133,9 +137,9 @@ def test_every_reader_that_turns_a_history_into_text_is_listed() -> None:
     assert all(reason.strip() for reason in READERS.values()), 'Say why each listed reader is not one.'
 
 
-def test_no_unlisted_code_writes_a_role_line() -> None:
+def test_no_unlisted_code_writes_a_role_line(modules: list[tuple[str, ast.Module]]) -> None:
     found: set[str] = set()
-    for relative, tree in _modules():
+    for relative, tree in modules:
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.JoinedStr)

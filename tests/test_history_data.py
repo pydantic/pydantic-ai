@@ -201,8 +201,10 @@ def test_describe_cannot_give_a_part_the_applications_voice_or_a_role_the_reader
 
     with pytest.raises(UserError, match=f"`describe` gave a UserPromptPart the role '{role}'"):
         render_relabeled_history_as_data(
-            messages, tag=ENTRY, describe=lambda part: PartLabel(role=role, authority='none')
-        )  # pyright: ignore[reportArgumentType]
+            messages,
+            tag=ENTRY,
+            describe=lambda part: PartLabel(role=role, authority='none'),  # pyright: ignore[reportArgumentType]
+        )
 
 
 def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
