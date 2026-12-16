@@ -291,20 +291,27 @@ class InstrumentationSettings:
         for message in messages:
             match message:
                 case ModelRequest():
-                    result.extend(self._request_otel_messages(message))
+                    result.extend(self._request_otel_messages(message, mcp_url_ids))
                 case ModelResponse():
                     result.append(self._response_otel_message(message, sensitive_names))
                 case _:
                     assert_never(message)
         return result
 
-    def _request_otel_messages(self, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def _request_otel_messages(
+        self, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         otel_messages: list[_otel_messages.ChatMessage] = []
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
                 if hasattr(part, 'otel_message_parts'):
                     message_parts.extend(part.otel_message_parts(self))
+            for otel_part in message_parts:
+                # A capability whose id is derived from an MCP server's URL is masked here as it is in the request's
+                # tools and instructions.
+                if 'capability_id' in otel_part and otel_part['capability_id'] in mcp_url_ids:
+                    otel_part['capability_id'] = '[REDACTED]'
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
         return otel_messages

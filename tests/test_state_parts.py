@@ -7,10 +7,9 @@ request matcher doesn't check. The wire test maps the history through every adap
 
 from __future__ import annotations as _annotations
 
+import inspect
 import json
-import os
 import random
-import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -22,7 +21,7 @@ from pydantic import BaseModel, field_serializer
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext, _state_parts
-from pydantic_ai._state import RESTATE_AFTER, json_patch
+from pydantic_ai._state import RESTATE_AFTER, json_patch, json_text
 from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
     capability_statements,
@@ -75,8 +74,10 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr
-from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .function_model_prefix import COMPACTION_REWRITES_HISTORY, HOOK_REWRITES_REQUEST
 from .test_history_properties import MAPPER_CASES, MapperCase
+
+REWRITE_DROPS_EARLIER_STATEMENTS = "`on_change='rewrite'` leaves the earlier statements off the request"
 
 INLINE = ModelProfile(supports_inline_system_prompts=True)
 
@@ -189,6 +190,63 @@ def test_json_patch_operations_and_pointers():
     assert json_patch({}, {'a': '</state>'}) == (
         '[{"op":"add","path":"/a","value":"' + chr(92) + 'u003c/state' + chr(92) + 'u003e"}]'
     )
+
+
+class _CountedStr(str):
+    """A string that counts how often it's compared, to count the comparisons a JSON Patch makes."""
+
+    comparisons: ClassVar[int] = 0
+
+    def __eq__(self, other: object) -> bool:
+        _CountedStr.comparisons += 1
+        return str.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    __hash__ = str.__hash__
+
+
+def test_json_patch_compares_each_leaf_once():
+    """A change deep in a large value costs one comparison per leaf, not one per leaf per ancestor."""
+    depth, width = 50, 20
+
+    def nested(leaf: str) -> list[Any]:
+        value: list[Any] = [_CountedStr(leaf)]
+        for level in range(depth):
+            value = [*(_CountedStr(f'{level}.{index}') for index in range(width)), value]
+        return value
+
+    old, new = nested('old'), nested('new')
+    _CountedStr.comparisons = 0
+    patch = json_patch(old, new)
+    assert json.loads(patch) == [{'op': 'replace', 'path': f'/{width}' * depth + '/0', 'value': 'new'}]
+    assert _CountedStr.comparisons == depth * width + 1
+
+
+def test_json_patch_replaces_a_value_too_deep_to_walk_whole():
+    """A value nested deeper than the remaining stack can walk is replaced at the root, rather than failing the run."""
+
+    def nested(leaf: int) -> list[Any]:
+        value: list[Any] = [leaf]
+        for _ in range(200):
+            value = [value]
+        return value
+
+    old, new = nested(1), nested(2)
+    assert json_patch(old, new) == json_text([{'op': 'replace', 'path': '/0' * 200 + '/0', 'value': 2}])
+
+    recursion_limit = sys.getrecursionlimit()
+    # Leave the walk less stack than the value is deep.
+    sys.setrecursionlimit(len(inspect.stack(0)) + 100)
+    try:
+        whole = json_patch(old, new)
+        cut = json_patch(old, new, limit=10)
+    finally:
+        sys.setrecursionlimit(recursion_limit)
+    assert whole == json_text([{'op': 'replace', 'path': '', 'value': new}])
+    # The whole value is still held to the limit.
+    assert cut is None
 
 
 # --- Agents with state -------------------------------------------------------------------------------------------
@@ -623,6 +681,7 @@ async def test_rewrite_leaves_the_earlier_statements_off_the_request():
     assert texts[:2] == ['One', 'Two']
 
 
+@pytest.mark.moves_cache_prefix(reason=REWRITE_DROPS_EARLIER_STATEMENTS)
 async def test_a_key_that_switches_to_rewrite_is_stated_again_and_its_earlier_statements_dropped():
     received = Received()
     deps = Deps({'a': 1})
@@ -657,6 +716,7 @@ async def test_a_key_that_switches_to_rewrite_is_stated_again_and_its_earlier_st
     assert len(records(fourth.all_messages())) == 3
 
 
+@pytest.mark.moves_cache_prefix(reason=REWRITE_DROPS_EARLIER_STATEMENTS)
 async def test_rewrite_of_a_withdrawn_key_sends_nothing():
     received = Received()
     agent = state_agent(received, on_change='rewrite')
@@ -1232,7 +1292,7 @@ def test_a_state_part_subclass_cannot_add_fields():
     assert Described(key='k', content='v', source=UserSource()).label == 'described'
 
 
-@pytest.mark.moves_cache_prefix(reason="`on_change='rewrite'` leaves the earlier statements off the request")
+@pytest.mark.moves_cache_prefix(reason=REWRITE_DROPS_EARLIER_STATEMENTS)
 async def test_a_kind_this_process_has_not_imported_is_sent_as_the_kind_itself_was():
     """A process without the `StatePart` subclass loads its statements as unknown parts, and sends them the same way.
 
@@ -1551,6 +1611,7 @@ class _KeepFirstAndLatestRequests(AbstractCapability[Any]):
         return request_context
 
 
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
 async def test_a_rewrite_withdrawal_a_hook_prunes_from_the_request_does_not_revive_the_value_it_withdrew():
     received = Received()
     deps = Deps('the old value')
@@ -1574,6 +1635,7 @@ async def test_a_rewrite_withdrawal_a_hook_prunes_from_the_request_does_not_revi
     assert [part.text for part in records(third.all_messages())] == ['the old value', None]
 
 
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
 @pytest.mark.parametrize('on_change', ['append', 'rewrite'])
 async def test_a_latest_statement_a_hook_drops_with_its_request_is_stated_again_in_full(
     on_change: Literal['append', 'rewrite'],
@@ -1607,6 +1669,7 @@ async def test_a_latest_statement_a_hook_drops_with_its_request_is_stated_again_
     assert len(records(again.all_messages())) == len(records(messages))
 
 
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
 async def test_a_hook_that_redacts_a_key_it_keeps_has_the_last_word_when_another_drops_its_latest_statement():
     received = Received()
     deps = Deps('the secret is 1')
@@ -1622,6 +1685,7 @@ async def test_a_hook_that_redacts_a_key_it_keeps_has_the_last_word_when_another
     assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[-1])
 
 
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
 async def test_trimming_the_only_redacted_request_does_not_restate_the_original_value():
     received = Received()
     deps = Deps('public')
@@ -1896,6 +1960,7 @@ async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_th
     assert [part.text for part in records(result.all_messages())] == ['the secret is 0']
 
 
+@pytest.mark.moves_cache_prefix(reason=REWRITE_DROPS_EARLIER_STATEMENTS)
 @pytest.mark.parametrize('withdrawn_before', [False, True])
 async def test_a_key_withdrawn_as_it_switches_to_rewrite_takes_its_earlier_values_off_the_request(
     withdrawn_before: bool,
@@ -2496,42 +2561,35 @@ def test_a_set_value_is_stated_in_sorted_order():
     assert first.value == second.value
 
 
-_NESTED_SETS_SCRIPT = """
-from dataclasses import dataclass
-from pydantic import BaseModel
-from pydantic_ai._state_parts import statement_content
-
-class Model(BaseModel):
+class _TaggedModel(BaseModel):
     tags: set[str]
 
+
 @dataclass
-class Data:
+class _TaggedData:
     tags: frozenset[str]
 
-content = statement_content({'model': Model(tags=set('abcdefghij')), 'data': [Data(tags=frozenset('klmnopqrst'))]})
-print(content.content)
-"""
 
-
-def _nested_sets_content(hash_seed: int) -> str:
-    result = subprocess.run(
-        [sys.executable, '-c', _NESTED_SETS_SCRIPT],
-        env={
-            **{key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
-            'PYTHONHASHSEED': str(hash_seed),
-        },
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return result.stdout
-
-
-@pytest.mark.subprocess(reason='a set iterates in a hash-seed order that only a fresh process can change')
 def test_sets_nested_in_models_and_dataclasses_are_stated_in_sorted_order():
     """A set inside a model or dataclass is sorted too, so a replay in another process (another hash seed) states the
     same content."""
-    assert _nested_sets_content(3) == _nested_sets_content(5) == _nested_sets_content(0)
+    tags = [_CollidingStr(tag) for tag in ('b', 'a', 'c')]
+    forwards: set[str] = set(tags)
+    backwards: set[str] = set(reversed(tags))
+    assert list(forwards) != list(backwards)
+
+    def content(model_tags: set[str], data_tags: set[str]) -> str:
+        # `model_construct` keeps the colliding strings, which validation would make plain ones.
+        model = _TaggedModel.model_construct(tags=model_tags)
+        stated = statement_content({'model': model, 'data': [_TaggedData(tags=frozenset(data_tags))]})
+        assert isinstance(stated, StructuredContent)
+        return stated.content
+
+    assert (
+        content(forwards, backwards)
+        == content(backwards, forwards)
+        == snapshot('{"model":{"tags":["a","b","c"]},"data":[{"tags":["a","b","c"]}]}')
+    )
 
 
 def test_a_json_only_serializer_applies_to_a_model_in_a_stated_value():

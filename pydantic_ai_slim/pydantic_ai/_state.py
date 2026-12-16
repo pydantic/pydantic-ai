@@ -151,10 +151,17 @@ def json_patch(old: Any, new: Any, *, limit: int | None = None) -> str | None:
     With a `limit`, it's `None` once the patch would be longer than `limit` characters: generation stops as soon as the
     operations so far add up to more than that, so a patch that repeats a long pointer over many changed elements costs
     no more than the full value it would be stated instead of.
+
+    Each node of the two values is visited once. A value nested too deeply to walk on the remaining stack is replaced
+    whole, at the root.
     """
     patch = _Patch(limit=limit)
     try:
-        _diff(old, new, '', patch)
+        try:
+            _diff(old, new, '', patch)
+        except RecursionError:
+            patch = _Patch(limit=limit)
+            patch.add({'op': 'replace', 'path': '', 'value': new})
     except _PatchTooLong:
         return None
     return json_text(patch.operations)
@@ -180,27 +187,22 @@ class _Patch:
         self.operations.append(operation)
 
 
-def _same(a: Any, b: Any) -> bool:
-    """Whether two JSON values are equal, with `1`, `1.0` and `True` all different."""
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)  # pyright: ignore[reportUnknownVariableType]
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(map(_same, a, b))  # pyright: ignore[reportUnknownArgumentType]
-    return type(a) is type(b) and a == b  # pyright: ignore[reportUnknownArgumentType]
-
-
 def _pointer(parent: str, token: str | int) -> str:
     return f'{parent}/{str(token).replace("~", "~0").replace("/", "~1")}'
 
 
 def _diff(old: Any, new: Any, path: str, patch: _Patch) -> None:
-    if _same(old, new):
-        return
+    """Add the operations that turn `old` into `new` at `path`, none when they're equal.
+
+    Two containers of the same kind are recursed into rather than compared first, so equal subtrees add nothing and
+    every node is compared once, not once per ancestor. Other values are equal only with the same type, so `1`, `1.0`
+    and `True` all differ.
+    """
     if isinstance(old, dict) and isinstance(new, dict):
         _diff_object(old, new, path, patch)  # pyright: ignore[reportUnknownArgumentType]
     elif isinstance(old, list) and isinstance(new, list):
         _diff_array(old, new, path, patch)  # pyright: ignore[reportUnknownArgumentType]
-    else:
+    elif type(old) is not type(new) or old != new:  # pyright: ignore[reportUnknownArgumentType]
         patch.add({'op': 'replace', 'path': path, 'value': new})
 
 

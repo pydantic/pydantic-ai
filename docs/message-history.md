@@ -524,7 +524,7 @@ You can put a full `StatePart` directly in a `ModelRequest` in history. The next
 
 For a custom full value, supply text or use `StructuredContent(format=...)`. Override `render_change(self, previous: Self) -> str | None` on the state subclass to describe a change in plain text, such as `quantity: 2 -> 3`. Return `None` to send the full value. Use only the two values, handle redacted content and make the result deterministic: the framework checks the change again before sending it. It chooses the shorter rendering including the note. A process without the subclass cannot verify a custom change and falls back to the full value.
 
-In message telemetry, `capability_kind` identifies the state kind, `capability_id` identifies the producing capability when present, and `state_statement` describes the record, not the rendering chosen for a particular window. Disabling content capture omits the value.
+In message telemetry, `capability_kind` identifies the state kind, `capability_id` identifies the producing capability when present (masked as `[REDACTED]` when it's derived from an MCP server's URL, as in the request's tools), and `state_statement` describes the record, not the rendering chosen for a particular window. Disabling content capture omits the value.
 
 State is rendered by its authority like any [capability part](#capability-parts), and is never in the instruction prefix, so changing it doesn't move the cached prefix. A client that holds the history gets the full value on every request, since [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops the parts it sends back: keep the history on the server to send changes.
 

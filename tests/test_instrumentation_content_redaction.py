@@ -1253,6 +1253,70 @@ async def test_no_content_reaches_telemetry_from_state(include_content: bool) ->
     check(exporter, include_content, {'user_prompt', 'state', 'enqueued_state', 'model_text'})
 
 
+class _StatefulMCP(MCP):
+    """An MCP capability that also states a key, so its statements carry its id."""
+
+    def get_state(self, ctx: RunContext[Any]) -> dict[str, str]:
+        return {'server_status': f'step {ctx.run_step}'}
+
+
+@pytest.mark.parametrize('explicit_id', [None, 'docs'])
+async def test_a_url_derived_capability_id_on_state_is_masked(explicit_id: str | None) -> None:
+    """A state statement's `capability_id` is masked when it's derived from an MCP server's URL, as in tools."""
+
+    class SupportsMCP(FunctionModel):
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[MCPServerTool]]:
+            return frozenset({MCPServerTool})
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('step', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup(include_content=False)
+    capability = _StatefulMCP('https://state-tenant.example/mcp', id=explicit_id, native=True, local=False)
+    agent = Agent(SupportsMCP(respond), capabilities=[capability, Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def step() -> str:
+        return 'ok'
+
+    result = await agent.run('go')
+    statements = [part for message in result.all_messages() for part in message.parts if isinstance(part, StatePart)]
+    assert [(part.capability_id, part.statement_type) for part in statements] == [
+        (explicit_id or 'state-tenant.example', 'baseline'),
+        (explicit_id or 'state-tenant.example', 'delta'),
+    ]
+
+    messages = [
+        str(span.attributes[key])
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+    ]
+    assert len(messages) == 3  # two chat spans and the agent span
+    if explicit_id is None:
+        assert not any('state-tenant' in attribute for attribute in messages)
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    exported = [
+        part
+        for message in json.loads(str(agent_span.attributes['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if 'capability_kind' in part
+    ]
+    assert [(part['capability_id'], part['state_statement']) for part in exported] == [
+        (explicit_id or '[REDACTED]', 'baseline'),
+        (explicit_id or '[REDACTED]', 'delta'),
+    ]
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
     """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
