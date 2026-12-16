@@ -128,6 +128,13 @@ ROLE_SITES: dict[Site, str] = {
         "the framework's fixed note about a lookalike block; it names the sealed tag and the author it derived, "
         'never the lookalike text'
     ),
+    # Handing a conversation to another model as data.
+    (CORE + '_history_data.py', '_finished', ROLE_LITERAL): (
+        'the `role` attribute of an escaped data element in a history handed to another model, not a role on the '
+        "wire; it is `'system'` only for a system prompt, or an instruction or capability part at 'operator', and only "
+        "when the caller passes `include_system`, and a `describe` relabeling can't give it (`_relabeled` refuses any "
+        'role outside `PartRole`)'
+    ),
     # Sampling for an MCP server.
     (CORE + '_mcp.py', 'map_from_mcp_params', SYSTEM_PART): (
         "UNVERIFIED: an MCP server's own `systemPrompt` for the sampling completion it asked for, run on the "
