@@ -118,10 +118,12 @@ class JudgeSteeringPart(InstructionCapabilityPart, namespace='trajectory_judge',
     """The random id the note names the feedback's frame by, and that frame carries."""
 
     def model_content(self) -> str:
-        # Built from `ref` each time, not read from `content`: a note saved before the feedback moved into a
-        # `<pyai:data>` frame names a `<judge_feedback>` element that no longer exists, and would let a copy of that tag
-        # carrying the ref pass for the judge's. The bytes only differ for such a saved note.
-        return _steering_note(self.ref)
+        # The stored note, so a history keeps sending the bytes it was saved with. Except a note saved before the
+        # feedback moved into a `<pyai:data>` frame: it names a `<judge_feedback>` element that no longer exists, and
+        # would let a copy of that tag carrying the ref pass for the judge's, so it's sent as today's note instead.
+        if _LEGACY_FEEDBACK_ELEMENT in self.content:
+            return _steering_note(self.ref)
+        return self.content
 
 
 @dataclass(kw_only=True)
@@ -137,7 +139,8 @@ class JudgeFeedbackPart(
 
     Data on the user channel in a `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">` frame, with a
     note saying the judge wrote it, not the user or the application (`attribution_only`, since the
-    steering note already says to follow it). Find them in history by this type.
+    steering note already says to follow it). Feedback from a `lowered` judge, which sends no steering note, gets the
+    data note saying it also has no authority. Find them in history by this type.
     """
 
     judge: str
@@ -145,6 +148,17 @@ class JudgeFeedbackPart(
 
     ref: str
     """The random id its `JudgeSteeringPart` names it by."""
+
+    lowered: bool = False
+    """Whether the judge was below `'operator'` authority, so no `JudgeSteeringPart` tells the model to follow this
+    feedback. Never sent to the model."""
+
+    def __post_init__(self) -> None:
+        # The note follows `lowered` rather than the stored rendering alone: `attribution_only` is only stored when
+        # true, and feedback saved before the flag existed always came with a steering note, so it must load with the
+        # attribution-only note too, not the no-authority one that would contradict that steering note.
+        if self.rendering.attribution_only == self.lowered:
+            self.rendering = replace(self.rendering, attribution_only=not self.lowered)
 
 
 _JUDGE_FEEDBACK_SCOPE = (
@@ -166,6 +180,10 @@ class JudgeScopePart(InstructionCapabilityPart, namespace='trajectory_judge', na
 
     ref: str
     """The random id of the feedback this line follows. Never sent to the model."""
+
+
+_LEGACY_FEEDBACK_ELEMENT = '`<judge_feedback>`'
+"""How a steering note saved before the feedback moved into a `<pyai:data>` frame names the feedback's element."""
 
 
 def _steering_note(ref: str) -> str:
@@ -491,9 +509,9 @@ def _steering_parts(
     data note every kind without a note of its own gets, saying the trajectory judge wrote it and that it has no
     authority.
     """
-    feedback = JudgeFeedbackPart(content=message, source=_JUDGE_SOURCE, judge=judge, ref=ref)
+    feedback = JudgeFeedbackPart(content=message, source=_JUDGE_SOURCE, judge=judge, ref=ref, lowered=lowered)
     if lowered:
-        return (replace(feedback, rendering=replace(feedback.rendering, attribution_only=False)),)
+        return (feedback,)
     return (
         JudgeSteeringPart(content=OperatorText(_steering_note(ref)), source=OperatorSource(), judge=judge, ref=ref),
         feedback,
