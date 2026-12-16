@@ -4640,6 +4640,23 @@ def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
     assert raised.value is activity_error
 
 
+@pytest.mark.parametrize('file_index', [0, 1])
+def test_payload_converter_distinguishes_an_upload_from_its_identical_mapping(file_index: int):
+    """A digest matches both siblings. Only the recorded position identifies the upload."""
+    upload = UploadedFile('file-1', 'openai')
+    mapping = TypeAdapter(UploadedFile).dump_python(upload, mode='json')
+    items = [upload, mapping] if file_index == 0 else [mapping, upload]
+    converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
+    payload = converter.to_payload(_ToolReturn(result={'items': items}))
+    assert payload is not None
+    wire = json.loads(payload.data)
+    assert wire['result']['items'] == [mapping, mapping]
+    assert wire['file_positions'] == [['result', 'items', file_index]]
+    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result['items']
+    assert loaded[file_index] == upload
+    assert loaded[1 - file_index] == mapping
+
+
 def test_payload_converter_decodes_journal_entries_written_before_records():
     """A tool-call result an earlier worker journaled has no file record, and decodes like other such history.
 
