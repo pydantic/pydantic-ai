@@ -16,7 +16,7 @@ from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
-from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
+from ..._tool_search import _NO_MATCHES_MESSAGE, TOOL_SEARCH_KIND  # pyright: ignore[reportPrivateUsage]
 from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
 from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
@@ -47,7 +47,6 @@ from ...messages import (
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
-    NativeToolSearchReturnPart,
     SpeechPart,
     SystemPromptPart,
     TextContent,
@@ -4047,10 +4046,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                         ),
                     )
                 )
-        elif isinstance(part, NativeToolSearchReturnPart):
-            assistant_content_params.append(
-                build_tool_search_replay_block(part, tool_use_id, map_context.declared_tool_names)
-            )
+        elif part.tool_kind == TOOL_SEARCH_KIND.id:
+            if block := build_tool_search_replay_block(part, tool_use_id, map_context.declared_tool_names):
+                assistant_content_params.append(block)
         elif part.tool_name.startswith(MCPServerTool.kind) and isinstance(part.content, dict):  # pragma: no branch
             mcp_content = cast(
                 'dict[str, Any]',

@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
@@ -72,6 +73,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, WebSearchTool
@@ -92,7 +94,7 @@ from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .cassette_utils import request_json
-from .conftest import RequestCapture, iter_message_parts, message, message_part, try_import
+from .conftest import IsDatetime, IsStr, RequestCapture, iter_message_parts, message, message_part, try_import
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 from .models.conftest import content_blocks
 
@@ -145,7 +147,6 @@ with try_import() as anthropic_available:
         BetaUsage,
     )
     from anthropic.types.beta.beta_server_tool_use_block import BetaDirectCaller
-    from anthropic.types.beta.beta_tool_search_tool_result_error import BetaToolSearchToolResultError
 
     from pydantic_ai.models.anthropic import (
         AnthropicModel,
@@ -2150,6 +2151,209 @@ async def test_anthropic_native_tool_search_regex_strategy(
     assert vcr.interactions[0].response.status == 200
 
 
+@pytest.mark.vcr
+@pytest.mark.parametrize('stream', [False, True])
+async def test_anthropic_native_tool_search_error(
+    allow_model_requests: None, anthropic_api_key: str, stream: bool, vcr: Cassette
+) -> None:
+    """A search error Anthropic reports, here an invalid regex, maps to a failed `NativeToolReturnPart`.
+
+    A follow-up run from that history replays it as the same error block, which Anthropic accepts.
+    """
+    pytest.importorskip('anthropic')
+
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
+
+    @agent.tool_plain(defer_loading=True)
+    def get_exchange_rate(from_currency: str, to_currency: str) -> str:  # pragma: no cover
+        """Look up the current exchange rate between two currencies."""
+        return f'1 {from_currency} = 0.92 {to_currency}'
+
+    async def consume_events(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    result = await agent.run(
+        'Search for tools once using exactly the regex pattern `(`, unmodified. '
+        'Then report what the search returned, without searching again.',
+        event_stream_handler=consume_events if stream else None,
+    )
+    assert (
+        result.all_messages()
+        == snapshot(
+            {
+                False: [
+                    ModelRequest(
+                        parts=[
+                            UserPromptPart(
+                                content='Search for tools once using exactly the regex pattern `(`, unmodified. Then report what the search returned, without searching again.',
+                                timestamp=IsDatetime(),
+                            )
+                        ],
+                        timestamp=IsDatetime(),
+                        run_id=IsStr(),
+                        conversation_id=IsStr(),
+                    ),
+                    ModelResponse(
+                        parts=[
+                            NativeToolSearchCallPart(
+                                args={'queries': ['(']},
+                                tool_call_id='srvtoolu_01E5DWPCwz7UrvQnToo75qi5',
+                                provider_name='anthropic',
+                                provider_details={'strategy': 'regex'},
+                            ),
+                            NativeToolReturnPart(
+                                tool_name='tool_search',
+                                content={
+                                    'error_code': 'invalid_tool_input',
+                                    'error_message': 'Invalid regular expression pattern: missing ): (',
+                                },
+                                tool_call_id='srvtoolu_01E5DWPCwz7UrvQnToo75qi5',
+                                tool_kind='tool-search',
+                                timestamp=IsDatetime(),
+                                outcome='failed',
+                                provider_name='anthropic',
+                                provider_details={
+                                    'error_code': 'invalid_tool_input',
+                                    'error_message': 'Invalid regular expression pattern: missing ): (',
+                                },
+                            ),
+                            TextPart(
+                                content="""\
+I ran the search once with the pattern `(`, unmodified. It failed with the error "Invalid tool input for tool_search_tool_regex" and returned no tools.
+
+The likely cause is that `(` is an unbalanced parenthesis, so it isn't a valid Python regex. You asked for one search with that exact pattern, so I didn't try again. A pattern like `\\(` would match a literal parenthesis.\
+"""
+                            ),
+                        ],
+                        usage=RequestUsage(
+                            details={
+                                'input_tokens': 1521,
+                                'output_tokens': 190,
+                                'cache_creation_input_tokens': 0,
+                                'cache_read_input_tokens': 0,
+                            },
+                            input_tokens=1521,
+                            output_tokens=190,
+                            cost=Decimal('0.004942'),
+                        ),
+                        model_name='claude-sonnet-5-5',
+                        model_id='anthropic:claude-sonnet-5-5',
+                        timestamp=IsDatetime(),
+                        provider_name='anthropic',
+                        provider_url='https://api.anthropic.com',
+                        provider_details={'finish_reason': 'end_turn'},
+                        provider_response_id='msg_011Ci4UiT2FtXbrVYUgppxS8',
+                        finish_reason='stop',
+                        run_id=IsStr(),
+                        conversation_id=IsStr(),
+                    ),
+                ],
+                True: [
+                    ModelRequest(
+                        parts=[
+                            UserPromptPart(
+                                content='Search for tools once using exactly the regex pattern `(`, unmodified. Then report what the search returned, without searching again.',
+                                timestamp=IsDatetime(),
+                            )
+                        ],
+                        timestamp=IsDatetime(),
+                        run_id=IsStr(),
+                        conversation_id=IsStr(),
+                    ),
+                    ModelResponse(
+                        parts=[
+                            NativeToolSearchCallPart(
+                                args={'queries': ['(']},
+                                tool_call_id='srvtoolu_01RNsdm6DZMM9rbrSeVkCp2A',
+                                provider_name='anthropic',
+                                provider_details={'strategy': 'regex'},
+                            ),
+                            NativeToolReturnPart(
+                                tool_name='tool_search',
+                                content={
+                                    'error_code': 'invalid_tool_input',
+                                    'error_message': 'Invalid regular expression pattern: missing ): (',
+                                },
+                                tool_call_id='srvtoolu_01RNsdm6DZMM9rbrSeVkCp2A',
+                                tool_kind='tool-search',
+                                timestamp=IsDatetime(),
+                                outcome='failed',
+                                provider_name='anthropic',
+                                provider_details={
+                                    'error_code': 'invalid_tool_input',
+                                    'error_message': 'Invalid regular expression pattern: missing ): (',
+                                },
+                            ),
+                            TextPart(
+                                content="""\
+I searched once with the pattern `(`, exactly as you gave it. The search didn't run. The tool returned the error "Invalid tool input for tool_search_tool_regex."
+
+The likely cause is that `(` is an unbalanced parenthesis, so it isn't a valid Python regex. It opens a capture group that never closes. I didn't search again, as you asked, so I have no tool results to report. A valid version would be `\\(`, which matches a literal parenthesis, but I haven't tried it.\
+"""
+                            ),
+                        ],
+                        usage=RequestUsage(
+                            details={
+                                'input_tokens': 1521,
+                                'output_tokens': 217,
+                                'cache_creation_input_tokens': 0,
+                                'cache_read_input_tokens': 0,
+                            },
+                            input_tokens=1521,
+                            output_tokens=217,
+                            cost=Decimal('0.005212'),
+                        ),
+                        model_name='claude-sonnet-5-5',
+                        model_id='anthropic:claude-sonnet-5-5',
+                        timestamp=IsDatetime(),
+                        provider_name='anthropic',
+                        provider_url='https://api.anthropic.com',
+                        provider_details={'finish_reason': 'end_turn'},
+                        provider_response_id='msg_011Ci4UimocAztU6Ci19z5n8',
+                        finish_reason='stop',
+                        run_id=IsStr(),
+                        conversation_id=IsStr(),
+                    ),
+                ],
+            }
+        )[stream]
+    )
+    otel_responses = [
+        otel_part
+        for otel_message in InstrumentationSettings().messages_to_otel_messages(result.all_messages())
+        for otel_part in otel_message['parts']
+        if otel_part['type'] == 'tool_call_response'
+    ]
+    assert otel_responses == snapshot(
+        [
+            {
+                'type': 'tool_call_response',
+                'id': IsStr(),
+                'name': 'tool_search',
+                'builtin': True,
+                'result': {
+                    'error_code': 'invalid_tool_input',
+                    'error_message': 'Invalid regular expression pattern: missing ): (',
+                },
+            }
+        ]
+    )
+
+    await agent.run('Thanks.', message_history=result.all_messages())
+    replayed = request_json(vcr.requests[-1])
+    assert content_blocks(replayed, 'tool_search_tool_result') == snapshot(
+        [
+            {
+                'tool_use_id': IsStr(),
+                'type': 'tool_search_tool_result',
+                'content': {'type': 'tool_search_tool_result_error', 'error_code': 'invalid_tool_input'},
+            }
+        ]
+    )
+
+
 async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_requests: None):
     """History replay must re-emit the exact server-tool variant the provider used —
     downgrading `tool_search_tool_regex` to `tool_search_tool_bm25` on a resend would
@@ -3855,23 +4059,50 @@ async def test_live_fallback_failover_capability_load_and_recovery(
         assert revealed.get('defer_loading') is True
 
 
-def test_anthropic_tool_search_result_error_block_mapping():
-    """An error result block (no `tool_references`) produces a
-    `NativeToolReturnPart` without discovered tools in its metadata."""
+@pytest.mark.parametrize(
+    ('content', 'expected'),
+    [
+        pytest.param(
+            {
+                'type': 'tool_search_tool_search_result',
+                'tool_references': [{'type': 'tool_reference', 'tool_name': 'get_weather'}],
+            },
+            snapshot(
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': [{'name': 'get_weather'}]},
+                    tool_call_id='srv_1',
+                    timestamp=IsDatetime(),
+                    provider_name='anthropic',
+                )
+            ),
+            id='result',
+        ),
+        pytest.param(
+            {'type': 'tool_search_tool_result_error', 'error_code': 'unavailable', 'error_message': 'temporary outage'},
+            snapshot(
+                NativeToolReturnPart(
+                    tool_name='tool_search',
+                    content={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+                    tool_call_id='srv_1',
+                    tool_kind='tool-search',
+                    timestamp=IsDatetime(),
+                    outcome='failed',
+                    provider_name='anthropic',
+                    provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+                )
+            ),
+            id='error',
+        ),
+    ],
+)
+def test_anthropic_tool_search_result_block_mapping(content: dict[str, Any], expected: ModelResponsePart) -> None:
+    """A search result maps to a typed return, and a search error to a failed base return that keeps the kind."""
     pytest.importorskip('anthropic')
 
-    error_block = BetaToolSearchToolResultBlock(
-        tool_use_id='srv_err',
-        type='tool_search_tool_result',
-        content=BetaToolSearchToolResultError(
-            error_code='unavailable',
-            error_message='unavailable',
-            type='tool_search_tool_result_error',
-        ),
+    block = BetaToolSearchToolResultBlock.model_validate(
+        {'tool_use_id': 'srv_1', 'type': 'tool_search_tool_result', 'content': content}
     )
-    part = map_tool_search_tool_result_block(error_block, 'anthropic')
-    assert part.tool_name == 'tool_search'
-    assert part.metadata is None
+    assert map_tool_search_tool_result_block(block, 'anthropic') == expected
 
 
 def test_anthropic_custom_replay_blocks_malformed_content():
@@ -3888,34 +4119,191 @@ def test_anthropic_custom_replay_blocks_malformed_content():
     assert refs is None and message is None
 
 
-def test_anthropic_build_tool_search_replay_block_error_branch():
-    """Replay reconstruction must round-trip an error result that the parse-time
-    mapper stashed on `provider_details` back into the `tool_search_tool_result_error`
-    inner block — otherwise a transient provider error on turn N would silently
-    flip into a fake successful empty-search on turn N+1's resend.
+_SEARCH_ERROR_BLOCK = {
+    'tool_use_id': 'srv_err',
+    'type': 'tool_search_tool_result',
+    'content': {'type': 'tool_search_tool_result_error', 'error_code': 'unavailable'},
+}
 
-    The Anthropic SDK's `BetaToolSearchToolResultErrorParam` carries only `error_code`
-    on the wire (no `error_message`), so the message stashed on `provider_details`
-    is observability-only — verified separately in
-    `test_anthropic_tool_search_result_error_block_mapping`.
+
+@pytest.mark.parametrize(
+    ('return_part', 'expected'),
+    [
+        pytest.param(
+            NativeToolReturnPart(
+                tool_name=ToolSearchTool.kind,
+                content={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+                tool_call_id='srv_err',
+                tool_kind='tool-search',
+                outcome='failed',
+                provider_name='anthropic',
+                provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+            ),
+            _SEARCH_ERROR_BLOCK,
+            id='failed',
+        ),
+        pytest.param(
+            NativeToolSearchReturnPart(
+                provider_name='anthropic',
+                tool_call_id='srv_err',
+                content={'discovered_tools': []},
+                provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+            ),
+            _SEARCH_ERROR_BLOCK,
+            id='legacy',
+        ),
+        pytest.param(
+            NativeToolReturnPart(
+                tool_name=ToolSearchTool.kind,
+                content='redacted',
+                tool_call_id='srv_err',
+                tool_kind='tool-search',
+                outcome='failed',
+                provider_name='anthropic',
+            ),
+            None,
+            id='failed-without-error-code',
+        ),
+    ],
+)
+def test_anthropic_build_tool_search_replay_block_error_branch(
+    return_part: NativeToolReturnPart, expected: dict[str, Any] | None
+) -> None:
+    """A search error replays as the error block it came from, never as an empty successful search.
+
+    History recorded before failed searches became failed returns keeps the error in
+    `provider_details` of a successful typed return, and must replay the same way. The wire
+    error block carries only `error_code`. A failed return without one doesn't render a block.
     """
     pytest.importorskip('anthropic')
 
-    return_part = NativeToolSearchReturnPart(
-        provider_name='anthropic',
-        tool_call_id='srv_err',
-        content={'discovered_tools': []},
-        provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+    assert build_tool_search_replay_block(return_part, 'srv_err', declared_tool_names=set()) == expected
+
+
+def test_legacy_tool_search_error_return_loads_as_typed_return() -> None:
+    """Stored history with a search error on a successful typed return still loads as that typed return."""
+    legacy = ModelResponse(
+        parts=[
+            NativeToolSearchReturnPart(
+                provider_name='anthropic',
+                tool_call_id='srv_err',
+                content={'discovered_tools': []},
+                provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+            )
+        ]
     )
-    block = build_tool_search_replay_block(return_part, 'srv_err', declared_tool_names=set())
-    assert block == {
-        'tool_use_id': 'srv_err',
-        'type': 'tool_search_tool_result',
-        'content': {
-            'type': 'tool_search_tool_result_error',
-            'error_code': 'unavailable',
-        },
-    }
+    [loaded] = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([legacy]))
+    assert loaded == legacy
+
+
+async def test_failed_native_search_replays_as_failed_local_search() -> None:
+    """A failed native search sent to a model without native search replays as a failed local `search_tools` exchange."""
+    received: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.extend(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[ToolSearch()])
+
+    @agent.tool_plain(defer_loading=True)
+    def get_exchange_rate(from_currency: str, to_currency: str) -> str:  # pragma: no cover
+        return f'1 {from_currency} = 0.92 {to_currency}'
+
+    error = {'error_code': 'invalid_tool_input', 'error_message': 'Invalid regular expression pattern: missing ): ('}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='find a rate tool')]),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['(']},
+                    tool_call_id='srv_1',
+                    provider_name='anthropic',
+                    provider_details={'strategy': 'regex'},
+                ),
+                NativeToolReturnPart(
+                    tool_name=ToolSearchTool.kind,
+                    content=error,
+                    tool_call_id='srv_1',
+                    tool_kind='tool-search',
+                    outcome='failed',
+                    provider_name='anthropic',
+                    provider_details=error,
+                ),
+                TextPart(content='The search failed.'),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+    await agent.run('try again', message_history=history)
+
+    assert received[1:4] == snapshot(
+        [
+            ModelResponse(
+                parts=[ToolSearchCallPart(args={'queries': ['(']}, tool_call_id='srv_1')],
+                timestamp=IsDatetime(),
+                provider_name='anthropic',
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='search_tools',
+                        content={
+                            'error_code': 'invalid_tool_input',
+                            'error_message': 'Invalid regular expression pattern: missing ): (',
+                        },
+                        tool_call_id='srv_1',
+                        tool_kind='tool-search',
+                        timestamp=IsDatetime(),
+                        outcome='failed',
+                    )
+                ]
+            ),
+            ModelResponse(
+                parts=[TextPart(content='The search failed.')], timestamp=IsDatetime(), provider_name='anthropic'
+            ),
+        ]
+    )
+
+
+async def test_anthropic_map_message_drops_failed_search_without_error_code() -> None:
+    """A failed search return without an error code doesn't render a result block, so its call is dropped as unpaired."""
+    pytest.importorskip('anthropic')
+
+    model = AnthropicModel(
+        'claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(()))
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='find a weather tool')]),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['weather']}, tool_call_id='srv_1', provider_name='anthropic'
+                ),
+                NativeToolReturnPart(
+                    tool_name=ToolSearchTool.kind,
+                    content='redacted',
+                    tool_call_id='srv_1',
+                    tool_kind='tool-search',
+                    outcome='failed',
+                    provider_name='anthropic',
+                ),
+                TextPart(content='The search failed.'),
+            ],
+            provider_name='anthropic',
+        ),
+        ModelRequest(parts=[UserPromptPart(content='ok')]),
+    ]
+    params = ModelRequestParameters(native_tools=[ToolSearchTool()], allow_text_output=True)
+    _system, anthropic_messages = await model._map_message(history, params, AnthropicModelSettings())  # pyright: ignore[reportPrivateUsage]
+
+    assert anthropic_messages == snapshot(
+        [
+            {'role': 'user', 'content': [{'text': 'find a weather tool', 'type': 'text'}]},
+            {'role': 'assistant', 'content': [{'text': 'The search failed.', 'type': 'text'}]},
+            {'role': 'user', 'content': [{'text': 'ok', 'type': 'text'}]},
+        ]
+    )
 
 
 def test_openai_map_tool_search_call_unit():

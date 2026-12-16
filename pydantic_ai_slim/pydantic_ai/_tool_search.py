@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NotRequired, assert_never
 
 import pydantic
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from . import messages as _messages
 
@@ -474,7 +474,7 @@ def _synthesize_local_response(
             unanswered_call_ids[part.tool_call_id] = None
             translated_call_ids.add(part.tool_call_id)
             changed = True
-        elif isinstance(part, NativeToolSearchReturnPart) and (keeps_native is None or not keeps_native(msg, part)):
+        elif _is_native_tool_search_return(part) and (keeps_native is None or not keeps_native(msg, part)):
             # Flush the buffered parts as a `ModelResponse` (skip if empty), then
             # emit the search return as its own `ModelRequest`. Subsequent parts
             # start a fresh buffer that becomes the next `ModelResponse`.
@@ -499,24 +499,46 @@ def _synthesize_local_response(
     return out
 
 
+def _is_native_tool_search_return(part: ModelResponsePart) -> TypeIs[NativeToolReturnPart]:
+    """Whether `part` is a native tool-search return, including a failed one, which stays a base part."""
+    return isinstance(part, NativeToolSearchReturnPart) or (
+        isinstance(part, NativeToolReturnPart) and part.tool_kind == TOOL_SEARCH_KIND.id
+    )
+
+
+def _synthesize_local_return(part: NativeToolReturnPart) -> ToolReturnPart:
+    """Translate a native tool-search return. A failed one keeps its outcome and error content."""
+    if isinstance(part, NativeToolSearchReturnPart):
+        return synthesize_local_from_native_return(part)
+    return ToolReturnPart(
+        tool_name='search_tools',
+        content=part.content,
+        tool_call_id=part.tool_call_id,
+        tool_kind=part.tool_kind,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+        outcome=part.outcome,
+    )
+
+
 def _synthesize_paired_local_return(
-    part: NativeToolSearchReturnPart,
+    part: NativeToolReturnPart,
     unanswered_call_ids: OrderedDict[str, None],
     translated_call_ids: set[str],
     pair_returns: bool,
-) -> ToolSearchReturnPart:
+) -> ToolReturnPart:
     """Translate `part`, onto the call it answers with `pair_returns`, as `synthesize_local_tool_search_messages` says.
 
     `unanswered_call_ids` holds the translated calls of `part`'s response that no return has answered
     yet, oldest first, and loses the one `part` answers.
     """
     if not pair_returns:
-        return synthesize_local_from_native_return(part)
+        return _synthesize_local_return(part)
     if part.tool_call_id in unanswered_call_ids:
         del unanswered_call_ids[part.tool_call_id]
     elif part.tool_call_id not in translated_call_ids and unanswered_call_ids:
         part = replace(part, tool_call_id=unanswered_call_ids.popitem(last=False)[0])
-    return synthesize_local_from_native_return(part)
+    return _synthesize_local_return(part)
 
 
 def repair_dangling_translated_calls(
