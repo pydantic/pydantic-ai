@@ -2244,16 +2244,17 @@ async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_mode
     assert _revealed(revalidated) == _revealed(validated)
 
 
+class FieldNamedComputedFields(BaseModel):
+    computed_fields: dict[str, int]
+
+
 def test_a_field_named_computed_fields_is_not_read_as_a_schemas_computed_fields():
     """A tool argument model with an ordinary field named `computed_fields` registers, and isn't read as having any.
 
     Not a VCR test: no model request is involved, only building the tool's schema.
     """
 
-    class Named(BaseModel):
-        computed_fields: dict[str, int]
-
-    def tool(named: Named) -> int:
+    def tool(named: FieldNamedComputedFields) -> int:
         return len(named.computed_fields)  # pragma: no cover
 
     assert function_schema(tool, GenerateToolJsonSchema).computed_field_names == frozenset()
