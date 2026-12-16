@@ -1424,7 +1424,11 @@ async def test_attributed_capability_id_raises_in_a_durable_unit_of_a_capability
             del serialized['_tool_capability_id']
         unit = DurableRunContext[object].deserialize_run_context(serialized, deps=None)
         seen.append(ctx.attributed_capability_id)
-        with pytest.raises(UserError, match='not available on'):
+        with pytest.raises(
+            UserError,
+            match=r"^`attributed_capability_id` is not supported on 'DurableRunContext' inside a durable unit\. "
+            r'Read it outside the unit, such as in a capability hook\.$',
+        ):
             unit.attributed_capability_id
         return 'ok'
 

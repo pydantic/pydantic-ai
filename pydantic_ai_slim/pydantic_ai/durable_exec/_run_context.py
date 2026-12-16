@@ -238,6 +238,14 @@ class DurableRunContext(RunContext[AgentDepsT]):
         instance_fields[name] = RunContext.__dataclass_fields__[name]
 
     @property
+    def attributed_capability_id(self) -> str | None:
+        """Not supported inside a durable unit: reading it raises a `UserError`."""
+        raise UserError(
+            f'`attributed_capability_id` is not supported on {self.__class__.__name__!r} inside a durable unit. '
+            'Read it outside the unit, such as in a capability hook.'
+        )
+
+    @property
     def _model_call_args(self) -> dict[str, Any]:
         """The arguments of the model's call, looked up at dispatch for a tool with an MCP Apps UI.
 

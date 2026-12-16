@@ -1336,10 +1336,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         It records provenance, not proof: don't authorize on it.
 
-        It's `None` in code the application calls directly, outside any capability's hook or tool. Inside a durable
-        engine's unit, whose context doesn't carry the run's capabilities, reading it raises a `UserError`, like the
-        other attributes such a context doesn't carry, rather than reading `None` for a tool whose capability it can't
-        name.
+        It's `None` in code the application calls directly, outside any capability's hook or tool. It isn't supported
+        inside a durable engine's unit, such as a Temporal activity: reading it there raises a `UserError`.
         """
         return self._calling_capability_id()
 
