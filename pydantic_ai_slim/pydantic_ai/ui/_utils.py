@@ -46,6 +46,15 @@ TOOL_INTERRUPTED_BY_ERROR: Final = 'Tool execution was interrupted by an error.'
 """The synthetic result content that closes a pending tool call a run error interrupted."""
 
 
+def load_optional_str(value: object) -> str | None:
+    """Read a string field of a message part, such as its `id` or `signature`, from metadata a client sent back.
+
+    The client can send any JSON there. Anything but a string is dropped, like malformed `provider_details`: the part
+    still loads, and the value doesn't reach a model adapter, which expects the type the field declares.
+    """
+    return value if isinstance(value, str) else None
+
+
 def load_provider_details(value: object) -> dict[str, Any] | None:
     """A part's `provider_details` from client-sent metadata, or `None` if it isn't a dict.
 

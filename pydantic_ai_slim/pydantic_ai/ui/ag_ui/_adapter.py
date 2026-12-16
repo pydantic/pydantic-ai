@@ -98,6 +98,7 @@ from .._utils import (
     client_error_text,
     client_view,
     get_ui_message_id,
+    load_optional_str,
     load_provider_details,
     mcp_app_ui_payload,
     set_ui_message_id,
@@ -1148,9 +1149,9 @@ def _load_reasoning_message(reasoning_msg: ReasoningMessage, builder: MessagesBu
     builder.add(
         ThinkingPart(
             content=reasoning_msg.content,
-            id=metadata.get('id'),
-            signature=metadata.get('signature'),
-            provider_name=metadata.get('provider_name'),
+            id=load_optional_str(metadata.get('id')),
+            signature=load_optional_str(metadata.get('signature')),
+            provider_name=load_optional_str(metadata.get('provider_name')),
             provider_details=load_provider_details(metadata.get('provider_details')),
         )
     )
@@ -1194,8 +1195,8 @@ def _load_file_activity(activity_msg: ActivityMessage, builder: MessagesBuilder)
     builder.add(
         FilePart(
             content=binary_content,
-            id=activity_content.get('id'),
-            provider_name=activity_content.get('provider_name'),
+            id=load_optional_str(activity_content.get('id')),
+            provider_name=load_optional_str(activity_content.get('provider_name')),
             provider_details=load_provider_details(activity_content.get('provider_details')),
         )
     )

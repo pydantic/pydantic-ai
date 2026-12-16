@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.ui._utils import (
     INTERNAL_METADATA_KEY,
     MCP_APPS_UI_TYPE,
+    load_optional_str,
     load_provider_details,
     mcp_app_ui_payload,
     without_internal_text_metadata,
@@ -258,8 +259,8 @@ def load_text_part(text: str, provider_meta: dict[str, Any]) -> TextPart:
     """Load the text part a UI text part holds, from its text and provider metadata."""
     return TextPart(
         content=text,
-        id=provider_meta.get('id'),
-        provider_name=provider_meta.get('provider_name'),
+        id=load_optional_str(provider_meta.get('id')),
+        provider_name=load_optional_str(provider_meta.get('provider_name')),
         provider_details=load_provider_details(provider_meta.get('provider_details')),
         citations=load_citations(provider_meta.get('citations'), text),
     )
