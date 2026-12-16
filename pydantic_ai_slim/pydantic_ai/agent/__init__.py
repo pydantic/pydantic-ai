@@ -109,6 +109,7 @@ from ..capabilities import (
     ModelSelector,
     ToolSearch as ToolSearchCap,
 )
+from ..capabilities._deactivation import suspends_run
 from ..capabilities._dynamic import (
     DynamicCapability,
     ResolvedDynamicCapability,
@@ -5774,25 +5775,39 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 # __aenter__/__aexit__ run inside the run span context.
                 await stack.enter_async_context(self.toolset)
                 setup_user.close()
-                run_failed = True
+                run_error: BaseException | None = None
                 try:
                     yield agent_run
-                    run_failed = False
+                except BaseException as error:
+                    run_error = error
+                    raise
                 finally:
-                    try:
-                        try:
-                            # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
-                            # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
-                            await graph_deps.in_flight._aclose(raise_callback_errors=not run_failed)  # pyright: ignore[reportPrivateUsage]
-                        finally:
-                            if agent_run.result is not None:
-                                self.resolve_metadata(agent_run.ctx)
-                    finally:
-                        # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
-                        if graph_deps.activated_capabilities:
-                            teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
-                            teardown_ctx.validation_context = run_ctx.validation_context
-                            await _deactivate_recording_failure(teardown_ctx, deactivation_errors)
+                    await self._end_run(agent_run, run_ctx, run_error, deactivation_errors)
+
+    async def _end_run(
+        self,
+        agent_run: AgentRun[Any, Any],
+        run_ctx: RunContext[Any],
+        run_error: BaseException | None,
+        deactivation_errors: list[Exception],
+    ) -> None:
+        """Stop the run's in-flight work and deactivate its capabilities, before `after_run` and the toolset's exit."""
+        graph_deps = self.graph_deps
+        try:
+            try:
+                # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
+                # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
+                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+            finally:
+                if agent_run.result is not None:
+                    self.resolve_metadata(agent_run.ctx)
+        finally:
+            # Whether the run ended, failed or was cancelled. Not when a durable engine suspends it: the run isn't
+            # over, and resumes in a later invocation, which deactivates its capabilities at its end.
+            if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
+                teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
+                teardown_ctx.validation_context = run_ctx.validation_context
+                await _deactivate_recording_failure(teardown_ctx, deactivation_errors)
 
 
 async def _deactivate_recording_failure(run_context: RunContext[Any], failures: list[Exception]) -> None:
