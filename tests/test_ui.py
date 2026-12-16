@@ -3016,7 +3016,7 @@ async def test_server_message_history_mixed_server_and_frontend_continuation_doe
         ),
         ModelRequest(parts=[ToolReturnPart('lookup', 'server value', tool_call_id='srv-1')]),
     ]
-    client = [
+    client: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 ToolReturnPart('lookup', 'client copy', tool_call_id='srv-1'),
