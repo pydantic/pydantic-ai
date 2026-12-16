@@ -139,7 +139,7 @@ async def test_an_unavailable_workspace_records_nothing(instrumented: Instrument
     @agent.tool
     async def look(ctx: RunContext[object]) -> str:
         with pytest.raises(WorkspaceUnavailableError):
-            await ctx.workspace.exists('notes.txt')
+            await ctx.workspace.run(['true'])
         return 'done'
 
     await agent.run('go', workspace=UnavailableWorkspace('no workspace here'))
