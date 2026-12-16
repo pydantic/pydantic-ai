@@ -420,7 +420,6 @@ CASES = [
                             'retry': None,
                             'answered_by': None,
                             'part_kind': 'tool-return',
-                            'file_positions': [],
                             'attachments': [
                                 {
                                     'content': REDACTED_IMAGE,

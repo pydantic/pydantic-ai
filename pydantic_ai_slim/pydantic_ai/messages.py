@@ -1285,6 +1285,10 @@ class _OutputFiles:
     """Whether the output isn't a scalar, so the result writes its `content_file_digests`, even if empty, as earlier
     versions did."""
 
+    holds_data: bool = False
+    """Whether the output, or a `ToolReturn`'s `content`, isn't a scalar, so the result writes its `file_positions`,
+    even if empty."""
+
 
 _output_files: ContextVar[_OutputFiles | None] = ContextVar('_output_files', default=None)
 """The files of the tool result being serialized, which its output's serializer fills."""
@@ -1482,8 +1486,9 @@ class _RecordsContentFiles:
     the file types, and the items at the listed paths load as files. A listed path that holds no file loads as the
     data it holds. What a file a client supplied may be is `sanitize_messages`' to check, not the loader's.
 
-    Every dump writes `file_positions`, empty if need be, so a result without it was serialized by a version from
-    before it, and loads through `_validate_recorded_files` as it did then. Its digests of the output's URL and
+    Every dump writes `file_positions`, empty if need be, unless the output (and a `ToolReturn`'s `content`) is a
+    scalar, which holds no file and so dumps as it did before positions existed. A result without it otherwise was
+    serialized by a version from before it, and loads through `_validate_recorded_files` as it did then. Its digests of the output's URL and
     uploaded-file items go under `content_file_digests`, the record those versions read, whenever the output isn't
     a scalar, as they wrote it, so they load a new dump as they loaded their own.
 
@@ -1503,6 +1508,8 @@ class _RecordsContentFiles:
         record = _output_files.get()
         if record is None or _serializing_tool_data.get():
             return handler(value)
+        if info.field_name == self._content_field or (info.field_name == 'content' and isinstance(self, ToolReturn)):
+            record.holds_data |= not isinstance(value, str | int | float | bool | None)
         if info.field_name == self._content_field:
             record.records_digests = not isinstance(value, str | int | float | bool | None)
             # The record earlier versions read holds every file item serialized in the output, those of a result
@@ -1558,6 +1565,9 @@ class _RecordsContentFiles:
         listed = cast(dict[str, Any], serialized)
         if record.records_digests:
             listed = {**listed, _FILE_DIGESTS_KEY: sorted(set(record.digests))}
+        if not record.holds_data:
+            # A scalar holds no file, and loads the same with or without positions, so it dumps as it did before them.
+            return listed
         return {**listed, _FILE_POSITIONS_KEY: record.positions}
 
     @pydantic.model_validator(mode='wrap')

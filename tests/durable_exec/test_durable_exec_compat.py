@@ -779,7 +779,7 @@ def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
-        (_ToolReturn('ok'), {'result': 'ok', 'kind': 'tool_return', 'file_positions': []}),
+        (_ToolReturn('ok'), {'result': 'ok', 'kind': 'tool_return'}),
         (_ApprovalRequired({'scope': 'write'}), {'metadata': {'scope': 'write'}, 'kind': 'approval_required'}),
         (_CallDeferred({'ticket': 7}), {'metadata': {'ticket': 7}, 'kind': 'call_deferred'}),
         (
@@ -1948,7 +1948,6 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
             ],
             'metadata': None,
             'tools': None,
-            'file_positions': [],
         },
         'kind': 'tool_return_with_raw_content',
         'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],

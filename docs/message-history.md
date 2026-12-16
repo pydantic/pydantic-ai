@@ -817,7 +817,8 @@ _(This example is complete, it can be run "as is")_
     history again keeps only what it loaded as.
 
     Every tool return saved now lists `file_positions`, an empty list if it holds no files, so only history
-    from an earlier version goes without. When loading such history reconstructs a file, by its record or by
+    from an earlier version goes without. The exception is a tool return whose output is a single string,
+    number, boolean or `None`, which can't hold a file and is saved as before. When loading such history reconstructs a file, by its record or by
     its shape, the load warns once with a `PydanticAIDeprecationWarning`: in v3, the output of a tool return
     without `file_positions` will load as data. For unambiguous history, load it and save it again:
 
