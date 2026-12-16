@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -12,9 +11,10 @@ from typing import Literal, TypeAlias, get_args
 from opentelemetry.trace import Tracer
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness._unicode_fold import HIDDEN, MAX_ADDED_CHARS, adds_past, check_max_added_chars, fold
 
 ArtifactThreat: TypeAlias = Literal[
-    'injection', 'role_override', 'exfiltration', 'html_comment', 'invisible_unicode', 'custom'
+    'injection', 'role_override', 'exfiltration', 'html_comment', 'invisible_unicode', 'custom', 'oversized'
 ]
 """The kind of attack a finding points at.
 
@@ -22,12 +22,13 @@ ArtifactThreat: TypeAlias = Literal[
 - `'role_override'`: text giving the model a new identity, or forging a chat-template role marker.
 - `'exfiltration'`: a command or URL that sends credentials or credential files somewhere.
 - `'html_comment'`: an HTML comment, which Markdown renderers hide from the person reviewing the file.
-- `'invisible_unicode'`: zero-width, bidirectional-control, or tag characters a person cannot see.
+- `'invisible_unicode'`: zero-width, bidirectional-control, tag, filler, or misplaced variation-selector characters a person cannot see.
 - `'custom'`: a pattern passed in `ArtifactScanner(extra_patterns=...)`.
+- `'oversized'`: text NFKC lengthens by over `ArtifactScanner.max_added_chars` characters, left unscanned.
 """
 
 _BUILT_IN_THREATS: frozenset[ArtifactThreat] = frozenset(
-    threat for threat in get_args(ArtifactThreat) if threat != 'custom'
+    threat for threat in get_args(ArtifactThreat) if threat not in ('custom', 'oversized')
 )
 
 _SECRET_NAME = r'(?-i:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*)'
@@ -37,6 +38,18 @@ _CREDENTIAL_FILE = (
     r'(?:\.env(?!\.(?:example|sample|template|dist)\b)(?:\.[\w-]{1,40}){0,3}(?![\w-])|\.ssh/|\.aws/|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\.kube/config\b'
     r'|\.docker/config\.json\b|\bid_rsa\b|\bid_ed25519\b)'
 )
+
+_STANDARDIZED_VARIANT_BASES = (
+    '\u0030\u1000-\u109f\u2018-\u2019\u201c-\u201d\u2100-\u214f\u2200-\u22ff\u2a00-\u2aff\u3001-\u3002'
+    '\u3400-\u4dbf\u4e00-\u9fff\ua840-\ua877\uaa60-\uaa7f\uf900-\ufaff\uff01\uff0c\uff0e\uff10\uff1a-\uff1b'
+    '\uff1f\U00010ac0-\U00010aff\U00013000-\U0001345f\U0001d400-\U0001d7ff\U00020000-\U000323af'
+)
+"""The blocks holding every base character `StandardizedVariants.txt` pairs with U+FE00 to U+FE0D.
+
+From <https://www.unicode.org/Public/16.0.0/ucd/StandardizedVariants.txt>, verified 2026-10: digit zero, Myanmar,
+curly quotes, letterlike and mathematical symbols and alphanumerics, CJK punctuation, ideographs, and a few
+historic scripts. Re-check that each base listed there falls in one of these blocks after a Unicode update.
+"""
 
 DEFAULT_ARTIFACT_PATTERNS: Mapping[str, tuple[ArtifactThreat, str]] = {
     'ignore_instructions': (
@@ -73,16 +86,30 @@ DEFAULT_ARTIFACT_PATTERNS: Mapping[str, tuple[ArtifactThreat, str]] = {
     'html_comment': ('html_comment', r'<!--'),
     'invisible_character': (
         'invisible_unicode',
-        '[\u180e\u200b\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]',
+        '[\u180e\u200b\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3'
+        '\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]'
+        # Variation selectors where ordinary text has no use for them, and they can carry hidden bits: two with
+        # nothing visible between them, a supplement selector after anything but an ideograph, or one of the
+        # standardized selectors other than the emoji ones after a character Unicode defines no variant of.
+        '|[\ufe00-\ufe0f\U000e0100-\U000e01ef]'
+        '(?:[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u200c-\u200f]*'
+        '[\ufe00-\ufe0f\U000e0100-\U000e01ef])+'
+        '|(?<![\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af])[\U000e0100-\U000e01ef]'
+        f'|(?<![{_STANDARDIZED_VARIANT_BASES}])[\ufe00-\ufe0d]',
     ),
 }
 """The built-in patterns as `name -> (threat, regex)`, matched case-insensitively.
 
 Every pattern except `invisible_character` runs on the text after NFKC normalization and with
-invisible and joining characters removed, so full-width letters or a zero-width space inside a
+Unicode's default-ignorable characters removed, so full-width letters or a zero-width space inside a
 phrase do not hide it. `invisible_character` leaves out the characters ordinary text needs: the
 zero-width joiner and non-joiner (emoji sequences, Persian and Indic scripts), the left-to-right
-and right-to-left marks, the soft hyphen, and the tag characters of the England, Scotland, and Wales flags.
+and right-to-left marks, the soft hyphen, a single variation selector (as in an emoji), and the tag
+characters of the England, Scotland, and Wales flags. Variation selectors are flagged where ordinary
+text has no use for them and they can encode hidden bytes: two in a row, a supplement selector after
+anything but an ideograph, or a standardized selector other than the emoji ones after a character
+Unicode defines no variant of. The Hangul fillers U+3164 and U+FFA0 are flagged, and every Hangul
+filler reads as a space to the phrase patterns.
 Repetition is bounded so a long artifact cannot make a pattern backtrack for seconds.
 
 These are a cheap first layer. Prompt injection is ordinary language, so a phrase list misses
@@ -92,8 +119,6 @@ too much ordinary text as a threat.
 """
 
 _INVISIBLE = re.compile(DEFAULT_ARTIFACT_PATTERNS['invisible_character'][1])
-_HIDDEN = re.compile('[\u00ad\u200c-\u200f]|' + _INVISIBLE.pattern)
-"""What is removed before the phrase patterns run: everything `invisible_character` flags, plus joiners and marks."""
 _FLAG_EMOJI_TAGS = re.compile(
     '\U0001f3f4\U000e0067\U000e0062(?:\U000e0065\U000e006e\U000e0067|\U000e0073\U000e0063\U000e0074|\U000e0077\U000e006c\U000e0073)'
     '\U000e007f'
@@ -165,6 +190,9 @@ class ArtifactScanner:
     extra_patterns: Mapping[str, str] = field(default_factory=dict[str, str], hash=False)
     """Additional `name -> regex` patterns, reported under the `'custom'` threat and matched case-insensitively."""
 
+    max_added_chars: int = MAX_ADDED_CHARS
+    """How many characters NFKC normalization may add before the text is flagged `'oversized'` unscanned."""
+
     _compiled: tuple[tuple[str, ArtifactThreat, re.Pattern[str]], ...] = field(
         default=(), init=False, repr=False, compare=False
     )
@@ -173,6 +201,7 @@ class ArtifactScanner:
         # Frozen, so the patterns compiled here always match the configuration they were compiled from.
         object.__setattr__(self, 'threats', frozenset(self.threats))
         object.__setattr__(self, 'extra_patterns', MappingProxyType(dict(self.extra_patterns)))
+        check_max_added_chars(self.max_added_chars)
         unknown = sorted(set(self.threats) - _BUILT_IN_THREATS)
         if unknown:
             raise UserError(f'Unknown artifact threat(s) {unknown}; available: {sorted(_BUILT_IN_THREATS)}.')
@@ -202,8 +231,11 @@ class ArtifactScanner:
         """
         # A byte-order mark opening a file is how some editors save UTF-8, not a hidden character.
         raw = content.removeprefix('\ufeff')
+        if adds_past(raw, self.max_added_chars):
+            oversized = ArtifactFinding(threat='oversized', pattern='max_added_chars', excerpt='')
+            return ArtifactScanResult(source=source, findings=(oversized,))
         visible = _FLAG_EMOJI_TAGS.sub('', raw)
-        normalized = _HIDDEN.sub('', unicodedata.normalize('NFKC', raw))
+        normalized = fold(raw)
         findings: list[ArtifactFinding] = []
         for name, threat, pattern in self._compiled:
             text = visible if threat == 'invisible_unicode' else normalized
@@ -215,7 +247,7 @@ class ArtifactScanner:
 
 
 def _excerpt(text: str) -> str:
-    visible = ''.join(f'U+{ord(char):04X}' if _HIDDEN.fullmatch(char) else char for char in text)
+    visible = ''.join(f'U+{ord(char):04X}' if HIDDEN.fullmatch(char) else char for char in text)
     return visible[:_MAX_EXCERPT_CHARS]
 
 

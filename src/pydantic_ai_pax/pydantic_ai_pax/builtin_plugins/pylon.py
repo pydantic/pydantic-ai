@@ -1,0 +1,224 @@
+"""Look up Pylon support issues, accounts, and contacts.
+
+The built-in `pylon` plugin: Pylon's support issues, accounts, and contacts through harness `Pylon`.
+
+The settings menu is declared by `PylonPlugin.settings_menu`, so it opens in the terminal (on enable, `c` in
+`/plugins`, and `/plugins configure pylon`) and in the web UI's plugins panel. Each edit is saved to the
+plugin's settings at once and applies from the next run, because the capability is rebuilt per run from the
+current settings.
+
+The token is never kept in plugin settings, which are plaintext SQLite. By default the plugin connects with a
+named key from `/keys`, chosen through the shared key picker; only the key's name is saved. The key is resolved
+on every run, so replacing it in `/keys` takes effect on the next run, and a deleted key fails the run instead
+of connecting without it.
+
+With browser sign-in, Pax signs in the way `/mcp` OAuth servers do, keeping the tokens in the keyring under
+`mcp-plugin_pylon`. The sign-in runs only from the settings menu or `/pylon login`, never while loading or in a
+prompt; see `pydantic_ai_pax.plugins.sign_in`. Until then, runs get no Pylon tools.
+"""
+
+import json
+from collections.abc import Sequence
+from functools import partial
+from typing import Generic, Literal
+
+import anyio
+from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.tools import RunContext
+from pydantic_ai_harness.pylon import Pylon
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config.api_keys import KeyReference
+from pydantic_ai_pax.mcp import OAuthSignIn
+from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import sign_in_subcommands, status, warn_if_signed_out
+from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
+
+PYLON_MCP_URL = 'https://mcp.usepylon.com'
+"""Harness `Pylon`'s endpoint, repeated here because the browser sign-in's client owns its URL."""
+
+KEY_NAME = 'PYLON_ACCESS_TOKEN'
+"""The `/keys` label for a new token: harness `Pylon`'s documented variable name, used as a label only."""
+
+ACCOUNT = 'pylon'
+"""The credential account holding the key reference, beside the `openai-compatible` and `openrouter` connections."""
+
+TOKEN_ACCOUNT = 'plugin_pylon'
+"""Browser tokens are stored as `mcp-plugin_pylon`; `/mcp` server names cannot contain `_`, so none shares them."""
+
+SIGN_IN = OAuthSignIn(name=TOKEN_ACCOUNT, service='Pylon', setup='/pylon login', url=PYLON_MCP_URL)
+"""The browser sign-in; its tokens are the keyring credential `mcp-plugin_pylon`."""
+
+NOT_CHOSEN = '(not chosen)'
+_HELP = (
+    'Usage: /pylon [status], /pylon key (choose the /keys entry), or /pylon login or logout (browser sign-in); '
+    'settings: /plugins configure pylon'
+)
+_KEY_LABEL = f'{KEY_NAME} (a Pylon OAuth access token; Pylon API keys are not accepted)'
+_KEY_SLOT = builtin_key_slot(
+    ACCOUNT, default_name=KEY_NAME, service='Pylon', setup='Choose a key again with /pylon key.'
+)
+
+
+class PylonSettings(BaseModel):
+    """The JSON a `pylon` declaration may carry. Nothing here is secret."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    auth: Literal['key', 'browser'] = Field(
+        default='key', description='Connect with a named key from /keys, or sign in through the browser.'
+    )
+    read_only: bool = Field(default=True, description="Keep only the tools Pylon's server labels read-only.")
+    include_instructions: bool = Field(default=True, description="Pass Pylon's own server instructions to the agent.")
+
+
+def saved_key() -> KeyReference | None:
+    """The key Pylon connects with, or `None` before one is chosen."""
+    return _KEY_SLOT.load()
+
+
+class PylonSource(ModelFieldSource[PylonSettings], Generic[DepsT]):
+    """The settings menu's rows, backed by plugin settings plus the `/keys` reference."""
+
+    title = 'Pylon settings'
+
+    def __init__(self, host: PluginHost[DepsT]) -> None:
+        super().__init__(host, PylonSettings, title=self.title)
+
+    def rows(self) -> Sequence[FieldRow]:
+        """Sign-in first, the key only when it is used, then the capability's switches."""
+        rows = [_AUTH]
+        if self.settings.auth == 'key':
+            rows.append(
+                FieldRow(
+                    key='key',
+                    label='Key (/keys)',
+                    description=(
+                        'The /keys entry Pylon connects with. Enter picks a saved key or saves a new one as '
+                        f'{KEY_NAME}; R forgets the choice. Only the name is saved; the secret stays in /keys.'
+                    ),
+                    default=NOT_CHOSEN,
+                    note='name only',
+                )
+            )
+        return [
+            *rows,
+            read_only_row(
+                PylonSettings.model_fields['read_only'].description or '', label='Read-only tools', labels=None
+            ),
+            server_instructions_row(PylonSettings.model_fields['include_instructions'].description or '', labels=None),
+        ]
+
+    def current(self, row: FieldRow) -> str:
+        """Settings as typed; the key row shows the referenced name, never a value."""
+        if row.key == 'key':
+            return _KEY_SLOT.display(unset=NOT_CHOSEN)
+        return super().current(row)
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        """Save the new value to plugin settings now; it applies from the next run."""
+        super().apply(row, raw)
+        return self._saved(row)
+
+    def reset(self, row: FieldRow) -> str:
+        """Restore a setting's default, or forget the key reference."""
+        if row.key == 'key':
+            _KEY_SLOT.clear()
+            return 'Pylon no longer uses a /keys entry; runs get no Pylon tools until you choose one.'
+        super().reset(row)
+        return self._saved(row)
+
+    def _saved(self, row: FieldRow) -> str:
+        return f'Pylon {row.label.lower()}: {row.display(self.current(row))}. Applies from the next run.'
+
+
+_AUTH = FieldRow(
+    key='auth',
+    label='Sign-in',
+    description='How Pylon authenticates. Pylon only accepts OAuth access tokens, not REST API keys. Choosing '
+    'browser sign-in signs in now if needed; /pylon login signs in again later.',
+    default='key',
+    choices=('key', 'browser'),
+    choice_labels={'key': 'Named key from /keys', 'browser': 'Browser sign-in (OAuth)'},
+    allow_custom=False,
+)
+
+
+def _text(value: bool) -> str:
+    return json.dumps(value)
+
+
+class PylonPlugin(Plugin[PylonSettings, DepsT]):
+    """A per-run `Pylon` built from the current settings, its settings menu, and `/pylon`."""
+
+    credentials = (_KEY_SLOT, SIGN_IN)
+
+    def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        return (self._for_run,)
+
+    def get_commands(self) -> Sequence[Command]:
+        return (
+            Command.subcommands(
+                'pylon',
+                'Pylon settings: sign-in, the /keys entry, and tool options '
+                '(/pylon key, /pylon login|logout, /pylon status).',
+                {
+                    'key': self._key_command,
+                    **sign_in_subcommands(SIGN_IN),
+                    'status': lambda: anyio.to_thread.run_sync(
+                        _status, self.current_settings(), abandon_on_cancel=True
+                    ),
+                },
+                default='status',
+                usage=_HELP,
+                during_turn=True,
+            ),
+        )
+
+    def settings_menu(self) -> SettingsMenu:
+        source = PylonSource(self.host)
+        return SettingsMenu(source=source, actions={'auth': partial(_pick_auth, source), 'key': pick_key})
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        if self.settings.auth == 'browser':
+            await warn_if_signed_out(SIGN_IN, self.host.console)
+
+    async def _for_run(self, ctx: RunContext[DepsT]) -> Pylon[DepsT] | None:
+        settings = self.current_settings()
+        pylon = partial(
+            Pylon[DepsT],
+            defer_loading=True,
+            read_only=settings.read_only,
+            include_instructions=settings.include_instructions,
+        )
+        if settings.auth == 'browser':
+            # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.
+            return await SIGN_IN.for_run(lambda client: pylon(auth=None, client=client))(ctx)
+        token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve)
+        return None if token is None else pylon(auth=token)
+
+    async def _key_command(self) -> str:
+        messages = await pick_key(menu_dialogs.command_dialogs())
+        return '\n'.join(messages) or 'Pylon key unchanged.'
+
+
+async def _pick_auth(source: PylonSource[DepsT], dialogs: Dialogs) -> list[str]:
+    """Pick how Pylon signs in, and sign in through the browser now when that is picked and needed."""
+    return await choose_sign_in(dialogs, source, _AUTH, lambda picked: SIGN_IN if picked == 'browser' else None)
+
+
+def _status(settings: PylonSettings) -> str:
+    options = f'read-only tools {_text(settings.read_only)}, server instructions {_text(settings.include_instructions)}'
+    if settings.auth == 'browser':
+        return f'{status(SIGN_IN)} Pylon uses the browser sign-in; {options}.'
+    reference = saved_key()
+    if reference is None:
+        return f'Pylon has no key yet, so runs get no Pylon tools. Choose one with /pylon key; {options}.'
+    return f'Pylon connects with {reference.name} from /keys; {options}.'
+
+
+pick_key = _KEY_SLOT.pick_action(label=_KEY_LABEL, chosen=lambda key: f'Pylon connects with {key.name} from /keys.')
+"""Pick a saved key or enter a new masked one through `dialogs`; only the key's name is saved for Pylon."""

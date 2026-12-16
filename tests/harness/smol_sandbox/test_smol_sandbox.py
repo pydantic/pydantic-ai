@@ -138,6 +138,23 @@ async def test_default_vm_has_no_network_and_its_own_resources(fake_smol: FakeSm
     assert vm.config.resources == smol.ResourceSpec(network=False)
 
 
+async def test_host_env_does_not_reach_vm(
+    fake_smol: FakeSmol, working_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('SMOL_SANDBOX_HOST_CANARY', 'host-value')
+    backend = SmolSandboxBackend(working_dir=working_dir, env={'SMOL_SANDBOX_CONFIGURED': 'configured-value'})
+    result = await backend.run(
+        ['sh', '-c', 'printf "%s:%s" "$SMOL_SANDBOX_CONFIGURED" "${SMOL_SANDBOX_HOST_CANARY-unset}"']
+    )
+    assert (result.exit_code, result.stdout, result.stderr) == (0, 'configured-value:unset', '')
+    _, options = fake_smol.commands[-1]
+    assert options is not None and options.env == {'SMOL_SANDBOX_CONFIGURED': 'configured-value'}
+    # Nor does the machine config carry one at create, or a host mount or port.
+    (vm,) = fake_smol.vms.values()
+    assert not vm.config.env
+    assert vm.config.mounts is None and vm.config.ports is None
+
+
 async def test_commands_get_the_working_dir_and_layered_env(fake_smol: FakeSmol, working_dir: str) -> None:
     backend = SmolSandboxBackend(working_dir=working_dir, env={'BASE': 'base', 'OVERRIDE': 'base'})
     result = await backend.run('printf "%s %s" "$BASE" "$OVERRIDE"; pwd -P >&2', shell=True, env={'OVERRIDE': 'run'})
@@ -150,6 +167,26 @@ async def test_commands_get_the_working_dir_and_layered_env(fake_smol: FakeSmol,
         'printf "%s %s" "$BASE" "$OVERRIDE"; pwd -P >&2',
     ]
     assert options is not None and options.workdir == working_dir and options.timeout is None
+
+
+async def test_env_reaches_the_program_unchanged_by_the_launcher(
+    fake_smol: FakeSmol, working_dir: str, tmp_path: Path
+) -> None:
+    """The launcher script runs in the command's environment, so a variable it assigned would replace the caller's.
+
+    A program named like an option takes the script's other paths, which resolve the name first.
+    """
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / '-show').write_text('#!/bin/sh\nprintf "%s %s" "$p" "$q"\n')
+    (bin_dir / '-show').chmod(0o755)
+    backend = SmolSandboxBackend(working_dir=working_dir, env={'PATH': f'{bin_dir}:/usr/bin:/bin'})
+    env = {'p': 'first', 'q': 'second'}
+    assert (await backend.run(['sh', '-c', 'printf "%s %s" "$p" "$q"'], env=env)).stdout == 'first second'
+    assert (await backend.run(['-show'], env=env)).stdout == 'first second'
+    await backend.run(['mkdir', '--', '-d'])
+    await backend.run(['cp', '--', str(bin_dir / '-show'), '-d/show'])
+    assert (await backend.run(['-d/show'], env=env)).stdout == 'first second'
 
 
 async def test_no_working_dir_uses_the_vms_own(fake_smol: FakeSmol) -> None:

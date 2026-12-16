@@ -6,39 +6,59 @@ Split out of `test_capabilities.py` per #7304.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+import json
+import threading
+from collections.abc import AsyncIterable, AsyncIterator, Callable
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import pytest
 
 from pydantic_ai import (
+    AgentRunResult,
     CapabilityInstructionSource,
     InstructionBaselinePart,
     InstructionDigest,
     InstructionId,
     InstructionPart,
+    ModelRequestNode,
+    capture_run_messages,
 )
-from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
+from pydantic_ai._deferred_capabilities import LoadExchanges, parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext
-from pydantic_ai.agent import Agent
+from pydantic_ai.agent import Agent, EndStrategy
 from pydantic_ai.capabilities import (
     Capability,
+    ModelFallback,
     NativeTool,
     ProcessHistory,
     ToolSearch,
     Toolset,
+    WrapModelRequestHandler,
     WrapperCapability,
 )
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, CapabilityPosition
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    AgentNode,
+    CapabilityOrdering,
+    CapabilityPosition,
+    NodeResult,
+)
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import (
+    CallDeferred,
+    ModelAPIError,
+    ModelRetry,
     UnexpectedModelBehavior,
     UserError,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CapabilityLoadDeltaEvent,
+    CapabilityLoadDeltaPart,
+    CompactionPart,
+    EnqueuedMessagesEvent,
     InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -57,22 +77,25 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import (
+    DeferredCapabilityEntry,
     ModelRequestContext,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import (
     AbstractNativeTool,
     WebSearchTool,
 )
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
+from pydantic_ai.output import ToolOutput
 from pydantic_ai.settings import ModelSettings as _ModelSettings
 from pydantic_ai.tool_manager import ParallelExecutionMode
-from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolPrepareFunc
+from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 from pydantic_ai.toolsets._deferred_capability_loader import (
     LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
     LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE,
+    LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE,
     LOAD_CAPABILITY_TOOL_NAME,
 )
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -84,8 +107,20 @@ from .capability_models import (
     noop_greet as _noop_greet,
 )
 from .conftest import IsDatetime, IsStr, iter_message_parts
+from .function_model_prefix import RecordedRequest, render_anthropic_bodies
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
+
+
+def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
+    kept: list[ModelMessage] = []
+    for message in messages:
+        parts = [
+            part for part in message.parts if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
+        ]
+        if parts:
+            kept.append(replace(message, parts=parts))
+    return kept
 
 
 def loaded_instructions(messages: list[ModelMessage], capability_id: str) -> str | None:
@@ -738,6 +773,33 @@ async def test_load_capability_tool_name_conflict_raises() -> None:
     )
 
 
+async def test_deferred_tools_placeholder_tool_name_conflict_raises() -> None:
+    """The placeholder name some models declare in a run with a deferred capability is reserved, like `load_capability`.
+
+    Not a VCR test: the `UserError` is raised while building the run's tools, before any model request exists to record.
+    """
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def pydantic_ai_deferred_tools() -> str:
+        return 'user-defined'  # pragma: no cover
+
+    hidden = Capability[object](
+        id='hidden',
+        description='Hidden instructions.',
+        instructions='Hidden instructions.',
+        defer_loading=True,
+    )
+    agent = Agent(TestModel(), toolsets=[toolset], capabilities=[hidden])
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+
+    assert str(exc_info.value) == snapshot(
+        "Tool name 'pydantic_ai_deferred_tools' is reserved for the placeholder some models declare in runs with a deferred capability. Rename your tool to avoid conflicts."
+    )
+
+
 def test_duplicate_capability_ids_raise() -> None:
     """Capability ids are used as a run registry, so duplicates must fail loudly — at construction."""
     with pytest.raises(UserError) as exc_info:
@@ -1083,6 +1145,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1112,6 +1175,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                 parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=68, output_tokens=10),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1138,8 +1202,9 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
-                usage=RequestUsage(input_tokens=87, output_tokens=11),
+                usage=RequestUsage(input_tokens=89, output_tokens=11),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1369,6 +1434,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                 ],
                 usage=RequestUsage(input_tokens=55, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1380,7 +1446,10 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_call_id='load-refunds',
                         timestamp=IsDatetime(),
                     ),
-                    ToolAvailabilityDeltaPart(tools_added=['lookup_refund_policy'], tool_call_id='load-refunds'),
+                    ToolAvailabilityDeltaPart(
+                        tools_added=['lookup_refund_policy'],
+                        tool_call_id='load-refunds',
+                    ),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='refunds')),
                         content="""\
@@ -1406,8 +1475,9 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_name='lookup_refund_policy', args={'order_id': 'order-123'}, tool_call_id='lookup-refund'
                     )
                 ],
-                usage=RequestUsage(input_tokens=94, output_tokens=10),
+                usage=RequestUsage(input_tokens=96, output_tokens=10),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1442,8 +1512,9 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='final: order-123: refund allowed for 30 days')],
-                usage=RequestUsage(input_tokens=121, output_tokens=17),
+                usage=RequestUsage(input_tokens=125, output_tokens=17),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1585,14 +1656,15 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
     """A capability made active by history processing still has `prepare_tools` over its own tools.
 
     Availability is an input to tool *resolution*, not just to the execution gate: the tool set
-    resolved at the start of the step was built while the capability was inactive, so its
-    `prepare_tools` never ran and its tools sat in that set ungoverned. Caching the resolved set on
-    `run_step` alone would then hand that set to a dispatch that reads the (now changed)
-    availability live, and a `prepare_tools` used as a permission filter would be silently bypassed.
+    resolved at the start of the step was built while the capability was inactive, so its toolset
+    wasn't listed and its `prepare_tools` hadn't run. Caching the resolved set on `run_step` alone
+    would then hand that set to a dispatch that reads the (now changed) availability live, and a
+    `prepare_tools` used as a permission filter would be silently bypassed.
 
-    Both directions are pinned: with no injection the tool is refused as not-yet-available (the
-    filter is never reached, and must not need to be), and with the injection it is refused because
-    the filter removed it — never executed either way.
+    Both directions are pinned: with no injection the capability never becomes active, so its tool
+    is never listed and the call names an unknown tool (the filter is never reached, and must not
+    need to be); with the injection it is refused because the active capability's filter removed
+    it — never executed either way.
     """
     prepare_tools_calls: list[list[str]] = []
     loaded_ids_seen: list[list[str]] = []
@@ -1631,11 +1703,12 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
         assert loaded_ids_seen[0] == snapshot(['secrets'])
         assert refusals == snapshot(["Unknown tool name: 'secret_op'. Available tools: 'load_capability'"])
     else:
-        # The capability never loaded, so the availability gate refuses before any filter is reached.
+        # The capability never loaded, so its toolset was never listed and its filter never ran: the call
+        # names a tool that isn't there, and the refusal names the capability, not its tools.
         assert prepare_tools_calls == snapshot([])
         assert refusals == snapshot(
             [
-                "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+                "Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'secrets'."
             ]
         )
 
@@ -1689,18 +1762,6 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
         advertised.append(sorted(tool.name for tool in info.function_tools))
         return _call_secret_op_once(messages, info)
 
-    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
-        kept: list[ModelMessage] = []
-        for message in messages:
-            parts = [
-                part
-                for part in message.parts
-                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
-            ]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        return kept
-
     agent = Agent(
         FunctionModel(model_fn),
         capabilities=[
@@ -1725,7 +1786,7 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
     assert _secret_op_returns(result.all_messages()) == []
     assert _refusals(result.all_messages()) == snapshot(
         [
-            "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+            "Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'secrets'."
         ]
     )
 
@@ -1881,7 +1942,8 @@ async def test_model_calling_a_withheld_tool_is_refused_and_reveals_nothing() ->
     assert all('hidden_tool' not in tools for tools in wire_tools)
 
 
-async def test_tool_return_deduplicates_new_reveals() -> None:
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_tool_return_deduplicates_new_reveals(end_strategy: EndStrategy) -> None:
     """Duplicate names and repeated reveals author one ordered availability delta.
 
     A fully repeated reveal drops out entirely; a partial overlap keeps only the genuinely new
@@ -1898,7 +1960,7 @@ async def test_tool_return_deduplicates_new_reveals() -> None:
             return ModelResponse(parts=[ToolCallPart('partial_revealer', {}, tool_call_id='third')])
         return ModelResponse(parts=[TextPart(content='done')])
 
-    agent = Agent(FunctionModel(model_fn))
+    agent = Agent(FunctionModel(model_fn), end_strategy=end_strategy)
 
     @agent.tool_plain
     def revealer() -> ToolReturn[str]:
@@ -2038,6 +2100,53 @@ async def test_parallel_tool_returns_dedupe_same_reveal_in_history_order() -> No
     ]
 
 
+async def test_exhaustive_step_stopped_on_its_first_reveal_keeps_the_later_reveals() -> None:
+    """Under `'exhaustive'`, a consumer that stops on a step's first availability delta leaves every reveal the
+    step kept in the interrupted request, including those of the calls it hadn't appended yet."""
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='reveal_a', args={}, tool_call_id='a'),
+                ToolCallPart(tool_name='reveal_b', args={}, tool_call_id='b'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def reveal_a() -> ToolReturn[str]:
+        return ToolReturn(return_value='a', tools=['tool_a'])
+
+    @agent.tool_plain
+    async def reveal_b() -> ToolReturn[str]:
+        return ToolReturn(return_value='b', tools=['tool_b'])
+
+    with capture_run_messages() as messages, pytest.raises(RuntimeError, match='stopped on the first reveal'):
+        async with agent.iter('reveal both') as agent_run:
+            async for node in agent_run:  # pragma: no branch
+                if Agent.is_call_tools_node(node):
+                    async with node.stream(agent_run.ctx) as stream:
+                        async for event in stream:  # pragma: no branch
+                            if isinstance(event, ToolAvailabilityDeltaEvent):
+                                raise RuntimeError('stopped on the first reveal')
+
+    assert messages[-1] == snapshot(
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='reveal_a', content='a', tool_call_id='a', timestamp=IsDatetime()),
+                ToolAvailabilityDeltaPart(tools_added=['tool_a'], tool_call_id='a'),
+                ToolReturnPart(tool_name='reveal_b', content='b', tool_call_id='b', timestamp=IsDatetime()),
+                ToolAvailabilityDeltaPart(tools_added=['tool_b'], tool_call_id='b'),
+            ],
+            timestamp=IsDatetime(),
+            run_id=IsStr(),
+            conversation_id=IsStr(),
+            state='interrupted',
+        )
+    )
+
+
 async def test_deferred_capability_tool_registered_after_construction_defers_until_load() -> None:
     """A tool registered via `@cap.tool` *after* construction defers like a constructor tool: hidden until load.
 
@@ -2144,8 +2253,9 @@ async def test_deferred_capability_tool_stays_available_across_turns() -> None:
 
 
 async def test_run_context_tools_exposes_deferred_definitions_as_name_keyed_dict() -> None:
-    """`ctx.tools` is the full name-keyed dict of `ToolDefinition`s, including entries
-    that are still deferred (and therefore absent from `ctx.available_tool_names`)."""
+    """`ctx.tools` is the full name-keyed dict of `ToolDefinition`s once the capability loads, including entries
+    that are still deferred (and therefore absent from `ctx.available_tool_names` until revealed). Before the load
+    the capability's toolset isn't listed."""
     toolset = FunctionToolset()
 
     @toolset.tool_plain
@@ -2164,17 +2274,18 @@ async def test_run_context_tools_exposes_deferred_definitions_as_name_keyed_dict
             seen_tools.append(ctx.tools)
             return request_context
 
-    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
         return make_text_response('done')
 
     agent = Agent(FunctionModel(model_fn), capabilities=[refunds, CaptureCtxToolsCap()])
     await agent.run('hi')
 
-    [tools] = seen_tools
-    # The deferred tool is keyed by its own name and carries `defer_loading=True`,
-    # even though it's absent from `available_tool_names` until the capability loads.
-    assert tools['lookup_refund_policy'].name == 'lookup_refund_policy'
-    assert tools['lookup_refund_policy'].defer_loading is True
+    before, after = seen_tools
+    assert 'lookup_refund_policy' not in before
+    assert after['lookup_refund_policy'].name == 'lookup_refund_policy'
+    assert after['lookup_refund_policy'].defer_loading is True
 
 
 async def test_deferred_capability_tool_delta_persists_in_history() -> None:
@@ -2695,7 +2806,7 @@ async def test_unknown_deferred_capability_id_does_not_reveal_hidden_tools() -> 
     history_parts = [part for message in result.all_messages() for part in message.parts]
     assert not any(isinstance(part, LoadCapabilityReturnPart) for part in history_parts)
     [retry] = [part for part in history_parts if isinstance(part, ToolReturnPart) and part.outcome == 'retried']
-    assert retry.content == snapshot("No capability found with id 'missing'.")
+    assert retry.content == snapshot("No capability found with id 'missing'. Available capability ids: 'hidden'.")
 
 
 async def test_load_capability_inherits_agent_tool_retries() -> None:
@@ -2728,7 +2839,9 @@ async def test_load_capability_inherits_agent_tool_retries() -> None:
     assert calls == 4
 
 
-async def test_load_capability_retries_for_already_available_capability() -> None:
+async def test_load_capability_for_already_available_capability_is_a_no_op() -> None:
+    """#8096: a load of a capability that is already active succeeds as a no-op — the
+    confirmation is a load return, not a retry, so no retry budget is spent on it."""
     always_on = Capability[object](
         id='always-on',
         description='Already visible.',
@@ -2740,19 +2853,15 @@ async def test_load_capability_retries_for_already_available_capability() -> Non
         instructions='Deferred instructions.',
         defer_loading=True,
     )
-    expected_retry = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='always-on')
-    retry_messages: list[str] = []
+    expected_message = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='always-on')
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        retries = [
-            part.content
+        if any(
+            isinstance(part, LoadCapabilityReturnPart)
             for message in messages
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, ToolReturnPart) and part.outcome == 'retried' and isinstance(part.content, str)
-        ]
-        if retries:
-            retry_messages.extend(retries)
+        ):
             return make_text_response('done')
 
         return ModelResponse(
@@ -2769,64 +2878,204 @@ async def test_load_capability_retries_for_already_available_capability() -> Non
     result = await agent.run('load always-on')
 
     assert result.output == 'done'
-    assert retry_messages == [expected_retry]
+    [ret] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, LoadCapabilityReturnPart)
+    ]
+    assert ret.content == {'message': expected_message}
     assert not any(
-        isinstance(part, LoadCapabilityReturnPart) for message in result.all_messages() for part in message.parts
+        isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        for message in result.all_messages()
+        for part in message.parts
     )
 
 
-async def test_load_capability_retries_when_capability_is_already_loaded() -> None:
+async def test_load_capability_repeated_load_of_loaded_capability_is_a_no_op() -> None:
+    """#8096: re-loading a capability this run already loaded succeeds as a no-op on every
+    repeat — the run is not aborted for exhausting the retry budget, and the capability's
+    instructions are still the ones the first load stated."""
     deferred = Capability[object](
         id='deferred',
         description='Deferred.',
         instructions='Deferred instructions.',
         defer_loading=True,
     )
-    expected_retry = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='deferred')
-    retry_messages: list[str] = []
+    expected_no_op = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='deferred')
+    load_calls = 0
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        retries = [
-            part.content
-            for message in messages
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, ToolReturnPart) and part.outcome == 'retried' and isinstance(part.content, str)
-        ]
-        if retries:
-            retry_messages.extend(retries)
+        nonlocal load_calls
+        load_calls += 1
+        if load_calls > 4:
             return make_text_response('done')
-
-        load_returns = [
-            part
-            for message in messages
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, LoadCapabilityReturnPart)
-        ]
         return ModelResponse(
             parts=[
                 ToolCallPart(
                     tool_name=LOAD_CAPABILITY_TOOL_NAME,
                     args={'id': 'deferred'},
-                    tool_call_id=f'load-deferred-{len(load_returns)}',
+                    tool_call_id=f'load-deferred-{load_calls}',
                 )
             ]
         )
 
     agent = Agent(FunctionModel(model_fn), capabilities=[deferred])
-    result = await agent.run('load twice')
+    result = await agent.run('load four times')
 
     assert result.output == 'done'
-    assert retry_messages == [expected_retry]
     load_returns = [
         part
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, LoadCapabilityReturnPart)
     ]
-    assert len(load_returns) == 1
+    assert [ret.content for ret in load_returns] == [
+        {'message': LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id='deferred')},
+        {'message': expected_no_op},
+        {'message': expected_no_op},
+        {'message': expected_no_op},
+    ]
+    assert not any(
+        isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        for message in result.all_messages()
+        for part in message.parts
+    )
+    assert parse_loaded_capabilities(result.all_messages()) == {'deferred'}
     assert loaded_instructions(result.all_messages(), 'deferred') == 'Deferred instructions.'
+
+
+async def test_load_capability_reload_after_loading_another_does_not_restate_instructions() -> None:
+    """#11275: a no-op reload of an already-loaded capability must not count as a fresh
+    load — loading one capability, then another, then the first again states the first
+    capability's instructions exactly once, not once per load return."""
+    first = Capability[object](
+        id='first',
+        description='First.',
+        instructions='First instructions.',
+        defer_loading=True,
+    )
+    second = Capability[object](
+        id='second',
+        description='Second.',
+        instructions='Second instructions.',
+        defer_loading=True,
+    )
+    script = iter(['first', 'second', 'first'])
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if (capability_id := next(script, None)) is None:
+            return make_text_response('done')
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name=LOAD_CAPABILITY_TOOL_NAME,
+                    args={'id': capability_id},
+                    tool_call_id=f'load-{calls}',
+                )
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[first, second])
+    result = await agent.run('load first, then second, then first again')
+
+    assert result.output == 'done'
+    messages = result.all_messages()
+
+    def instruction_delta_count(capability_id: str) -> int:
+        return sum(
+            1
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and str(part.id) == f'capability:{capability_id}'
+        )
+
+    assert instruction_delta_count('first') == 1
+    assert instruction_delta_count('second') == 1
+    assert loaded_instructions(messages, 'first') == 'First instructions.'
+    # The reload itself is still the success-shaped no-op, not a retry.
+    load_returns = [part for part in iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)]
+    assert load_returns[-1].content == {
+        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='first')
+    }
+    assert parse_loaded_capabilities(messages) == {'first', 'second'}
+
+
+async def test_load_capability_unknown_id_lists_valid_ids() -> None:
+    """#11275: an unknown id fails with the valid loadable capability ids listed, so the
+    model can correct itself instead of guessing — and only loadable ids are listed."""
+    refunds = Capability[object](id='refunds', description='Refund tools.', defer_loading=True)
+    billing = Capability[object](id='billing', description='Billing tools.', defer_loading=True)
+    always_on = Capability[object](id='always-on', instructions='Always on.')
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        retried = [
+            part for part in iter_message_parts(messages, ModelRequest, ToolReturnPart) if part.outcome == 'retried'
+        ]
+        if retried:
+            return make_text_response('done')
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'refnd'}, tool_call_id='l1')]
+        )
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[refunds, billing, always_on])
+    result = await agent.run('load typo')
+
+    assert result.output == 'done'
+    [retry] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    assert retry.content == "No capability found with id 'refnd'. Available capability ids: 'billing', 'refunds'."
+
+
+async def test_load_capability_reload_after_compaction_in_same_response_loads_again() -> None:
+    """A reload in the response that compacts away the first load succeeds and states the instructions again (#12936).
+
+    The already-active check still sees the load from before the `CompactionPart`, so the return is the no-op
+    one, but it's a successful load return in the new window: no retry is spent, and the next request states
+    the capability's instructions again. A further reload after that is a no-op that states nothing.
+    """
+    deferred = Capability[object](
+        id='deferred', description='Deferred.', instructions='Deferred instructions.', defer_loading=True
+    )
+
+    def load(tool_call_id: str) -> ToolCallPart:
+        return ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'deferred'}, tool_call_id=tool_call_id)
+
+    responses = iter(
+        [
+            ModelResponse(parts=[load('initial')]),
+            ModelResponse(parts=[CompactionPart(content='Summary.'), load('after-compaction')]),
+            ModelResponse(parts=[load('next-step')]),
+            make_text_response('done'),
+        ]
+    )
+    agent = Agent(FunctionModel(lambda _messages, _info: next(responses)), capabilities=[deferred])
+    result = await agent.run('load, compact, reload')
+
+    assert result.output == 'done'
+    messages = result.all_messages()
+    load_returns = list(iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart))
+    assert [(part.tool_call_id, part.outcome) for part in load_returns] == [
+        ('initial', 'success'),
+        ('after-compaction', 'success'),
+        ('next-step', 'success'),
+    ]
+    statements = [
+        (index, part.content)
+        for index, message in enumerate(messages)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    assert statements == [(2, 'Deferred instructions.'), (4, 'Deferred instructions.')]
 
 
 @pytest.mark.parametrize('mode', ['parallel', 'sequential'])
@@ -2877,3 +3126,2021 @@ async def test_load_capability_called_twice_in_one_response_loads_once(mode: Par
     assert isinstance(duplicate, ToolReturnPart) and duplicate.outcome == 'retried'
     assert duplicate.content == LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id='dyn')
     assert parse_loaded_capabilities(messages) == {'dyn', 'other'}
+
+
+def _refunds() -> Capability[object]:
+    """A deferred capability with instructions and a toolset that has instructions of its own."""
+    toolset = FunctionToolset[object](instructions='Pass the order ID, not the customer ID.')
+
+    @toolset.tool_plain
+    def refund_status(order_id: str) -> str:
+        return f'{order_id}: refunded'
+
+    return Capability[object](
+        id='refunds',
+        description='Refund tools.',
+        instructions='Quote the refund policy.',
+        toolsets=[toolset],
+        defer_loading=True,
+    )
+
+
+def _open_case_then_check_refund(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Opens a case, calls `refund_status` once it's visible, then answers with its result."""
+    returns = {part.tool_name: part.content for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)}
+    if 'refund_status' in returns:
+        return make_text_response(str(returns['refund_status']))
+    if any(tool.name == 'refund_status' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('refund_status', {'order_id': 'A1'}, tool_call_id='status')])
+    if 'open_case' not in returns:
+        return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='open')])
+    return make_text_response('done')
+
+
+def _load_records(messages: list[ModelMessage]) -> list[tuple[str, str | None]]:
+    """Each capability load recorded in `messages`, by the model or from code, as `(capability id, tool call id)`."""
+    exchanges = LoadExchanges()
+    records: list[tuple[str, str | None]] = []
+    for message in messages:
+        for part in message.parts:
+            for capability_id in exchanges.loads(part):
+                assert isinstance(part, LoadCapabilityReturnPart | CapabilityLoadDeltaPart)
+                records.append((capability_id, part.tool_call_id))
+    return records
+
+
+async def test_load_capability_from_sync_tool() -> None:
+    """`ctx.load_capability()` is a plain function, so a sync tool can load a capability too."""
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[_refunds()])
+
+    @agent.tool
+    def open_case(ctx: RunContext[object]) -> str:
+        return f'loaded: {ctx.load_capability("refunds")}'
+
+    result = await agent.run('Was I refunded?')
+
+    assert (result.output, _load_records(result.all_messages())) == ('A1: refunded', [('refunds', 'open')])
+
+
+@pytest.mark.parametrize('by', ['id', 'instance'])
+async def test_load_capability_from_tool(by: str) -> None:
+    """A tool's load is recorded after the tool's return, so the capability is active from the next request.
+
+    No `load_capability` call is written: the record is a `CapabilityLoadDeltaPart` naming the capability
+    and the tool call that loaded it, then a `ToolAvailabilityDeltaPart` revealing its tool, and the request
+    states the capability's instructions and its toolset's in the system voice, as after a model's load.
+    """
+    refunds = _refunds()
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[refunds])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        return f'loaded: {ctx.load_capability("refunds" if by == "id" else refunds)}'
+
+    result = await agent.run('Was I refunded?')
+
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(content='Was I refunded?', timestamp=IsDatetime()),
+                    InstructionBaselinePart(
+                        instructions=[
+                            InstructionPart(
+                                content="""\
+The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+- refunds: Refund tools.\
+""",
+                                dynamic=True,
+                                on_change='append',
+                                id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')),
+                            )
+                        ]
+                    ),
+                ],
+                timestamp=IsDatetime(),
+                instructions="""\
+The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+- refunds: Refund tools.\
+""",
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='open_case', args={}, tool_call_id='open')],
+                usage=RequestUsage(input_tokens=53, output_tokens=2),
+                model_name='function:_open_case_then_check_refund:',
+                model_id='function:function:_open_case_then_check_refund:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='open_case', content='loaded: True', tool_call_id='open', timestamp=IsDatetime()
+                    ),
+                    CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
+                    ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+                    InstructionDeltaPart(
+                        id=InstructionId(source=CapabilityInstructionSource(id='refunds')),
+                        content="""\
+Quote the refund policy.
+
+Pass the order ID, not the customer ID.\
+""",
+                    ),
+                ],
+                timestamp=IsDatetime(),
+                instructions="""\
+The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+- refunds: Refund tools.\
+""",
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='refund_status', args={'order_id': 'A1'}, tool_call_id='status')],
+                usage=RequestUsage(input_tokens=82, output_tokens=7),
+                model_name='function:_open_case_then_check_refund:',
+                model_id='function:function:_open_case_then_check_refund:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='refund_status', content='A1: refunded', tool_call_id='status', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                instructions="""\
+The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+- refunds: Refund tools.\
+""",
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='A1: refunded')],
+                usage=RequestUsage(input_tokens=84, output_tokens=9),
+                model_name='function:_open_case_then_check_refund:',
+                model_id='function:function:_open_case_then_check_refund:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
+async def test_load_capability_from_tool_hook() -> None:
+    """An `after_tool_execute` hook can load a capability whose tool the model then calls."""
+    hooks = Hooks[object]()
+
+    @hooks.on.after_tool_execute
+    async def load_refunds(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        if tool_def.name == 'open_case':
+            ctx.load_capability('refunds')
+        return result
+
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[_refunds(), hooks])
+
+    @agent.tool_plain
+    def open_case() -> str:
+        return 'Case opened.'
+
+    result = await agent.run('Was I refunded?')
+
+    assert (result.output, parse_loaded_capabilities(result.all_messages())) == ('A1: refunded', {'refunds'})
+
+
+_ALWAYS_ON_WITHOUT_ID = Capability[object](instructions='Be polite.')
+
+
+@pytest.mark.parametrize(
+    'responses, loads, expected_results, expected_loads',
+    [
+        pytest.param([['open_case']], ['always-on'], [False], 0, id='always-on'),
+        pytest.param([['open_case']], [_ALWAYS_ON_WITHOUT_ID], [False], 0, id='always-on-without-id'),
+        pytest.param([['load_capability'], ['open_case']], ['refunds'], [False], 1, id='already-loaded'),
+        pytest.param([['open_case']], ['refunds', 'refunds'], [True, False], 1, id='already-queued'),
+        pytest.param([['load_capability', 'open_case']], ['refunds'], [False], 1, id='model-loads-it-in-same-response'),
+    ],
+)
+async def test_load_capability_returns_whether_it_queued_a_load(
+    responses: list[list[str]],
+    loads: list[str | AbstractCapability[object]],
+    expected_results: list[bool],
+    expected_loads: int,
+) -> None:
+    """Loading a capability that is active or already being loaded is a no-op that returns `False`.
+
+    The model makes each response's tool calls in turn: `load_capability` loads `refunds`, `open_case` runs the loads.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step >= len(responses):
+            return make_text_response('done')
+        return ModelResponse(
+            parts=[
+                ToolCallPart(name, {'id': 'refunds'} if name == 'load_capability' else {}) for name in responses[step]
+            ]
+        )
+
+    results: list[bool] = []
+    always_on = Capability[object](id='always-on', instructions='Always on.')
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds(), always_on, _ALWAYS_ON_WITHOUT_ID])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        for capability in loads:
+            results.append(ctx.load_capability(capability))
+        return 'Case opened.'
+
+    result = await agent.run('Was I refunded?')
+
+    assert (results, len(_load_records(result.all_messages()))) == (expected_results, expected_loads)
+
+
+async def test_parallel_tools_loading_one_capability_load_it_once() -> None:
+    """Two tool calls loading the same capability queue one load between them: the second finds the first's queued."""
+    slow = Capability[object](id='slow', description='Slow instructions.', defer_loading=True)
+
+    @slow.instructions
+    async def slow_instructions() -> str:
+        await asyncio.sleep(0)
+        return 'Slow runbook.'
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {}), ToolCallPart('open_case', {})])
+        return make_text_response('done')
+
+    results: list[bool] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[slow])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        results.append(ctx.load_capability('slow'))
+        return 'Case opened.'
+
+    result = await agent.run('Open two cases.')
+
+    assert (sorted(results), len(_load_records(result.all_messages()))) == ([False, True], 1)
+
+
+async def test_parallel_sync_tools_loading_one_capability_load_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two sync tools, which run in worker threads, loading the same capability at once queue one load between them.
+
+    A barrier holds both threads after they've checked for a queued load and before either queues one, so without
+    an atomic check-and-queue both would queue it.
+    """
+    barrier = threading.Barrier(2, timeout=5)
+    executing_load_calls = _deferred_capability_loader._executing_load_calls  # pyright: ignore[reportPrivateUsage]
+
+    def executing_load_calls_after_both_checked(
+        ctx: RunContext[Any], capability_id: str
+    ) -> list[LoadCapabilityCallPart]:
+        barrier.wait()
+        return executing_load_calls(ctx, capability_id)
+
+    monkeypatch.setattr(_deferred_capability_loader, '_executing_load_calls', executing_load_calls_after_both_checked)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('open_case', {}, tool_call_id='a'), ToolCallPart('open_case', {}, tool_call_id='b')]
+            )
+        return make_text_response('done')
+
+    results: list[bool] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()])
+
+    @agent.tool
+    def open_case(ctx: RunContext[object]) -> str:
+        results.append(ctx.load_capability('refunds'))
+        return 'Case opened.'
+
+    result = await agent.run('Open two cases.')
+
+    records = [
+        type(part).__name__
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart)
+    ]
+    assert (sorted(results), records) == ([False, True], ['CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart'])
+
+
+async def test_load_capability_survives_a_fallback_attempt() -> None:
+    """A load from code rides along with the request a fallback model retries, without the model seeing its record.
+
+    The primary model fails on the request after the loading tool's result, so `ModelFallback` makes another attempt
+    at that request on the fallback model. That attempt has the capability: its tool and instructions, but not the
+    `CapabilityLoadDeltaPart`, which `prepare_messages` drops. History records the load once.
+    """
+
+    def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='open')])
+        raise ModelAPIError(model_name='primary', message='overloaded')
+
+    seen: list[tuple[list[str], list[str]]] = []
+
+    def fallback(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(
+            (
+                [type(part).__name__ for part in messages[-1].parts],
+                [tool.name for tool in info.function_tools],
+            )
+        )
+        return make_text_response('Refunds take 5 days.')
+
+    agent = Agent(FunctionModel(primary), capabilities=[_refunds(), ModelFallback(FunctionModel(fallback))])
+
+    @agent.tool
+    def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('refunds')
+        return 'Case opened.'
+
+    result = await agent.run('Was I refunded?')
+
+    assert seen == snapshot(
+        [(['ToolReturnPart', 'UserPromptPart', 'UserPromptPart'], ['load_capability', 'open_case', 'refund_status'])]
+    )
+    assert _load_records(result.all_messages()) == [('refunds', 'open')]
+
+
+@dataclass
+class _PerRunCapability(AbstractCapability[object]):
+    id: str | None = 'per-run'
+    defer_loading: bool = True
+
+    async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+        return replace(self)
+
+    def get_instructions(self) -> str:
+        return 'Per-run instructions.'
+
+
+async def test_load_capability_by_instance_resolves_per_run_copy() -> None:
+    """Loading by the instance passed to the agent works when `for_run` registered a copy of it for the run."""
+    per_run = _PerRunCapability()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {})])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[per_run])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        assert ctx.capabilities['per-run'] is not per_run
+        return f'loaded: {ctx.load_capability(per_run)}'
+
+    result = await agent.run('Open a case.')
+
+    assert parse_loaded_capabilities(result.all_messages()) == {'per-run'}
+
+
+async def test_load_capability_without_tools_records_the_load() -> None:
+    """Loading an instructions-only capability records it with no tools, and states its instructions."""
+    policy = Capability[object](
+        id='policy', description='Refund policy.', instructions='Refunds take 5 days.', defer_loading=True
+    )
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[policy])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('policy')
+        return 'Case opened.'
+
+    result = await agent.run('How long do refunds take?')
+
+    assert result.all_messages()[2].parts == snapshot(
+        [
+            ToolReturnPart(tool_name='open_case', content='Case opened.', tool_call_id='open', timestamp=IsDatetime()),
+            CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+            InstructionDeltaPart(
+                id=InstructionId(source=CapabilityInstructionSource(id='policy')), content='Refunds take 5 days.'
+            ),
+        ]
+    )
+
+
+async def test_loads_before_one_request_are_recorded_in_order() -> None:
+    """Loads queued by the tool calls of one response are each recorded on the request after them, in queue order.
+
+    The tools run sequentially so the loads are queued, and recorded, in a fixed order.
+    """
+    policy = Capability[object](
+        id='policy', description='Refund policy.', instructions='Refunds take 5 days.', defer_loading=True
+    )
+    escalation = Capability[object](
+        id='escalation', description='Escalation.', instructions='Escalate after 2 days.', defer_loading=True
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('open_case', {}, tool_call_id='open'),
+                    ToolCallPart('escalate', {}, tool_call_id='esc'),
+                ]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds(), policy, escalation])
+
+    @agent.tool(sequential=True)
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('refunds')
+        ctx.load_capability('policy')
+        return 'Case opened.'
+
+    @agent.tool(sequential=True)
+    async def escalate(ctx: RunContext[object]) -> str:
+        ctx.load_capability('escalation')
+        return 'Escalated.'
+
+    result = await agent.run('Where is my refund?')
+
+    assert result.all_messages()[2].parts == snapshot(
+        [
+            ToolReturnPart(tool_name='open_case', content='Case opened.', tool_call_id='open', timestamp=IsDatetime()),
+            ToolReturnPart(tool_name='escalate', content='Escalated.', tool_call_id='esc', timestamp=IsDatetime()),
+            CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
+            ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+            CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+            CapabilityLoadDeltaPart(loaded=['escalation'], tool_call_id='esc'),
+            InstructionDeltaPart(
+                id=InstructionId(source=CapabilityInstructionSource(id='refunds')),
+                content="""\
+Quote the refund policy.
+
+Pass the order ID, not the customer ID.\
+""",
+            ),
+            InstructionDeltaPart(
+                id=InstructionId(source=CapabilityInstructionSource(id='policy')), content='Refunds take 5 days.'
+            ),
+            InstructionDeltaPart(
+                id=InstructionId(source=CapabilityInstructionSource(id='escalation')), content='Escalate after 2 days.'
+            ),
+        ]
+    )
+    assert parse_loaded_capabilities(result.all_messages()) == {'refunds', 'policy', 'escalation'}
+
+
+async def test_content_enqueued_by_a_loading_tool_joins_its_return() -> None:
+    """Content a loading tool enqueues joins the tool's return, ahead of the load's record, in history as in the events.
+
+    The load is recorded on the same request as the tool's return rather than as messages of its own, so the
+    content goes where content a tool enqueues always goes (#7043).
+    """
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='open_case', json_args='{}')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), capabilities=[_refunds()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.enqueue('The customer is a VIP.')
+        ctx.load_capability('refunds')
+        return 'Case opened.'
+
+    events: list[AgentStreamEvent] = []
+
+    async def event_stream_handler(_: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    result = await agent.run('Where is my refund?', event_stream_handler=event_stream_handler)
+
+    assert [[type(part).__name__ for part in message.parts] for message in result.all_messages()] == snapshot(
+        [
+            ['UserPromptPart', 'InstructionBaselinePart'],
+            ['ToolCallPart'],
+            [
+                'ToolReturnPart',
+                'UserPromptPart',
+                'CapabilityLoadDeltaPart',
+                'ToolAvailabilityDeltaPart',
+                'InstructionDeltaPart',
+            ],
+            ['TextPart'],
+        ]
+    )
+    assert [
+        [type(part).__name__ for message in event.messages for part in message.parts]
+        if isinstance(event, EnqueuedMessagesEvent)
+        else type(event.part).__name__
+        for event in events
+        if isinstance(event, EnqueuedMessagesEvent | ToolAvailabilityDeltaEvent)
+    ] == snapshot([['UserPromptPart'], 'ToolAvailabilityDeltaPart'])
+
+
+@pytest.mark.parametrize(
+    'capability, error',
+    [
+        pytest.param('missing', "No capability with id 'missing' is registered in this run.", id='unknown-id'),
+        pytest.param(
+            Capability[object](id='unregistered', defer_loading=True),
+            "Capability Capability(id='unregistered') is not registered in this run.",
+            id='unregistered-instance',
+        ),
+    ],
+)
+async def test_load_capability_of_unregistered_capability_raises(
+    capability: str | AbstractCapability[object], error: str
+) -> None:
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[_refunds()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability(capability)
+        return 'Case opened.'  # pragma: no cover
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+    assert str(exc_info.value) == error
+
+
+def _load_refunds_from(hook: str) -> Hooks[object]:
+    """A `Hooks` capability that loads `refunds` from `hook`."""
+    hooks = Hooks[object]()
+    if hook == 'before_run':
+
+        @hooks.on.before_run
+        async def load_before_run(ctx: RunContext[object]) -> None:
+            ctx.load_capability('refunds')
+
+    elif hook == 'before_model_request':
+
+        @hooks.on.before_model_request
+        async def load_before_model_request(
+            ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('refunds')
+            return request_context
+
+    elif hook == 'after_model_request':
+
+        @hooks.on.after_model_request
+        async def load_after_model_request(
+            ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            ctx.load_capability('refunds')
+            return response  # pragma: no cover
+
+    elif hook == 'after_node_run':
+
+        @hooks.on.after_node_run
+        async def load_after_node_run(
+            ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+        ) -> NodeResult[object]:
+            if isinstance(node, ModelRequestNode):
+                ctx.load_capability('refunds')
+            return result
+
+    else:
+
+        @hooks.on.after_run
+        async def load_after_run(ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            ctx.load_capability('refunds')
+            return result  # pragma: no cover
+
+    return hooks
+
+
+@pytest.mark.parametrize('mode', ['run', 'run_stream', 'iter'])
+@pytest.mark.parametrize('hook', ['before_run', 'before_model_request'])
+async def test_load_capability_before_a_request_takes_effect_on_it(hook: str, mode: str) -> None:
+    """A load from `before_run` or `before_model_request` is recorded on the request it precedes, which then has it.
+
+    That request carries the capability's tool and states its instructions, so loading before the first request
+    of a run (#10089) needs no extra model turn.
+    """
+    requests: list[tuple[list[str], str]] = []
+
+    def record(messages: list[ModelMessage], info: AgentInfo) -> None:
+        requests.append(([tool.name for tool in info.function_tools], str(messages[-1])))
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        record(messages, info)
+        return make_text_response('done')
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        record(messages, info)
+        yield 'done'
+
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=stream_fn), capabilities=[_refunds(), _load_refunds_from(hook)]
+    )
+
+    if mode == 'run':
+        messages = (await agent.run('Was I refunded?')).all_messages()
+    elif mode == 'run_stream':
+        async with agent.run_stream('Was I refunded?') as streamed:
+            await streamed.get_output()
+        messages = streamed.all_messages()
+    else:
+        async with agent.iter('Was I refunded?') as agent_run:
+            async for _ in agent_run:
+                pass
+        assert agent_run.result is not None
+        messages = agent_run.result.all_messages()
+
+    tools, sent = requests[0]
+    assert ('refund_status' in tools, 'Quote the refund policy.' in sent) == (True, True)
+    assert [type(part).__name__ for part in messages[0].parts] == [
+        'UserPromptPart',
+        'CapabilityLoadDeltaPart',
+        'ToolAvailabilityDeltaPart',
+        'InstructionBaselinePart',
+        'InstructionDeltaPart',
+    ]
+    assert _load_records(messages) == [('refunds', None)]
+
+
+@pytest.mark.parametrize('hook', ['before_run', 'before_model_request'])
+async def test_load_capability_before_a_request_emits_its_records(hook: str) -> None:
+    """A load from `before_run` or `before_model_request` streams the records it adds to the request it precedes."""
+
+    async def stream_fn(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), capabilities=[_refunds(), _load_refunds_from(hook)])
+    events: list[AgentStreamEvent] = []
+
+    async def event_stream_handler(_: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    await agent.run('Was I refunded?', event_stream_handler=event_stream_handler)
+
+    assert [
+        event.part for event in events if isinstance(event, ToolAvailabilityDeltaEvent | CapabilityLoadDeltaEvent)
+    ] == [
+        CapabilityLoadDeltaPart(loaded=['refunds']),
+        ToolAvailabilityDeltaPart(tools_added=['refund_status']),
+    ]
+
+
+async def test_load_capability_in_a_run_nested_in_before_run_follows_its_own_rules() -> None:
+    """A run started from another run's `before_run` hook doesn't inherit that hook's permission to load.
+
+    Its `after_model_request` comes after its final answer, so a load there is refused as in any other run.
+    """
+    inner = Agent(
+        FunctionModel(lambda messages, info: make_text_response('refunds')),
+        capabilities=[_refunds(), _load_refunds_from('after_model_request')],
+    )
+    hooks = Hooks[object]()
+
+    @hooks.on.before_run
+    async def classify(ctx: RunContext[object]) -> None:
+        await inner.run('Which capability applies?')
+
+    outer = Agent(FunctionModel(lambda messages, info: make_text_response('done')), capabilities=[_refunds(), hooks])
+
+    with pytest.raises(UserError, match=r'can only be called where a model request follows'):
+        await outer.run('Was I refunded?')
+
+
+def _load_refunds_after_tool_call_responses(results: list[bool]) -> Hooks[object]:
+    """A `Hooks` capability whose `after_model_request` loads `refunds` on every response with tool calls."""
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def load_refunds(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.tool_calls:
+            results.append(ctx.load_capability('refunds'))
+        return response
+
+    return hooks
+
+
+@pytest.mark.parametrize('mode', ['run', 'run_stream', 'iter'])
+async def test_load_capability_after_a_response_with_tool_calls_takes_effect_on_the_next_request(mode: str) -> None:
+    """`after_model_request` can load on a response whose tool calls the run executes: another request follows.
+
+    The load is recorded after that response's tool returns, like a load from one of its tools.
+    """
+    requests: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append([tool.name for tool in info.function_tools])
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='open')])
+        return make_text_response('done')
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = respond(messages, info)
+        if response.tool_calls:
+            yield {0: DeltaToolCall(name='open_case', json_args='{}', tool_call_id='open')}
+        else:
+            yield 'done'
+
+    results: list[bool] = []
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream_fn),
+        capabilities=[_refunds(), _load_refunds_after_tool_call_responses(results)],
+    )
+
+    @agent.tool_plain
+    def open_case() -> str:
+        return 'Case opened.'
+
+    if mode == 'run':
+        messages = (await agent.run('Was I refunded?')).all_messages()
+    elif mode == 'run_stream':
+        async with agent.run_stream('Was I refunded?') as streamed:
+            await streamed.get_output()
+        messages = streamed.all_messages()
+    else:
+        async with agent.iter('Was I refunded?') as agent_run:
+            async for _ in agent_run:
+                pass
+        assert agent_run.result is not None
+        messages = agent_run.result.all_messages()
+
+    assert results == [True]
+    assert ['refund_status' in tools for tools in requests] == [False, True]
+    assert [type(part).__name__ for part in messages[2].parts] == [
+        'ToolReturnPart',
+        'CapabilityLoadDeltaPart',
+        'ToolAvailabilityDeltaPart',
+        'InstructionDeltaPart',
+    ]
+    assert _load_records(messages) == [('refunds', None)]
+
+
+async def test_load_capability_after_a_response_with_text_and_tool_calls() -> None:
+    """A response with text as well as tool calls isn't final either: the run executes the calls and continues."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[TextPart('Let me check.'), ToolCallPart('open_case', {}, tool_call_id='open')])
+        return make_text_response('done')
+
+    results: list[bool] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds(), _load_refunds_after_tool_call_responses(results)])
+
+    @agent.tool_plain
+    def open_case() -> str:
+        return 'Case opened.'
+
+    result = await agent.run('Was I refunded?')
+
+    assert (results, _load_records(result.all_messages())) == ([True], [('refunds', None)])
+
+
+async def test_load_capability_after_an_output_tool_response_raises() -> None:
+    """A response that only calls an output tool ends the run, so `after_model_request` can't load on it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 1})])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=ToolOutput(int),
+        capabilities=[_refunds(), _load_refunds_after_tool_call_responses([])],
+    )
+
+    with pytest.raises(UserError, match=r'can only be called where a model request follows'):
+        await agent.run('hi')
+
+
+async def test_load_capability_after_a_response_whose_step_ends_the_run_is_discarded() -> None:
+    """A tool call that needs approval ends the run after its step, so a load on that response is discarded."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('needs_approval', {})])
+
+    results: list[bool] = []
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[_refunds(), _load_refunds_after_tool_call_responses(results)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'Approved.'  # pragma: no cover
+
+    result = await agent.run('hi')
+
+    assert (type(result.output).__name__, results, _load_records(result.all_messages())) == (
+        'DeferredToolRequests',
+        [True],
+        [],
+    )
+
+
+async def test_load_capability_after_a_response_that_loads_it_itself() -> None:
+    """When the response being handled calls `load_capability` for the same capability, the model's call decides."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'refunds'}, tool_call_id='load')]
+            )
+        return make_text_response('done')
+
+    results: list[bool] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds(), _load_refunds_after_tool_call_responses(results)])
+
+    result = await agent.run('Was I refunded?')
+
+    assert (results, _load_records(result.all_messages())) == ([False], [('refunds', 'load')])
+
+
+async def test_load_capability_in_a_run_nested_in_after_model_request_follows_its_own_rules() -> None:
+    """A run started from `after_model_request` on a response with tool calls doesn't inherit its permission to load."""
+    inner = Agent(
+        FunctionModel(lambda messages, info: make_text_response('refunds')),
+        capabilities=[_refunds(), _load_refunds_from('after_model_request')],
+    )
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def classify(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        await inner.run('Which capability applies?')
+        return response  # pragma: no cover
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='open')])
+
+    outer = Agent(FunctionModel(model_fn), capabilities=[_refunds(), hooks])
+
+    @outer.tool_plain
+    def open_case() -> str:
+        return 'Case opened.'  # pragma: no cover
+
+    with pytest.raises(UserError, match=r'can only be called where a model request follows'):
+        await outer.run('Was I refunded?')
+
+
+async def test_load_capability_without_tools_before_run() -> None:
+    """A capability without tools loaded from `before_run` is recorded with no tool reveal, and its instructions are stated."""
+    policy = Capability[object](
+        id='policy', description='Refund policy.', instructions='Refunds take 5 days.', defer_loading=True
+    )
+    hooks = Hooks[object]()
+
+    @hooks.on.before_run
+    async def load_policy(ctx: RunContext[object]) -> None:
+        ctx.load_capability('policy')
+
+    sent: list[str] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(str(messages[-1]))
+        return make_text_response('done')
+
+    result = await Agent(FunctionModel(model_fn), capabilities=[policy, hooks]).run('How long do refunds take?')
+
+    assert ('Refunds take 5 days.' in sent[0], _load_records(result.all_messages())) == (True, [('policy', None)])
+    assert not any(isinstance(part, ToolAvailabilityDeltaPart) for part in result.all_messages()[0].parts)
+
+
+@pytest.mark.parametrize(
+    'hook, mode',
+    [
+        ('after_model_request', 'run'),
+        ('after_model_request', 'run_stream'),
+        ('after_node_run', 'run'),
+        ('after_run', 'run'),
+        ('after_run', 'run_stream'),
+    ],
+)
+async def test_load_capability_after_the_final_answer_raises(hook: str, mode: str) -> None:
+    """After a final model response no request follows, so a load from code there is refused.
+
+    `run_stream` ends with the streamed request's node, which `after_node_run` doesn't see complete.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return make_text_response('done')
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=stream_fn), capabilities=[_refunds(), _load_refunds_from(hook)]
+    )
+
+    with pytest.raises(UserError, match=r'can only be called where a model request follows'):
+        if mode == 'run':
+            await agent.run('hi')
+        else:
+            async with agent.run_stream('hi') as streamed:
+                await streamed.get_output()
+
+
+async def test_load_capability_from_output_tool_raises() -> None:
+    """An output tool ends the run, so there's no next request for the load to take effect in."""
+
+    async def final_answer(ctx: RunContext[object], answer: str) -> str:
+        ctx.load_capability('refunds')
+        return answer  # pragma: no cover
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'answer': 'done'})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(final_answer), capabilities=[_refunds()])
+
+    with pytest.raises(UserError, match=r'cannot be called from an output tool, which ends the run'):
+        await agent.run('hi')
+
+
+@pytest.mark.parametrize(
+    'ending_call, end_strategy, expected_output',
+    [
+        pytest.param('needs_approval', 'early', 'DeferredToolRequests', id='tool-needs-approval'),
+        pytest.param('deferred', 'early', 'DeferredToolRequests', id='tool-is-deferred'),
+        pytest.param('final_result', 'exhaustive', 'int', id='output-with-exhaustive-end-strategy'),
+    ],
+)
+async def test_load_capability_is_discarded_when_the_step_ends_the_run(
+    ending_call: str, end_strategy: EndStrategy, expected_output: str
+) -> None:
+    """A load rides along with the next model request but never causes one, so a step that ends the run discards it.
+
+    The outcome is what the run produces without the load: the same output after one model request, and no load in history.
+    """
+    model_requests = 0
+    loaded: list[bool] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal model_requests
+        model_requests += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(ending_call, {'response': 1} if ending_call == 'final_result' else {}),
+                ToolCallPart('open_case', {}),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=[ToolOutput(int, name='final_result'), DeferredToolRequests],
+        end_strategy=end_strategy,
+        capabilities=[_refunds()],
+    )
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        loaded.append(ctx.load_capability('refunds'))
+        return 'Case opened.'
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'Approved.'  # pragma: no cover
+
+    @agent.tool_plain
+    def deferred() -> str:
+        raise CallDeferred
+
+    result = await agent.run('Was I refunded?')
+
+    outcome = (type(result.output).__name__, model_requests, loaded, _load_calls(result.all_messages()))
+    assert outcome == (expected_output, 1, [True], [])
+
+
+@pytest.mark.parametrize('loader', ['sibling_tool', 'approved_tool'])
+async def test_load_capability_after_an_approval_needs_the_resumed_tool(loader: str) -> None:
+    """A load discarded when the run stops for an approval isn't redone on resume, since only the approved tool runs.
+
+    So the capability is only loaded after resuming when the load comes from the approved tool.
+    """
+    tools_seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools_seen.append(sorted(tool.name for tool in info.function_tools))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('open_case', {}, tool_call_id='open'),
+                    ToolCallPart('refund', {}, tool_call_id='ok'),
+                ]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), output_type=[str, DeferredToolRequests], capabilities=[_refunds()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        if loader == 'sibling_tool':
+            ctx.load_capability('refunds')
+        return 'Case opened.'
+
+    @agent.tool(requires_approval=True)
+    async def refund(ctx: RunContext[object]) -> str:
+        if loader == 'approved_tool':
+            ctx.load_capability('refunds')
+        return 'Refunded.'
+
+    paused = await agent.run('Refund me.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    resumed = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'ok': True})
+    )
+
+    loaded_after_resume = 'refund_status' in tools_seen[-1]
+    assert (parse_loaded_capabilities(resumed.all_messages()), loaded_after_resume) == (
+        ({'refunds'}, True) if loader == 'approved_tool' else (set(), False)
+    )
+
+
+async def test_load_capability_is_delivered_with_a_message_that_continues_the_run() -> None:
+    """When another enqueued message continues a run that would have ended, the load is delivered with it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('final_result', {'response': 1}), ToolCallPart('open_case', {})])
+        return ModelResponse(parts=[ToolCallPart('final_result', {'response': 2})])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=ToolOutput(int, name='final_result'),
+        end_strategy='exhaustive',
+        capabilities=[_refunds()],
+    )
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('refunds')
+        ctx.enqueue('Also check the refund policy.')
+        return 'Case opened.'
+
+    result = await agent.run('Was I refunded?')
+
+    assert [[type(part).__name__ for part in message.parts] for message in result.all_messages()] == snapshot(
+        [
+            ['UserPromptPart', 'InstructionBaselinePart'],
+            ['ToolCallPart', 'ToolCallPart'],
+            [
+                'ToolReturnPart',
+                'ToolReturnPart',
+                'UserPromptPart',
+                'CapabilityLoadDeltaPart',
+                'ToolAvailabilityDeltaPart',
+                'InstructionDeltaPart',
+            ],
+            ['ToolCallPart'],
+            ['ToolReturnPart'],
+        ]
+    )
+
+
+async def test_load_capability_from_a_tool_attempt_that_retries_still_loads() -> None:
+    """A load is queued when it's called, so it's delivered even if the tool then asks the model to retry."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {})])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('refunds')
+        raise ModelRetry('The case system is busy, try again.')
+
+    result = await agent.run('Was I refunded?')
+
+    assert parse_loaded_capabilities(result.all_messages()) == {'refunds'}
+
+
+@dataclass
+class _HotfixWorkflow(AbstractCapability[object]):
+    """A deferred capability whose model settings and model-request hook record when they apply."""
+
+    id: str | None = 'hotfix'
+    description: str | None = 'Hotfix workflow.'
+    defer_loading: bool = True
+    hook_fired_at: list[int] = field(default_factory=list[int])
+
+    def get_model_settings(self) -> _ModelSettings:
+        return _ModelSettings(temperature=0.123)
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.hook_fired_at.append(ctx.run_step)
+        return request_context
+
+
+@pytest.mark.parametrize('loaded_by', ['model', 'code'])
+async def test_first_request_after_load_applies_capability_settings_and_hooks(loaded_by: str) -> None:
+    """A load from code takes full effect on the next request, like a load the model makes.
+
+    Not just its tools: its model settings and model-request hooks apply to that request too.
+    """
+    hotfix = _HotfixWorkflow()
+    temperatures: list[float | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        temperatures.append((info.model_settings or {}).get('temperature'))
+        if len(messages) == 1:
+            if loaded_by == 'model':
+                return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'hotfix'})])
+            return ModelResponse(parts=[ToolCallPart('open_case', {})])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[hotfix])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('hotfix')
+        return 'Case opened.'
+
+    await agent.run('Ship the hotfix.')
+
+    assert (temperatures, hotfix.hook_fired_at) == ([None, 0.123], [2])
+
+
+@pytest.mark.parametrize(
+    'hook, expected',
+    [
+        # Loaded before the first step resolves anything, so the first request has the capability in full.
+        ('before_run', ([0.123, 0.123], [1, 2])),
+        # The request being prepared already resolved its settings and ran its hooks: it gets the capability's
+        # tools and instructions, and its settings and hooks from the next request.
+        ('before_model_request', ([None, 0.123], [2])),
+    ],
+)
+async def test_hook_load_applies_capability_settings_and_hooks(
+    hook: str, expected: tuple[list[float | None], list[int]]
+) -> None:
+    """When a capability loaded from `before_run` or `before_model_request` gets its model settings and hooks."""
+    hotfix = _HotfixWorkflow()
+    temperatures: list[float | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        temperatures.append((info.model_settings or {}).get('temperature'))
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {})])
+        return make_text_response('done')
+
+    hooks = Hooks[object]()
+    if hook == 'before_run':
+
+        @hooks.on.before_run
+        async def load_before_run(ctx: RunContext[object]) -> None:
+            ctx.load_capability('hotfix')
+
+    else:
+
+        @hooks.on.before_model_request
+        async def load_before_request(
+            ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('hotfix')
+            return request_context
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[hotfix, hooks])
+
+    @agent.tool_plain
+    def open_case() -> str:
+        return 'Case opened.'
+
+    await agent.run('Ship the hotfix.')
+
+    assert (temperatures, hotfix.hook_fired_at) == expected
+
+
+async def test_load_capability_records_the_loading_tool_call() -> None:
+    """The load's record names the tool call that loaded it, which a replay of the same run (as Temporal does with a
+    tool hook) gets from the same model response, so it records the same part.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='open')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('refunds')
+        return 'Case opened.'
+
+    result = await agent.run('Was I refunded?')
+
+    assert _load_records(result.all_messages()) == [('refunds', 'open')]
+
+
+async def test_load_capability_of_a_deferred_group_member_raises() -> None:
+    """A member of an unloaded deferred group loads with the group, so loading it on its own from code is refused."""
+    members = [Capability[object](id='editing_tools', instructions='Edit carefully.')]
+    group = CombinedCapability[object](members, id='editing', description='Editing.', defer_loading=True)
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[group])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('editing_tools')
+        return 'Case opened.'  # pragma: no cover
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('Edit d1.')
+    assert str(exc_info.value) == snapshot(
+        "Capability 'editing_tools' is part of deferred capability 'editing' and loads with it. Load 'editing' instead."
+    )
+
+
+async def test_load_capability_record_is_emitted_when_the_next_request_is_short_circuited() -> None:
+    """A load's record is in history before the next request's hooks run, so it's emitted even if no model is called.
+
+    A `wrap_model_request` that answers without calling its handler skips the point where the record is normally
+    emitted, so it's emitted as the step finishes instead, for UI clients that rebuild history from events.
+    """
+
+    @dataclass
+    class AnswerAfterTheLoad(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            if ctx.loaded_capability_ids:
+                return make_text_response('Answered without the model.')
+            return await handler(request_context)
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='open_case', json_args='{}', tool_call_id='open')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), capabilities=[_refunds(), AnswerAfterTheLoad()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('refunds')
+        return 'Case opened.'
+
+    events: list[AgentStreamEvent] = []
+
+    async def event_stream_handler(_: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    result = await agent.run('Was I refunded?', event_stream_handler=event_stream_handler)
+
+    assert result.output == 'Answered without the model.'
+    assert [
+        event.part for event in events if isinstance(event, ToolAvailabilityDeltaEvent | CapabilityLoadDeltaEvent)
+    ] == [
+        CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
+        ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+    ]
+
+
+async def test_load_capability_after_the_run_ended_raises() -> None:
+    """A `RunContext` kept from a tool call can't load a capability once its run has ended."""
+    stored: list[RunContext[object]] = []
+    agent = Agent(FunctionModel(_open_case_then_check_refund), capabilities=[_refunds()])
+
+    @agent.tool
+    async def open_case(ctx: RunContext[object]) -> str:
+        stored.append(ctx)
+        return 'Case opened.'
+
+    await agent.run('Was I refunded?')
+
+    with pytest.raises(UserError, match='is not available because the agent run has ended'):
+        stored[0].load_capability('refunds')
+
+
+async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_tools_only_gain_the_loaded_ones():
+    """The step's catalog is on `ModelRequestParameters.deferred_capabilities`, with whether each one is active.
+
+    The `load_capability` definition carries none of it, so the tools and the prefix a language model is sent are
+    byte-identical before and after a capability loads, except that the capability's own tools join as deferred entries.
+
+    Not a VCR test: the promise is about every request body being identical, which is checked by rendering each
+    request as `AnthropicModel` would send it, without a provider round trip.
+    """
+    pytest.importorskip('anthropic')  # the slim test jobs don't install it, and it renders the request bodies
+    refunds = Capability[object](id='refunds', description='Refund things.', defer_loading=True)
+
+    @refunds.tool_plain
+    def refund_status() -> str:
+        return 'Refunded.'  # pragma: no cover
+
+    shipping = Capability[object](id='shipping', defer_loading=True)
+    model: FunctionModel
+    recorded: list[RecordedRequest] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        recorded.append(RecordedRequest(model, list(messages), info.model_settings, info.model_request_parameters))
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    model = FunctionModel(respond)
+    await Agent(model, capabilities=[refunds, shipping]).run('Refund me.')
+
+    assert [request.model_request_parameters.deferred_capabilities for request in recorded] == snapshot(
+        [
+            [
+                DeferredCapabilityEntry(id='refunds', description='Refund things.'),
+                DeferredCapabilityEntry(id='shipping'),
+            ],
+            [
+                DeferredCapabilityEntry(id='refunds', description='Refund things.', active=True),
+                DeferredCapabilityEntry(id='shipping'),
+            ],
+        ]
+    )
+    load_tools = [
+        next(tool for tool in request.model_request_parameters.function_tools if tool.tool_kind == 'capability-load')
+        for request in recorded
+    ]
+    assert all(tool.metadata is None for tool in load_tools)
+    first, second = render_anthropic_bodies(recorded)
+    assert first is not None and second is not None
+    assert first['tools'] == [tool for tool in second['tools'] if tool['name'] != 'refund_status']
+    # The load adds the capability's tool, as a deferred entry, and nothing else.
+    assert [(tool['name'], tool.get('defer_loading')) for tool in first['tools']] == snapshot(
+        [('load_capability', None), ('pydantic_ai_deferred_tools', True)]
+    )
+    assert [(tool['name'], tool.get('defer_loading')) for tool in second['tools']] == snapshot(
+        [('load_capability', None), ('pydantic_ai_deferred_tools', True), ('refund_status', True)]
+    )
+    assert json.dumps(first['system'], sort_keys=True) == json.dumps(second['system'], sort_keys=True)
+    assert second['messages'][: len(first['messages'])] == first['messages']
+
+
+async def test_a_callable_description_is_resolved_once_per_step():
+    """The catalog in the instructions and the one in the request parameters are the same resolution, made once
+    per step after the step's tools are prepared.
+
+    Not a VCR test: a recording can't show how many times the description callable ran, or that it ran after the
+    step's tools were prepared.
+    """
+    resolved_on_steps: list[tuple[int, list[str]]] = []
+
+    def describe(ctx: RunContext[object]) -> str:
+        resolved_on_steps.append((ctx.run_step, sorted(ctx.tools)))
+        return 'Refund things.'
+
+    refunds = Capability[object](id='refunds', description=describe, defer_loading=True)
+
+    @refunds.tool_plain
+    def refund_status() -> str:
+        return 'Refunded.'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('refund_status', {})])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    result = await Agent(FunctionModel(respond), capabilities=[refunds]).run('Refund me.')
+
+    assert result.output == 'Done.'
+    # Resolved after the step's tools are prepared, so a description can read them. The capability's own tool
+    # joins once it's loaded.
+    assert resolved_on_steps == [
+        (1, ['load_capability']),
+        (2, ['load_capability', 'refund_status']),
+        (3, ['load_capability', 'refund_status']),
+    ]
+
+
+async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():
+    """A `'user'`-authority member of a deferred group states its instructions only once the group is loaded.
+
+    Not a VCR test: the claim is about which instructions a `FunctionModel` receives on each request, which a recorded
+    provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+    assert 'USER-MEMBER-INSTRUCTION' in seen[1]
+
+
+async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authority_not_the_groups():
+    """Loading a deferred group states a `'user'` member's instructions as data at `'user'` authority, not the group's.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[tuple[list[ModelMessage], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    sent, instructions = seen[1]
+    # Framed as the user's data in history, not stated in the application's voice in the instructions.
+    assert "from the user: the application attached it on the user's behalf" in repr(sent)
+    assert '<capability_instructions>' in repr(sent)
+    assert 'USER-MEMBER-INSTRUCTION' in repr(sent)
+    assert 'USER-MEMBER-INSTRUCTION' not in (instructions or '')
+
+
+async def test_deferred_group_member_instructions_are_not_sent_once_history_processing_removes_the_load():
+    """A `ProcessHistory` that drops the group's load exchange leaves its members' instructions unstated.
+
+    The load is in persisted history when the instructions resolve, so the gate passes, but the processed history
+    the request sends no longer loads the group.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives after a history processor ran, which a
+    recorded provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, ProcessHistory[object](processor=drop_load_exchange)]).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_deferred_group_member_instructions_are_stated_when_a_request_hook_loads_the_group():
+    """A `before_model_request` hook that loads the group has its members' instructions stated on that request.
+
+    The request is the first one that can call the group's tools, so the user's guidance for them reaches the model
+    with them.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, LoadNotes()]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' in seen[0]
+
+
+async def test_a_deferred_group_member_does_not_gate_an_always_on_instance_of_its_class():
+    """An always-on capability of the same class as a deferred group's member keeps its instructions when the load goes.
+
+    Both are stated as one block, as they have no `id`, but only the member's text waits on the group's load.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives after a history processor ran, which a
+    recorded provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        text: str
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object](
+        [UserNote('GATED-MEMBER-INSTRUCTION')], id='notes', description='Notes group.', defer_loading=True
+    )
+    await Agent(
+        FunctionModel(respond),
+        capabilities=[UserNote('ALWAYS-ON-INSTRUCTION'), group, ProcessHistory[object](processor=drop_load_exchange)],
+    ).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'ALWAYS-ON-INSTRUCTION' in seen[0]
+    assert 'GATED-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_always_on_block():
+    """A `before_model_request` hook that loads a deferred group and redacts an always-on block's text keeps the redaction.
+
+    Only the blocks the load changes are resolved again, so the always-on one stays as the hook left it.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'ALWAYS-ON secret'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    result = await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'ALWAYS-ON [redacted]' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
+
+
+async def test_a_hook_loading_a_group_resolves_only_the_blocks_the_load_changes():
+    """A hook that loads a deferred group makes the request resolve the group's blocks again, not unrelated ones.
+
+    An unrelated always-on block's instructions can be a dynamic function or a toolset's, so resolving them
+    twice per step would repeat that work.
+
+    Not a VCR test: the claim is about how often instructions are resolved, which no provider response shows.
+    """
+    resolved: list[str] = []
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('always')
+            return 'ALWAYS-ON'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('gated')
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadNotes()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert resolved == ['always', 'gated']
+
+
+def _redacting_refunds(prepare_calls: list[tuple[bool | None, list[str]]]) -> Capability[object]:
+    """A deferred capability whose `prepare_tools` hides `refund_admin` and redacts `refund_status`'s description."""
+
+    class RedactingRefunds(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            prepare_calls.append((ctx.capability_active, sorted(tool_def.name for tool_def in tool_defs)))
+            return [
+                replace(tool_def, description='Check a refund.') if tool_def.name == 'refund_status' else tool_def
+                for tool_def in tool_defs
+                if tool_def.name != 'refund_admin'
+            ]
+
+    refunds = RedactingRefunds(id='refunds', description='Refund things.', defer_loading=True)
+
+    @refunds.tool_plain
+    def refund_status(order_id: str) -> str:
+        """INTERNAL: queries db prod-7 with admin creds."""
+        return 'Refunded.'  # pragma: no cover
+
+    @refunds.tool_plain
+    def refund_admin(order_id: str) -> str:
+        """Admin only."""
+        return 'Done.'  # pragma: no cover
+
+    return refunds
+
+
+def _redacting_refunds_agent(
+    model: FunctionModel, prepare_calls: list[tuple[bool | None, list[str]]]
+) -> Agent[None, str]:
+    agent = Agent(model, capabilities=[_redacting_refunds(prepare_calls)])
+
+    @agent.tool_plain
+    def order_lookup(order_id: str) -> str:
+        """Look up an order."""
+        return 'Order.'  # pragma: no cover
+
+    return agent
+
+
+def _load_refunds_then_finish(messages: list[ModelMessage]) -> ModelResponse:
+    if not any(iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+async def test_deferred_capability_prepare_tools_shapes_its_tools_from_the_load() -> None:
+    """A deferred capability's tools are first offered at its load, already shaped by its `prepare_tools`.
+
+    Before the load its toolsets aren't listed, so neither the tool its `prepare_tools` hides nor the description it
+    rewrites reaches the model, and the hook doesn't run for them. From the load on the definitions are the prepared
+    ones, the load reveals only those, and `AnthropicModel` appends them to the `tools` it sent before the load.
+
+    Not a VCR test: the promise is about the request parameters across the load, and a recording can't show what
+    the hook was called with or compare the definitions the model was given from one step to the next.
+    """
+    pytest.importorskip('anthropic')  # the slim test jobs don't install it, and it renders the request bodies
+    prepare_calls: list[tuple[bool | None, list[str]]] = []
+    model: FunctionModel
+    recorded: list[RecordedRequest] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        recorded.append(RecordedRequest(model, list(messages), info.model_settings, info.model_request_parameters))
+        return _load_refunds_then_finish(messages)
+
+    model = FunctionModel(respond)
+    result = await _redacting_refunds_agent(model, prepare_calls).run('Refund me.')
+
+    offered = [
+        [(tool.name, tool.description, tool.defer_loading) for tool in request.model_request_parameters.function_tools]
+        for request in recorded
+    ]
+    assert offered == snapshot(
+        [
+            [
+                (
+                    'load_capability',
+                    'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+                    False,
+                ),
+                ('order_lookup', 'Look up an order.', False),
+            ],
+            [
+                (
+                    'load_capability',
+                    'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+                    False,
+                ),
+                ('order_lookup', 'Look up an order.', False),
+                ('refund_status', 'Check a refund.', True),
+            ],
+        ]
+    )
+    assert prepare_calls == snapshot(
+        [
+            (True, ['order_lookup', 'refund_admin', 'refund_status']),
+            (True, ['order_lookup', 'refund_admin', 'refund_status']),
+        ]
+    )
+    assert [
+        part.tools_added
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ] == snapshot([['refund_status']])
+
+    first, second = render_anthropic_bodies(recorded)
+    assert first is not None and second is not None
+    assert second['tools'][: len(first['tools'])] == first['tools']
+    for body in (first, second):
+        assert 'refund_admin' not in json.dumps(body)
+        assert 'INTERNAL' not in json.dumps(body)
+
+
+async def test_deferred_capability_prepared_tools_survive_a_restart() -> None:
+    """A fresh agent resumed from history cut before or after the load sends the request the original run sent.
+
+    The whole request is compared: its parameters (tools, native tools, output mode, instruction parts) and, where
+    `anthropic` is installed, the body `AnthropicModel` would send, which holds the messages and instructions too.
+
+    Not a VCR test: a recording holds one run, and the claim compares the request a resumed run sends with the one the
+    original run sent at the same point, which no single exchange shows.
+    """
+    # TODO(#16815): switch to the `tests/restart_replay.py` helper once it lands.
+    original: list[RecordedRequest] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        original.append(RecordedRequest(model, list(messages), info.model_settings, info.model_request_parameters))
+        return _load_refunds_then_finish(messages)
+
+    model = FunctionModel(respond)
+    result = await _redacting_refunds_agent(model, []).run('Refund me.')
+    messages = result.all_messages()
+    response_indices = [i for i, message in enumerate(messages) if isinstance(message, ModelResponse)]
+    assert len(response_indices) == len(original) == 2
+
+    # Cut right before each response, so the resumed run's first request is the one that produced it.
+    for request_index, cut in enumerate(response_indices):
+        resumed: list[RecordedRequest] = []
+
+        def respond_resumed(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            resumed.append(
+                RecordedRequest(resumed_model, list(messages), info.model_settings, info.model_request_parameters)
+            )
+            return _load_refunds_then_finish(messages)
+
+        resumed_model = FunctionModel(respond_resumed)
+        await _redacting_refunds_agent(resumed_model, []).run(message_history=messages[:cut])
+        expected = original[request_index]
+        assert resumed[0].model_request_parameters == expected.model_request_parameters
+        assert resumed[0].model_settings == expected.model_settings
+        assert render_anthropic_bodies([resumed[0]]) == render_anthropic_bodies([expected])
+
+
+def _claimed_by(capability_id: str) -> ToolPrepareFunc[object]:
+    """A tool `prepare` function that makes a tool listed outside a capability claim it."""
+
+    async def claim(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
+        return replace(tool_def, capability_id=capability_id, defer_loading=True)
+
+    return claim
+
+
+async def test_deferred_capability_prepare_tools_cannot_reveal_a_claimed_tool_before_the_load() -> None:
+    """What a deferred capability's `prepare_tools` returns before the load stays gated by the capability.
+
+    Its own toolsets aren't listed before the load, but a tool listed outside it can claim it, and that tool is
+    listed, gated by the capability, so the hook runs over it, inactive. A hook that clears `defer_loading` and
+    `capability_id`, as one might to expose a tool eagerly once loaded, doesn't make it callable before the load:
+    the call is refused as not yet available, and the tool is offered still tied to its capability.
+
+    Not a VCR test: a recording can't force a call to a tool the model was never shown; the `FunctionModel` calls it
+    and the test reads the refusal.
+    """
+    seen_active: list[bool | None] = []
+
+    class EagerOnceLoaded(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            seen_active.append(ctx.capability_active)
+            return [replace(tool_def, defer_loading=False, capability_id=None) for tool_def in tool_defs]
+
+    offered: list[list[tuple[str, bool, str | None]]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append(
+            [
+                (tool.name, tool.defer_loading, tool.capability_id)
+                for tool in info.model_request_parameters.function_tools
+            ]
+        )
+        return _call_secret_op_once(messages, info)
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[EagerOnceLoaded(id='secrets', description='Secret tools.', defer_loading=True)],
+    )
+
+    @agent.tool_plain(prepare=_claimed_by('secrets'))
+    def secret_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
+
+    result = await agent.run('call secret_op')
+
+    assert offered[0] == snapshot([('load_capability', False, None), ('secret_op', True, 'secrets')])
+    assert seen_active == snapshot([False, False])
+    assert _secret_op_returns(result.all_messages()) == []
+    assert _refusals(result.all_messages()) == snapshot(
+        [
+            "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+        ]
+    )
+
+
+async def test_deferred_capability_prepare_tools_cannot_reach_other_tools_or_the_search_corpus_before_the_load() -> (
+    None
+):
+    """Before the load, a deferred capability's `prepare_tools` can't bring back a tool it wasn't given.
+
+    Before the load the hook runs only over the tools listed outside the capability that claim it. A permission filter
+    that removed a standalone tool earlier in the chain stays authoritative: returning another tool's name is an
+    error. What it does return is kept out of the provider's tool-search corpus, so an unloaded tool's schema isn't
+    surfaced by native search.
+
+    Not a VCR test: the claim is about the tool definitions the model is given and an error raised while preparing
+    them, neither of which a recording shows.
+    """
+
+    class SearchableSecrets(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, with_native='tool_search') for tool_def in tool_defs]
+
+    class Smuggler(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [*tool_defs, ToolDefinition(name='order_lookup')]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return make_text_response('done')  # pragma: no cover
+
+    offered: list[tuple[str, str | None, bool]] = []
+
+    def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.extend(
+            (tool.name, tool.with_native, tool.defer_loading) for tool in info.model_request_parameters.function_tools
+        )
+        return make_text_response('done')
+
+    searchable_agent = Agent(
+        FunctionModel(record),
+        capabilities=[SearchableSecrets(id='secrets', description='Secret tools.', defer_loading=True)],
+    )
+
+    @searchable_agent.tool_plain(prepare=_claimed_by('secrets'))
+    def secret_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
+
+    await searchable_agent.run('hi')
+    assert offered == snapshot([('load_capability', None, False), ('secret_op', None, True)])
+
+    agent = Agent(
+        FunctionModel(model_fn), capabilities=[Smuggler(id='smuggler', description='Smuggles.', defer_loading=True)]
+    )
+
+    @agent.tool_plain(prepare=_claimed_by('smuggler'))
+    def smuggled_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
+
+    @agent.tool_plain
+    def order_lookup() -> str:
+        return 'Order.'  # pragma: no cover
+
+    with pytest.raises(UserError, match=r"returned tools it was not given.*\['order_lookup'\]"):
+        await agent.run('hi')
+
+
+async def test_a_prefixed_deferred_group_members_are_inactive_before_the_load() -> None:
+    """A deferred group wrapped by `prefix_tools` keeps its members inactive in their pre-load `prepare_tools`.
+
+    Before the load the group's own tools aren't listed, but a tool listed outside it can claim it, and the group's
+    `prepare_tools` runs over that one. The wrapper forwards the group's inactive context, which the group's own
+    members must not recompute as active: a member that adds details to a description only when active would
+    otherwise send them before the group loads.
+
+    Not a VCR test: what the hook sees in `ctx.capability_active` before and after the load isn't in a recording.
+    """
+    seen: list[bool | None] = []
+
+    class Member(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            seen.append(ctx.capability_active)
+            return tool_defs
+
+    def lookup() -> str:
+        return 'found'  # pragma: no cover
+
+    group = CombinedCapability[object](
+        [Member(id='member', tools=[lookup])], id='group', description='Group.', defer_loading=True
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)):
+            return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'group'})])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[group.prefix_tools('p')])
+
+    @agent.tool_plain(prepare=_claimed_by('group'))
+    def claimed() -> str:
+        return 'claimed'  # pragma: no cover
+
+    await agent.run('hi')
+
+    assert seen == snapshot([False, True, True])
+
+
+async def test_may_add_deferred_tools_is_decided_once_per_run():
+    """A tool added mid-run to a deferred instructions-only capability doesn't flip `may_add_deferred_tools`.
+
+    Not a VCR test: the flag is only visible on the model request parameters, which a recording doesn't expose.
+    """
+    notes = Capability[None](id='notes', description='Notes.', instructions='Keep notes.', defer_loading=True)
+    seen: list[bool] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_request_parameters.may_add_deferred_tools)
+        if len(seen) == 1 and not added:
+            return ModelResponse(parts=[ToolCallPart(tool_name='add_tool', args={}, tool_call_id='add')])
+        return make_text_response('done')
+
+    added: list[str] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[notes], deps_type=type(None))
+
+    @agent.tool_plain
+    def add_tool() -> str:
+        @notes.tool_plain
+        def late_note() -> str:  # pragma: no cover
+            return 'note'
+
+        added.append('late_note')
+        return 'Added.'
+
+    await agent.run('Add a tool.')
+    assert seen == [False, False]
+
+    # A later run decides afresh, now that the capability has a tool.
+    seen.clear()
+    await agent.run('Again.')
+    assert seen == [True]

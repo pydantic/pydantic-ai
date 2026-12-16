@@ -1,0 +1,937 @@
+"""`SubAgents` under `TemporalDurability`: delegation to named agents, to `self` with a model menu, and from folders.
+
+These tests start a local Temporal dev server via `WorkflowEnvironment.start_local()`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import timedelta
+
+import pytest
+from logfire.testing import CaptureLogfire
+from opentelemetry.sdk.trace import ReadableSpan
+
+try:
+    from temporalio import workflow
+    from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
+    from temporalio.common import RetryPolicy
+    from temporalio.exceptions import ActivityError, ChildWorkflowError
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Replayer, Worker
+    from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
+    from temporalio.workflow import ActivityConfig
+
+    from pydantic_ai.durable_exec.temporal import AgentPlugin, LogfirePlugin, PydanticAIPlugin, TemporalDurability
+except ImportError:  # pragma: lax no cover
+    pytest.skip('temporalio not installed', allow_module_level=True)
+
+from pydantic_ai import Agent, Tool
+from pydantic_ai.capabilities import DynamicCapability, SetToolMetadata
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
+from tests.harness.sub_agents._background import (
+    WORKER_CALLS,
+    EventKinds,
+    background_parent,
+    background_worker,
+    reset_worker,
+)
+from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_each, delegate_in_parallel
+from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
+from tests.temporal_utils import temporal_dev_server_cache_dir
+
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+
+TEMPORAL_PORT = 7273  # avoid conflict with the other Temporal suites
+TASK_QUEUE = 'pydantic-ai-harness-subagents-queue'
+ACTIVITY_CONFIG = ActivityConfig(
+    start_to_close_timeout=timedelta(seconds=60),
+    retry_policy=RetryPolicy(maximum_attempts=1),
+)
+# See tests/spend/test_temporal.py for why these modules pass through.
+_RESTRICTIONS = SandboxRestrictions.default.with_passthrough_modules('coverage', 'annotated_types')
+
+
+def _delegator(args: dict[str, object]) -> FunctionModel:
+    """A parent model that delegates with `args` once, then answers with the delegate's result."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if returns:
+            return ModelResponse(parts=[TextPart(returns[-1].model_response_str())])
+        first = messages[0].parts[-1]
+        if isinstance(first, UserPromptPart) and first.content == 'Delegate it':
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args)])
+        return ModelResponse(parts=[TextPart('from the delegate')])
+
+    return FunctionModel(respond)
+
+
+def _worker(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('from the worker')])
+
+
+worker = Agent(FunctionModel(_worker), name='worker')
+
+named_agent = Agent(
+    _delegator({'agent_name': 'worker', 'task': 'Work on it'}),
+    name='named_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(worker)]),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class NamedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await named_agent.run(prompt)).output
+
+
+async def test_delegation_to_a_named_agent_with_its_own_model(client: Client) -> None:
+    """The delegate runs in an activity, where the parent's `ctx.model` is unavailable and not needed."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[NamedWorkflow],
+        plugins=[AgentPlugin(named_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            NamedWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_named',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'from the worker'
+
+
+traced_named_agent = Agent(
+    _delegator({'agent_name': 'worker', 'task': 'Work on it'}),
+    name='traced_named_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(worker)]),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class TracedNamedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await traced_named_agent.run(prompt)).output
+
+
+@pytest.fixture
+async def client_with_logfire(client: Client, capfire: CaptureLogfire) -> AsyncIterator[Client]:
+    """A client whose workers trace to `capfire`, which `LogfirePlugin` reads when it connects."""
+    try:
+        yield await Client.connect(f'localhost:{TEMPORAL_PORT}', plugins=[PydanticAIPlugin(), LogfirePlugin()])
+    finally:
+        # `LogfirePlugin` instruments every agent; later tests here expect them uninstrumented.
+        Agent.instrument_all(False)
+
+
+def _finished_spans(capfire: CaptureLogfire) -> list[ReadableSpan]:
+    """The spans recorded, without the `pending_span` placeholder Logfire also exports for each span while it's open."""
+    return [
+        span
+        for span in capfire.exporter.exported_spans
+        if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    ]
+
+
+def _describe(spans: list[ReadableSpan]) -> str:
+    """Every span with its parent and attributes, for a failure message that shows the trace's shape."""
+    return '\n'.join(
+        f'{span.name} id={span.context.span_id if span.context else None} '
+        f'parent={span.parent.span_id if span.parent else None} attributes={dict(span.attributes or {})}'
+        for span in spans
+    )
+
+
+def _sub_agents_attributes(span: ReadableSpan) -> dict[str, object]:
+    return {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.sub_agents.')}
+
+
+async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
+    client_with_logfire: Client, capfire: CaptureLogfire
+) -> None:
+    """The delegation runs in the tool call's activity, where the call's `execute_tool` span is out of reach.
+
+    So its outcome goes on a `sub_agents delegation ended` span under that call's span, with the model that answered.
+    """
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[TracedNamedWorkflow],
+        plugins=[AgentPlugin(traced_named_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client_with_logfire.execute_workflow(
+            TracedNamedWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_traced_named',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'from the worker'
+
+    spans = _finished_spans(capfire)
+    calls = {span.context.span_id for span in spans if span.name == 'execute_tool delegate_task' and span.context}
+    ended_spans = [span for span in spans if span.name == 'sub_agents delegation ended']
+    seen = _describe(spans)
+    assert len(calls) == 1, seen
+    assert len(ended_spans) == 1, seen
+    [ended] = ended_spans
+    # Under the call's `execute_tool` span.
+    assert ended.parent is not None and ended.parent.span_id in calls, seen
+    assert _sub_agents_attributes(ended) == {
+        'pydantic_ai.sub_agents.agent_name': 'worker',
+        'pydantic_ai.sub_agents.outcome': 'ok',
+        'pydantic_ai.sub_agents.model': 'function:function:_worker:',
+    }
+
+
+traced_unit_agent = Agent(
+    _delegator({'agent_name': 'worker', 'task': 'Work on it'}),
+    name='traced_unit_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        # Creating agents makes the toolset run in the workflow, with each delegation in an activity of its own.
+        SubAgents[None](agents=[SubAgent(worker)], dynamic_agents=DynamicAgents()),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class TracedUnitWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await traced_unit_agent.run(prompt)).output
+
+
+async def test_a_delegation_in_its_own_activity_records_how_it_ended_once(
+    client_with_logfire: Client, capfire: CaptureLogfire
+) -> None:
+    """The workflow puts the outcome on the call's span; the delegation's activity, which can't reach it, adds nothing."""
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[TracedUnitWorkflow],
+        plugins=[AgentPlugin(traced_unit_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client_with_logfire.execute_workflow(
+            TracedUnitWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_traced_unit',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'from the worker'
+
+    spans = _finished_spans(capfire)
+    seen = _describe(spans)
+    calls = [span for span in spans if span.name == 'execute_tool delegate_task']
+    assert len(calls) == 1, seen
+    assert [span for span in spans if span.name == 'sub_agents delegation ended'] == [], seen
+    # The activity doesn't return the model that answered.
+    assert _sub_agents_attributes(calls[0]) == {
+        'pydantic_ai.sub_agents.agent_name': 'worker',
+        'pydantic_ai.sub_agents.outcome': 'ok',
+    }, seen
+
+
+fast = FunctionModel(_worker)
+menu_agent = Agent(
+    _delegator({'agent_name': 'self', 'task': 'Work on it'}),
+    name='menu_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](include_self=True, models={'fast': fast}),
+        # The menu's model instance is registered so the delegate can run on it in the workflow.
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG, models={'fast': fast}),
+    ],
+)
+menu_agent_picking = Agent(
+    _delegator({'agent_name': 'self', 'task': 'Work on it', 'model': 'fast'}),
+    name='menu_picking_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](include_self=True, models={'fast': fast}),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG, models={'fast': fast}),
+    ],
+)
+
+
+@workflow.defn
+class MenuWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await menu_agent.run(prompt)).output
+
+
+@workflow.defn
+class MenuPickingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await menu_agent_picking.run(prompt)).output
+
+
+@pytest.mark.parametrize(
+    ('workflow_type', 'agent', 'expected'),
+    [
+        pytest.param(MenuWorkflow, menu_agent, 'from the delegate', id='own-model'),
+        pytest.param(MenuPickingWorkflow, menu_agent_picking, 'from the worker', id='menu-model'),
+    ],
+)
+async def test_delegation_to_self_with_a_model_menu_runs_in_the_workflow(
+    client: Client, workflow_type: type[MenuWorkflow | MenuPickingWorkflow], agent: Agent[None, str], expected: str
+) -> None:
+    """With or without a menu key, the delegate to `self` runs in the workflow, where the parent's model is known."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[workflow_type],
+        plugins=[AgentPlugin(agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            workflow_type.run,
+            'Delegate it',
+            id=f'test_subagents_temporal_{agent.name}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == expected
+
+
+MIXED_CALLS: list[str] = []
+
+
+def _mixed_worker(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    MIXED_CALLS.append('worker')
+    return ModelResponse(parts=[TextPart('from the worker')])
+
+
+mixed_worker = Agent(FunctionModel(_mixed_worker), name='worker')
+mixed_agent = Agent(
+    delegate_each(('worker', 'self'), MIXED_CALLS),
+    name='mixed_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(mixed_worker)], include_self=True),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class MixedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mixed_agent.run(prompt)).output
+
+
+async def test_delegation_to_self_alongside_other_agents_survives_replay(client: Client) -> None:
+    """With `include_self=True` next to other delegates, `worker` runs in the `delegate` activity and `self` in the workflow."""
+    MIXED_CALLS.clear()
+    workflow_id = 'test_subagents_temporal_mixed'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MixedWorkflow],
+        plugins=[AgentPlugin(mixed_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+        debug_mode=True,
+    ):
+        output = await client.execute_workflow(
+            MixedWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'lead got: from the worker, from the child'
+    assert MIXED_CALLS == ['lead', 'worker', 'lead', 'child', 'lead']
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert _activities(history) == [
+        'agent__mixed_delegating_agent__model_request',
+        'agent__mixed_delegating_agent__capability__sub_agents__delegate',
+        'agent__mixed_delegating_agent__model_request',
+        'agent__mixed_delegating_agent__model_request',
+        'agent__mixed_delegating_agent__model_request',
+    ]
+    replay = await Replayer(
+        workflows=[MixedWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        debug_mode=True,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+BUDGETED_WORKS: list[str] = []
+budgeted_children_agent = Agent(
+    delegate_in_parallel('worker', 2),
+    name='budgeted_children_agent',
+    deps_type=type(None),
+    capabilities=[budgeted_children(BUDGETED_WORKS), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class BudgetedChildrenWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await budgeted_children_agent.run(prompt, usage_limits=PARENT_LIMITS)).output
+
+
+async def test_parallel_children_stay_within_their_tool_call_budgets(client: Client) -> None:
+    """Parallel managed children each make their call within their budget, and the run replays.
+
+    A Temporal delegation reads none of the parent's reservations at launch, so this doesn't pin the starting point.
+    """
+    BUDGETED_WORKS.clear()
+    workflow_id = 'test_subagents_temporal_budgeted_children'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BudgetedChildrenWorkflow],
+        plugins=[AgentPlugin(budgeted_children_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            BudgetedChildrenWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output.count('worked') == 2
+    assert BUDGETED_WORKS == ['work', 'work']
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[BudgetedChildrenWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert BUDGETED_WORKS == ['work', 'work']
+
+
+UNBOUNDED_WORKS: list[str] = []
+
+
+def _unbounded_children() -> SubAgents[None]:
+    """Managed `SubAgents` whose `worker` calls `work` until a limit stops it, appending `'work'` per call."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        return ModelResponse(parts=[ToolCallPart('work', tool_call_id=f'work_{calls}')])
+
+    child = Agent(FunctionModel(respond), name='worker')
+
+    @child.tool_plain
+    def work() -> str:
+        UNBOUNDED_WORKS.append('work')
+        return 'done'
+
+    return SubAgents[None](agents=[SubAgent(child)], task_control=TaskControl(), agent_folders=None)
+
+
+unbounded_children_agent = Agent(
+    delegate_in_parallel('worker', 2),
+    name='unbounded_children_agent',
+    deps_type=type(None),
+    capabilities=[_unbounded_children(), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UnboundedChildrenWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> int:
+        usage = RunUsage()
+        await unbounded_children_agent.run(prompt, usage=usage, usage_limits=UsageLimits(tool_calls_limit=4))
+        return usage.tool_calls
+
+
+async def test_parallel_children_each_spend_the_shared_limit_from_their_own_start(client: Client) -> None:
+    """Today's bound on Temporal, documented in the sub-agents docs and tracked in #18168.
+
+    Each managed child runs in its own durable unit on a copy of the parent's usage, so it sees none of the parent's
+    reservations and checks the shared `tool_calls_limit` from its own start: two children under a limit of 4 run 4
+    calls each, and a child stopped by the limit returns none of its calls to the parent.
+    """
+    UNBOUNDED_WORKS.clear()
+    workflow_id = 'test_subagents_temporal_unbounded_children'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnboundedChildrenWorkflow],
+        plugins=[AgentPlugin(unbounded_children_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        parent_tool_calls = await client.execute_workflow(
+            UnboundedChildrenWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert UNBOUNDED_WORKS == ['work'] * 8
+    assert parent_tool_calls == 2
+
+
+dynamic_agent = Agent(
+    FunctionModel(creator),
+    name='dynamic_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](dynamic_agents=DynamicAgents()),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DynamicWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await dynamic_agent.run(prompt)).output
+
+
+async def test_created_agent_survives_replay(client: Client) -> None:
+    """Every workflow task replays from history, so the roster is rebuilt and the delegation's result reused."""
+    POET_CALLS.clear()
+    workflow_id = 'test_subagents_temporal_dynamic'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DynamicWorkflow],
+        plugins=[AgentPlugin(dynamic_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+        debug_mode=True,
+    ):
+        output = await client.execute_workflow(
+            DynamicWorkflow.run,
+            'Write a poem',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == POET_RESULT
+    assert len(POET_CALLS) == 1
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert 'agent__dynamic_delegating_agent__capability__sub_agents__delegate' in _activities(history)
+    replay = await Replayer(
+        workflows=[DynamicWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        debug_mode=True,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+durable_worker = Agent(
+    FunctionModel(_worker),
+    name='durable_worker',
+    capabilities=[TemporalDurability(activity_config=ACTIVITY_CONFIG)],
+)
+child_workflow_agent = Agent(
+    _delegator({'agent_name': 'durable_worker', 'task': 'Work on it'}),
+    name='child_workflow_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(durable_worker)]),
+        SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}}),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class ChildWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await child_workflow_agent.run(prompt)).output
+
+
+def _activities(history: WorkflowHistory) -> list[str]:
+    return [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+
+
+async def test_durable_delegate_runs_as_a_child_workflow(client: Client) -> None:
+    """With `child_workflow` metadata on the delegate tool, a durable delegate's activities land in the child's history."""
+    workflow_id = 'test_subagents_temporal_child_workflow'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ChildWorkflowWorkflow],
+        plugins=[AgentPlugin(child_workflow_agent), AgentPlugin(durable_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            ChildWorkflowWorkflow.run,
+            'Delegate it',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'from the worker'
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    [child_id] = [
+        event.start_child_workflow_execution_initiated_event_attributes.workflow_id
+        for event in history.events
+        if event.HasField('start_child_workflow_execution_initiated_event_attributes')
+    ]
+    assert not any('sub_agents' in name for name in _activities(history))
+    child_history = await client.get_workflow_handle(child_id).fetch_history()
+    assert 'agent__durable_worker__model_request' in _activities(child_history)
+    replay = await Replayer(
+        workflows=[ChildWorkflowWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+def _remove_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[0].model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
+def run_command(command: str) -> str:
+    raise AssertionError('the denied command must not run')  # pragma: no cover
+
+
+managed_worker = Agent(
+    FunctionModel(_remove_once),
+    name='managed_worker',
+    tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+    capabilities=[TemporalDurability(activity_config=ACTIVITY_CONFIG)],
+)
+managed_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='managed_child_workflow_agent',
+    deps_type=type(None),
+    capabilities=[
+        Permissions[None](managed_rules=[PermissionRule('deny', command='rm')]),
+        SubAgents[None](agents=[SubAgent(managed_worker)]),
+        SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}}),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class ManagedChildWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await managed_agent.run(prompt)).output
+
+
+async def test_the_managed_layer_reaches_a_child_workflow_delegate(client: Client) -> None:
+    """The delegate tool's arguments carry the layer into the child workflow, which holds the delegate to it."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ManagedChildWorkflowWorkflow],
+        plugins=[AgentPlugin(managed_agent), AgentPlugin(managed_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            ManagedChildWorkflowWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_managed_child_workflow',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'A managed permission rule denied this command' in output
+
+
+dynamic_managed_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='dynamic_managed_agent',
+    deps_type=type(None),
+    capabilities=[
+        DynamicCapability[None](lambda ctx: SubAgents[None](agents=[SubAgent(managed_worker)]), id='team'),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DynamicManagedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        managed = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
+        return (await dynamic_managed_agent.run(prompt, capabilities=[managed])).output
+
+
+async def test_the_managed_layer_reaches_a_delegate_a_dynamic_capability_builds(client: Client) -> None:
+    """The delegate tool comes from a factory resolved only inside the activity, so it can't be recognized at dispatch:
+    the layer, added per run so the activity can't read it from the agent, is carried anyway."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DynamicManagedWorkflow],
+        plugins=[AgentPlugin(dynamic_managed_agent), AgentPlugin(managed_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            DynamicManagedWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_dynamic_managed',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'A managed permission rule denied this command' in output
+
+
+def _shell_tools(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return tool_def.name == 'run_command'
+
+
+def _check_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[0].model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('check', {})])
+
+
+def check() -> str:
+    return 'checked'
+
+
+predicate_rule_agent = Agent(
+    FunctionModel(_check_once),
+    name='predicate_rule_agent',
+    deps_type=type(None),
+    toolsets=[DynamicToolset[None](lambda ctx: FunctionToolset[None]([check]), id='checks')],
+    capabilities=[TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+predicate_delegating_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='predicate_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        DynamicCapability[None](lambda ctx: SubAgents[None](agents=[SubAgent(managed_worker)]), id='team'),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class PredicateRuleWorkflow:
+    @workflow.run
+    async def run(self, delegating: bool) -> str:
+        managed = Permissions[None](managed_rules=[PermissionRule('deny', tools=_shell_tools)])
+        agent = predicate_delegating_agent if delegating else predicate_rule_agent
+        return (await agent.run('Delegate it' if delegating else 'go', capabilities=[managed])).output
+
+
+@pytest.mark.parametrize('delegating', [False, True], ids=['plain_tool', 'delegation'])
+async def test_a_predicate_managed_rule_refuses_only_a_dynamic_tool_that_delegates(
+    client: Client, delegating: bool
+) -> None:
+    """A rule picking tools by predicate can't be carried into a unit, so only a delegation built there refuses."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PredicateRuleWorkflow],
+        plugins=[
+            AgentPlugin(predicate_rule_agent),
+            AgentPlugin(predicate_delegating_agent),
+            AgentPlugin(managed_worker),
+        ],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        run = client.execute_workflow(
+            PredicateRuleWorkflow.run,
+            delegating,
+            id=f'test_subagents_temporal_predicate_rule_{delegating}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        if delegating:
+            with pytest.raises(WorkflowFailureError) as failure:
+                await run
+            activity = failure.value.cause
+            assert isinstance(activity, ActivityError)
+            assert 'whose `tools` is a predicate' in str(activity.cause)
+        else:
+            assert await run == 'checked'
+
+
+budgeted_agent = Agent(
+    _delegator({'agent_name': 'durable_worker', 'task': 'Work on it'}),
+    name='budgeted_child_workflow_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(durable_worker, max_calls=1)]),
+        SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}}),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class BudgetedChildWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await budgeted_agent.run(prompt)).output
+
+
+async def test_child_workflow_rejects_options_that_need_the_parent_run(client: Client) -> None:
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BudgetedChildWorkflowWorkflow],
+        plugins=[AgentPlugin(budgeted_agent), AgentPlugin(durable_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                BudgetedChildWorkflowWorkflow.run,
+                'Delegate it',
+                id='test_subagents_temporal_budgeted_child_workflow',
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    child_error = exc_info.value.cause
+    assert isinstance(child_error, ChildWorkflowError)
+    assert 'does not support' in str(child_error.cause)
+
+
+background_events = EventKinds()
+
+
+def _background_agent(name: str, control: TaskControl, *, background: bool) -> Agent[None, str]:
+    worker = Agent(FunctionModel(background_worker), name='worker')
+    return Agent(
+        background_parent(background=background),
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(worker)], task_control=control),
+            background_events,
+            TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        ],
+    )
+
+
+background_agent = _background_agent('background_delegating_agent', TaskControl(), background=True)
+# The timer is a workflow timer, so replay moves the task to the background at the same point.
+auto_background_agent = _background_agent(
+    'auto_background_delegating_agent', TaskControl(auto_background_after=0.01), background=False
+)
+
+
+@workflow.defn
+class BackgroundWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        background_events.kinds.clear()
+        result = await background_agent.run(prompt)
+        return [result.output, *background_events.kinds]
+
+
+@workflow.defn
+class AutoBackgroundWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        background_events.kinds.clear()
+        result = await auto_background_agent.run(prompt)
+        return [result.output, *background_events.kinds]
+
+
+@pytest.mark.parametrize(
+    ('workflow_type', 'agent'),
+    [
+        pytest.param(BackgroundWorkflow, background_agent, id='requested'),
+        pytest.param(AutoBackgroundWorkflow, auto_background_agent, id='auto'),
+    ],
+)
+async def test_background_task_survives_replay(
+    client: Client, workflow_type: type[BackgroundWorkflow | AutoBackgroundWorkflow], agent: Agent[None, str]
+) -> None:
+    """Every workflow task replays from history, so the task and its events replay in order and its result is reused."""
+    reset_worker()
+    workflow_id = f'test_subagents_temporal_{agent.name}'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[workflow_type],
+        plugins=[AgentPlugin(agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+        debug_mode=True,
+    ):
+        output, *kinds = await client.execute_workflow(
+            workflow_type.run,
+            'Delegate it',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'from the worker' in output
+    assert kinds == [
+        'sub_agents.task_assigned',
+        'sub_agents.task_started',
+        'sub_agents.task_backgrounded',
+        'sub_agents.task_completed',
+    ]
+    assert WORKER_CALLS == ['worker']
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[workflow_type],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        debug_mode=True,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+@pytest.fixture(scope='module')
+def anyio_backend() -> str:
+    """Temporal's Python SDK runs on asyncio."""
+    return 'asyncio'
+
+
+@pytest.fixture(scope='module')
+async def client() -> AsyncIterator[Client]:
+    async with await WorkflowEnvironment.start_local(  # pyright: ignore[reportUnknownMemberType]
+        port=TEMPORAL_PORT,
+        dev_server_extra_args=['--dynamic-config-value', 'frontend.enableServerVersionCheck=false'],
+        download_dest_dir=temporal_dev_server_cache_dir(),
+    ):
+        yield await Client.connect(f'localhost:{TEMPORAL_PORT}', plugins=[PydanticAIPlugin()])

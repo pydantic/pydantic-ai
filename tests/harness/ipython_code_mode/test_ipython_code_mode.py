@@ -10,10 +10,14 @@ import asyncio
 import base64
 import gc
 import json
+import math
 import os
+import re
+import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -21,8 +25,8 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
+from pydantic_ai import Agent, RunContext, TextContent, Tool, ToolAnnotations, ToolReturn, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, ToolSearch, Toolset
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryImage,
@@ -37,14 +41,27 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import WorkspaceUnavailableError
+from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
 from tests.harness.conftest import IsDatetime, IsStr
 
 from .._recording_durability import RecordingDurability
 
 with try_import() as imports_successful:
-    from pydantic_ai_harness import IPythonCodeMode
-    from pydantic_ai_harness.ipython_code_mode import IPythonKernel
+    from jupyter_client.client import KernelClient
+    from jupyter_client.manager import AsyncKernelManager, KernelManager
+
+    from pydantic_ai_harness import IPythonCodeMode, ToolBridge
+    from pydantic_ai_harness.ipython_code_mode import IPythonCodeModeToolset, IPythonKernel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
 
@@ -64,6 +81,14 @@ class _NewEachStep(WrapperToolset[None]):
 class Trip(BaseModel):
     city: str
     nights: int
+
+
+class _OutsideRecordingDurability(RecordingDurability):
+    """The recording engine's durability capability on a run outside its journal."""
+
+    @property
+    def in_durable_context(self) -> bool:
+        return False
 
 
 @pytest.fixture(scope='module')
@@ -86,6 +111,50 @@ def _scripted(*codes: str | dict[str, Any], seen: list[AgentInfo] | None = None)
         return ModelResponse(parts=[TextPart('done')])
 
     return FunctionModel(respond)
+
+
+@dataclass
+class _KernelClock:
+    """The clock `IPythonKernel` times cells by, standing still so a timeout passes only when a test moves it on.
+
+    On the real clock, a loaded runner can make a cell that should finish well within a test's short timeout overrun it.
+    """
+
+    now: float = 0.0
+    racing: bool = False
+    """Whether each reading jumps past any deadline, so the next check finds it passed, the interrupt's grace included."""
+
+    def monotonic(self) -> float:
+        if self.racing:
+            self.now += 1_000
+        return self.now
+
+
+@pytest.fixture
+def kernel_clock(monkeypatch: pytest.MonkeyPatch) -> _KernelClock:
+    clock = _KernelClock()
+    monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.time', clock)
+    return clock
+
+
+@pytest.fixture
+def entered(monkeypatch: pytest.MonkeyPatch) -> Tool[None]:
+    """A tool the code calls once it is running. Until then, the clock `IPythonKernel` times cells by stands still.
+
+    The timeout counts from when the cell is sent, so on a slow kernel it could pass, and the interrupt land, before
+    the code under test starts.
+    """
+    frozen = time.monotonic()
+    entered_at: list[float] = []
+
+    def monotonic() -> float:
+        return frozen + time.monotonic() - entered_at[0] if entered_at else frozen
+
+    def entered() -> None:
+        entered_at.append(time.monotonic())
+
+    monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.time', SimpleNamespace(monotonic=monotonic))
+    return Tool(entered)
 
 
 def _assert_process_gone(pid: int) -> None:
@@ -115,6 +184,18 @@ async def _run(
 
 
 class TestIPythonCodeMode:
+    async def test_run_code_takes_the_strictest_visibility_of_its_tools(self, kernel: IPythonKernel) -> None:
+        def secret() -> str:
+            return 'secret'
+
+        tools = [Tool(secret, ui_visibility='private')]
+        agent = Agent(_scripted('secret()'), capabilities=[IPythonCodeMode(kernel=kernel)], tools=tools)
+        messages = (await agent.run('Run the code')).all_messages()
+        [returned] = [
+            p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code'
+        ]
+        assert (returned.content, returned.ui_visibility) == ('secret', 'private')
+
     async def test_results_follow_the_code_mode_return_shapes(self, kernel: IPythonKernel) -> None:
         assert await _run(
             IPythonCodeMode(kernel=kernel),
@@ -181,6 +262,76 @@ class TestIPythonCodeMode:
             IPythonCodeMode(kernel=kernel), "import sys\nprint('a' * 25, flush=True)\nprint('b', file=sys.stderr)"
         ) == snapshot([{'output': 'aaaaaaaaaa\n[output truncated: 18 more characters were dropped]'}])
 
+    async def test_long_last_expression_is_truncated(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+        serialized = json.dumps(list(range(100)))
+        expected_list = f'{serialized[:10]}\n[output truncated: {len(serialized) - 10} more characters were dropped]'
+        assert await _run(
+            IPythonCodeMode(kernel=kernel),
+            "'a' * 25",
+            "print('12345')\n'a' * 25",
+            "print('1234567890', end='')\n'a' * 25",
+            "class _Big:\n    def __repr__(self) -> str:\n        return 'a' * 25\n_Big()",
+            'list(range(100))',
+            "'ab'",
+        ) == [
+            'aaaaaaaaaa\n[output truncated: 15 more characters were dropped]',
+            {'output': '12345\n', 'result': 'aaaa\n[output truncated: 21 more characters were dropped]'},
+            {'output': '1234567890', 'result': '[output truncated: 25 more characters were dropped]'},
+            'aaaaaaaaaa\n[output truncated: 15 more characters were dropped]',
+            expected_list,
+            'ab',
+        ]
+
+    async def test_long_traceback_keeps_its_end(self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MIN_TRACEBACK_CHARS', 40)
+        (huge_message, after_output) = await _run(
+            IPythonCodeMode(kernel=kernel), "raise ValueError('a' * 100)", "print('x' * 20)\nraise ValueError('boom')"
+        )
+        assert re.fullmatch(
+            r'Runtime error:\n\[output truncated: \d+ more characters were dropped\]\nValueError: a{28}', huge_message
+        )
+        assert after_output.startswith(
+            'Runtime error:\nxxxxxxxxxx\n[output truncated: 11 more characters were dropped]'
+        )
+        assert re.search(
+            r'(?s)\n\[output truncated: \d+ more characters were dropped\]\n.{23}\nValueError: boom$', after_output
+        )
+        assert '\x1b[' not in huge_message + after_output
+
+    async def test_images_past_the_count_and_size_limits_are_dropped(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        png = repr(_PNG)
+        image = BinaryImage(data=_PNG, media_type='image/png')
+        image_note = '[output truncated: 1 more image was dropped]'
+        two_images_note = '[output truncated: 2 more images were dropped]'
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', len(_PNG) + 10)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\ndisplay(Image(data={png}))\ndisplay(Image(data={png}))',
+            ) == [[image_note, image]]
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', 10)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\nImage(data={png})',
+                f'display(Image(data={png}))\nImage(data={png})',
+            ) == [{'output': image_note}, {'output': two_images_note}]
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_COUNT', 2)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\nfor _ in range(3):\n    display(Image(data={png}))',
+            ) == [[image_note, image, image]]
+
     async def test_an_exception_becomes_a_retry_with_the_traceback(self, kernel: IPythonKernel) -> None:
         (retry, after) = await _run(
             IPythonCodeMode(kernel=kernel), "print('before')\nraise ValueError('boom')", "'recovered'"
@@ -195,13 +346,34 @@ class TestIPythonCodeMode:
         with pytest.raises(Exception, match='exceeded max retries count of 1'):
             await agent.run('Run the code')
 
-    async def test_timeout_interrupts_the_code_and_keeps_the_state(self, kernel: IPythonKernel) -> None:
-        (_, retry, after) = await _run(
-            IPythonCodeMode(kernel=kernel, timeout=0.5),
-            "survives_timeout = 'yes'",
-            "print('working')\nimport time\ntime.sleep(30)",
-            'survives_timeout',
-        )
+    async def test_timeout_interrupts_the_code_and_keeps_the_state(
+        self, kernel: IPythonKernel, kernel_clock: _KernelClock, tmp_path: Path
+    ) -> None:
+        # The cell opens and closes this pipe once it is running, which is when the test lets its timeout pass.
+        running = tmp_path / 'running'
+        os.mkfifo(running)
+
+        async def pass_the_timeout_once_running() -> None:
+            await anyio.to_thread.run_sync(running.read_bytes)
+            kernel_clock.now += 1
+
+        returns: list[Any] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(pass_the_timeout_once_running)
+            try:
+                returns = await _run(
+                    IPythonCodeMode(kernel=kernel, timeout=0.5),
+                    "survives_timeout = 'yes'",
+                    # An interrupt that lands just before a `time.sleep` starts is raised only once it returns, and the
+                    # standing clock never lets the kernel restart, so one long sleep would run in full.
+                    f"print('working')\nopen({str(running)!r}, 'w').close()\nimport time\nfor _ in range(300):\n    time.sleep(0.1)",
+                    'survives_timeout',
+                )
+            finally:
+                # Ends a read still waiting, as a run that fails before that cell would leave it.
+                os.close(os.open(running, os.O_RDWR))
+        (stored, retry, after) = returns
+        assert stored == {}
         assert retry.startswith('working\n')
         assert 'KeyboardInterrupt' in retry
         assert retry.endswith(
@@ -210,24 +382,34 @@ class TestIPythonCodeMode:
         )
         assert after == 'yes'
 
-    async def test_timeout_interrupts_code_that_keeps_printing(self, kernel: IPythonKernel) -> None:
+    async def test_timeout_interrupts_code_that_keeps_printing(
+        self, kernel: IPythonKernel, entered: Tool[None]
+    ) -> None:
+        # An interrupt that reaches the kernel before it starts the cell doesn't stop the cell.
         (retry,) = await _run(
             IPythonCodeMode(kernel=kernel, timeout=0.5),
-            "import time\nfor _ in range(50):\n    print('tick')\n    time.sleep(0.1)",
+            "import time\nentered()\nfor _ in range(50):\n    print('tick')\n    time.sleep(0.1)",
+            tools=[entered],
         )
         assert 'KeyboardInterrupt' in retry
         assert 'The code ran longer than the 0.5-second timeout and was interrupted.' in retry
 
-    async def test_timeout_is_reported_when_the_code_catches_the_interrupt(self, kernel: IPythonKernel) -> None:
+    async def test_timeout_is_reported_when_the_code_catches_the_interrupt(
+        self, kernel: IPythonKernel, entered: Tool[None]
+    ) -> None:
+        # An interrupt that reaches the code before the `try:` isn't caught.
         (retry,) = await _run(
             IPythonCodeMode(kernel=kernel, timeout=0.5),
-            "import time\ntry:\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    print('caught')",
+            "import time\ntry:\n    entered()\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    print('caught')",
+            tools=[entered],
         )
         assert retry.startswith('caught\n\nThe code ran longer than the 0.5-second timeout and was interrupted.')
 
-    async def test_time_in_tool_calls_does_not_count_toward_the_timeout(self, kernel: IPythonKernel) -> None:
+    async def test_time_in_tool_calls_does_not_count_toward_the_timeout(
+        self, kernel: IPythonKernel, kernel_clock: _KernelClock
+    ) -> None:
         async def slow() -> str:
-            await asyncio.sleep(0.6)
+            kernel_clock.now += 0.6
             return 'slow'
 
         assert await _run(IPythonCodeMode(kernel=kernel, timeout=0.5), 'slow()', tools=[Tool(slow, name='slow')]) == [
@@ -264,6 +446,22 @@ class TestIPythonCodeModeTools:
                 },
             }
         )
+
+    async def test_the_work_log_records_calls_from_the_kernel_under_run_code(self, kernel: IPythonKernel) -> None:
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(_scripted('add(a=1, b=2)'), capabilities=[IPythonCodeMode(kernel=kernel), WorkLog(store)])
+        agent.tool_plain(add)
+
+        await agent.run('Run the code', conversation_id='conv')
+
+        assert [
+            (entry['tool_name'], entry['tool_call_id'], entry['parent_tool_call_id'])
+            for entry in await store.read('conv')
+            if entry['kind'] == 'tool'
+        ] == [('add', 'call_0__1', 'call_0'), ('run_code', 'call_0', None)]
 
     async def test_the_description_lists_the_functions(self, kernel: IPythonKernel) -> None:
         def get_weather(city: str) -> str:
@@ -333,6 +531,24 @@ def book(*, trip: Trip, travellers: int) -> str:
             tools=[Tool(get_weather, name='get-weather')],
         ) == ['Sunny in Paris']
 
+    async def test_renamed_parameters_dispatch_under_their_schema_names(self, kernel: IPythonKernel) -> None:
+        def search(**kwargs: Any) -> dict[str, Any]:
+            return kwargs
+
+        tool = Tool[None].from_schema(
+            search,
+            name='search',
+            description='Search.',
+            json_schema={
+                'type': 'object',
+                'properties': {'from': {'type': 'string'}, 'user-id': {'type': 'string'}},
+                'required': ['from', 'user-id'],
+            },
+        )
+        assert await _run(
+            IPythonCodeMode(kernel=kernel), "search(from_='me', user_id='u-1')", tools=[tool]
+        ) == snapshot([{'from': 'me', 'user-id': 'u-1'}])
+
     async def test_the_tool_selector_keeps_other_tools_native(self, kernel: IPythonKernel) -> None:
         def inside() -> str:
             return 'inside'  # pragma: no cover
@@ -349,6 +565,73 @@ def book(*, trip: Trip, travellers: int) -> str:
         await agent.run('Hi')
         assert sorted(tool.name for tool in seen[0].function_tools) == ['outside', 'run_code']
         assert 'def inside()' in (seen[0].function_tools[-1].description or '')
+
+    async def test_native_in_code_mode_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def kept_native() -> str:
+            return 'native'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[Tool(inside), Tool(kept_native, metadata={NATIVE_IN_CODE_MODE: True})],
+        )
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['kept_native', 'run_code']
+
+    async def test_native_capabilities_keep_their_tools_native(self, kernel: IPythonKernel) -> None:
+        class Native(Toolset[object]):
+            pass
+
+        def lookup() -> str:
+            return 'native'  # pragma: no cover
+
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        capabilities: list[AbstractCapability[object]] = [
+            Native(FunctionToolset[object]([Tool(lookup)])),
+            IPythonCodeMode(kernel=kernel, native_capabilities=[Native]),
+        ]
+        agent: Agent[None, str] = Agent(_scripted(seen=seen), capabilities=capabilities, tools=[Tool(inside)])
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['lookup', 'run_code']
+
+    def test_native_capabilities_takes_classes(self) -> None:
+        with pytest.raises(UserError, match='`native_capabilities` takes capability classes'):
+            IPythonCodeMode[None](native_capabilities=[Toolset(FunctionToolset[None]())])  # pyright: ignore[reportArgumentType]
+
+    async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def show_chart() -> str:
+            return 'chart'  # pragma: no cover
+
+        def not_model_facing() -> str:
+            return 'sandboxed'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[
+                Tool(inside),
+                Tool(show_chart, annotations=ToolAnnotations(model_facing=True)),
+                Tool(not_model_facing, annotations=ToolAnnotations(model_facing=False)),
+            ],
+        )
+        await agent.run('Hi')
+        by_name = {tool.name: tool for tool in seen[0].function_tools}
+        assert sorted(by_name) == ['run_code', 'show_chart']
+        description = by_name['run_code'].description or ''
+        assert 'def inside()' in description
+        assert 'def not_model_facing()' in description
+        assert 'show_chart' not in description
 
     async def test_a_failed_tool_call_raises_in_the_kernel(self, kernel: IPythonKernel) -> None:
         def flaky() -> str:
@@ -398,6 +681,79 @@ def book(*, trip: Trip, travellers: int) -> str:
         ]
         assert prompts == [['Note: first', 'Note: second']]
 
+    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
+        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call."""
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'fetch()'})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[plugin(), IPythonCodeMode(kernel=kernel)]
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == direct
+        assert nested == snapshot(
+            [
+                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                [
+                    TextContent(content='<capability_content>'),
+                    TextContent(content='page text'),
+                    TextContent(content='</capability_content>'),
+                ],
+            ]
+        )
+
+    async def test_a_bridged_tools_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
+        """Content from a bridged tool the code calls reaches the model framed as it would be on a direct call."""
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                code = "tool_call(name='fetch', args_json='{}')"
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[plugin(), ToolBridge(), IPythonCodeMode(kernel=kernel)],
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == direct
+
     async def test_tool_calls_count_toward_usage_limits(self, kernel: IPythonKernel) -> None:
         def ping() -> str:
             return 'pong'
@@ -408,12 +764,43 @@ def book(*, trip: Trip, travellers: int) -> str:
         with pytest.raises(UsageLimitExceeded):
             await agent.run('Run the code', usage_limits=UsageLimits(tool_calls_limit=2))
 
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('read_workspace()', id='uncaught'),
+            pytest.param(
+                'try:\n    read_workspace()\nexcept Exception as exc:\n    caught = str(exc)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_workspace_unavailable_error_ends_run(self, kernel: IPythonKernel, code: str) -> None:
+        """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+
+        def read_workspace() -> str:
+            raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
+
+        agent = Agent(_scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)])
+        with capture_run_messages() as messages:
+            with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+                await agent.run('Run the code')
+
+        assert 'internal-box.prod.internal' not in str(messages)
+
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:
             return 'mine'  # pragma: no cover
 
         agent = Agent(_scripted(), capabilities=[IPythonCodeMode(kernel=kernel, tools=[])], tools=[Tool(run_code)])
         with pytest.raises(UserError, match="Tool name 'run_code' is reserved"):
+            await agent.run('Hi')
+
+    async def test_a_tool_named_after_a_builtin_is_rejected(self, kernel: IPythonKernel) -> None:
+        def open(path: str) -> str:
+            return path  # pragma: no cover
+
+        agent = Agent(_scripted(), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(open)])
+        with pytest.raises(UserError, match="Tool name 'open' is a Python builtin"):
             await agent.run('Hi')
 
     async def test_the_tools_get_the_run_context(self, kernel: IPythonKernel) -> None:
@@ -489,14 +876,22 @@ def book(*, trip: Trip, travellers: int) -> str:
         )
         assert 'no `HandleDeferredToolCalls` capability resolved it' in retry
 
-    async def test_cancelling_a_run_interrupts_its_cell(self, kernel: IPythonKernel) -> None:
+    async def test_cancelling_a_run_interrupts_its_cell(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A cell that has not stopped within the real-clock interrupt grace gets its kernel replaced, and a loaded
+        # runner can take longer than that to stop one. With the grace unbounded, only the cell stopping ends the wait, and
+        # `slept` shows whether the interrupt stopped it before its sleep ran out. The interrupt is sent as soon as
+        # `begin` returns, and one that lands just before a `time.sleep` starts is raised only once it returns, so the
+        # cell sleeps in short steps.
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._INTERRUPT_GRACE_SECONDS', math.inf)
         started = asyncio.Event()
 
         async def begin() -> None:
             started.set()
 
         agent = Agent(
-            _scripted('begin()\nimport time\ntime.sleep(30)'),
+            _scripted('slept = False\nbegin()\nimport time\nfor _ in range(300):\n    time.sleep(0.1)\nslept = True'),
             capabilities=[IPythonCodeMode(kernel=kernel, timeout=None)],
             tools=[Tool(begin)],
         )
@@ -505,7 +900,7 @@ def book(*, trip: Trip, travellers: int) -> str:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert await _run(IPythonCodeMode(kernel=kernel), "'free'") == ['free']
+        assert await _run(IPythonCodeMode(kernel=kernel), 'slept') == [False]
 
 
 class TestIPythonCodeModeConfiguration:
@@ -525,10 +920,51 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(KeyError, match='no-such-kernel'):
             await IPythonKernel('no-such-kernel').start()
 
-    async def test_durable_execution_is_refused_before_any_code_runs(self) -> None:
-        agent = Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
-        with pytest.raises(UserError, match='`IPythonCodeMode` is not supported under durable execution'):
+    def test_durable_execution_is_refused_when_the_agent_is_built(self) -> None:
+        with pytest.raises(
+            UserError,
+            match="`IPythonCodeMode` does not support durable execution with recording: a kernel's state cannot be "
+            'replayed',
+        ):
+            Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
+
+    async def test_the_bare_toolset_is_refused_inside_a_durable_container(self) -> None:
+        agent = Agent(
+            _scripted('1'),
+            name='bare_durable',
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'))],
+            capabilities=[RecordingDurability()],
+        )
+        with pytest.raises(UserError) as exc_info:
             await agent.run('Hi')
+        assert str(exc_info.value) == snapshot(
+            "`IPythonCodeModeToolset` does not support durable execution with recording: a kernel's state cannot be replayed. Use it on an agent that runs outside the journal."
+        )
+
+    async def test_the_bare_toolset_runs_outside_a_durable_container(self, kernel: IPythonKernel) -> None:
+        agent = Agent(
+            _scripted('1 + 1'),
+            name='bare_outside',
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'), kernel=kernel)],
+            capabilities=[_OutsideRecordingDurability()],
+        )
+        result = await agent.run('Hi')
+        assert _returns(result.all_messages()) == [2]
+        assert result.output == 'done'
+
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(_scripted('1'), name='ipython_legacy', capabilities=[IPythonCodeMode()])
+        engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`IPythonCodeMode` does not support durable execution with {engine}, so the deprecated `{wrapper}` '
+                'cannot wrap '
+                "an agent that uses it: a kernel's state cannot be replayed"
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
 
 @pytest.mark.subprocess(reason='checks the lifecycle of the kernel process the capability launches')
@@ -542,6 +978,32 @@ class TestIPythonCodeModeKernelLifecycle:
         assert first[0] != second[0]
         _assert_process_gone(first[0])
         _assert_process_gone(second[0])
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows uses TCP')
+    @pytest.mark.parametrize('fail_start', [True, False])
+    async def test_private_ipc_directory(self, monkeypatch: pytest.MonkeyPatch, fail_start: bool) -> None:
+        directories: list[Path] = []
+        start = AsyncKernelManager.start_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+        async def capture(manager: AsyncKernelManager, **kwargs: object) -> None:
+            directory = Path(manager.ip).parent
+            directories.append(directory)
+            assert Path(manager.connection_file).parent == directory
+            assert (await anyio.Path(directory).stat()).st_mode & 0o777 == 0o700
+            if fail_start:
+                raise RuntimeError('launch failed')
+            await start(manager, **kwargs)
+
+        monkeypatch.setattr(AsyncKernelManager, 'start_kernel', capture)
+        if fail_start:
+            with pytest.raises(RuntimeError, match='launch failed'):
+                await IPythonKernel().start()
+        else:
+            async with IPythonKernel():
+                assert await anyio.to_thread.run_sync(
+                    lambda: any(path.is_socket() for path in directories[0].iterdir())
+                )
+        assert not await anyio.Path(directories[0]).exists()
 
     async def test_shutdown_closes_the_clients_zmq_context(self) -> None:
         # Held here, so a client that owns its context can't close it from `__del__` before the assertion.
@@ -574,7 +1036,7 @@ class TestIPythonCodeModeKernelLifecycle:
     async def test_a_cancelled_cell_that_ignores_the_interrupt_gets_its_kernel_stopped(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._INTERRUPT_GRACE_SECS', 0.2)
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._INTERRUPT_GRACE_SECONDS', 0.2)
         pids: list[int] = []
         started = anyio.Event()
 
@@ -621,7 +1083,7 @@ class TestIPythonCodeModeKernelLifecycle:
         self, code: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Long enough for an interrupted cell to format its traceback and finish within the first escalation.
-        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECS', 1.0)
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 1.0)
         pids: list[int] = []
         started = anyio.Event()
 
@@ -641,8 +1103,27 @@ class TestIPythonCodeModeKernelLifecycle:
             await kernel.shutdown()
         _assert_process_gone(pids[0])
 
+    async def test_shutdown_finishes_stopping_a_kernel_it_got_late_in_its_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The wait for the lock bounds only the wait: stopping the kernel once the lock is held runs to the end,
+        # even when it outlasts what's left of the wait, as when a cell finishes just before the deadline.
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
+        # jupyter-client leaves its methods untyped.
+        shutdown_kernel = AsyncKernelManager.shutdown_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+        async def slow_shutdown_kernel(manager: AsyncKernelManager, now: bool = False) -> None:
+            await anyio.sleep(0.5)  # real-wait: stopping must outlast the shutdown wait to show it isn't cut short
+            await shutdown_kernel(manager, now=now)
+
+        kernel = IPythonKernel()
+        [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', slow_shutdown_kernel)
+        await kernel.shutdown()
+        _assert_process_gone(pid)
+
     async def test_shutdown_returns_while_another_run_waits_on_a_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECS', 0.2)
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
         pids: list[int] = []
         started = anyio.Event()
 
@@ -665,6 +1146,96 @@ class TestIPythonCodeModeKernelLifecycle:
             tg.cancel_scope.cancel()
         # The cancelled run closes the dead kernel's channels; a leaked zmq socket would fail this test here.
         gc.collect()
+
+    async def test_a_restart_cancelled_while_it_stops_the_kernel_still_closes_the_zmq_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A `restart()` cancelled while it stops the kernel must still close the zmq context, or the garbage collector
+        warns about it in whichever test runs next."""
+        # jupyter-client leaves its methods untyped.
+        shutdown_kernel = AsyncKernelManager.shutdown_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        stopping = anyio.Event()
+
+        async def stop_then_wait(manager: AsyncKernelManager, now: bool = False) -> None:
+            await shutdown_kernel(manager, now=now)
+            stopping.set()
+            await anyio.sleep_forever()
+
+        kernel = IPythonKernel()
+        pids = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', stop_then_wait)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(kernel.restart)
+            await stopping.wait()
+            tg.cancel_scope.cancel()
+        _assert_process_gone(pids[0])
+        # A leaked `zmq.asyncio.Context` warns "Unclosed context" when collected, which fails this test here.
+        gc.collect()
+
+    async def test_shutdown_and_the_run_whose_kernel_it_kills_stop_it_one_call_at_a_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`shutdown()` kills a kernel whose cell ignores the interrupt, and the run holding the lock then finds the
+        process gone and stops the kernel as well.
+
+        jupyter-client fails the later of two overlapping `shutdown_kernel()` calls with `InvalidStateError`. The kill
+        is held inside its call until the run starts stopping the kernel, the ordering CI reached by timing.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
+        # jupyter-client leaves its methods untyped.
+        shutdown_kernel = AsyncKernelManager.shutdown_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        cleanup_resources = KernelManager._async_cleanup_resources  # pyright: ignore[reportPrivateUsage]
+        stop_channels = KernelClient.stop_channels
+        run_stopping = anyio.Event()
+        in_flight = most_in_flight = 0
+        cleanups = 0
+
+        async def counted_shutdown(manager: AsyncKernelManager, now: bool = False) -> None:
+            nonlocal in_flight, most_in_flight
+            in_flight += 1
+            most_in_flight = max(most_in_flight, in_flight)
+            try:
+                await shutdown_kernel(manager, now=now)
+            finally:
+                in_flight -= 1
+
+        async def held_cleanup(manager: KernelManager, restart: bool = False) -> None:
+            nonlocal cleanups
+            cleanups += 1
+            if cleanups == 1:
+                # The kill's process is gone; its call stays in flight until the run is stopping the kernel too.
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await run_stopping.wait()
+            await cleanup_resources(manager, restart=restart)
+
+        def stopping_channels(client: KernelClient) -> None:
+            stop_channels(client)
+            run_stopping.set()
+
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', counted_shutdown)
+        monkeypatch.setattr(KernelManager, '_async_cleanup_resources', held_cleanup)
+        monkeypatch.setattr(KernelClient, 'stop_channels', stopping_channels)
+        pids: list[int] = []
+        started = anyio.Event()
+
+        async def begin(pid: int) -> None:
+            pids.append(pid)
+            started.set()
+
+        kernel = IPythonKernel()
+        agent = Agent(
+            _scripted(
+                'import os, signal\nbegin(pid=os.getpid())\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nwhile True:\n    pass'
+            ),
+            capabilities=[IPythonCodeMode(kernel=kernel, timeout=None)],
+            tools=[Tool(begin)],
+        )
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(agent.run, 'Run the code')
+            await started.wait()
+            await kernel.shutdown()
+        assert (cleanups, most_in_flight) == (2, 1)
+        _assert_process_gone(pids[0])
 
     async def test_restart_clears_the_state(self) -> None:
         async with IPythonKernel() as kernel:
@@ -715,18 +1286,38 @@ class TestIPythonCodeModeKernelLifecycle:
         )
         assert _returns((await agent.run('Run the code')).all_messages()) == [{}, 2]
 
-    async def test_code_that_ignores_the_interrupt_gets_a_new_kernel(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._INTERRUPT_GRACE_SECS', 0.2)
+    async def test_code_that_ignores_the_interrupt_gets_a_new_kernel(
+        self, kernel_clock: _KernelClock, tmp_path: Path
+    ) -> None:
+        # The cell opens and closes this pipe once it ignores interrupts, which is when the test lets its timeout pass:
+        # an interrupt that came sooner would stop it.
+        ignoring = tmp_path / 'ignoring'
+        os.mkfifo(ignoring)
+
+        async def pass_the_timeouts_once_ignoring() -> None:
+            await anyio.to_thread.run_sync(ignoring.read_bytes)
+            kernel_clock.racing = True
+
         async with IPythonKernel() as kernel:
-            (pid, retry, after) = await _run(
-                IPythonCodeMode(kernel=kernel, timeout=0.3),
-                "import os\nlost_on_restart = 'set'\nos.getpid()",
-                'import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nwhile True:\n    pass',
-                "'lost_on_restart' in dir()",
-            )
+            returns: list[Any] = []
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(pass_the_timeouts_once_ignoring)
+                try:
+                    returns = await _run(
+                        IPythonCodeMode(kernel=kernel, timeout=0.3),
+                        "import os\nlost_on_restart = 'set'\nos.getpid()",
+                        'import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n'
+                        f'open({str(ignoring)!r}, "w").close()\nwhile True:\n    pass',
+                    )
+                finally:
+                    # Ends a read still waiting, as a run that fails before that cell would leave it.
+                    os.close(os.open(ignoring, os.O_RDWR))
+            (pid, retry) = returns
             _assert_process_gone(pid)
+            # Without a timeout, which the racing clock would pass at once.
+            after = await _run(IPythonCodeMode(kernel=kernel, timeout=None), "'lost_on_restart' in dir()")
         assert retry.startswith('The code ran longer than the 0.3-second timeout and did not stop when interrupted')
-        assert after is False
+        assert after == [False]
 
     async def test_a_kernel_that_is_not_ipython_fails_to_start(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -753,5 +1344,39 @@ class TestIPythonCodeModeKernelLifecycle:
             await kernel.start()
 
     async def test_the_kernel_runs_in_its_working_directory(self, tmp_path: Path) -> None:
+        # A planted `ipykernel_launcher.py` must not replace ipykernel's.
+        (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
+        (tmp_path / 'local_module.py').write_text('')
+        # ipykernel before 7 leaves the launch directory on `sys.path`, which the bootstrap swaps for `cwd`.
+        code = (
+            'import os, sys, local_module\n'
+            '(os.getcwd(), sys.path.count(""), any("pydantic-ai-kernel-launch-" in path for path in sys.path))'
+        )
         async with IPythonKernel(cwd=tmp_path) as kernel:
-            assert await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getcwd()') == [str(tmp_path)]
+            assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [
+                [str(tmp_path), 1, False],
+                [str(tmp_path), 1, False],
+            ]
+
+    async def test_a_working_directory_that_is_not_a_directory_fails_before_launch(self, tmp_path: Path) -> None:
+        (tmp_path / 'file').write_text('')
+        with pytest.raises(FileNotFoundError, match='missing'):
+            await IPythonKernel(cwd=tmp_path / 'missing').start()
+        with pytest.raises(NotADirectoryError, match='file'):
+            await IPythonKernel(cwd=tmp_path / 'file').start()
+
+    async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        filtered_env = {key: value for key, value in os.environ.items() if key != 'IPYTHON_PARENT_ONLY'}
+        filtered_env['IPYTHON_CUSTOM_KEEP'] = 'from-env'
+        kernel = IPythonKernel(env=filtered_env)
+        assert 'from-env' not in repr(kernel)
+        async with kernel:
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                {
+                    'code': 'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                    'restart': True,
+                },
+            ) == [[None, 'from-env'], [None, 'from-env']]

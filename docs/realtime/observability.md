@@ -100,6 +100,9 @@ OpenAI with [`openai_prune_tool_items`](openai.md#pruning-tool-items) set, a `pr
 deletion of answered tool rounds from the server conversation, with the pruned call ids in its `tool_call_ids`
 attribute.
 
+A session doesn't attach the run context that denial recording checks, so it records the
+[`pydantic_ai.approval.decision` event](../logfire.md#approval-decisions) for approvals only.
+
 You may see runs of `model turn complete (interrupted)` spans with no `chat` span between them.
 That's normal on OpenAI server VAD: the provider starts a response for each detected speech segment,
 so a user who keeps talking cancels each auto-response before it produces output. A cancelled or
@@ -132,7 +135,7 @@ when the session closes. `pydantic_ai.queue_dropped_deltas` and `pydantic_ai.que
 count the older part delta events and structural events discarded from the session event queue while
 nothing was iterating it.
 
-See [Debugging and monitoring](../logfire.md) for Logfire setup and privacy controls.
+See [Debugging and monitoring](../logfire.md#using-logfire) for Logfire setup and privacy controls.
 
 ## Gateway trace propagation
 

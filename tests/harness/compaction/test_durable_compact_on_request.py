@@ -6,8 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import detach_dbos_logging
-
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
@@ -37,7 +35,6 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
         'name': 'durable_compact_on_request',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
-        'run_admin_server': False,
     }
     instance = DBOS(config=config)
     DBOS.launch()
@@ -45,13 +42,12 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         yield instance
     finally:
         DBOS.destroy()
-        detach_dbos_logging()
 
 
 def _history() -> list[ModelMessage]:
     return [
         ModelRequest(parts=[UserPromptPart('explore')]),
-        ModelResponse(parts=[TextPart('explored')]),
+        ModelResponse(parts=[TextPart('explored the repository ' * 50)]),
     ]
 
 
@@ -74,11 +70,8 @@ _agent: Agent[None, str] = Agent(
     name='durable_compact_on_request',
     deps_type=type(None),
     capabilities=[
-        CompactOnRequest(
-            SummarizingCompaction(
-                model=FunctionModel(_summary), max_messages=1, keep_messages=2, preserve_first_user_message=False
-            )
-        ),
+        SummarizingCompaction(model=FunctionModel(_summary), keep_messages=2),
+        CompactOnRequest(),
         DBOSDurability[None](),
     ],
 )
@@ -108,4 +101,6 @@ async def test_dbos_replays_the_requested_compaction(dbos: DBOS) -> None:
     assert len(_summaries) == 1
     assert 'the plan' in _summaries[0]
     steps = {step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)}
-    assert 'durable_compact_on_request__capability__compact_on_request.compact' in steps
+    # The model's request is compacted by the run's compaction step, whose summary is the summarizer's operation.
+    assert 'durable_compact_on_request__capability__summarizing_compaction.summarize' in steps
+    assert not any(step.endswith('compact_on_request.compact') for step in steps)

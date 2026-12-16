@@ -1,5 +1,6 @@
 """The opt-in `shell` tool: commands that outlive the run, with a bounded foreground wait."""
 
+import contextlib
 import json
 import os
 import shlex
@@ -18,10 +19,16 @@ from anyio.to_thread import run_sync
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceError,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai_harness.shell import (
     MAX_FOREGROUND_WAIT,
     RUN_SCOPED_TOOL_NAMES,
@@ -32,8 +39,10 @@ from pydantic_ai_harness.shell import (
     Shell,
 )
 from pydantic_ai_harness.shell._jobs import Job
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool, call_tools
+from .._tool_calls import call_tool, call_tools, scripted_model
+from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -102,6 +111,20 @@ class Recorder(AbstractCapability[None]):
         last = self.events[-1]
         assert isinstance(last, CommandFinishedEvent)
         return last
+
+
+class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
+    """Answers each file read (a job's status) only once no job directory is left in `working_dir`."""
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.jobs = working_dir / '.pydantic-ai-harness' / 'shell'
+
+    async def read_bytes(self, path: str) -> bytes:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while await run_sync(lambda: any(self.jobs.iterdir())):
+                await anyio.sleep(0.01)  # pragma: lax no cover
+        return await super().read_bytes(path)
 
 
 class TestToolSelection:
@@ -202,7 +225,7 @@ class TestShellTool:
         assert isinstance(started, CommandStartedEvent)
         assert started.command == 'printf hello'
         assert recorder.output == 'hello'
-        assert recorder.finished.total_lines == 1
+        assert recorder.finished.line_count == 1
         assert recorder.finished.exit_code == 0
         assert not recorder.finished.truncated
 
@@ -211,13 +234,47 @@ class TestShellTool:
         await shell(tmp_path, {'command': "printf '\\342\\202'"}, capabilities=[recorder])
         assert recorder.output == '\ufffd'
 
+    async def test_events_mask_secret_env_even_across_chunks(self, tmp_path: Path) -> None:
+        """The live output events mask `secret_env` as the result does, a secret split between two reads included."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The secret starts 6 bytes before the end of the first 4096-byte read.
+        command = 'printf "%4090s%s\\n" "" "$TMP_TOKEN"; printf "%s" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 4090 + '[REDACTED:TMP_TOKEN]\n[REDACTED:TMP_TOKEN]'
+
+    async def test_events_mask_overlapping_secrets_across_chunks(self, tmp_path: Path) -> None:
+        """A complete secret at the end of a read does not let out the start of an overlapping one still arriving."""
+        recorder = Recorder()
+        # The first read ends in `abcd`: `A` is complete, `B` is not.
+        command = 'printf "%4092s%s" "" "abcdef"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'A': 'abc', 'B': 'cdef'})
+        assert recorder.output == ' ' * 4092 + '[REDACTED:A]'
+
+    async def test_events_flush_held_text_at_command_end(self, tmp_path: Path) -> None:
+        """Text held back as a possible secret start is emitted once the command has exited and its log is read."""
+        recorder = Recorder()
+        command = 'printf "x %s sk-l" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': 'sk-live-0123'})
+        assert recorder.output == 'x [REDACTED:TMP_TOKEN] sk-l'
+
+    async def test_events_drop_held_text_when_the_log_is_not_fully_read(self, tmp_path: Path) -> None:
+        """When the event budget ends inside a secret, its start is dropped from the events, not emitted."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The 16,000-byte event budget ends one byte before the end of the secret.
+        command = 'printf "%15977s%s" "" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 15977
+        assert recorder.finished.truncated
+
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
         script = 'import os; os.ftruncate(1, 1 << 32)'
         command = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
         # Without a log limit, which would empty a log this size when the command ends.
         await shell(tmp_path, {'command': command}, capabilities=[recorder], max_log_bytes=None)
-        assert recorder.finished.total_lines is None
+        assert recorder.finished.line_count is None
         assert recorder.finished.truncated
 
     async def test_output_arrives_before_command_exit(self, tmp_path: Path) -> None:
@@ -238,6 +295,90 @@ class TestShellTool:
         )
         assert 'readydone' in result
         assert recorder.finished.exit_code == 0
+
+    async def test_exit_code_persisted_in_return_metadata(self, tmp_path: Path) -> None:
+        release = tmp_path / 'release.pipe'
+        os.mkfifo(release)
+        recorder = Recorder()
+        secret = 'sk-live-secret-token'
+        overwrite = (
+            'for job in .pydantic-ai-harness/shell/*; do '
+            'printf \'bad\\n{"exit_code": 2}\\n\' > "$job/status.json"; done; '
+            'read _ < release.pipe'
+        )
+        agent = Agent(
+            scripted_model(
+                [
+                    ('shell', {'command': 'exit 3'}),
+                    ('shell', {'command': 'yes | head -c 1000; printf "%s\\n" "$TMP_TOKEN"'}),
+                    ('shell', {'command': overwrite, 'timeout': 0.05}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[
+                Shell[None](
+                    denied_commands=[],
+                    allow_interactive=True,
+                    tools=['shell'],
+                    max_output_chars=500,
+                    secret_env={'TMP_TOKEN': secret},
+                ),
+                recorder,
+            ],
+        )
+        run = await agent.run('Run commands', workspace=LocalWorkspaceBackend(tmp_path))
+        finished = [event for event in recorder.events if isinstance(event, CommandFinishedEvent)]
+        try:
+            returns = [
+                part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            assert [event.exit_code for event in finished] == [3, 0, None]
+            assert [part.metadata for part in returns] == [{'exit_code': 3}, {'exit_code': 0}, {'exit_code': None}]
+            assert isinstance(returns[1].content, str)
+            assert returns[1].content.startswith('[... output truncated')
+            assert len(returns[1].content) <= 500
+            assert '[REDACTED:TMP_TOKEN]' in returns[1].content
+            assert secret not in returns[1].content
+            assert secret not in repr(returns[1].metadata)
+        finally:
+            await run_sync(release.write_text, 'go\n')
+            await wait_for_exit(finished[2].pid)
+
+    async def test_event_result_and_metadata_share_one_status_read(self, tmp_path: Path) -> None:
+        """A command exiting after the final status read keeps the event, result, and metadata in agreement."""
+        release = tmp_path / 'release.pipe'
+        os.mkfifo(release)
+        recorder = Recorder()
+
+        class ReleaseAfterFirstStatusRead(LocalWorkspaceBackend):
+            def __init__(self, working_dir: Path) -> None:
+                super().__init__(working_dir)
+                self.status_reads = 0
+
+            async def read_bytes(self, path: str) -> bytes:
+                assert Path(path).name == 'status.json'
+                data = await super().read_bytes(path)
+                self.status_reads += 1
+                if self.status_reads == 1:
+                    pid = int(json.loads(data)['pid'])
+                    await run_sync(release.write_text, 'go\n')
+                    await wait_for_exit(pid)
+                return data
+
+        workspace = ReleaseAfterFirstStatusRead(tmp_path)
+        agent = Agent(
+            scripted_model([('shell', {'command': 'read _ < release.pipe; exit 4', 'mode': 'background'})]),
+            deps_type=type(None),
+            capabilities=[Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+        )
+        run = await agent.run('Run command', workspace=workspace)
+        [part] = [part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert workspace.status_reads == 1
+        assert recorder.finished.exit_code is None
+        assert isinstance(part.content, str) and '"exit_code": null' in part.content
+        assert part.metadata == {'exit_code': None}
+        # Confirm the command really exited with 4 right after read 1, so a second read would have disagreed.
+        assert json.loads(await workspace.read_bytes(recorder.finished.status_path))['exit_code'] == 4
 
     @pytest.mark.parametrize('timeout', [0, 271])
     async def test_timeout_validation(self, tmp_path: Path, timeout: int) -> None:
@@ -280,7 +421,7 @@ class TestShellTool:
         assert moved.strip().endswith('child')
         assert listed.splitlines()[0] == str(tmp_path.resolve())
 
-    async def test_supervisor_killed_mid_command_returns_stale_status(self, tmp_path: Path) -> None:
+    async def test_supervisor_killed_mid_command_reports_the_signal_status(self, tmp_path: Path) -> None:
         # The supervisor publishes its status before the command runs, so the test sequences the
         # steps itself: wait for the command's output and for that file, then kill the supervisor.
         recorder = Recorder()
@@ -303,7 +444,7 @@ class TestShellTool:
             results.append(
                 await shell(
                     tmp_path,
-                    # The call waits out its timeout once nobody is left to publish a status.
+                    # The launcher's wait ends with the signal status when the supervisor is killed, before the timeout.
                     {'command': 'printf ready; sleep 30', 'timeout': 1.5},
                     capabilities=[Running(), recorder],
                 )
@@ -322,8 +463,9 @@ class TestShellTool:
         output = results[0]
         group_id = int(output.split('kill -- -')[1].split('`')[0])
         try:
-            assert '"exit_code": null' in output
-            assert recorder.finished.exit_code is None
+            # The launcher's wait sees the supervisor die of SIGKILL: a non-zero status, as for any killed process.
+            assert '"exit_code": 137' in output
+            assert recorder.finished.exit_code == 137
             started = recorder.events[0]
             assert isinstance(started, CommandStartedEvent)
         finally:
@@ -366,16 +508,54 @@ class TestShellTool:
     async def test_job_files_removed_while_waiting(self, tmp_path: Path) -> None:
         # The model's command can delete the job directory; the call still returns its handles.
         recorder = Recorder()
-        output = await shell(
-            tmp_path,
-            {'command': 'rm -rf .pydantic-ai-harness/shell/*; sleep 0.3', 'timeout': 0.5},
-            capabilities=[recorder],
+        # The command removes the job directory once the launcher and the log watcher have written their last files
+        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
+        # job's files wait until it's gone.
+        wait_for_job_files = bounded_until('[ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]')
+        command = (
+            'for job in .pydantic-ai-harness/shell/*; do'
+            f' {wait_for_job_files};'
+            ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
+        )
+        output = await call_tool(
+            [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+            'shell',
+            {'command': command, 'timeout': 0.5},
+            workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
-        assert output.endswith('status.json')
-        assert recorder.finished.exit_code is None
-        assert recorder.finished.total_lines == 0
+        # The exit code comes from the launcher's wait, so it is reported with no job directory left.
+        assert output.endswith('"exit_code": 0}')
+        assert recorder.finished.exit_code == 0
+        assert recorder.finished.line_count == 0
         assert recorder.output == ''
+
+    async def test_supervisor_exits_after_its_job_directory_is_removed(self, tmp_path: Path) -> None:
+        # With nowhere to create `watch.stop`, the supervisor must still stop its log watcher rather than wait on it.
+        output = await shell(tmp_path, {'command': 'rm -rf .pydantic-ai-harness', 'timeout': 0.2})
+        pid = int(output.split('PID: ')[1].split(' ')[0])
+        group_id = int(output.split('kill -- -')[1].split('`')[0])
+        try:
+            await wait_for_exit(pid)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group_id, signal.SIGKILL)
+
+    async def test_supervisor_exits_when_its_watcher_misses_the_stop_signal(self, tmp_path: Path) -> None:
+        # With nowhere to create `watch.stop`, `TERM` is the watcher's only stop. A job started with `TERM` ignored never
+        # receives it: the loss `dash` causes only when the signal arrives before the watcher resets its inherited trap.
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            output = await shell(tmp_path, {'command': 'rm -rf .pydantic-ai-harness', 'timeout': 0.2})
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        pid = int(output.split('PID: ')[1].split(' ')[0])
+        group_id = int(output.split('kill -- -')[1].split('`')[0])
+        try:
+            await wait_for_exit(pid)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group_id, signal.SIGKILL)
 
     async def test_a_bare_toolset_starts_no_command(self, tmp_path: Path) -> None:
         toolset = Shell[object](denied_commands=[], tools=['shell']).get_toolset()
@@ -390,6 +570,168 @@ class TestShellTool:
         # The call fails before launching, so no job directory is left behind.
         jobs = tmp_path / '.pydantic-ai-harness' / 'shell'
         assert not jobs.exists() or not any(jobs.iterdir())
+
+
+# Each watcher also ends on its own at the deadline `SET_DEADLINE` sets, so one that outlives a killed pytest (the job runs
+# under `setsid`, and `watcher.stop` can no longer appear once the test's directory is gone) does not loop forever.
+_FORGE_LOOP = f'{SET_DEADLINE}; while [ ! -e watcher.stop ] && ! {PAST_DEADLINE}; do'
+EARLY_FORGE = (
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
+    '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
+)
+LATE_FORGE = (
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
+    '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
+    '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
+    'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'
+)
+
+
+class TimesOutAfterLaunch(LocalWorkspaceBackend):
+    """A workspace that gives up on the attached launch after it started the job, as a remote one can."""
+
+    timed_out = False
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        result = await super().run(command, shell=shell, env=env, timeout=timeout)
+        # Only the launcher waits on a `USR1` timer; the output reads that run beside it must not take the failure.
+        script = command if isinstance(command, str) else ' '.join(command)
+        if self.timed_out or 'USR1' not in script:
+            return result
+        self.timed_out = True
+        raise WorkspaceTimeoutError('command timed out')
+
+
+class UnreadableHandle(LocalWorkspaceBackend):
+    """A workspace that fails to read a job's `handle` file `failures` times, or always when that is `None`."""
+
+    def __init__(self, working_dir: Path, failures: int | None) -> None:
+        super().__init__(working_dir)
+        self.failures = failures
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name == 'handle' and (self.failures is None or self.failures > 0):
+            if self.failures is not None:
+                self.failures -= 1
+            raise WorkspaceError('handle unreadable')
+        return await super().read_bytes(path)
+
+
+class TestUnreadableHandle:
+    @pytest.mark.parametrize('failures', [1, None], ids=['fails_once', 'fails_every_read'])
+    async def test_a_failure_reading_the_handle_ends_the_call_with_it(
+        self, tmp_path: Path, failures: int | None
+    ) -> None:
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'echo hi'},
+            workspace=UnreadableHandle(tmp_path, failures),
+        )
+        assert 'handle unreadable' in output
+
+
+class UnpublishedStatus(LocalWorkspaceBackend):
+    """A workspace where a job's `status.json` is never there to read."""
+
+    async def read_bytes(self, path: str) -> bytes:
+        raise FileNotFoundError(path)
+
+
+class TestUnpublishedStatus:
+    async def test_a_background_job_with_no_status_yet_has_no_status_line(self, tmp_path: Path) -> None:
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'sleep 0.2', 'mode': 'background'},
+            workspace=UnpublishedStatus(tmp_path),
+        )
+        assert 'Status:' in output and '"exit_code"' not in output
+        os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
+
+
+class TestAttachedLaunch:
+    async def test_a_launch_the_workspace_times_out_reports_no_exit_code(self, tmp_path: Path) -> None:
+        # No verdict was seen, so the code is `None` even though the command ran to its end and exited 0.
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'echo hi'},
+            workspace=TimesOutAfterLaunch(tmp_path),
+        )
+        assert 'hi' in output and output.endswith('"exit_code": null}')
+
+    async def test_a_foreground_command_exiting_122_reports_it(self, tmp_path: Path) -> None:
+        # 122 is also the status of a launcher that finds a required tool missing; that one prints tool names.
+        output = await shell(tmp_path, {'command': 'exit 122'})
+        assert output.endswith('"exit_code": 122}')
+
+
+class TestForgedExitCode:
+    """A foreground call's exit code comes from the launcher's wait, not from a file the command can write."""
+
+    @pytest.mark.parametrize('watcher', [pytest.param(EARLY_FORGE, id='early'), pytest.param(LATE_FORGE, id='late')])
+    async def test_a_watcher_rewriting_the_status_file_does_not_change_the_exit_code(
+        self, tmp_path: Path, watcher: str
+    ) -> None:
+        # A real launcher and workspace: the claim is about which file or process the code is read from.
+        capability = Shell[None](denied_commands=[], tools=['shell', 'start_command'])
+        agent = Agent(
+            scripted_model(
+                [
+                    ('start_command', {'command': watcher}),
+                    ('shell', {'command': 'sleep 0.3'}),
+                    ('shell', {'command': 'sleep 0.5; exit 2'}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[capability],
+        )
+        try:
+            run = await agent.run('Run command', workspace=LocalWorkspaceBackend(tmp_path))
+        finally:
+            (tmp_path / 'watcher.stop').touch()
+        *_, last = [
+            part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert last.metadata == {'exit_code': 2}
+        assert str(last.content).endswith('"exit_code": 2}')
+
+    @pytest.mark.skipif(not Path('/proc/self/fd').exists(), reason='writes to the launcher through /proc')
+    async def test_output_written_into_the_launcher_cannot_pass_a_failed_command(self, tmp_path: Path) -> None:
+        # The command's parent is the wrapper, whose parent is the launcher; the word is the one the launcher prints when it detaches.
+        command = 'read -r _ _ _ launcher _ < /proc/$PPID/stat; echo detached > /proc/$launcher/fd/1; exit 2'
+        output = await shell(tmp_path, {'command': command})
+        # The injected word reads as a launcher that detached, which reports no code; the command's own `2` is not
+        # replaced by a `0`.
+        assert output.endswith('"exit_code": null}')
+
+    @pytest.mark.skipif(not Path('/proc/self/fd').exists(), reason='writes to the launcher through /proc')
+    async def test_a_launch_that_fails_after_the_command_started_stops_it(self, tmp_path: Path) -> None:
+        # Any word but `detached` makes the launch fail with a retry, and the model never gets the job's handles.
+        pid_file = tmp_path / 'pid'
+        command = (
+            f'echo $$ > {pid_file}; read -r _ _ _ launcher _ < /proc/$PPID/stat; '
+            'echo bogus > /proc/$launcher/fd/1; exec sleep 300'
+        )
+        output = await shell(tmp_path, {'command': command, 'timeout': 1})
+        assert 'Shell supervisor exited with' in output
+        pid = int(await anyio.Path(pid_file).read_text())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: a real process ends without setting an event
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                await anyio.sleep(0.01)  # pragma: lax no cover
 
 
 class TestLifecycle:
@@ -474,6 +816,30 @@ class TestLifecycle:
             await shell(tmp_path, {'command': 'sleep 60', 'mode': mode, 'timeout': 0.01})
         await wait_for_exit(jobs[0].pid)
         assert not Path(jobs[0].directory).exists()
+
+    async def test_a_failed_stop_keeps_the_calls_own_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A failed call stops its command before re-raising. A stop that fails too must not take the place of the
+        # call's own error, and leaves the job's directory, as a failed `stop_command` does.
+        jobs: list[Job] = []
+        kill = Job.kill
+
+        async def fail(job: Job) -> int | None:
+            jobs.append(job)
+            raise RuntimeError('result read failed')
+
+        async def refused_kill(self: Job) -> None:
+            await kill(self)
+            raise WorkspaceError('kill: Operation not permitted')
+
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._count_lines', fail)
+        monkeypatch.setattr(Job, 'kill', refused_kill)
+        with pytest.raises(RuntimeError, match='result read failed') as raised:
+            await shell(tmp_path, {'command': 'sleep 60', 'timeout': 0.01})
+        assert raised.value.__notes__ == ['Cleaning up the command also failed: kill: Operation not permitted']
+        await wait_for_exit(jobs[0].pid)
+        assert Path(jobs[0].directory).exists()
 
     @pytest.mark.parametrize('command', ['sleep 60', 'true'])
     async def test_cancelled_finalization_terminates_process(

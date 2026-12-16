@@ -6,8 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import detach_dbos_logging
-
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
@@ -16,6 +14,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -37,7 +36,6 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
         'name': 'durable_relevance_compaction',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
-        'run_admin_server': False,
     }
     instance = DBOS(config=config)
     DBOS.launch()
@@ -45,7 +43,6 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         yield instance
     finally:
         DBOS.destroy()
-        detach_dbos_logging()
 
 
 def _history() -> list[ModelMessage]:
@@ -84,17 +81,16 @@ _agent: Agent[None, str] = Agent(
     name='durable_relevance',
     deps_type=type(None),
     capabilities=[
+        CompactionThreshold(tokens=1),
         RelevanceCompaction(
             FunctionModel(_judge),
-            summarizer=SummarizingCompaction(model=FunctionModel(_summary), max_messages=1),
-            max_tokens=1_500,
+            summarizer=SummarizingCompaction(model=FunctionModel(_summary)),
             target_tokens=3_000,
             keep_tokens=10,
         ),
         # A registered summarizer under the nested one's default id, which must not take its summary over.
         SummarizingCompaction(
             model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('registered summary')])),
-            max_messages=1_000,
         ),
         DBOSDurability[None](),
     ],

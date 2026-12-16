@@ -11,20 +11,11 @@ from acp import schema
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import KnownModelName
+from pydantic_ai.models import KnownModelName, known_model_names
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore, PydanticAIACPAgent
-from pydantic_ai_harness.experimental.acp._adapter import _all_known_model_names  # pyright: ignore[reportPrivateUsage]
 from tests.harness.experimental.acp._acp_clients import RecordingClient
-
-
-def test_all_known_model_names_are_strings() -> None:
-    # Guards `models='all'` advertising only string model ids from Pydantic AI's public
-    # enumeration API.
-    names = _all_known_model_names()
-    assert len(names) > 100
-    assert all(isinstance(name, str) for name in names)
 
 
 def _adapter(
@@ -72,8 +63,7 @@ async def test_models_all_advertises_every_known_model() -> None:
     response = await adapter.new_session(cwd='/ws')
     option = _model_option(response)
     ids = [model.value for model in _select_options(option)]
-    assert len(ids) > 100  # the whole known set, not a curated handful
-    assert 'openai:gpt-4o' in ids
+    assert ids == list(known_model_names())
     assert option.current_value == ids[0]  # first known model is the default
 
 
@@ -115,7 +105,7 @@ async def test_selected_model_applies_to_a_run() -> None:
     adapter.on_connect(client)
     await adapter.initialize(protocol_version=1)
     session_id = (await adapter.new_session(cwd='/ws')).session_id
-    response = await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session_id)
+    response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session_id)
     assert response.stop_reason == 'end_turn'
     assert _text_from(client) == 'success (no tool calls)'  # TestModel's default, not the agent model's 'hi'
 
@@ -142,7 +132,7 @@ async def test_model_resolver_applies_selected_model_to_a_run() -> None:
     session_id = (await adapter.new_session(cwd='/ws')).session_id
     await adapter.set_config_option(config_id='model', value='host:gpt-custom', session_id=session_id)
 
-    response = await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session_id)
+    response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session_id)
 
     assert response.stop_reason == 'end_turn'
     assert seen == ['host:gpt-custom']

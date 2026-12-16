@@ -2,22 +2,40 @@ from __future__ import annotations
 
 import json
 import pickle
+import re
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass, field, replace
+from enum import Enum, IntEnum
 from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, JsonValue, WithJsonSchema, field_validator
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter, WithJsonSchema, field_validator
 
-from pydantic_ai import Agent, BinaryContent, BoolCriteria, DocumentUrl, ModelRetry, RunContext, Tool, ToolOutput
-from pydantic_ai.capabilities import FileUnderstanding, Instrumentation
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    BoolCriteria,
+    Choices,
+    DocumentUrl,
+    ModelRetry,
+    PartialRubricWarning,
+    PydanticAIDeprecationWarning,
+    Rubric,
+    RunContext,
+    Tool,
+    ToolOutput,
+    UseAsRubric,
+    UseEnumMemberDocstrings,
+    _utils,
+)
+from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CachePoint,
     FilePart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -32,7 +50,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import DeferredCapabilityEntry, ModelRequestParameters
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -54,10 +72,11 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles.decision import DecisionModelProfile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import GenerateToolJsonSchema, ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsStr, legacy_retry_prompt_part, try_import
+from .conftest import items_serialized_differently_inside_a_list
 
 with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
@@ -226,6 +245,64 @@ async def test_decision_model_preserves_image_evidence_in_state(allow_model_requ
     assert request.state == expected_state
 
 
+async def test_decision_model_keeps_structured_tool_return_items_beside_an_image(allow_model_requests: None):
+    """A dict a tool returns beside an image is history as the JSON object it is without the image, failed or not."""
+    image = BinaryContent(b'tool', media_type='image/png')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Check the weather.')]),
+        ModelResponse(parts=[ToolCallPart('weather', {}, tool_call_id='tool-1')]),
+        ModelRequest(parts=[ToolReturnPart('weather', [{'temp': 20}, image], tool_call_id='tool-1')]),
+        ModelResponse(parts=[ToolCallPart('weather', {}, tool_call_id='tool-2')]),
+        ModelRequest(parts=[ToolReturnPart('weather', [{'temp': 20}, image], tool_call_id='tool-2', outcome='failed')]),
+    ]
+    model = ImageEnabledDecisionModel()
+
+    await Agent(model, output_type=bool, instructions='Is it warm?').run('Decide.', message_history=history)
+
+    [request] = model.requests
+    assert request.state == snapshot(
+        {
+            'history': [
+                {'user': 'Check the weather.'},
+                {'tool_call': {'name': 'weather', 'args': {}}},
+                {'tool_return': {'name': 'weather', 'content': '[{"temp":20},"<image 1>"]'}},
+                {'tool_call': {'name': 'weather', 'args': {}}},
+                {'tool_return': {'name': 'weather', 'content': '{"error":"[{\\"temp\\":20},\\"<image 2>\\"]"}'}},
+            ],
+            'text': 'Decide.',
+        }
+    )
+
+
+async def test_decision_model_serializes_tool_return_items_beside_an_image_as_alone(allow_model_requests: None):
+    """Each item beside an image is serialized as it is alone: own settings, keys as dumped, no extra nesting level."""
+    items = items_serialized_differently_inside_a_list()
+    alone = ','.join(ToolReturnPart('t', item, tool_call_id='x').model_response_str() for item in items)
+    image = BinaryContent(b'tool', media_type='image/png')
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Check the readings.')])]
+    for index, outcome in enumerate(('success', 'failed', 'retried'), start=1):
+        history.append(ModelResponse(parts=[ToolCallPart('read', {}, tool_call_id=f'tool-{index}')]))
+        history.append(
+            ModelRequest(parts=[ToolReturnPart('read', [*items, image], tool_call_id=f'tool-{index}', outcome=outcome)])
+        )
+    model = ImageEnabledDecisionModel()
+
+    await Agent(model, output_type=bool, instructions='Are they valid?').run('Decide.', message_history=history)
+
+    [request] = model.requests
+    assert isinstance(request.state, dict) and isinstance(request.state['history'], list)
+    assert [entry for entry in request.state['history'] if isinstance(entry, dict) and 'tool_return' in entry] == [
+        {'tool_return': {'name': 'read', 'content': f'[{alone},"<image 1>"]'}},
+        {
+            'tool_return': {
+                'name': 'read',
+                'content': json.dumps({'error': f'[{alone},"<image 2>"]'}, separators=(',', ':')),
+            }
+        },
+        {'tool_return': {'name': 'read', 'content': f'{{"error":[{alone},"<image 3>"]}}'}},
+    ]
+
+
 class Release(BaseModel):
     """Decide whether a change can ship."""
 
@@ -304,7 +381,12 @@ class SeverityReview(BaseModel):
     severity: Annotated[
         Literal[0, 1, 2],
         WithJsonSchema(
-            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)]}
+            {
+                'type': 'integer',
+                'minimum': 0,
+                'maximum': 2,
+                'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)],
+            }
         ),
     ] = Field(description='How severe is it?')
 
@@ -731,7 +813,12 @@ class TaggedReview(BaseModel):
     severity: Annotated[
         Literal[0, 1, 2],
         WithJsonSchema(
-            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)]}
+            {
+                'type': 'integer',
+                'minimum': 0,
+                'maximum': 2,
+                'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)],
+            }
         ),
     ] = Field(description='How severe is it?')
 
@@ -980,9 +1067,9 @@ async def test_a_legacy_retry_prompt_part_on_a_direct_request_is_judged_as_what_
                 {
                     'retry': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<retry_feedback>
+<pyai:retry_feedback>
 answer in one word
-</retry_feedback>\
+</pyai:retry_feedback>\
 """
                 },
             ]
@@ -990,16 +1077,21 @@ answer in one word
     )
 
 
-Rubric = Annotated[
+ElevenLevels = Annotated[
     Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+        {
+            'type': 'integer',
+            'minimum': 0,
+            'maximum': 10,
+            'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)],
+        }
     ),
 ]
 
 
 class ElevenLevelReview(BaseModel):
-    score: Rubric
+    score: ElevenLevels
 
 
 async def test_no_score_limit(allow_model_requests: None):
@@ -1012,29 +1104,139 @@ async def test_no_score_limit(allow_model_requests: None):
     assert len(question.criteria) == 11
 
 
+async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_model_requests: None):
+    """Whole-number keys are labels to pick from, each with its meaning, and the answer is the number itself.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = InMemoryDecisionModel()
+    outcome = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened?')
+    result = await Agent(model, output_type=outcome).run('The page loaded.')
+
+    assert result.output == 200
+    question = model.requests[0].questions['response']
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {'200': 'It worked.', '404': 'There is nothing there.'}
+
+
 class TenLevelDecisionModel(InMemoryDecisionModel):
     max_score_levels = 10
 
 
 class OptionalElevenLevelReview(BaseModel):
-    score: Rubric | None
+    score: ElevenLevels | None
 
 
-async def test_levels_over_score_limit_are_a_pick_one(allow_model_requests: None):
+async def test_a_rubric_over_the_score_limit_is_refused(allow_model_requests: None):
+    """A rubric was said to be ordered levels, so more of them than the model scores is an error, not a pick-one.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = TenLevelDecisionModel()
-    result = await Agent(model, output_type=ElevenLevelReview).run('Score this.')
+    with pytest.raises(
+        UserError, match="Output field 'score' is a rubric of 11 levels, and this model scores at most 10"
+    ):
+        await Agent(model, output_type=ElevenLevelReview).run('Score this.')
+    assert not model.requests
 
-    assert result.output == ElevenLevelReview(score=0)
+
+UnmarkedElevenLevels = Annotated[
+    Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    WithJsonSchema(
+        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+    ),
+]
+
+
+class UnmarkedElevenLevelReview(BaseModel):
+    score: UnmarkedElevenLevels
+
+
+class OptionalUnmarkedElevenLevelReview(BaseModel):
+    score: UnmarkedElevenLevels | None
+
+
+async def test_unmarked_levels_over_score_limit_are_a_pick_one(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = TenLevelDecisionModel()
+    result = await Agent(model, output_type=UnmarkedElevenLevelReview).run('Score this.')
+
+    assert result.output == UnmarkedElevenLevelReview(score=0)
     question = model.requests[0].questions['score']
     assert isinstance(question, ChoiceQuestion)
     assert question.criteria == {str(level): f'Level {level}' for level in range(11)}
 
 
+async def test_unmarked_levels_over_score_limit_can_be_optional(allow_model_requests: None):
+    """Unmarked levels too many to score are a pick-one, so `None` is one more option to pick.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = TenLevelDecisionModel()
+    result = await Agent(model, output_type=OptionalUnmarkedElevenLevelReview).run('Score this.')
+
+    assert result.output == OptionalUnmarkedElevenLevelReview(score=0)
+    question = model.requests[0].questions['score']
+    assert isinstance(question, ChoiceQuestion)
+    assert len(question.criteria) == 12
+
+
+async def test_an_optional_inferred_rubric_is_refused(allow_model_requests: None):
+    """Unmarked levels within the score limit are still inferred as a rubric, which cannot be optional.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    with pytest.raises(UserError, match="Output field 'score' is a rubric, and a rubric cannot be optional"):
+        await Agent(InMemoryDecisionModel(), output_type=OptionalUnmarkedElevenLevelReview).run('Score this.')
+
+
+class Urgency(UseEnumMemberDocstrings, IntEnum):
+    routine = 0
+    """It can wait a few days."""
+    soon = 1
+    now = 2
+    """Money is at risk until someone acts."""
+
+
+class UrgencyReview(BaseModel):
+    urgency: Urgency = Field(description='How urgent is this?')
+
+
+async def test_a_rubric_with_a_level_left_undescribed_warns_that_it_is_a_pick_one(allow_model_requests: None):
+    """Describing some of the levels 0 to n says a rubric was meant, so asking a pick-one instead is said out loud.
+
+    A level whose docstring is missing, or could not be read, turned the rubric into a pick-one with nothing said.
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = InMemoryDecisionModel()
+    with pytest.warns(
+        PartialRubricWarning,
+        match=r"Output field 'urgency' has levels 0 to 2, but not every level is described.*mix `UseAsRubric`.*`Rubric\(\.\.\.\)`",
+    ):
+        result = await Agent(model, output_type=UrgencyReview).run('Triage this.')
+
+    assert result.output == UrgencyReview(urgency=Urgency.routine)
+    question = model.requests[0].questions['urgency']
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {
+        '0': 'It can wait a few days.',
+        '1': None,
+        '2': 'Money is at risk until someone acts.',
+    }
+
+
 async def test_profile_score_limit(allow_model_requests: None):
     """A limit in the profile is the model's own, so a class without one keeps to it."""
     model = InMemoryDecisionModel(profile=DecisionModelProfile(decision_max_score_levels=10))
-    await Agent(model, output_type=ElevenLevelReview).run('Score this.')
-    assert isinstance(model.requests[0].questions['score'], ChoiceQuestion)
+    with pytest.raises(UserError, match='this model scores at most 10'):
+        await Agent(model, output_type=ElevenLevelReview).run('Score this.')
 
 
 async def test_profile_score_limit_overrides_the_class(allow_model_requests: None):
@@ -1042,6 +1244,365 @@ async def test_profile_score_limit_overrides_the_class(allow_model_requests: Non
     model = TenLevelDecisionModel(profile=DecisionModelProfile(decision_max_score_levels=None))
     await Agent(model, output_type=ElevenLevelReview).run('Score this.')
     assert isinstance(model.requests[0].questions['score'], ScoreQuestion)
+
+
+class ScoringDecisionModel(InMemoryDecisionModel):
+    """Scores every rubric at 1.5, between its second and third level, with the levels numbered from 0 as asked."""
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        for name, question in request.questions.items():
+            if isinstance(question, ScoreQuestion):  # pragma: no branch
+                count = len(question.criteria)
+                response.answers[name] = ScoreAnswer(
+                    score=1.5,
+                    confidence=0.8,
+                    probabilities={level: 0.1 if level != 1 else 1 - 0.1 * (count - 1) for level in range(count)},
+                )
+        return response
+
+
+class Level(UseAsRubric, IntEnum):
+    low = 0
+    """It can wait a few days."""
+    middle = 1
+    """It should be handled today."""
+    high = 2
+    """Money is at risk until someone acts."""
+
+
+class OneBasedLevel(UseAsRubric, IntEnum):
+    low = 1
+    """It can wait a few days."""
+    middle = 2
+    """It should be handled today."""
+    high = 3
+    """Money is at risk until someone acts."""
+
+
+class LevelReview(BaseModel):
+    level: Level = Field(description='How urgent is this?')
+
+
+class OneBasedLevelReview(BaseModel):
+    level: OneBasedLevel = Field(description='How urgent is this?')
+
+
+CRITERIA = ['It can wait a few days.', 'It should be handled today.', 'Money is at risk until someone acts.']
+
+
+async def test_a_use_as_rubric_enum_is_scored(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = ScoringDecisionModel()
+    result = await Agent(model, output_type=LevelReview).run('Triage this.')
+
+    assert result.output == LevelReview(level=Level.high)
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == CRITERIA
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['scores'] == {'level': 1.5}
+    assert result.response.provider_details['probabilities'] == snapshot({'level': {'0': 0.1, '1': 0.8, '2': 0.1}})
+
+
+async def test_a_use_as_rubric_enum_with_an_alias_is_scored(allow_model_requests: None):
+    """An alias repeats a level in the schema's `enum`, so the scale is checked on the distinct levels.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class AliasedLevel(UseAsRubric, IntEnum):
+        low = 0
+        """It can wait a few days."""
+        middle = 1
+        """It should be handled today."""
+        high = 2
+        """Money is at risk until someone acts."""
+        urgent = 2
+
+    class AliasedReview(BaseModel):
+        level: AliasedLevel = Field(description='How urgent is this?')
+
+    model = ScoringDecisionModel()
+    result = await Agent(model, output_type=AliasedReview).run('Triage this.')
+
+    assert result.output == AliasedReview(level=AliasedLevel.high)
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == CRITERIA
+
+
+async def test_a_one_based_use_as_rubric_enum_is_scored_in_its_own_numbers(allow_model_requests: None):
+    """The model scores from 0, and the field gets the level nearest, numbered as the field numbers it.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = ScoringDecisionModel()
+    result = await Agent(model, output_type=OneBasedLevelReview).run('Triage this.')
+
+    assert result.output == OneBasedLevelReview(level=OneBasedLevel.high)
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == CRITERIA
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['scores'] == {'level': 2.5}
+    assert result.response.provider_details['probabilities'] == snapshot({'level': {'1': 0.1, '2': 0.8, '3': 0.1}})
+
+
+async def test_a_run_time_rubric_is_scored(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = ScoringDecisionModel()
+    zero_based = await Agent(model, output_type=Rubric(CRITERIA)).run('Triage this.')
+    one_based = await Agent(model, output_type=Rubric(dict(enumerate(CRITERIA, 1)))).run('Triage this.')
+
+    assert (zero_based.output, one_based.output) == (2, 3)
+    assert [request.questions['response'] for request in model.requests] == [
+        ScoreQuestion(criteria=list(CRITERIA)),
+        ScoreQuestion(criteria=list(CRITERIA)),
+    ]
+
+
+async def test_an_unmarked_one_based_described_enum_is_a_pick_one(
+    allow_model_requests: None, recwarn: pytest.WarningsRecorder
+):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Plain(UseEnumMemberDocstrings, IntEnum):
+        low = 1
+        """It can wait a few days."""
+        high = 2
+        """Money is at risk until someone acts."""
+
+    class Review(BaseModel):
+        level: Plain = Field(description='How urgent is this?')
+
+    model = InMemoryDecisionModel()
+    await Agent(model, output_type=Review).run('Triage this.')
+
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {'1': 'It can wait a few days.', '2': 'Money is at risk until someone acts.'}
+    assert not recwarn.list
+
+
+async def test_an_inferred_enum_rubric_is_scored_with_a_deprecation_warning(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Inferred(UseEnumMemberDocstrings, IntEnum):
+        low = 0
+        """It can wait a few days."""
+        high = 1
+        """Money is at risk until someone acts."""
+
+    class Review(BaseModel):
+        level: Inferred = Field(description='How urgent is this?')
+
+    model = ScoringDecisionModel()
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match=r'An output field is scored as a rubric only because.*UseAsRubric'
+    ):
+        result = await Agent(model, output_type=Review).run('Triage this.')
+
+    assert result.output == Review(level=Inferred.high)
+    assert isinstance(model.requests[0].questions['level'], ScoreQuestion)
+
+
+async def test_an_inferred_choices_rubric_is_scored_with_a_deprecation_warning(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = ScoringDecisionModel()
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'An output field is scored as a rubric only because its levels are the whole numbers from 0 up.*`Rubric\(',
+    ):
+        result = await Agent(model, output_type=Choices({0: 'It can wait.', 1: 'Handle it today.'})).run('x')
+
+    assert result.output == 1
+    assert isinstance(model.requests[0].questions['response'], ScoreQuestion)
+
+
+def _rubric_schema(*levels: tuple[int, str | None], minimum: int | None = None, maximum: int | None = None) -> Any:
+    options = [{'const': number, **({'description': text} if text else {})} for number, text in levels]
+    return Annotated[
+        int,
+        WithJsonSchema(
+            {
+                'type': 'integer',
+                'anyOf': options,
+                'minimum': levels[0][0] if minimum is None else minimum,
+                'maximum': levels[-1][0] if maximum is None else maximum,
+            }
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    'annotation',
+    [
+        pytest.param(_rubric_schema((0, 'Low.'), (2, 'High.')), id='gap'),
+        pytest.param(_rubric_schema((200, 'OK.'), (404, 'Missing.')), id='status-codes'),
+    ],
+)
+async def test_a_bounded_described_set_that_is_not_a_scale_is_a_pick_one(annotation: Any, allow_model_requests: None):
+    """Neither `Rubric()` nor `UseAsRubric` writes bounds around a gap, so a set like that was written
+    by hand, such as a tool's parameter from MCP, and is asked as the pick-one it always was.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        level: annotation  # pyright: ignore[reportInvalidTypeForm]
+
+    model = InMemoryDecisionModel()
+    await Agent(model, output_type=Review).run('Triage this.')
+    assert isinstance(model.requests[0].questions['level'], ChoiceQuestion)
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param({'type': 'integer', 'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}, id='bare-enum'),
+        pytest.param(
+            {
+                'type': 'integer',
+                'anyOf': [{'const': 1, 'description': 'Low.'}, {'const': 2}],
+                'minimum': 1,
+                'maximum': 2,
+            },
+            id='partly-described',
+        ),
+    ],
+)
+async def test_bounds_on_levels_not_all_described_are_a_pick_one(schema: dict[str, Any], allow_model_requests: None):
+    """A bounded whole-number set is often how a plain choice is written by hand, as in an MCP or AG-UI tool's
+    parameters, so bounds alone do not make a rubric: every level has to be described too.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        level: Annotated[int, WithJsonSchema(schema)]
+
+    model = InMemoryDecisionModel()
+    result = await Agent(model, output_type=Review).run('Triage this.')
+
+    assert result.output == Review(level=1)
+    assert isinstance(model.requests[0].questions['level'], ChoiceQuestion)
+
+
+def test_a_use_as_rubric_enum_missing_a_docstring_is_refused():
+    """Not a VCR test: the schema is built, or refused, before any request is made."""
+
+    class Unfinished(UseAsRubric, IntEnum):
+        low = 0
+        """It can wait a few days."""
+        high = 1
+        urgent = 2
+        """ """
+
+    with pytest.raises(
+        UserError,
+        match=re.escape(
+            "`test_a_use_as_rubric_enum_missing_a_docstring_is_refused.<locals>.Unfinished` mixes in `UseAsRubric`, but ['high', 'urgent'] have no docstring"
+        ),
+    ):
+        TypeAdapter(Unfinished).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_a_use_as_rubric_enum_whose_source_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch):
+    """Without its docstrings a rubric's levels would say nothing, so it is refused rather than sent as a plain list.
+
+    Not a VCR test: the schema is built, or refused, before any request is made.
+    """
+
+    def unreadable(enum_cls: type[Enum]) -> dict[str, str] | None:
+        return None
+
+    monkeypatch.setattr(_utils, 'enum_member_docstrings', unreadable)
+
+    with pytest.raises(UserError, match='the source its level docstrings are read from is not available'):
+        TypeAdapter(Level).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        level: Level | None
+
+    with pytest.raises(UserError, match="Output field 'level' is a rubric, and a rubric cannot be optional"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+def test_use_as_rubric_schema():
+    """The levels are the enum's constants, described, with the lowest and highest as plain JSON Schema bounds.
+
+    Not a VCR test: the schema is built, or refused, before any request is made.
+    """
+    schema = TypeAdapter(OneBasedLevel).json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema == snapshot(
+        {
+            'anyOf': [
+                {'const': 1, 'description': 'It can wait a few days.'},
+                {'const': 2, 'description': 'It should be handled today.'},
+                {'const': 3, 'description': 'Money is at risk until someone acts.'},
+            ],
+            'maximum': 3,
+            'minimum': 1,
+            'title': 'OneBasedLevel',
+            'type': 'integer',
+        }
+    )
+
+
+def test_use_as_rubric_needs_whole_numbers():
+    """Not a VCR test: the schema is built, or refused, before any request is made."""
+
+    class Words(UseAsRubric, Enum):
+        low = 'low'
+        """Low."""
+        high = 'high'
+        """High."""
+
+    with pytest.raises(UserError, match='mixes in `UseAsRubric`, so its members have to be whole numbers'):
+        TypeAdapter(Words).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_use_as_rubric_needs_a_scale():
+    """`UseAsRubric` refuses what `Rubric()` refuses, where the rubric is written rather than when a model runs.
+
+    Not a VCR test: the schema is built, or refused, before any request is made.
+    """
+
+    class Gapped(UseAsRubric, IntEnum):
+        low = 1
+        """Low."""
+        high = 5
+        """High."""
+
+    class Single(UseAsRubric, IntEnum):
+        only = 1
+        """Only."""
+
+    with pytest.raises(UserError, match=re.escape('Gapped` levels are numbered without gaps, but got [1, 5].')):
+        TypeAdapter(Gapped).json_schema(schema_generator=GenerateToolJsonSchema)
+    with pytest.raises(UserError, match=re.escape('Single` requires at least two levels')):
+        TypeAdapter(Single).json_schema(schema_generator=GenerateToolJsonSchema)
 
 
 class InstructedDecisionModel(InMemoryDecisionModel):
@@ -1075,14 +1636,12 @@ async def test_requires_instructions(
     assert question.instructions == instructions
 
 
-async def test_levels_over_score_limit_can_be_optional(allow_model_requests: None):
-    model = TenLevelDecisionModel()
-    result = await Agent(model, output_type=OptionalElevenLevelReview).run('Score this.')
-
-    assert result.output == OptionalElevenLevelReview(score=0)
-    question = model.requests[0].questions['score']
-    assert isinstance(question, ChoiceQuestion)
-    assert len(question.criteria) == 12
+async def test_a_rubric_over_the_score_limit_cannot_be_optional_either(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    with pytest.raises(UserError, match="Output field 'score' is a rubric, and a rubric cannot be optional"):
+        await Agent(TenLevelDecisionModel(), output_type=OptionalElevenLevelReview).run('Score this.')
 
 
 async def test_rubric_without_score_limit_cannot_be_optional(allow_model_requests: None):
@@ -1701,6 +2260,77 @@ async def test_a_boolean_schema_is_an_unsupported_argument(allow_model_requests:
         await Agent(model, output_type=Triage, tools=[tool]).run('Where is my order?')
 
 
+_VALUE_LIMIT = 1_000
+"""The limit these tests patch in, so their schemas stay small."""
+
+
+def _doubling_definitions(combine: Literal['properties', 'anyOf']) -> dict[str, Any]:
+    """Definitions that each refer to the one below twice, so resolving them doubles per level, past `_VALUE_LIMIT`.
+
+    As `properties`, every level doubles the fields; as `anyOf`, it doubles the options of a single field.
+    """
+    defs: dict[str, Any] = {'D0': {'type': 'boolean'}}
+    levels = _VALUE_LIMIT.bit_length()
+    for i in range(1, levels + 1):
+        ref = {'$ref': f'#/$defs/D{i - 1}'}
+        defs[f'D{i}'] = (
+            {'type': 'object', 'properties': {'a': ref, 'b': ref}} if combine == 'properties' else {'anyOf': [ref, ref]}
+        )
+    return {
+        'type': 'object',
+        'properties': {'query': {'$ref': f'#/$defs/D{levels}', 'description': 'What to look up.'}},
+        '$defs': defs,
+    }
+
+
+async def test_arguments_past_the_value_limit_are_not_filled(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
+    """Arguments whose `$ref`s expand past the limit make the route unfillable, before a fill is asked for.
+
+    Only as `properties`: as `anyOf`, the field is one no fill could answer anyway, limit or not.
+    """
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', _VALUE_LIMIT, raising=False)
+    tool = Tool.from_schema(
+        look_up, name='look_up', description='Look the order up.', json_schema=_doubling_definitions('properties')
+    )
+    model = RoutingDecisionModel({'Triage': 0.1, 'look_up': 0.9})
+
+    with pytest.raises(UnfillableRoute, match="picked 'look_up'"):
+        await Agent(model, output_type=Triage, tools=[tool]).run('Where is my order?')
+
+    assert [list(request.questions) for request in model.requests] == snapshot(
+        [['Triage.urgent', 'Triage.action', 'route']]
+    )
+
+
+@pytest.mark.parametrize('combine', ['properties', 'anyOf'])
+async def test_an_output_type_past_the_value_limit_is_refused(
+    allow_model_requests: None, combine: Literal['properties', 'anyOf'], monkeypatch: pytest.MonkeyPatch
+):
+    """Alone, an output type whose `$ref`s expand past the limit is refused before a request is sent."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', _VALUE_LIMIT, raising=False)
+    output_tool = ToolDefinition(
+        name='final_result',
+        description='Look the order up.',
+        kind='output',
+        parameters_json_schema=_doubling_definitions(combine),
+    )
+    model = InMemoryDecisionModel()
+
+    with pytest.raises(
+        UserError,
+        match=f"The JSON schema of output tool 'final_result' is too large: .* more than {_VALUE_LIMIT:,} JSON values",
+    ):
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart('Where is my order?')])],
+            None,
+            ModelRequestParameters(output_tools=[output_tool], output_mode='tool', allow_text_output=False),
+        )
+
+    assert model.requests == []
+
+
 @pytest.mark.parametrize('schema', [True, False, {'$ref': '#/$defs/Anything'}, {'$ref': '#/$defs/Nothing'}])
 async def test_a_boolean_schema_is_an_unsupported_output_field(allow_model_requests: None, schema: Any):
     output_tool = ToolDefinition(
@@ -2045,9 +2675,9 @@ Please refund it.\
                 {
                     'retry': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<retry_feedback>
+<pyai:retry_feedback>
 Pick something else.
-</retry_feedback>\
+</pyai:retry_feedback>\
 """
                 },
                 {'thinking': 'A refund, then.'},
@@ -2304,9 +2934,9 @@ def a_language_model_step_retried() -> tuple[InMemoryDecisionModel, Agent[None, 
                         {
                             'retry': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<validation_errors>
+<pyai:validation_errors>
 [{"type":"json_invalid","loc":[],"msg":"Invalid JSON: expected value at line 1 column 1","input":"Sorry about that, refunding now."}]
-</validation_errors>\
+</pyai:validation_errors>\
 """
                         },
                     ],
@@ -2344,9 +2974,9 @@ async def test_a_replayed_history_with_a_retry_since_its_prompt_is_split(allow_m
                 {
                     'retry': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<retry_feedback>
+<pyai:retry_feedback>
 Answer with a tool call.
-</retry_feedback>\
+</pyai:retry_feedback>\
 """
                 },
             ],
@@ -2383,9 +3013,9 @@ async def test_feedback_after_a_tool_returned_is_a_retry_entry(allow_model_reque
                 {
                     'retry': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<validation_errors>
+<pyai:validation_errors>
 [{"type":"json_invalid","loc":[],"msg":"Invalid JSON: expected value at line 1 column 1","input":"Sorry about that, refunding now."}]
-</validation_errors>\
+</pyai:validation_errors>\
 """
                 },
             ],
@@ -2879,3 +3509,253 @@ async def test_a_fallback_on_decision_hand_offs_takes_only_those(allow_model_req
     with pytest.raises(ModelAPIError, match='The backend is down') as exc_info:
         await run(UnavailableDecisionModel())
     assert not isinstance(exc_info.value, DecisionHandOff)
+
+
+def deferred_capabilities() -> list[Capability[object]]:
+    refunds = Capability[object](
+        id='refunds',
+        description='Use for refund eligibility or status.',
+        instructions='Confirm the order ID first.',
+        defer_loading=True,
+    )
+
+    @refunds.tool_plain
+    def refund_status() -> str:
+        """Look up the status of the customer's refund."""
+        return 'Refund issued on 2026-05-01.'
+
+    shipping = Capability[object](id='shipping', description='Use for where an order is.', defer_loading=True)
+    return [refunds, shipping]
+
+
+async def test_a_deferred_capability_is_a_route_of_its_own(allow_model_requests: None):
+    """Each capability `load_capability` can load is offered as a route, described by its description, and picking
+    one loads it without a hand-off. The catalog listing them is left out of the framing every question carries.
+
+    Not a VCR test: the route distribution is set here, so the run takes every route in turn, and the requests are
+    inspected as the decision model builds them. The TypeSafe test records the same exchange against Jev.
+    """
+    model = RoutingDecisionModel({'Triage': 0.1, 'refunds': 0.8, 'shipping': 0.05, 'refund_status': 0.9})
+    agent = Agent(
+        model, output_type=Triage, instructions='You triage support tickets.', capabilities=deferred_capabilities()
+    )
+    result = await agent.run('Has my refund gone through?')
+
+    assert [
+        (part.tool_name, part.args)
+        for message in result.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ] == snapshot(
+        [
+            ('load_capability', {'id': 'refunds'}),
+            ('refund_status', {}),
+            ('final_result', {'urgent': True, 'action': 'review'}),
+        ]
+    )
+    # The conversation a native backend takes is the run's history, which the state above was built from.
+    assert replace(model.requests[0], messages=[]) == snapshot(
+        DecisionRequest(
+            state='Has my refund gone through?',
+            questions={
+                'Triage.urgent': NoulQuestion(
+                    instructions={
+                        'field': 'urgent',
+                        'premise': "If the user's request calls for Triage: Triage a support ticket.",
+                        'question': 'Does this need an immediate response?',
+                        'background': 'You triage support tickets.',
+                    }
+                ),
+                'Triage.action': ChoiceQuestion(
+                    criteria={'approve': None, 'review': None},
+                    instructions={
+                        'field': 'action',
+                        'premise': "If the user's request calls for Triage: Triage a support ticket.",
+                        'question': 'What should happen next?',
+                        'background': 'You triage support tickets.',
+                    },
+                ),
+                'route': ChoiceQuestion(
+                    criteria={
+                        'Triage': 'Triage a support ticket.',
+                        'refunds': 'Use for refund eligibility or status.',
+                        'shipping': 'Use for where an order is.',
+                    },
+                    instructions={
+                        'question': 'Which of these does this call for?',
+                        'background': 'You triage support tickets.',
+                    },
+                ),
+            },
+        )
+    )
+    # A loaded capability is not offered again, and loading one does not withhold the others.
+    assert [list(route_question.criteria) for route_question in route_questions(model)] == snapshot(
+        [['Triage', 'refunds', 'shipping'], ['Triage', 'shipping', 'refund_status'], ['Triage', 'shipping']]
+    )
+
+
+def route_questions(model: InMemoryDecisionModel) -> list[ChoiceQuestion]:
+    questions: list[ChoiceQuestion] = []
+    for request in model.requests:
+        question = request.questions['route']
+        assert isinstance(question, ChoiceQuestion)
+        questions.append(question)
+    return questions
+
+
+async def test_a_capability_route_label_collision_renames_the_capability(allow_model_requests: None):
+    """A capability goes by its id, unless a tool already has that name; one with no description says nothing.
+
+    Not a VCR test: the collision is between names this test chooses, and the label is decided before any request.
+    """
+    model = RoutingDecisionModel({'Triage': 0.1, 'refund (capability)': 0.8, 'refund': 0.0})
+    agent = Agent(
+        model, output_type=Triage, tools=[refund], capabilities=[Capability[object](id='refund', defer_loading=True)]
+    )
+    result = await agent.run('Refund me.')
+
+    first = result.all_messages()[1]
+    assert isinstance(first, ModelResponse)
+    assert [(part.tool_name, part.args) for part in first.parts if isinstance(part, ToolCallPart)] == [
+        ('load_capability', {'id': 'refund'})
+    ]
+    assert route_question(model).criteria == snapshot(
+        {
+            'Triage': 'Triage a support ticket.',
+            'refund (capability)': None,
+            'refund': 'Return a payment to the customer.',
+        }
+    )
+
+
+async def test_a_load_capability_tool_without_its_catalog_hands_off(allow_model_requests: None):
+    """Without a catalog of what it can load, `load_capability` is offered as it is, and its free-form `id` hands off.
+
+    Not a VCR test: an agent run always sends the catalog with the loader, so the request is built by hand.
+    """
+    load_capability = ToolDefinition(
+        name='load_capability',
+        parameters_json_schema={'type': 'object', 'properties': {'id': {'type': 'string'}}, 'required': ['id']},
+        tool_kind='capability-load',
+    )
+    model = RoutingDecisionModel({'load_capability': 0.9, 'look_up_order': 0.1})
+    with pytest.raises(UnfillableRoute) as exc_info:
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart('Load something.')])],
+            None,
+            ModelRequestParameters(
+                function_tools=[load_capability, ToolDefinition(name='look_up_order')], allow_text_output=False
+            ),
+        )
+    assert exc_info.value.route == 'load_capability'
+
+
+async def test_a_lone_capability_is_loaded_without_a_question(allow_model_requests: None):
+    """With no output type and one capability to load, loading it is the only route, taken without a request.
+
+    An active capability is in the catalog but isn't a route.
+
+    Not a VCR test: the point is that no request is made, and an agent run always has an output route beside it.
+    """
+    load_capability = ToolDefinition(
+        name='load_capability',
+        parameters_json_schema={'type': 'object', 'properties': {'id': {'type': 'string'}}, 'required': ['id']},
+        tool_kind='capability-load',
+    )
+    model = InMemoryDecisionModel()
+    response = await model.request(
+        [ModelRequest(parts=[UserPromptPart('Has my refund gone through?')])],
+        None,
+        ModelRequestParameters(
+            function_tools=[load_capability],
+            allow_text_output=False,
+            deferred_capabilities=[
+                DeferredCapabilityEntry(id='refunds', description='Use for refund eligibility or status.'),
+                DeferredCapabilityEntry(id='shipping', description='Use for where an order is.', active=True),
+            ],
+        ),
+    )
+
+    assert [(part.tool_name, part.args) for part in response.parts if isinstance(part, ToolCallPart)] == [
+        ('load_capability', {'id': 'refunds'})
+    ]
+    assert model.requests == []
+
+
+async def test_a_capability_loaded_from_code_is_not_offered_again(allow_model_requests: None):
+    """A capability a tool loaded with `ctx.load_capability()` is active, so it isn't a route on the next step.
+
+    The model sees only its instructions, not the record of the load, and picking it would only be refused.
+
+    Not a VCR test: the route distribution makes the model prefer the capability, so a route offered again would be
+    taken, which a recorded Jev answer can't be steered to do.
+    """
+    model = RoutingDecisionModel(
+        {'Triage': 0.5, 'refunds': 0.9, 'shipping': 0.05, 'prepare': 0.95, 'refund_status': 0.1}
+    )
+    agent = Agent(model, output_type=Triage, capabilities=deferred_capabilities())
+
+    @agent.tool
+    def prepare(ctx: RunContext[object]) -> str:
+        """Prepare the ticket."""
+        ctx.load_capability('refunds')
+        return 'Prepared.'
+
+    result = await agent.run('Has my refund gone through?')
+
+    assert result.output == Triage(urgent=True, action='review')
+    assert [list(question.criteria) for question in route_questions(model)] == snapshot(
+        [['Triage', 'refunds', 'shipping', 'prepare'], ['Triage', 'shipping', 'refund_status']]
+    )
+
+
+async def test_a_capability_keyed_like_the_catalog_keeps_its_instructions(allow_model_requests: None):
+    """Without on-demand capabilities there is no catalog, so a capability with the catalog's id keeps its framing.
+
+    Not a VCR test: what's checked is the framing the decision model builds, which doesn't depend on the backend.
+    """
+    model = RoutingDecisionModel({'Triage': 0.9, 'look_up_order': 0.1})
+    capability = Capability[object](id='deferred_capabilities', instructions=lambda: 'Escalate angry customers.')
+    agent = Agent(model, output_type=Triage, tools=[look_up_order], capabilities=[capability])
+    await agent.run('Where is my order?')
+
+    assert route_question(model).instructions == snapshot(
+        {'question': 'Which of these does this call for?', 'background': 'Escalate angry customers.'}
+    )
+
+
+async def test_a_capability_added_between_runs_is_a_route_and_the_catalog_change_stays_out(
+    allow_model_requests: None,
+):
+    """A capability added on a later run of the conversation is offered as a route at once.
+
+    A language model gets the grown catalog as an appended change; the decision model's history leaves that out,
+    like the catalog in its framing.
+
+    Not a VCR test: what's checked is the state the decision model builds from history, which doesn't depend on
+    the backend's answer.
+    """
+    refunds, shipping = deferred_capabilities()
+    model = RoutingDecisionModel({'Triage': 0.9, 'refunds': 0.1, 'shipping': 0.05})
+    agent = Agent(model, output_type=Triage, instructions='You triage support tickets.', capabilities=[refunds])
+    first = await agent.run('Has my refund gone through?')
+    second = await agent.run('And where is my order?', message_history=first.all_messages(), capabilities=[shipping])
+
+    assert any(
+        isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:deferred_capabilities'
+        for message in second.new_messages()
+        for part in message.parts
+    )
+    assert list(route_questions(model)[-1].criteria) == snapshot(['Triage', 'refunds', 'shipping'])
+    assert model.requests[-1].state == snapshot(
+        {
+            'history': [
+                {'user': 'Has my refund gone through?'},
+                {'tool_call': {'name': 'final_result', 'args': {'urgent': True, 'action': 'review'}}},
+                {'tool_return': {'name': 'final_result', 'content': 'Final result processed.'}},
+            ],
+            'text': 'And where is my order?',
+        }
+    )

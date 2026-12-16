@@ -12,7 +12,14 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import InstructionPart, ModelRequest
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset
-from pydantic_ai_harness._mcp import credential, one_connection, per_run_connection, prefixed_toolset, read_only_toolset
+from pydantic_ai_harness._mcp import (
+    check_url,
+    credential,
+    hosted_toolset,
+    one_connection,
+    prefixed_toolset,
+    read_only_toolset,
+)
 
 try:
     from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
@@ -66,7 +73,10 @@ class LogfireMCP(AbstractCapability[AgentDepsT]):
     It cannot be combined with a non-empty `auth` or a `url` other than the default.
     """
     url: str = LOGFIRE_US_MCP_URL
-    """Hosted US, hosted EU, or self-hosted MCP endpoint. The API key is sent to it as a bearer token."""
+    """Hosted US, hosted EU, or self-hosted `https://` MCP endpoint. `http://` is deprecated.
+
+    The API key is sent to it as a bearer token, including `LOGFIRE_API_KEY` when `auth` is unset.
+    """
 
     def __post_init__(self) -> None:
         # The toolset always needs an id, and `''` auth means unset, so normalize both here and let
@@ -78,6 +88,7 @@ class LogfireMCP(AbstractCapability[AgentDepsT]):
             raise UserError(
                 '`client` owns the connection, so it cannot be combined with `auth` or a `url` other than the default.'
             )
+        check_url(self.url, owner='LogfireMCP', secret='Logfire API key')
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -86,14 +97,9 @@ class LogfireMCP(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AbstractToolset[AgentDepsT]:
         """Build the LogfireMCP connection, optional read-only selection, and tool name prefix."""
-        if self.client is not None:
-            toolset: AbstractToolset[AgentDepsT] = MCPToolset(
-                self.client, id=self.id, include_instructions=self.include_instructions
-            )
-        elif callable(self.auth):
-            toolset = per_run_connection(self.auth, self._connect, id=self.id)
-        else:
-            toolset = self._connect(self.auth)
+        toolset = hosted_toolset(
+            self.client, self.auth, self._connect, id=self.id, include_instructions=self.include_instructions
+        )
         if self.read_only:
             toolset = read_only_toolset(toolset)
         return prefixed_toolset(toolset, self.tool_prefix)

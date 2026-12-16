@@ -205,7 +205,7 @@ Each event has `event.name = 'gen_ai.evaluation.result'` and a short human-reada
 - `gen_ai.evaluation.name` — the evaluator class name when `evaluate()` returns a scalar, or the mapping key when it returns `{'accuracy': ..., 'score': ...}`. Source: [`EvaluationResult.name`][pydantic_evals.evaluators.EvaluationResult] / [`EvaluatorFailure.name`][pydantic_evals.evaluators.EvaluatorFailure].
 - `gen_ai.evaluation.score.value` — populated for `bool` (`True`→`1.0`, `False`→`0.0`) and numeric returns. Omitted for `str` returns.
 - `gen_ai.evaluation.score.label` — populated for `bool` (`True`→`'pass'`, `False`→`'fail'`) and `str` returns (used directly as the label). Omitted for numeric returns.
-- `gen_ai.evaluation.explanation` — `EvaluationResult.reason` on success or `EvaluatorFailure.error_message` on failure. Omitted when absent. Set via `reason=...` when constructing an `EvaluationResult` inside a custom evaluator.
+- `gen_ai.evaluation.explanation` — `EvaluationResult.reason` on success or `EvaluatorFailure.error_message` on failure. Omitted when absent, or when the run [excludes content](#excluding-content). Set via `reason=...` when constructing an `EvaluationResult` inside a custom evaluator.
 - `error.type` (failure events only) — the exception class name (e.g. `'ValueError'`) when the failure was built from a caught exception; falls back to `'pydantic_evals.EvaluatorFailure'` for `EvaluatorFailure` instances constructed without it. Absent on successful evaluations. Source: `EvaluatorFailure.error_type`.
 - `gen_ai.evaluation.target` — `@evaluate(target=...)` or agent `name`. See [Target](#target).
 - `gen_ai.evaluation.evaluator.version` — the return value of [`get_evaluator_version`][pydantic_evals.evaluators.Evaluator.get_evaluator_version]; omitted when it returns `None`, which is the default. See [Evaluator Versioning](#evaluator-versioning).
@@ -216,7 +216,7 @@ Two `logfire.scorer.*` attributes make the record lossless and groupable. They u
 - `logfire.scorer.score_type` — the type of the evaluator's return value: `'pass_fail'` for `bool`, `'numeric'` for `int`/`float`, `'categorical'` for `str`. This tells a passed assertion apart from a `1.0` score or a `'pass'` label, which share `score.value`/`score.label`. Omitted on failure events, which have no value.
 - `logfire.scorer.run_id` — a UUID shared by every event (results and failures) from one function or agent call's evaluators, including evaluators routed to different sinks. Each call gets a new ID, so consumers can group the results of one scoring pass.
 
-[OTel baggage](https://pydantic.dev/docs/logfire/reference/baggage/) entries (if any) are also attached to each event as attributes — configurable via `include_baggage` on the config. The `gen_ai.*` and `error.type` attributes above always win on conflict with baggage, and baggage keys in the `logfire.scorer.*` namespace are dropped.
+[OTel baggage](https://pydantic.dev/docs/logfire/reference/baggage/) entries (if any) are also attached to each event as attributes — configurable via `include_baggage` on the config. Baggage keys in the `gen_ai.evaluation.*` and `logfire.scorer.*` namespaces, and the `error.type` key, are dropped, so the attributes above always come from the evaluation.
 
 For example, the `OutputNotEmpty` evaluator above, decorated as `@evaluate(OutputNotEmpty(), target='customer_support')` and returning `True` for a given call, emits one event with:
 
@@ -239,6 +239,16 @@ from pydantic_evals.online import OnlineEvalConfig
 
 config = OnlineEvalConfig(emit_otel_events=False)
 ```
+
+#### Excluding content
+
+An explanation or a failure message can quote what the evaluator judged: [`Contains`][pydantic_evals.evaluators.Contains] puts part of the output in its reason, and an exception's message often repeats the value it rejected. When [`OnlineEvaluation`][pydantic_evals.online_capability.OnlineEvaluation] evaluates an agent run that is instrumented with [`include_content=False`](../logfire.md#excluding-prompts-and-completions), its events leave out `gen_ai.evaluation.explanation`, a failure event's body leaves out the error message (`evaluation: accuracy failed`), and the `evaluator: <name>` span of an evaluator that raised records only the exception's type. Under [durable execution](#durable-execution), an engine can run the evaluators on another worker, as Temporal does. Then a run instrumented with `include_content=True` keeps content in its evaluation telemetry only if that worker isn't instrumented or includes content too.
+
+Everything else is emitted as usual, including:
+
+- A categorical `gen_ai.evaluation.score.label`, which the body repeats: it's whatever string the evaluator returns, so an evaluator that returns text from the run exports that text.
+- The events of an agent run that isn't instrumented, such as one whose agent has `instrument=False` while `Agent.instrument_all()` sets `include_content=False`, and of a function decorated with [`@evaluate`][pydantic_evals.online.evaluate]: neither has an `include_content` to follow. To keep explanations out of those, set `emit_otel_events=False` and send results to a [sink](#sinks).
+- The spans of [`LLMJudge`][pydantic_evals.evaluators.LLMJudge]'s judge agent, which follow [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] rather than the evaluated run's instrumentation.
 
 #### Evaluator Versioning
 
@@ -1080,7 +1090,9 @@ What the evaluators see depends on whether the engine serializes the operation's
 The operation starts the evaluators in the background and completes without waiting for them, as evaluation without durable execution does. If the worker stops before the evaluators finish, their results are lost: the engine has already recorded the operation, so it doesn't run it again.
 
 !!! note "Prefect flow retries"
-    Prefect identifies a recorded task by its arguments, and the run's duration measured in flow code differs on a flow retry, so a retry evaluates the run again. [#11575](https://github.com/pydantic/pydantic-ai/issues/11575) tracks letting the operation choose what identifies it.
+    The once-per-run guarantee doesn't hold across Prefect flow retries. Prefect identifies a recorded task by its arguments, and the operation's arguments include values measured in flow code: the run's duration always differs on a retry, and so do span-derived metrics when instrumentation is on. A flow retry therefore runs the operation again and evaluates the run a second time, emitting its results and OTel events again.
+
+    To avoid counting a run twice, deduplicate in your [sink](#sinks) on `payload.context.name`, the agent run's `run_id`, which stays the same across flow retries unless you pass a different `run_id` on each attempt. Temporal and DBOS match a recorded operation by its position in the workflow history rather than by its arguments, so they aren't affected.
 
 ## API Reference
 

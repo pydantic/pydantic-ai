@@ -5,16 +5,18 @@ Kept free of any sandbox or kernel dependency, so each capability's optional ext
 
 from __future__ import annotations
 
-import keyword
-import re
+import builtins
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic_ai import ToolDefinition
+from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
-from pydantic_ai.function_signature import FunctionSignature
+from pydantic_ai.function_signature import FunctionSignature, _to_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
     ToolCallPart,
     ToolPartKind,
@@ -24,30 +26,88 @@ from pydantic_ai.messages import (
     is_multi_modal_content,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import AgentDepsT, ToolDenied
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.workspaces import WorkspaceUnavailableError
+from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
-_FRAMEWORK_CONTROL_TOOL_KINDS = frozenset({'tool-search', 'capability-load'})
-"""Kinds of the framework's control tools, which stay native to drive tool search and capability loading."""
+FOLD_INTO_CODE_MODE = 'fold_into_code_mode'
+"""Tool metadata key that, set to `True`, lets `CodeMode` and `IPythonCodeMode` fold a code-execution tool into
+the sandbox anyway, keeping its `code_arg_name` for whatever else reads it."""
+
+NATIVE_IN_CODE_MODE = 'native_in_code_mode'
+"""Tool metadata key that, set to `True`, keeps a tool out of `CodeMode`'s and `IPythonCodeMode`'s sandbox whatever
+their `tools` selector picks, as `Shell` does for `check_command` and `stop_command`. `FOLD_INTO_CODE_MODE` overrides it."""
+
+_MODEL_FACING_TOOL_KINDS = frozenset({'tool-search', 'capability-load', COMPUTER_KIND.id})
+"""Kinds of tools that stay native when they leave `ToolAnnotations.model_facing` unset: the framework's control tools,
+which drive tool search and capability loading, and `ComputerUse`'s `computer` tool. Those tools set
+`model_facing=True` themselves; this covers a tool of the same kind built elsewhere without the annotation."""
+
+BUILTIN_NAMES = frozenset(dir(builtins))
+"""Every CPython builtin, which no sandboxed tool may be named after.
+
+Code is resolved against the sandbox's builtins, so a tool called `open` or `print` never runs as
+the model intends: Monty looks the builtin up first and the tool is unreachable, while the IPython
+kernel puts the tool in the namespace ahead of the builtin, so the model's own `open(...)` calls the
+tool. All of CPython's builtins, not just the current sandbox's set, so a builtin added later
+cannot take over a tool that works today.
+"""
+
+
+def strictest_ui_visibility(tool_defs: Iterable[ToolDefinition]) -> ToolUIVisibility | None:
+    """The strictest non-public `ui_visibility` of `tool_defs`, for a tool that returns their results as its own.
+
+    `None` when none is stricter than `'public'`, so the outer tool keeps the adapter's default.
+    """
+    visibilities = {tool_def.ui_visibility for tool_def in tool_defs}
+    return next((v for v in ('private', 'redacted') if v in visibilities), None)
 
 
 def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     """Whether a tool may go inside `run_code` at all, whatever the selector says.
 
-    Framework control tools (tool search, capability loading) drive protocol-level flows; a local fallback
-    (`unless_native`) has to stay native so `Model.prepare_request` can drop it when the provider supports
-    the native tool; and a tool that is itself a code-execution sandbox (e.g. DynamicWorkflow's
-    `run_workflow`) is a peer of `run_code`, not something to fold inside it.
+    A tool annotated `model_facing=True` stays native: its result is for the model itself (tool definitions,
+    instructions, a screenshot), and code calling it would keep that result in the sandbox. A tool that leaves
+    `model_facing` unset stays native if it's of one of the `_MODEL_FACING_TOOL_KINDS`. `PlanMode`'s `exit_plan_mode`
+    always stays native, so the approval gate stays directly callable even when code execution is blocked or
+    restricted. A local fallback (`unless_native`) has to stay native so `Model.prepare_request`
+    can drop it when the provider supports the native tool; and a tool that is itself a code-execution sandbox (e.g.
+    DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, and neither is a tool
+    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`.
     """
-    return (
-        tool_def.tool_kind not in _FRAMEWORK_CONTROL_TOOL_KINDS
-        and not tool_def.unless_native
-        and not is_code_execution_tool(tool_def)
-    )
+    metadata = tool_def.metadata or {}
+    model_facing = tool_def.annotations.model_facing if tool_def.annotations is not None else None
+    if model_facing is None:
+        model_facing = tool_def.tool_kind in _MODEL_FACING_TOOL_KINDS
+    if model_facing or tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id:
+        return False
+    if tool_def.unless_native:
+        return False
+    if metadata.get(FOLD_INTO_CODE_MODE) is True:
+        return True
+    return metadata.get(NATIVE_IN_CODE_MODE) is not True and not is_code_execution_tool(tool_def)
 
 
-_INVALID_IDENT_CHARS = re.compile(r'[^a-zA-Z0-9_]')
+def check_native_capabilities(classes: Sequence[object]) -> None:
+    """Refuse a `native_capabilities` entry that isn't a capability class."""
+    for entry in classes:
+        if not (isinstance(entry, type) and issubclass(entry, AbstractCapability)):
+            raise UserError(f'`native_capabilities` takes capability classes such as `FileSystem`, not {entry!r}.')
+
+
+def from_native_capability(
+    ctx: RunContext[Any], tool_def: ToolDefinition, classes: Sequence[type[AbstractCapability[Any]]]
+) -> bool:
+    """Whether the tool's capability, or one it wraps (e.g. `PrefixTools`), is an instance of one of `classes`."""
+    kinds = tuple(classes)
+    owner = ctx.capabilities.get(tool_def.capability_id or '')
+    while owner is not None:
+        if isinstance(owner, kinds):
+            return True
+        owner = owner.wrapped if isinstance(owner, WrapperCapability) else None
+    return False
 
 
 def is_code_execution_tool(tool_def: ToolDefinition) -> bool:
@@ -72,12 +132,7 @@ def sanitize_tool_name(name: str) -> str:
     Replaces hyphens, dots, and other non-identifier characters with underscores,
     prepends `_` if the result starts with a digit, appends `_` if it is a Python keyword.
     """
-    sanitized = _INVALID_IDENT_CHARS.sub('_', name)
-    if sanitized and sanitized[0].isdigit():
-        sanitized = f'_{sanitized}'
-    if keyword.iskeyword(sanitized):
-        sanitized = f'{sanitized}_'
-    return sanitized or '_'
+    return _to_python_identifier(name)
 
 
 def partition_callable_tools(
@@ -102,6 +157,11 @@ def partition_callable_tools(
             raise UserError(
                 f"Tool name '{name}' (sanitized to '{safe_name}') conflicts with the code mode "
                 f'meta-tool. Rename your tool to avoid conflicts.'
+            )
+        if safe_name in BUILTIN_NAMES:
+            raise UserError(
+                f'Tool name {name!r} is a Python builtin, so code in the sandbox cannot call the tool by that '
+                'name. Rename the tool, for example with `toolset.prefixed(...)` or `toolset.renamed(...)`.'
             )
         if safe_name in callable_defs:
             existing = sanitized_to_original.get(safe_name, safe_name)
@@ -136,17 +196,39 @@ class NestedCallOutcome:
     user_content: str | Sequence[UserContent] | None = None
     """`ToolReturn.content` when the tool returned a `ToolReturn`: model-facing content outside the sandbox."""
 
+    capability_id: str | None = None
+    """The run id of the capability that contributed the called tool, whose authority `user_content` is held to."""
+
     error: Exception | None = None
     """The exception the sandbox sees at the call site."""
 
     denied_message: str | None = None
     """Set when a handler denied the call, so the history records `outcome='denied'`."""
 
-    usage_limit_exceeded: UsageLimitExceeded | None = None
-    """Set, along with `error`, when `tool_calls_limit` refused the call before it ran; it ends the run."""
+    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
+    """Set, along with `error`, when the call failed in a way that must end the run (e.g. `tool_calls_limit` or `WorkspaceUnavailableError`)."""
 
     tool_kind: ToolPartKind | None = None
     """The called tool's `tool_kind`, so the history records the same typed parts a direct call would."""
+
+
+def reserve_nested_call(ctx: RunContext[AgentDepsT]) -> int:
+    """Check `tool_calls_limit` for a call a tool makes, and count it as pending; returns the count to release.
+
+    Raises:
+        UsageLimitExceeded: the call and the tool making it would exceed `tool_calls_limit`.
+    """
+    usage_limits = ctx.usage_limits
+    if usage_limits is None or usage_limits.tool_calls_limit is None:
+        return 0
+    # This call counts once it succeeds, and so does the enclosing call.
+    usage_limits.check_before_tool_call(replace(ctx.usage, tool_calls=ctx.usage.tool_calls + 2))
+    # A pending call counts toward the limit until it settles: calls started together with
+    # `asyncio.gather` would otherwise all pass the check before any of them is counted. Core
+    # counts the call itself once it succeeds, so the caller releases the reservation however it ends.
+    # usage-attribution: a temporary pending-call reservation, released by the caller
+    ctx.usage.tool_calls += 1
+    return 1
 
 
 async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: ToolCallPart) -> NestedCallOutcome:
@@ -164,35 +246,32 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
             ),
             tool_kind=tool_kind,
         )
-    usage_limits = ctx.usage_limits
-    reserved = 0
-    if usage_limits is not None and usage_limits.tool_calls_limit is not None:
-        # This call counts once it succeeds, and so does the enclosing `run_code` call.
-        try:
-            usage_limits.check_before_tool_call(replace(ctx.usage, tool_calls=ctx.usage.tool_calls + 2))
-        except UsageLimitExceeded as e:
-            return NestedCallOutcome(error=e, usage_limit_exceeded=e, tool_kind=tool_kind)
-        # A pending call counts toward the limit until it settles: calls started together with
-        # `asyncio.gather` would otherwise all pass the check before any of them is counted. Core
-        # counts the call itself once it succeeds, so the reservation is released however it ends.
-        reserved = 1
-        # usage-attribution: a temporary pending-call reservation, released in `finally` below
-        ctx.usage.tool_calls += 1
+    try:
+        reserved = reserve_nested_call(ctx)
+    except UsageLimitExceeded as exc:
+        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
     try:
         result = await tool_manager.handle_call(call_part, wrap_validation_errors=False)
-    except (CallDeferred, ApprovalRequired) as e:
+    except (CallDeferred, ApprovalRequired) as exc:
         # No handler resolved the deferral. The sandbox can't round-trip to the caller, so the
         # error propagates through Monty -> MontyRuntimeError -> ModelRetry.
         error = UserError(
-            f'Tool {call_part.tool_name!r} raised {type(e).__name__} inside code mode, '
+            f'Tool {call_part.tool_name!r} raised {type(exc).__name__} inside code mode, '
             'but no `HandleDeferredToolCalls` capability resolved it. Add a handler '
             'capability on the agent so deferred and approval-required calls can '
             'be resolved inline.'
         )
-        error.__cause__ = e
+        error.__cause__ = exc
         return NestedCallOutcome(error=error, tool_kind=tool_kind)
-    except Exception as e:
-        return NestedCallOutcome(error=e, tool_kind=tool_kind)
+    except WorkspaceUnavailableError as exc:
+        # A lost workspace ends the run rather than leaking backend details to the sandbox or model.
+        return NestedCallOutcome(
+            error=RuntimeError('The workspace is no longer available.'),
+            run_ending_error=exc,
+            tool_kind=tool_kind,
+        )
+    except Exception as exc:
+        return NestedCallOutcome(error=exc, tool_kind=tool_kind)
     finally:
         ctx.usage.tool_calls -= reserved
 
@@ -207,9 +286,26 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
 
     if isinstance(result, ToolReturn):
         return NestedCallOutcome(
-            content=result.return_value, metadata=result.metadata, user_content=result.content, tool_kind=tool_kind
+            content=result.return_value,
+            metadata=result.metadata,
+            user_content=result.content,
+            capability_id=tool_def.capability_id if tool_def is not None else None,
+            tool_kind=tool_kind,
         )
     return NestedCallOutcome(content=result, tool_kind=tool_kind)
+
+
+def segment_content(content: str | Sequence[UserContent]) -> str | list[UserContent]:
+    """`ToolReturn.content` as a list, keeping the capability each tool behind a `ToolBridge` call came from.
+
+    A `str` becomes a one-item list, as Code Mode has always stored a nested call's content.
+    """
+    if not isinstance(content, NestedCallContent):
+        return [content] if isinstance(content, str) else list(content)
+    if not content.matches_segments():
+        # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
+        return content
+    return NestedCallContent([(capability_id, segment_content(each)) for capability_id, each in content.segments])
 
 
 def record_nested_call(
@@ -218,12 +314,13 @@ def record_nested_call(
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, list[UserContent]],
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
     A call that failed gets no return part unless a handler denied it. `user_content` gets the call's
-    `ToolReturn.content`, which reaches the model on the enclosing `run_code` return, not inside the code.
+    `ToolReturn.content` with its tool's capability, which reaches the model on the enclosing `run_code` return,
+    not inside the code.
     """
     tool_call_id = call_part.tool_call_id
     tool_kind = outcome.tool_kind
@@ -249,8 +346,19 @@ def record_nested_call(
     )
     # Like core, empty content sends the model nothing.
     if outcome.user_content:
-        content = outcome.user_content
-        user_content[tool_call_id] = [content] if isinstance(content, str) else list(content)
+        user_content[tool_call_id] = (outcome.capability_id, segment_content(outcome.user_content))
+
+
+def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Key the arguments of a sandbox call by the tool's schema property names.
+
+    A schema property whose name is a Python keyword or not an identifier (e.g. `from`, `user-id`) is
+    rendered as a sanitized parameter (`from_`, `user_id`), which the code passes as a keyword argument.
+    """
+    renamed = {param.name: name for name, param in tool_def.function_signature.params.items() if param.name != name}
+    if not renamed:
+        return kwargs
+    return {renamed.get(key, key): value for key, value in kwargs.items()}
 
 
 def signatures_and_conflicts(

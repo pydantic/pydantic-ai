@@ -4,6 +4,8 @@ description: "Use xAI Grok models with Pydantic AI: configure the provider and u
 
 # xAI
 
+To choose between xAI's Grok models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=xai). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use [`XaiModel`][pydantic_ai.models.xai.XaiModel], you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `xai` optional group:
@@ -124,6 +126,46 @@ agent = Agent(model)
 
 `metadata` is a sequence of `(key, value)` string tuples forwarded verbatim to the underlying `xai_sdk.AsyncClient`, so the xAI SDK's own documentation on [maximizing cache hits](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits) applies. Because it is client-scoped, it applies to *every* request made through the provider — a provider configured with a fixed `x-grok-conv-id` must not be shared between unrelated conversations, or those conversations will collide on the same cache node. Use a separate provider per conversation when the metadata is conversation-specific. Like `api_host` and `timeout`, it is omitted when left unset and ignored when a custom `xai_sdk.AsyncClient` is passed.
 
+## Stored conversations {#stored-conversations}
+
+With [`xai_store_messages=True`][pydantic_ai.models.xai.XaiModelSettings.xai_store_messages], xAI stores each response with the messages it was created from, and a later request can continue from it by setting [`xai_previous_response_id`][pydantic_ai.models.xai.XaiModelSettings.xai_previous_response_id] to its [`provider_response_id`][pydantic_ai.messages.ModelResponse.provider_response_id]:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.xai import XaiModelSettings
+
+agent = Agent(
+    '{{ xai:medium }}',
+    instructions='Be concise.',
+    model_settings=XaiModelSettings(xai_store_messages=True),
+)
+
+
+async def main():
+    first = await agent.run('What is the capital of France?')
+    if response_id := first.response.provider_response_id:
+        await agent.run(
+            'And of Germany?',
+            message_history=first.all_messages(),
+            model_settings=XaiModelSettings(xai_previous_response_id=response_id),
+        )
+```
+
+When the stored response is in the `message_history`, only the messages after it are sent, without the instructions: the stored response already holds them. If the instructions or the history before it have changed since, the request starts over and sends everything without continuing from the response, since xAI would otherwise carry on from its own copy. Without the response in the `message_history`, the request sends what it's given, the instructions included, so the model may see the instructions twice.
+
+A conversation started from an id with no stored response in the history, such as one begun elsewhere, should keep passing that id on later turns: the response it produced isn't signed (it doesn't cover what xAI holds for the id), so naming it instead starts over and drops the earlier context.
+
+!!! warning "Redacting stored history"
+    Each stored response records a digest of its parts and the history it was created from as [`history_digest`][pydantic_ai.messages.ModelResponse.history_digest], which is how the next request knows it can continue. The digest is a plain SHA-256 by default, so anyone holding the stored history can use it to test guesses at content redacted from that history after it was sent, such as a PIN or an account number. If you redact history after the fact, pass a secret as the `history_digest_key` argument to [`XaiModel`][pydantic_ai.models.xai.XaiModel] to make it an HMAC.
+
+    Clearing `history_digest` also works: a response without one isn't continued from, and the full history is sent instead.
+
+With history a client holds, also pass a `history_digest_key`: without one, the client can compute a matching digest itself (see [loading untrusted history](../message-history.md#loading-untrusted-history)).
+
+The digest is only checked when the matching response is in the `message_history`. A client can leave it out, and the ID is then sent as given, so with history a client holds, omit `xai_previous_response_id` when the response it names isn't in the sanitized history, or when your application has invalidated the provider's stored context.
+
+Every model continuing the same conversations needs the same `history_digest_key`, including workers under [durable execution](../durable_execution/overview.md); a response recorded with a different key, or none, is resent rather than continued from.
+
 ## SDK retries {#sdk-retries}
 
 The `xai_sdk.AsyncClient` turns on gRPC's own retries: a request that fails with `UNAVAILABLE` is attempted up to 5 times, with a backoff between 0.1 and 1 second. gRPC also transparently retries an attempt that never reached the server. These retries happen inside the gRPC channel, so Pydantic AI can't see or count them. To keep the retry policy in your own code, pass a client with gRPC retries disabled:
@@ -220,9 +262,15 @@ The `XSearch` capability accepts:
 
 As an alternative to the capability, you can pass the lower-level [`XSearchTool`][pydantic_ai.native_tools.XSearchTool] directly via `capabilities=[NativeTool(XSearchTool(...))]` — see the [X Search Tool documentation](../native-tools.md#x-search-tool) — or enable raw output globally via the [`XaiModelSettings.xai_include_x_search_output`][pydantic_ai.models.xai.XaiModelSettings.xai_include_x_search_output] [model setting](../agent.md#model-run-settings).
 
+## Image input {#image-input}
+
+Grok reads JPEG, PNG, WebP and ICO images. xAI rejects GIF, on its own API and through OpenRouter's `x-ai/` models, so a GIF a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+
 ## File attachments
 
 When you include a document in a user prompt, xAI automatically makes its `attachment_search` tool available on [supported agentic models](https://docs.x.ai/developers/files). If the model uses the tool, Pydantic AI exposes its lifecycle alongside the model's response. xAI limits each file to [48 MB](https://docs.x.ai/developers/files#limitations). See [document input](../input.md#document-input) for supported input forms.
+
+A document sent as [`BinaryContent`][pydantic_ai.messages.BinaryContent] or [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] is uploaded to the xAI Files API once per [`XaiModel`][pydantic_ai.models.xai.XaiModel] instance, and later requests that replay it reuse the file ID. A `DocumentUrl` is still downloaded on every request, so its `force_download` setting applies each time; only the upload is skipped when the bytes match an earlier one, and the reused file keeps the name it was first uploaded with. If xAI deletes the file or it expires, later requests keep referencing it until you create a new model instance ([#13131](https://github.com/pydantic/pydantic-ai/issues/13131)).
 
 The [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] have a `tool_name` of `'attachment_search'`, and the call's `provider_details['function_name']` holds xAI's own name for the operation it ran (for example `'pdf_browse'`). Set [`XaiModelSettings.xai_include_attachment_search_output`][pydantic_ai.models.xai.XaiModelSettings.xai_include_attachment_search_output] to `True` to ask xAI to include the browsed content on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]. It defaults to `False`, so the option is not sent unless you enable it.
 
@@ -281,6 +329,24 @@ agent = Agent(
 ```
 
 More agents means deeper research, at the cost of more tokens and higher latency. Other xAI models ignore the setting.
+
+## Service tier
+
+xAI offers [priority processing](https://docs.x.ai/developers/advanced-api-usage/priority-processing), which schedules a request ahead of standard traffic when priority capacity is available, at a premium per-token price. Set the unified [`service_tier`][pydantic_ai.settings.ModelSettings.service_tier] field to `'priority'` to opt in, or to `'default'` to request standard processing explicitly:
+
+```py {title="xai_service_tier.py"}
+from pydantic_ai import Agent
+from pydantic_ai.settings import ModelSettings
+
+agent = Agent(
+    '{{ xai:medium }}',
+    model_settings=ModelSettings(service_tier='priority'),
+)
+```
+
+xAI has no auto or flex tier, so `'auto'` and `'flex'` are omitted from the request and xAI's standard processing applies.
+
+A priority request can be served at the default tier, and xAI bills the priority rate only when the response confirms `'priority'`. When xAI reports the tier that served a response, it's stored in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] `['service_tier']`.
 
 ## Streaming cancellation
 

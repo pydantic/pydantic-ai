@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import importlib
+import os
+import re
 import sys
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import pytest
@@ -14,15 +17,25 @@ import pytest
 import pydantic_ai_harness.modal_sandbox as modal_sandbox_package
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, PrefixTools
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    Authority,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     Workspace,
+    WorkspaceBackend,
     WorkspaceError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -30,12 +43,56 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.filesystem import FileSystem
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.modal_sandbox import ModalSandbox, ModalSandboxBackend, ModalSandboxNoToolsWarning
 
+from .._recording_durability import TokenDrawingDurability
 from .._tool_calls import call_tools
 from .conftest import skip_or_fail_live_tier
 from .fake_modal import FakeModal
+
+posix_only = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+
+
+async def test_client_reaches_create_attach_and_destroy(fake_modal: FakeModal) -> None:
+    client: Any = object()
+    capability = ModalSandbox(client=client)
+    assert capability.client is client
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    new = capability.get_workspace(ctx, ref=None)
+    assert isinstance(new, ModalSandboxBackend)
+    made = await new.get_sandbox()
+    assert fake_modal.clients == [client, client]  # the app's lookup, then the create
+
+    ref = WorkspaceRef(provider='modal', id=made.object_id)
+    for backend in (capability.get_workspace(ctx, ref=ref), capability.backend(ref)):
+        assert isinstance(backend, ModalSandboxBackend)
+        await backend.get_sandbox()
+    await capability.destroy(ref)
+    assert fake_modal.clients == [client] * 5
+
+
+async def test_no_client_leaves_it_to_modal(fake_modal: FakeModal) -> None:
+    await ModalSandboxBackend().get_sandbox()
+    assert fake_modal.clients == [None, None]
+
+
+async def test_a_capability_can_use_each_users_client_from_deps(fake_modal: FakeModal) -> None:
+    @dataclass
+    class EachUsersClient(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return ModalSandboxBackend(ref=ref, client=ctx.deps)
+
+    agent = Agent(TestModel(call_tools=['run_command']), deps_type=object, capabilities=[EachUsersClient()])
+
+    @agent.tool
+    async def run_command(ctx: RunContext[Any]) -> str:
+        return (await ctx.workspace.run(['echo', 'ok'])).stdout
+
+    first, second = object(), object()
+    await agent.run('run', deps=first)
+    await agent.run('run', deps=second)
+    assert fake_modal.clients == [first, first, second, second]
 
 
 async def test_backend_acquires_fresh_workspace_and_records_ref(fake_modal: FakeModal) -> None:
@@ -44,6 +101,28 @@ async def test_backend_acquires_fresh_workspace_and_records_ref(fake_modal: Fake
     native = await backend.get_sandbox()
     assert native is fake_modal.sandboxes[0]
     assert backend.ref == WorkspaceRef(provider='modal', id=native.object_id)
+
+
+@pytest.mark.parametrize(
+    'authority,path_authority',
+    [('none', {'docs': 'user'}), ('operator', {'docs': 'user'})],
+    ids=['both', 'path-only'],
+)
+def test_authority_wraps_the_runs_workspace(
+    fake_modal: FakeModal, authority: Authority, path_authority: dict[str, Authority]
+) -> None:
+    # Modal's own `__init__` takes both fields, and `get_workspace` builds no sandbox, so this needs no run.
+    # A `path_authority` alone, with the default `'operator'`, still wraps.
+    sandbox = ModalSandbox[object](image='python:3.13-slim', authority=authority, path_authority=path_authority)
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
+    workspace = sandbox.get_workspace(ctx, ref=None)
+    assert isinstance(workspace, AuthorityWorkspace)
+    assert workspace.durable_policy() == (authority, path_authority)
+
+
+def test_a_home_relative_path_authority_fails_at_construction() -> None:
+    with pytest.raises(UserError, match='`~` is not expanded'):
+        ModalSandbox[object](path_authority={'~/.config/app': 'operator'})
 
 
 def test_root_package_exports_the_capability_and_backend() -> None:
@@ -70,6 +149,7 @@ async def test_backend_attaches_explicit_ref_without_create(fake_modal: FakeModa
     assert not fake_modal.create_kwargs
 
 
+@posix_only
 async def test_attaching_with_a_missing_working_dir_says_what_to_do(fake_modal: FakeModal, tmp_path: Path) -> None:
     fake_modal.host_root = tmp_path
     missing = str(tmp_path / 'srv' / 'app')
@@ -82,6 +162,7 @@ async def test_attaching_with_a_missing_working_dir_says_what_to_do(fake_modal: 
     )
 
 
+@posix_only
 async def test_a_command_exiting_128_in_an_existing_working_dir_is_its_result(
     fake_modal: FakeModal, tmp_path: Path
 ) -> None:
@@ -155,20 +236,32 @@ async def test_an_sdk_timeout_during_create_propagates_unchanged(fake_modal: Fak
 
 
 async def test_command_timeout_starts_once_the_sandbox_is_acquired(fake_modal: FakeModal) -> None:
+    # Read the deadline the command runs under instead of racing a real one: a command that must
+    # finish in what a slow acquisition leaves of a short timeout fails whenever the runner stalls.
     fake_modal.create_gate = anyio.Event()
+    command_deadlines: list[float] = []
+
+    def responder(argv: list[str], timeout: int | None) -> tuple[str, str, int]:
+        command_deadlines.append(anyio.current_effective_deadline())
+        return ' '.join(argv) + '\n', '', 0
+
+    fake_modal.responder = responder
     backend = ModalSandboxBackend()
+    acquired_at: list[float] = []
     async with anyio.create_task_group() as tg:
 
         async def release() -> None:
-            # Creating the sandbox outlasts the timeout; the command itself fits in it comfortably.
-            await anyio.sleep(1.1)
-            assert fake_modal.create_gate is not None
+            await anyio.wait_all_tasks_blocked()
+            assert fake_modal.create_started and fake_modal.create_gate is not None
+            acquired_at.append(anyio.current_time())
             fake_modal.create_gate.set()
 
         tg.start_soon(release)
-        result = await backend.run(['echo', 'hello'], timeout=1)
+        result = await backend.run(['echo', 'hello'], timeout=60)
         assert result.stdout == 'echo hello\n'
-    assert fake_modal.sandboxes[0].exec_calls[0].timeout == 1
+    (command_deadline,) = command_deadlines
+    assert command_deadline >= acquired_at[0] + 60
+    assert fake_modal.sandboxes[0].exec_calls[0].timeout == 60
 
 
 async def test_command_timeout_keeps_captured_output(fake_modal: FakeModal) -> None:
@@ -475,6 +568,13 @@ def test_idle_timeout_must_be_a_positive_integer_or_none(value: Any) -> None:
         ModalSandbox(idle_timeout=value)
 
 
+def test_allow_internet_access_must_be_a_bool() -> None:
+    with pytest.raises(UserError, match="allow_internet_access must be a bool, got 'false'"):
+        ModalSandbox(allow_internet_access='false')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match='allow_internet_access must be a bool'):
+        ModalSandboxBackend(allow_internet_access='false')  # pyright: ignore[reportArgumentType]
+
+
 @pytest.mark.parametrize('working_dir', ['relative/dir', '', 'C:\\work'])
 def test_working_dir_must_be_an_absolute_posix_path(working_dir: str) -> None:
     with pytest.raises(UserError, match='working_dir must be an absolute POSIX path or None'):
@@ -482,14 +582,23 @@ def test_working_dir_must_be_an_absolute_posix_path(working_dir: str) -> None:
 
 
 async def test_creation_settings_reach_the_sandbox(fake_modal: FakeModal) -> None:
-    capability = ModalSandbox(sandbox_timeout=10, idle_timeout=2, working_dir='/work', env={'A': '1'})
+    capability = ModalSandbox(
+        sandbox_timeout=10, idle_timeout=2, allow_internet_access=False, working_dir='/work', env={'A': '1'}
+    )
     backend = capability.get_workspace(RunContext(deps=None, model=TestModel(), usage=RunUsage()), ref=None)
     assert isinstance(backend, ModalSandboxBackend)
     await backend.get_sandbox()
     created = fake_modal.create_kwargs[-1]
-    assert (created['timeout'], created['idle_timeout'], created['workdir'], created['env']) == (
+    assert (
+        created['timeout'],
+        created['idle_timeout'],
+        created['block_network'],
+        created['workdir'],
+        created['env'],
+    ) == (
         10,
         2,
+        True,
         '/work',
         {'A': '1'},
     )
@@ -549,6 +658,7 @@ async def test_agent_with_filesystem_does_not_warn(fake_modal: FakeModal) -> Non
 
 
 async def test_prefixed_filesystem_does_not_warn(fake_modal: FakeModal) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
     agent = Agent(TestModel(call_tools=[]), capabilities=[ModalSandbox(), PrefixTools(FileSystem(), prefix='repo')])
     with warnings.catch_warnings():
         warnings.simplefilter('error')
@@ -567,6 +677,7 @@ async def test_agent_with_custom_workspace_tool_does_not_warn(fake_modal: FakeMo
         await agent.run('go')
 
 
+@posix_only
 async def test_coder_tools_run_in_the_sandbox(fake_modal: FakeModal, tmp_path: Path) -> None:
     # The fake's host mode runs the sandbox's commands and file operations under `tmp_path`.
     fake_modal.host_root = tmp_path.resolve()
@@ -614,13 +725,17 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     """A `modal.Image` annotation must not erase the whole schema entry."""
     definitions = AgentSpec.model_json_schema_with_capabilities([ModalSandbox])['$defs']
     assert sorted(definitions['spec_params_ModalSandbox']['properties']) == [
+        'allow_internet_access',
         'app_name',
+        'authority',
         'create_app_if_missing',
         'description',
+        'desktop',
         'env',
         'id',
         'idle_timeout',
         'image',
+        'path_authority',
         'sandbox_timeout',
         'warn_if_no_tools',
         'working_dir',
@@ -636,8 +751,10 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'create_app_if_missing': False,
         'sandbox_timeout': 600,
         'idle_timeout': 60,
+        'allow_internet_access': False,
         'working_dir': '/work',
         'env': {'A': '1'},
+        'desktop': (1440, 900),
         'warn_if_no_tools': False,
     }
     assert ModalSandbox[None].from_spec(**spec_fields) == ModalSandbox(**spec_fields)
@@ -647,3 +764,76 @@ def test_from_spec_keeps_the_deprecated_arguments_working() -> None:
     with pytest.warns(HarnessDeprecationWarning):
         capability = ModalSandbox[None].from_spec(workdir='/work')
     assert capability.working_dir == '/work'
+
+
+class _LostLookup:
+    async def aio(self, *args: object, **kwargs: object) -> NoReturn:
+        raise RuntimeError('worker lost')
+
+
+def _durable_agent(durability: TokenDrawingDurability) -> Agent[None, str]:
+    """An agent whose `ensure` runs as a unit that rebuilds the backend, as on a worker in another process."""
+    return Agent(TestModel(), name='modal_retry', capabilities=[ModalSandbox(warn_if_no_tools=False), durability])
+
+
+async def _crash_after_create(fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch, agent: Agent[None, str]) -> None:
+    """Run the agent until its `ensure` dies after Modal created the sandbox, before the ref was recorded."""
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        patch.setattr(fake_modal, 'create_reply_error', fake_modal.exception('ConnectionError')('reply lost'))
+        with pytest.raises(fake_modal.exception('ConnectionError'), match='reply lost'):
+            await agent.run('go', run_id='run-1')
+
+
+async def test_a_retried_ensure_reuses_the_sandbox_a_crashed_attempt_created(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The retry replays the token the crashed attempt drew, and its unit names the sandbox from it.
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    await _crash_after_create(fake_modal, monkeypatch, agent)
+    assert len(fake_modal.sandboxes) == 1
+
+    result = await agent.run('go', run_id='run-1')
+    assert result.workspace.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+    assert len(fake_modal.sandboxes) == 1
+    assert len(durability.tokens) == 1
+
+
+async def test_a_retry_whose_lookup_also_fails_stays_retryable(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_modal, monkeypatch, agent)
+
+    # Modal refuses the taken name, and the lookup that would reattach fails too: the error is left for
+    # the durable engine to retry, not turned into `WorkspaceUnavailableError`, which would end the run.
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        with pytest.raises(fake_modal.exception('AlreadyExistsError')):
+            await agent.run('go', run_id='run-1')
+
+    result = await agent.run('go', run_id='run-1')
+    assert result.workspace.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+    assert len(fake_modal.sandboxes) == 1
+
+
+async def test_executions_given_the_same_run_id_get_their_own_sandboxes(fake_modal: FakeModal) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    first = await agent.run('go', run_id='chosen')
+    durability.new_execution()
+    second = await agent.run('go', run_id='chosen')
+    assert first.workspace.ref != second.workspace.ref
+    assert len({sandbox.name for sandbox in fake_modal.sandboxes}) == 2
+
+
+async def test_a_run_outside_durable_execution_names_its_sandbox_at_random(fake_modal: FakeModal) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = Agent(TestModel(), capabilities=[ModalSandbox(warn_if_no_tools=False)])
+    for _ in range(2):
+        await (await agent.run('go', run_id='chosen')).workspace.working_dir()
+    names = [sandbox.name for sandbox in fake_modal.sandboxes]
+    assert len(set(names)) == 2
+    assert all(re.fullmatch(r'pydantic-ai-[0-9a-f]{32}', name or '') for name in names)

@@ -296,10 +296,12 @@ CASES = [
                             tool_name='final_result',
                             args='{"first": "One", "second": "Two"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=10, input_tokens=20),
                     model_name='gpt-4o-123',
+                    model_id='openai:gpt-4o',
                     timestamp=IsDatetime(),
                     provider_name='openai',
                     provider_url='https://api.openai.com/v1',
@@ -316,6 +318,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -346,10 +349,12 @@ CASES = [
                             tool_name='final_result',
                             args='{"first": "One", "second": "Two"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(unmeasured_requests=1),
                     model_name='llama-3.3-70b-versatile',
+                    model_id='groq:llama-3.3-70b-versatile',
                     timestamp=IsDatetime(),
                     provider_name='groq',
                     provider_url='https://api.groq.com',
@@ -364,6 +369,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -393,11 +399,15 @@ CASES = [
                         # Hugging Face is the one SDK whose entries carry an id, so the part keeps it
                         # instead of the generated one the other two get.
                         ToolCallPart(
-                            tool_name='final_result', args='{"first": "One", "second": "Two"}', tool_call_id='0'
+                            tool_name='final_result',
+                            args='{"first": "One", "second": "Two"}',
+                            tool_call_id='0',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=10, input_tokens=20),
                     model_name='hf-model',
+                    model_id='huggingface:hf-model',
                     timestamp=IsDatetime(),
                     provider_name='huggingface',
                     provider_url='https://api-inference.huggingface.co',
@@ -412,6 +422,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='0',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],

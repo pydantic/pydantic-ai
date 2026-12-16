@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, field
@@ -21,6 +22,7 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResu
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, raise_retry, retry_as_result
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness._workspace_provider import stop_shielded
 from pydantic_ai_harness.exa._toolset import (
     DefaultExa,
@@ -56,6 +58,8 @@ recovers a durable run.
 """
 
 _AGENT_TOOL_NAME = 'exa_agent'
+_DEFAULT_TIMEOUT = 3600.0
+
 
 _INSTRUCTIONS = (
     'You can delegate open-ended research, list-building, or structured enrichment tasks that '
@@ -112,14 +116,6 @@ _CANCEL_GRACE_SECONDS = 5.0
 """How long a cancelled or failed inline poll waits for Exa to accept the runs' cancellation."""
 
 
-def _default_runs() -> ExaAgentRuns:
-    """Build the default Agent runs client from the `EXA_API_KEY` environment variable."""
-    return DefaultExa(
-        missing_key_hint='ExaAgent needs an Exa API key: set the EXA_API_KEY environment variable, '
-        'or pass a configured runs client, e.g. ExaAgent(runs=AsyncExa(api_key=...).agent.runs).'
-    )
-
-
 def agent_run_result(
     run: AgentRun, *, output_schema: type[BaseModel] | dict[str, object] | None = None
 ) -> ToolReturn[str]:
@@ -144,16 +140,7 @@ def agent_run_result(
     output = run.output
     body = (output.text or '') if output is not None else ''
     if output is not None and output.structured is not None:
-        structured: object = output.structured
-        if isinstance(output_schema, type):
-            try:
-                body = output_schema.model_validate(structured).model_dump_json()
-            except ValidationError as error:
-                raise ModelRetry(
-                    f'Exa agent run {run.id} output did not match the configured schema: {error}'
-                ) from error
-        else:
-            body = json.dumps(structured, ensure_ascii=False)
+        body = _structured_body(run.id, output.structured, output_schema)
     if not body:
         body = '(no text output)'
     grounding = output.grounding if output is not None and output.grounding else []
@@ -163,6 +150,16 @@ def agent_run_result(
         with_sources(text, sources),
         metadata={RUN_ID_METADATA_KEY: run.id, 'sources': source_list(sources)},
     )
+
+
+def _structured_body(run_id: str, structured: object, output_schema: type[BaseModel] | dict[str, object] | None) -> str:
+    """A completed run's structured output as JSON, validated when `output_schema` is a model class."""
+    if isinstance(output_schema, type):
+        try:
+            return output_schema.model_validate(structured).model_dump_json()
+        except ValidationError as error:
+            raise ModelRetry(f'Exa agent run {run_id} output did not match the configured schema: {error}') from error
+    return json.dumps(structured, ensure_ascii=False)
 
 
 async def _create_run(
@@ -241,6 +238,9 @@ class ExaAgentToolset(FunctionToolset[AgentDepsT]):
         raise CallDeferred(metadata={RUN_ID_METADATA_KEY: run_id, _OWNER_METADATA_KEY: self._owner_id})
 
 
+@positional_args_deprecated(
+    'effort', 'execution', 'output_schema', 'system_prompt', 'poll_interval', 'timeout_ms', 'guidance', 'runs'
+)
 @dataclass
 class ExaAgent(AbstractCapability[AgentDepsT]):
     """Delegation of deep research tasks to the [Exa](https://exa.ai) Agent API.
@@ -268,6 +268,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     result instead of creating or polling the Exa run again.
     """
 
+    _: KW_ONLY
     effort: AgentEffort | None = None
     """How much work the Exa agent invests per run; `None` uses the API default."""
 
@@ -295,12 +296,8 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     poll_interval: int = 1000
     """Milliseconds between polls while resolving a run inline. Must be positive."""
 
-    timeout_ms: int = 3_600_000
-    """Milliseconds to wait for each run to finish when resolving inline. Must be positive.
-
-    Calls are polled one after another, each with its own timeout, so a model
-    response that starts several runs can wait up to this long per run.
-    """
+    timeout_ms: int | None = field(default=None, repr=False)
+    """Deprecated: pass `timeout`, in seconds, instead."""
 
     guidance: str | None = None
     """Custom delegation guidance for the system prompt.
@@ -316,7 +313,13 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     API key explicitly or substitute a fake in tests.
     """
 
-    _: KW_ONLY
+    timeout: float = _DEFAULT_TIMEOUT
+    """Seconds to wait for each run to finish when resolving inline. Must be positive.
+
+    Calls are polled one after another, each with its own timeout, so a model
+    response that starts several runs can wait up to this long per run.
+    """
+
     id: str | None = 'exa_agent'
     """Stable identity for durable execution, which records each Exa run's creation and result under it."""
 
@@ -327,8 +330,15 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         """Validate the inline polling bounds."""
         if self.poll_interval <= 0:
             raise ValueError(f'poll_interval must be positive, got {self.poll_interval}')
-        if self.timeout_ms <= 0:
-            raise ValueError(f'timeout_ms must be positive, got {self.timeout_ms}')
+        if self.timeout_ms is not None:
+            if self.timeout != _DEFAULT_TIMEOUT:
+                raise TypeError('Pass `timeout` only: `timeout_ms` is its deprecated form, in milliseconds.')
+            warn_argument_renamed(
+                'ExaAgent', 'timeout_ms', 'timeout', note=', which takes seconds, not milliseconds', stacklevel=4
+            )
+            self.timeout, self.timeout_ms = self.timeout_ms / 1000, None
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError(f'timeout must be positive, got {self.timeout}')
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Static delegation guidance: when to hand a task to `exa_agent`, and run ID continuation.
@@ -452,7 +462,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         """
         try:
             run = await self._resolved_runs().poll_until_finished(
-                run_id, poll_interval=self.poll_interval, timeout_ms=self.timeout_ms
+                run_id, poll_interval=self.poll_interval, timeout_ms=round(self.timeout * 1000)
             )
         except (TimeoutError, httpx.HTTPError, ValueError) as error:
             if not isinstance(error, TimeoutError) and not is_recoverable(error):
@@ -481,8 +491,11 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
 
     @cached_property
     def _default_runs_client(self) -> ExaAgentRuns:
-        """One default client per capability, so its connection pool is reused across requests."""
-        return _default_runs()
+        """One default client per capability, built from `EXA_API_KEY`, so its connection pool is reused."""
+        return DefaultExa(
+            missing_key_hint='ExaAgent needs an Exa API key: set the EXA_API_KEY environment variable, '
+            'or pass a configured runs client, e.g. ExaAgent(runs=AsyncExa(api_key=...).agent.runs).'
+        )
 
     @classmethod
     def from_spec(
@@ -493,11 +506,12 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         output_schema: dict[str, object] | None = None,
         system_prompt: str | None = None,
         poll_interval: int = 1000,
-        timeout_ms: int = 3_600_000,
+        timeout: float = _DEFAULT_TIMEOUT,
         guidance: str | None = None,
         id: str | None = 'exa_agent',
         description: str | None = None,
         defer_loading: bool = False,
+        timeout_ms: int | None = None,
     ) -> ExaAgent[AgentDepsT]:
         """Construct the capability from serializable spec options.
 
@@ -512,9 +526,10 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
             output_schema=output_schema,
             system_prompt=system_prompt,
             poll_interval=poll_interval,
-            timeout_ms=timeout_ms,
+            timeout=timeout,
             guidance=guidance,
             id=id,
             description=description,
             defer_loading=defer_loading,
+            timeout_ms=timeout_ms,
         )

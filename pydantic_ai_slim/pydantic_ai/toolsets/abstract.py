@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Protocol, Self
 
 from pydantic_core import SchemaValidator
 
@@ -94,6 +94,15 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
     See [toolset docs](../toolsets.md) for more information.
     """
 
+    _executes_tools: ClassVar[bool] = True
+    """Whether this toolset executes its tools itself, rather than leaving them to be run elsewhere.
+
+    Internal. A leaf toolset class that sets this to `False`, like `ExternalToolset`, can be contributed by
+    a capability added per-run when a durability capability is bound, as it needs no durable unit registered
+    when the agent is built. A wrapper that sets it, like `CapabilityOwnedToolset`, only vouches for itself:
+    the toolsets it wraps are still judged on their own.
+    """
+
     @property
     @abstractmethod
     def id(self) -> str | None:
@@ -118,16 +127,6 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
         derive the same `id` don't collide where one they were given would.
         """
         return self.id
-
-    @property
-    def _appends_instructions_by_default(self) -> bool:
-        """Whether the `on_change='append'` of this toolset's instructions is the framework's choice, not its author's.
-
-        Where appending isn't supported, such as in a realtime session or a deferred capability, the
-        blocks keyed under such a toolset's own `id` then fall back to rewriting without the warning an
-        author's own opt-in gets.
-        """
-        return False
 
     @property
     def label(self) -> str:

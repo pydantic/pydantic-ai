@@ -4,16 +4,17 @@ import functools
 import itertools
 import time
 import warnings
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, assert_never
 
 from genai_prices.types import PriceCalculation
 from opentelemetry.metrics import MeterProvider, get_meter_provider
 from opentelemetry.trace import Span, Tracer, TracerProvider, get_tracer_provider
 from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_json
+from typing_extensions import TypedDict
 
 from pydantic_ai._instrumentation import (
     DEFAULT_INSTRUMENTATION_VERSION,
@@ -21,7 +22,7 @@ from pydantic_ai._instrumentation import (
     TOKEN_HISTOGRAM_BOUNDARIES,
     CachedMessageJson,
     MessageJsonCache,
-    get_instructions,
+    get_instruction_parts,
     mcp_telemetry_history_ids,
     message_json_fragment,
     model_request_telemetry_url_ids,
@@ -31,12 +32,17 @@ from pydantic_ai._instrumentation import (
 )
 
 from .. import _otel_messages
+from .._capability_parts import effective_authority
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
     BaseToolReturnPart,
+    CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
+    CapabilityPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -49,11 +55,20 @@ from ..messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
+    ToolsetInstructionSource,
+    _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
 )
 from ..settings import ModelSettings
 from ..usage import UsageBase
-from . import KnownModelName, Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from . import (
+    KnownModelName,
+    Model,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+    _current_request_start,  # pyright: ignore[reportPrivateUsage]
+)
 from .wrapper import WrapperModel
 
 __all__ = 'instrument_model', 'InstrumentationSettings', 'InstrumentedModel'
@@ -68,6 +83,32 @@ def instrument_model(model: Model, instrument: InstrumentationSettings | bool) -
         model = InstrumentedModel(model, instrument)
 
     return model
+
+
+class _InstructionSourceIdentity(TypedDict):
+    kind: str
+    id: NotRequired[str]
+
+
+class _InstructionIdentity(TypedDict):
+    source: _InstructionSourceIdentity | None
+    name: str | None
+    dynamic: bool
+
+
+def _instruction_identity(part: InstructionPart) -> _InstructionIdentity:
+    """Who contributed an instruction part, as `pydantic_ai.instructions` records it."""
+    instruction_id = part.id
+    source: _InstructionSourceIdentity | None = None
+    if instruction_id is not None:
+        source = {'kind': instruction_id.source.kind}
+        if isinstance(instruction_id.source, ToolsetInstructionSource | CapabilityInstructionSource):
+            source['id'] = instruction_id.source.id
+    return {
+        'source': source,
+        'name': instruction_id.name if instruction_id is not None else None,
+        'dynamic': part.dynamic,
+    }
 
 
 @dataclass(init=False)
@@ -87,8 +128,10 @@ class InstrumentationSettings:
     include_binary_content: bool = True
     include_content: bool = True
     include_model_request_parameters: bool = True
+    include_message_history: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
+    span_metadata_keys: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -98,8 +141,10 @@ class InstrumentationSettings:
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ):
         """Create instrumentation options.
 
@@ -115,7 +160,8 @@ class InstrumentationSettings:
                 its output function receives, and run and tool deferral metadata. The media type is
                 recorded either way. Binary content is found inside dictionaries, lists and
                 `ToolReturn`s, but not inside your own types: a `BinaryContent` held as a field of a
-                model or dataclass you define is still recorded in full.
+                model or dataclass you define is still recorded in full. The agent's
+                `DeferredToolRequests` output is recorded without its `validated_args`.
             include_content: Whether to include prompts, completions, and tool call arguments and responses
                 in the instrumentation events.
             include_model_request_parameters: Whether to emit the `model_request_parameters` span attribute on
@@ -125,11 +171,16 @@ class InstrumentationSettings:
                 omit it entirely, which is useful when large tool output schemas make the attribute big enough
                 to strain span export. The OpenTelemetry `gen_ai.tool.definitions` attribute (tool name,
                 description, and parameters) is always emitted regardless of this setting.
+            include_message_history: Whether each model request span's `gen_ai.input.messages` holds the whole
+                message history. Defaults to `True`. Set to `False` to record only the current request (the
+                messages sent since the previous response), so long conversations don't repeat their history on
+                every span. The agent run span's `pydantic_ai.all_messages` still holds the stored history, but if
+                history processors rewrite earlier messages, the history as sent is no longer recorded.
             version: Version of the data format. This is unrelated to the Pydantic AI package version.
                 Defaults to version 5. Versions 2, 3, and 4 are deprecated compatibility formats
                 and emit a `PydanticAIDeprecationWarning` when used.
                 Version 2 uses the newer OpenTelemetry GenAI spec and stores messages in the following attributes:
-                    - `gen_ai.system_instructions` for instructions passed to the agent.
+                    - `gen_ai.system_instructions` for instructions passed to the agent, one text part per instruction.
                     - `gen_ai.input.messages` and `gen_ai.output.messages` on model request spans.
                     - `pydantic_ai.all_messages` on agent run spans.
                 Version 3 is the same as version 2, with additional support for thinking tokens.
@@ -152,6 +203,17 @@ class InstrumentationSettings:
                 attributes across parent and child spans.
                 Note: `gen_ai.aggregated_usage.*` is a custom namespace, not part of the OpenTelemetry
                 Semantic Conventions. It may be updated if OTel introduces an official convention.
+            span_metadata_keys: Keys of the agent run's metadata to record on the run span and each of its model
+                request and tool execution spans, as `pydantic_ai.run.metadata.<key>` attributes set when the
+                span starts. Other spans of the run, such as `model request attempt` spans, don't get them. This
+                lets you filter or group model and tool calls by, for example, a tenant ID without joining on the
+                run span. Only top-level metadata keys are read, and a key the run's metadata doesn't have, or has
+                as `None`, is left out. Strings, numbers and booleans are recorded as-is, other values as JSON.
+                Defaults to no keys. You choose which keys are safe to record on these spans: they are recorded
+                regardless of `include_content`.
+                A single string raises a `TypeError`, as it would otherwise be read as one key per character.
+                Only spans of an agent run have run metadata, so this has no effect on an
+                `InstrumentedModel` used outside one.
         """
         from pydantic_ai import __version__
 
@@ -163,6 +225,7 @@ class InstrumentationSettings:
         self.include_binary_content = include_binary_content
         self.include_content = include_content
         self.include_model_request_parameters = include_model_request_parameters
+        self.include_message_history = include_message_history
 
         if version not in (2, 3, 4, 5, 6):
             raise ValueError('Instrumentation version must be one of 2, 3, 4, 5, or 6.')
@@ -176,6 +239,11 @@ class InstrumentationSettings:
             )
         self.version = version
         self.use_aggregated_usage_attribute_names = use_aggregated_usage_attribute_names
+        if isinstance(span_metadata_keys, str):
+            raise TypeError(
+                f'`span_metadata_keys` must be a sequence of keys, not a single string: use `({span_metadata_keys!r},)`.'
+            )
+        self.span_metadata_keys = tuple(span_metadata_keys)
 
         # As specified in the OpenTelemetry GenAI metrics spec:
         # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage
@@ -221,33 +289,101 @@ class InstrumentationSettings:
         result: list[_otel_messages.ChatMessage] = []
         sensitive_names = {f'mcp_server:{identity}' for identity in mcp_url_ids}
         for message in messages:
-            if sensitive_names and isinstance(message, ModelResponse):
-                projected_parts: list[ModelResponsePart] = [
-                    replace(part, tool_name='mcp_server:[REDACTED]')
-                    if isinstance(part, NativeToolCallPart | NativeToolReturnPart) and part.tool_name in sensitive_names
-                    else part
-                    for part in message.parts
-                ]
-                message = replace(message, parts=projected_parts)
-            if isinstance(message, ModelRequest):
-                # A baseline records what the request's instructions were and contributes nothing to a trace,
-                # so it's left out before grouping rather than becoming an empty system message.
-                request_parts = [part for part in message.parts if not isinstance(part, InstructionBaselinePart)]
-                for role, group in itertools.groupby(
-                    request_parts, key=functools.partial(_otel_message_role, version=self.version)
-                ):
-                    message_parts: list[_otel_messages.MessagePart] = []
-                    for part in group:
-                        if hasattr(part, 'otel_message_parts'):
-                            message_parts.extend(part.otel_message_parts(self))
-
-                    result.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
-            elif isinstance(message, ModelResponse):  # pragma: no branch
-                otel_message = _otel_messages.OutputMessage(role='assistant', parts=message.otel_message_parts(self))
-                if message.finish_reason is not None:
-                    otel_message['finish_reason'] = message.finish_reason
-                result.append(otel_message)
+            match message:
+                case ModelRequest():
+                    result.extend(self._request_otel_messages(message))
+                case ModelResponse():
+                    result.append(self._response_otel_message(message, sensitive_names))
+                case _:
+                    assert_never(message)
         return result
+
+    def _request_otel_messages(self, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+        otel_messages: list[_otel_messages.ChatMessage] = []
+        for role, group in self._request_part_groups(message):
+            message_parts: list[_otel_messages.MessagePart] = []
+            for part in group:
+                if hasattr(part, 'otel_message_parts'):
+                    message_parts.extend(part.otel_message_parts(self))
+
+            otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
+        return otel_messages
+
+    def _response_otel_message(self, message: ModelResponse, sensitive_names: set[str]) -> _otel_messages.OutputMessage:
+        if sensitive_names:
+            projected_parts: list[ModelResponsePart] = [
+                replace(part, tool_name='mcp_server:[REDACTED]')
+                if isinstance(part, NativeToolCallPart | NativeToolReturnPart) and part.tool_name in sensitive_names
+                else part
+                for part in message.parts
+            ]
+            message = replace(message, parts=projected_parts)
+        otel_message = _otel_messages.OutputMessage(role='assistant', parts=message.otel_message_parts(self))
+        if message.finish_reason is not None:
+            otel_message['finish_reason'] = message.finish_reason
+        return otel_message
+
+    def _request_part_groups(self, message: ModelRequest) -> list[tuple[_otel_messages.Role, list[ModelRequestPart]]]:
+        """The OTel messages a request's parts make: each one's role and the parts that go in it.
+
+        Shared by `messages_to_otel_messages` and `_span_input_messages`, which lines its result up with this.
+        """
+        # A baseline records what the request's instructions were and contributes nothing to a trace,
+        # so it's left out before grouping rather than becoming an empty system message.
+        request_parts = [part for part in message.parts if not isinstance(part, InstructionBaselinePart)]
+        return [
+            (role, list(group))
+            for role, group in itertools.groupby(
+                request_parts, key=functools.partial(_otel_message_role, version=self.version)
+            )
+        ]
+
+    def _span_input_messages(
+        self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str], current_request_start: int
+    ) -> list[_otel_messages.ChatMessage]:
+        """`messages_to_otel_messages`, with the parts of request-scoped system prompts the model no longer sees marked.
+
+        A [request-scoped][pydantic_ai.messages.SystemPromptPart.scope] system prompt in a message before
+        `current_request_start` was sent with an earlier request, so its part gets `visible: false`. The marker
+        is added to what `messages_to_otel_messages` returns, so an override of it still applies. Where the
+        result doesn't have the shape the default conversion gives, the parts can't be told apart and none are
+        marked.
+        """
+        otel_messages = self.messages_to_otel_messages(messages, mcp_url_ids=mcp_url_ids)
+        if not any(_holds_request_scoped_prompt(message) for message in messages[:current_request_start]):
+            return otel_messages
+        expected = self._request_scoped_marks(messages, current_request_start)
+        if _shape_differs(expected, otel_messages):
+            return otel_messages
+        for marks, otel_message in zip(expected, otel_messages):
+            for mark, part in zip(marks or (), otel_message['parts']):
+                if mark and part['type'] == 'text':
+                    part['visible'] = False
+        return otel_messages
+
+    def _request_scoped_marks(
+        self, messages: list[ModelMessage], current_request_start: int
+    ) -> list[list[bool] | None]:
+        """For each OTel message the default conversion gives, which of its parts to mark, or `None` to leave it."""
+        expected: list[list[bool] | None] = []
+        for index, message in enumerate(messages):
+            if not isinstance(message, ModelRequest):
+                expected.append(None)
+                continue
+            mark = index < current_request_start and _holds_request_scoped_prompt(message)
+            for _, group in self._request_part_groups(message):
+                # Only a message with a part to mark needs its OTel parts counted again; the rest just need their groups.
+                expected.append(self._otel_part_marks(group) if mark else None)
+        return expected
+
+    def _otel_part_marks(self, group: list[ModelRequestPart]) -> list[bool]:
+        """Whether each OTel part a group of request parts gives comes from a request-scoped prompt."""
+        return [
+            _is_request_scoped(part)
+            for part in group
+            if hasattr(part, 'otel_message_parts')
+            for _ in part.otel_message_parts(self)
+        ]
 
     def _input_messages_json(
         self,
@@ -265,18 +401,40 @@ class InstrumentationSettings:
         Historical MCP names lack their original request provenance, so each cached fragment
         withholds those names without rescanning every part on subsequent requests.
         """
+        current_request_start = _current_request_start(input_messages)
+        if not self.include_message_history:
+            input_messages = input_messages[current_request_start:]
+            current_request_start = 0
         if message_json_cache is None:
             history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
-            return safe_to_json(self.messages_to_otel_messages(input_messages, mcp_url_ids=history_ids))
+            return safe_to_json(
+                self._span_input_messages(
+                    input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
+                )
+            )
 
         fragments: list[bytes] = []
         fresh_entries: MessageJsonCache = {}
-        for message in input_messages:
+        for index, message in enumerate(input_messages):
+            answered = index < current_request_start
             entry = message_json_cache.get(id(message))
-            if entry is None or entry.parts is not message.parts:
+            # A fragment holding a request-scoped system prompt, cached while its request was current, is
+            # rebuilt once that request has been answered, so the prompt is marked as no longer visible.
+            if (
+                entry is None
+                or entry.parts is not message.parts
+                or (entry.request_scoped and entry.answered != answered)
+            ):
                 history_ids = mcp_telemetry_history_ids([message], frozenset())
+                request_scoped = _holds_request_scoped_prompt(message)
+                answered = answered and request_scoped
                 entry = CachedMessageJson(
-                    message, message.parts, message_json_fragment(self, message, history_ids), history_ids
+                    message,
+                    message.parts,
+                    message_json_fragment(self, message, history_ids, answered=answered),
+                    history_ids,
+                    request_scoped=request_scoped,
+                    answered=answered,
                 )
             fresh_entries[id(message)] = entry
             if entry.fragment:
@@ -301,8 +459,13 @@ class InstrumentationSettings:
         assert len(output_messages) == 1
         output_message = output_messages[0]
 
-        instructions = get_instructions(input_messages, parameters)
-        system_instructions_attributes = self.system_instructions_attributes(instructions)
+        instruction_parts = get_instruction_parts(
+            input_messages,
+            parameters,
+            url_ids=set(mcp_url_ids),
+            toolset_ids=parameters._telemetry_mcp_url_toolset_ids if parameters is not None else None,  # pyright: ignore[reportPrivateUsage]
+        )
+        system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 
         attributes: dict[str, AttributeValue] = {
             'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
@@ -314,7 +477,7 @@ class InstrumentationSettings:
                     'properties': {
                         'gen_ai.input.messages': {'type': 'array'},
                         'gen_ai.output.messages': {'type': 'array'},
-                        **({'gen_ai.system_instructions': {'type': 'array'}} if system_instructions_attributes else {}),
+                        **{key: {'type': 'array'} for key in system_instructions_attributes},
                         **(
                             {'model_request_parameters': {'type': 'object'}}
                             if self.include_model_request_parameters
@@ -326,14 +489,31 @@ class InstrumentationSettings:
         }
         span.set_attributes(attributes)
 
-    def system_instructions_attributes(self, instructions: str | None) -> dict[str, str]:
-        if instructions and self.include_content:
-            return {
-                'gen_ai.system_instructions': safe_to_json(
-                    [_otel_messages.TextPart(type='text', content=instructions)]
-                ).decode(),
-            }
-        return {}
+    def system_instructions_attributes(self, instructions: str | Sequence[InstructionPart] | None) -> dict[str, str]:
+        """The `gen_ai.system_instructions` and `pydantic_ai.instructions` attributes for `instructions`.
+
+        Each non-blank instruction part becomes its own `gen_ai.system_instructions` text part, recorded when
+        `include_content` is set. `pydantic_ai.instructions` lists the same parts' identities by index and is
+        recorded either way, as it holds ids rather than text. A plain string, which has no parts to identify,
+        becomes one text part and no `pydantic_ai.instructions`.
+        """
+        if isinstance(instructions, str):
+            parts = [InstructionPart(content=instructions)]
+            record_ids = False
+        else:
+            parts = list(instructions or ())
+            record_ids = True
+        parts = [part for part in parts if part.content.strip()]
+        attributes: dict[str, str] = {}
+        if parts and self.include_content:
+            attributes['gen_ai.system_instructions'] = safe_to_json(
+                [_otel_messages.TextPart(type='text', content=part.content) for part in parts]
+            ).decode()
+        if parts and record_ids:
+            attributes['pydantic_ai.instructions'] = safe_to_json(
+                [_instruction_identity(part) for part in parts]
+            ).decode()
+        return attributes
 
     def aggregated_usage_attributes(self, usage: UsageBase) -> dict[str, int]:
         """Cumulative-usage OpenTelemetry attributes for a run/session span.
@@ -366,6 +546,9 @@ class InstrumentationSettings:
             self.time_to_first_chunk_histogram.record(time_to_first_chunk, attributes)
 
 
+_DEFAULT_MESSAGES_TO_OTEL_MESSAGES = InstrumentationSettings.messages_to_otel_messages
+
+
 @dataclass(init=False)
 class InstrumentedModel(WrapperModel):
     """Model which wraps another model so that requests are instrumented with OpenTelemetry.
@@ -378,7 +561,7 @@ class InstrumentedModel(WrapperModel):
 
     def __init__(
         self,
-        wrapped: Model | KnownModelName,
+        wrapped: Model | KnownModelName | str,
         options: InstrumentationSettings | None = None,
     ) -> None:
         super().__init__(wrapped)
@@ -444,6 +627,23 @@ class InstrumentedModel(WrapperModel):
                     )
 
 
+def _shape_differs(expected: list[list[bool] | None], otel_messages: list[_otel_messages.ChatMessage]) -> bool:
+    """Whether `otel_messages` lacks the shape the default conversion gives, so the parts to mark can't be told apart."""
+    return len(expected) != len(otel_messages) or any(
+        marks is not None
+        and (
+            len(marks) != len(otel_message['parts'])
+            or any(mark and part['type'] != 'text' for mark, part in zip(marks, otel_message['parts']))
+        )
+        for marks, otel_message in zip(expected, otel_messages)
+    )
+
+
+def _holds_request_scoped_prompt(message: ModelMessage) -> bool:
+    """Whether `message` is a request holding a [request-scoped][pydantic_ai.messages.SystemPromptPart.scope] system prompt."""
+    return isinstance(message, ModelRequest) and any(_is_request_scoped(part) for part in message.parts)
+
+
 def _otel_message_role(part: ModelRequestPart, version: int) -> _otel_messages.Role:
     """The GenAI role of the message a request part belongs in.
 
@@ -465,17 +665,21 @@ def _otel_message_role(part: ModelRequestPart, version: int) -> _otel_messages.R
     history after `prepare_messages` has already translated the part, except on a decision model,
     which is handed the part itself.
 
-    `ToolAvailabilityDeltaPart` gets `system` as the least-bad fit in a closed vocabulary, not as a
-    mirror of the wire. `Role` is `system | user | assistant | tool` and none of those means "the set
-    of tools changed", while the wire form varies by model: a real `SystemPromptPart` where there is
-    no native channel, a `role='system'` entry carrying `tool_addition` blocks on Anthropic, a
-    roleless `additional_tools` item on OpenAI Responses, a tool-search exchange where schemas are
-    withheld. `tool` is the one role that would actively mislead, being paired with
-    `tool_call_response`.
+    `ToolAvailabilityDeltaPart`, like `CapabilityLoadDeltaPart`, gets `system` as the least-bad fit in a closed
+    vocabulary, not as a mirror of the wire. `Role` is `system | user | assistant | tool` and none of those means "the
+    set of tools changed", while the wire form varies by model: a real `SystemPromptPart` where there is no native
+    channel, a `role='system'` entry carrying `tool_addition` blocks on Anthropic, a roleless `additional_tools` item on
+    OpenAI Responses, a tool-search exchange where schemas are withheld. `tool` is the one role that would actively
+    mislead, being paired with `tool_call_response`.
     """
-    if isinstance(
-        part, SystemPromptPart | ToolAvailabilityDeltaPart | InstructionDeltaPart | ModelSettingsDeltaPart
-    ) or (version >= 6 and isinstance(part, RetryFeedbackPart) and _retry_feedback_speaks_for_the_harness(part)):
+    if (
+        isinstance(
+            part,
+            SystemPromptPart | ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart | ModelSettingsDeltaPart,
+        )
+        or (version >= 6 and isinstance(part, RetryFeedbackPart) and _retry_feedback_speaks_for_the_harness(part))
+        or (isinstance(part, CapabilityPart | InstructionDeltaPart) and effective_authority(part) == 'operator')
+    ):
         return 'system'
     # TODO(v3): remove `RetryPromptPart`, still reachable here because `pydantic_ai.all_messages`
     # records the stored history rather than the prepared one.

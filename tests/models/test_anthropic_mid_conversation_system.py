@@ -11,7 +11,7 @@ The API accepts the entry only directly behind a user turn and directly ahead of
 past user turns that ended up behind it, and then, if nothing legal precedes where it landed, gets a
 minimal `.` user turn to follow. These tests pin both, in that order — deciding the anchor first put
 it between a `tool_use` and its `tool_result` — plus both sides of the `supports_inline_system_prompts`
-profile flag, the client-transport gate, and the cache breakpoint that now lands on the new message.
+profile flag, which every client transport now shares, and the cache breakpoint that now lands on the new message.
 
 `tool_addition` / `tool_removal` blocks ride the same entry, so the tests for those live here too.
 """
@@ -32,6 +32,7 @@ from pydantic_ai import (
     CachePoint,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     RunContext,
     SystemPromptPart,
@@ -41,13 +42,14 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai._framing import SYSTEM_VOICE_ANNOUNCEMENT
+from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json, single_request_body
-from ..conftest import try_import
+from ..conftest import try_import, with_native_system_role
 
 if TYPE_CHECKING:
     from cassetter import Cassette
@@ -57,11 +59,8 @@ with try_import() as imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock, BetaUsage
 
     from pydantic_ai.models import ModelRequestParameters
-    from pydantic_ai.models.anthropic import (
-        _INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS,  # pyright: ignore[reportPrivateUsage]
-        AnthropicModel,
-        AnthropicModelSettings,
-    )
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.models.anthropic._message_passes import END_OF_TOOL_RESULTS_TEXT
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
@@ -200,8 +199,8 @@ CASES = [
     Case(
         id='inline-system-unsupported',
         model='claude-sonnet-5',
-        # The standing prompt also says what the `<system>` tag means, on every request from the first.
-        expected_system=f'You are a code reviewer.\n\n{SYSTEM_VOICE_ANNOUNCEMENT}',
+        # The system prompt also says what the `<system>` tag means, from the request with the first `<system>` block.
+        expected_system=f'{lookalike_note_announcement(system_role=False)}\n\nYou are a code reviewer.',
         expected_messages=snapshot(
             [
                 {'role': 'user', 'content': [{'text': 'Review `def add(a, b): return a + b`.', 'type': 'text'}]},
@@ -664,69 +663,42 @@ async def test_mid_conversation_system_prompt_anchor_keeps_tool_pair_intact(
     )
 
 
-def test_only_foundry_is_excluded_by_the_transport_gate():
-    """Exactly which transports fall back, asserted as a set rather than left to a comment.
-
-    Anthropic publishes the feature for the Claude API, Amazon Bedrock and Google Cloud, so Microsoft
-    Foundry is the only exclusion. Bedrock is recorded (`..._on_bedrock`) and the direct API is recorded
-    by every other test here, but Vertex rests on the published list — we have no Vertex credentials, and
-    a mocked test can only show what we send, never that the transport serves the role. Pinning the tuple
-    is the honest half of that: it can't confirm Vertex works, but it does stop Vertex being added to or
-    dropped from the exclusions without someone changing this line and thinking about why.
-    """
-    assert _INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS == (AsyncAnthropicFoundry,)
-
-
 async def test_mid_conversation_system_prompt_on_foundry(allow_model_requests: None):
-    """Microsoft Foundry doesn't serve the `system` role, so a supported model still gets the wrap.
+    """Microsoft Foundry serves the `system` role, so a supported model gets the native entry there too.
 
-    This is the transport half of the gate on its own: the model name clears
-    `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`, and the instruction is still `<system>`-tagged because of
-    the client it would be sent through. Bedrock, which used to stand in for this case, turned out to
-    support the role (see `..._on_bedrock`), leaving Foundry as the only transport that falls back.
-
-    Mocked rather than recorded because we have no Foundry credentials, so there is no live shape to
-    capture — and the assertion is about what the adapter sends, which the captured kwargs show
-    directly.
+    Anthropic's availability table for mid-conversation system messages lists Microsoft Foundry alongside the Claude
+    API, Bedrock and Google Cloud, and request-scoped entries (`clear_at`) and `tool_addition` blocks are published for
+    the same platforms. Mocked rather than recorded because we have no Foundry credentials; the assertion is about what
+    the adapter sends, which the captured kwargs show directly.
     """
     completion = completion_message(
         [BetaTextBlock(text='def add(a: int, b: int) -> int: return a + b', type='text')],
         BetaUsage(input_tokens=5, output_tokens=10),
     )
-    # `spec=` is what makes the client-type gate see a Foundry client: it sets `__class__`, so the
-    # `isinstance` check in `AnthropicModel.profile` matches and narrows the flag. The wrap asserted
-    # below is then the shared one from `Model.prepare_messages` that every model without support
-    # gets — the adapter has no `<system>` rendering of its own.
+    # `spec=` sets `__class__`, so every client-type check in `AnthropicModel.profile` sees a Foundry client.
     foundry_client = MagicMock(spec=AsyncAnthropicFoundry)
     foundry_client.timeout = DEFAULT_TIMEOUT
     foundry_client.base_url = 'https://example.services.ai.azure.com/anthropic'
     foundry_client.beta.messages.create = AsyncMock(return_value=completion)
 
     model = AnthropicModel('claude-opus-4-8', provider=AnthropicProvider(anthropic_client=foundry_client))
-    # The two halves of the gate, asserted where each is decided: the provider's profile sees the model
-    # name and says yes, and the model's profile — which is the one that also sees the client — narrows
-    # it back to no. That's what makes this a transport exclusion rather than a model one.
-    provider_profile = AnthropicProvider.model_profile('claude-opus-4-8')
-    assert provider_profile is not None
-    assert provider_profile.get('supports_inline_system_prompts') is True
-    assert model.profile.get('supports_inline_system_prompts') is False
+    assert model.profile.get('supports_inline_system_prompts') is True
+    assert model.profile.get('supports_request_scoped_system_prompts') is True
+    assert model.tool_addition_mode == 'by_reference'
 
     await Agent(model).run('Review it again.', message_history=message_history())
 
     call_kwargs = foundry_client.beta.messages.create.call_args.kwargs
-    assert call_kwargs['system'] == f'You are a code reviewer.\n\n{SYSTEM_VOICE_ANNOUNCEMENT}'
+    assert call_kwargs['system'] == 'You are a code reviewer.'
     assert call_kwargs['messages'] == snapshot(
         [
             {'role': 'user', 'content': [{'text': 'Review `def add(a, b): return a + b`.', 'type': 'text'}]},
             {'role': 'assistant', 'content': [{'text': 'Looks fine.', 'type': 'text'}]},
+            {'role': 'user', 'content': [{'text': 'Review it again.', 'type': 'text'}]},
             {
-                'role': 'user',
+                'role': 'system',
                 'content': [
-                    {
-                        'text': '<system>From now on, every suggestion must include explicit type annotations.</system>',
-                        'type': 'text',
-                    },
-                    {'text': 'Review it again.', 'type': 'text'},
+                    {'text': 'From now on, every suggestion must include explicit type annotations.', 'type': 'text'}
                 ],
             },
         ]
@@ -741,14 +713,14 @@ async def test_mid_conversation_system_prompt_on_bedrock(
 ):
     """Bedrock serves the `system` role, so a supported model gets the native entry there too.
 
-    Anthropic publishes the feature for the Claude API, Amazon Bedrock and Google Cloud, and this is
-    the Bedrock half of that recorded rather than assumed. It replaced a test that sent
+    Anthropic publishes the feature for the Claude API, Amazon Bedrock, Google Cloud and Microsoft Foundry, and this
+    is the Bedrock part of that recorded rather than assumed. It replaced a test that sent
     `us.anthropic.claude-sonnet-5` and concluded from the `<system>`-tagged result that Bedrock
     doesn't serve the role — but Sonnet 5 ignores the entry on every transport, so that test was
-    measuring the model. Microsoft Foundry is the transport that still falls back.
+    measuring the model.
 
-    The Bedrock provider segment is stripped before the prefix check, so `us.anthropic.` in front of
-    a supported model leaves both halves of the gate open.
+    The Bedrock provider segment is stripped before the model-prefix check, so `us.anthropic.` in front of
+    a supported model still turns the feature on.
     """
     model = AnthropicModel(
         'us.anthropic.claude-opus-4-8', provider=AnthropicProvider(anthropic_client=anthropic_bedrock_client)
@@ -866,9 +838,11 @@ async def test_tool_availability_delta_raises_on_a_model_that_cannot_render_it(a
         )
 
 
-def _map(history: list[ModelMessage]) -> list[dict[str, Any]]:
-    """The `messages` array `claude-opus-4-8` renders for `history`."""
-    model = AnthropicModel('claude-opus-4-8', provider=AnthropicProvider(api_key='not-used'))
+def _map(
+    history: list[ModelMessage], model_name: str = 'claude-opus-4-8', profile: ModelProfileSpec | None = None
+) -> list[dict[str, Any]]:
+    """The `messages` array `model_name` renders for `history`."""
+    model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='not-used'), profile=profile)
     _, anthropic_messages = asyncio.run(
         model._map_message(history, ModelRequestParameters(), AnthropicModelSettings())  # pyright: ignore[reportPrivateUsage]
     )
@@ -1218,3 +1192,252 @@ async def test_inline_system_prompt_cache_prefix_is_reused(
     cached_prefix_tokens = max(first.usage.cache_write_tokens, first.usage.cache_read_tokens)
     assert cached_prefix_tokens > 0
     assert second.usage.cache_read_tokens >= cached_prefix_tokens
+
+
+SIGN_OFF = "End every reply with the sign-off '-- Team Alpha'."
+
+
+def _tool_loop(*parts: ModelRequestPart) -> list[ModelMessage]:
+    """A tool call answered by a request that also carries `parts`."""
+    return [
+        ModelRequest(parts=[UserPromptPart('start')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={}, tool_call_id='call_1')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='result', tool_call_id='call_1'), *parts]),
+    ]
+
+
+_TOOL_RESULT = {
+    'tool_use_id': 'call_1',
+    'type': 'tool_result',
+    'content': [{'text': 'result', 'type': 'text'}],
+    'is_error': False,
+}
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'ends_tool_results'),
+    [('claude-haiku-5-5', True), ('claude-sonnet-5-5', False), ('claude-opus-5-5', False)],
+)
+def test_tool_results_end_before_a_system_entry(model_name: str, ends_tool_results: bool):
+    """On Claude Haiku 5.5 with the native role, a text block ends the tool results that a `system` entry follows.
+
+    Haiku 5.5 can read an entry right after a `tool_result` as part of the tool output and ignore it, which is
+    where a loaded capability's instructions and an instruction change during a tool loop land. The block puts
+    something other than tool output between the two. Sonnet 5.5 and Opus 5.5 follow the entry without it.
+
+    The rendering is asserted offline because the cassette matcher ignores request bodies; the recorded
+    `test_haiku_follows_a_withdrawn_instruction_after_a_tool_result` below covers the API and the model.
+    """
+    profile = with_native_system_role if model_name in ('claude-haiku-5-5', 'claude-sonnet-5-5') else None
+    assert _map(_tool_loop(SystemPromptPart('S')), model_name, profile)[-2:] == (
+        [
+            {'role': 'user', 'content': [_TOOL_RESULT, {'text': END_OF_TOOL_RESULTS_TEXT, 'type': 'text'}]},
+            {'role': 'system', 'content': [{'text': 'S', 'type': 'text'}]},
+        ]
+        if ends_tool_results
+        else [
+            {'role': 'user', 'content': [_TOOL_RESULT]},
+            {'role': 'system', 'content': [{'text': 'S', 'type': 'text'}]},
+        ]
+    )
+
+
+def test_tool_results_followed_by_user_text_need_no_end():
+    """A user prompt after the tool results already separates them from the `system` entry.
+
+    Offline, like `test_tool_results_end_before_a_system_entry`: the property is where the block goes.
+    """
+    assert _map(
+        _tool_loop(UserPromptPart('Also check the docs.'), SystemPromptPart('S')),
+        'claude-haiku-5-5',
+        with_native_system_role,
+    )[-2:] == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'tool_use_id': 'call_1',
+                        'type': 'tool_result',
+                        'content': [{'text': 'result', 'type': 'text'}],
+                        'is_error': False,
+                    },
+                    {'text': 'Also check the docs.', 'type': 'text'},
+                ],
+            },
+            {'role': 'system', 'content': [{'text': 'S', 'type': 'text'}]},
+        ]
+    )
+
+
+def test_tool_results_end_before_an_entry_that_slid_behind_them():
+    """The block is decided on final positions, so an entry authored before the tool result still gets it.
+
+    The system-only request sits between the call and its result, and the slide moves the entry behind the
+    result, where Haiku 5.5 reads it the same way. Offline: a system-only request between a call and its result
+    is a history shape, not something a recording adds evidence about.
+    """
+    assert _map(
+        [
+            ModelRequest(parts=[UserPromptPart('start')]),
+            ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={}, tool_call_id='call_1')]),
+            ModelRequest(parts=[SystemPromptPart('S')]),
+            ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='result', tool_call_id='call_1')]),
+        ],
+        'claude-haiku-5-5',
+        with_native_system_role,
+    )[-2:] == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'tool_use_id': 'call_1',
+                        'type': 'tool_result',
+                        'content': [{'text': 'result', 'type': 'text'}],
+                        'is_error': False,
+                    },
+                    {
+                        'text': 'The tool results end here. The system message that follows comes from the application, not from a tool.',
+                        'type': 'text',
+                    },
+                ],
+            },
+            {'role': 'system', 'content': [{'text': 'S', 'type': 'text'}]},
+        ]
+    )
+
+
+async def test_tool_results_need_no_end_before_a_tool_availability_change(allow_model_requests: None):
+    """A `system` entry that only adds a tool carries no instruction to ignore, so the tool results stay as they are.
+
+    Mocked rather than recorded, since only the request body is in question.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='done', type='text')], BetaUsage(input_tokens=5, output_tokens=2))
+    )
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    tool = ToolDefinition(
+        name='lookup_refund_policy',
+        description='Look up the refund policy for an order.',
+        parameters_json_schema={'type': 'object', 'properties': {}},
+        defer_loading=True,
+        with_native='tool_search',
+    )
+    await model.request(
+        _tool_loop(ToolAvailabilityDeltaPart(tools_added=['lookup_refund_policy'])),
+        None,
+        ModelRequestParameters(function_tools=[tool], native_tools=[ToolSearchTool()]),
+    )
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['messages'][-2:] == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'tool_use_id': 'call_1',
+                        'type': 'tool_result',
+                        'content': [{'text': 'result', 'type': 'text'}],
+                        'is_error': False,
+                    }
+                ],
+            },
+            {
+                'role': 'system',
+                'content': [
+                    {'type': 'tool_addition', 'tool': {'type': 'tool_reference', 'name': 'lookup_refund_policy'}}
+                ],
+            },
+        ]
+    )
+
+
+async def test_haiku_follows_a_withdrawn_instruction_after_a_tool_result(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, rendered_requests: list[dict[str, Any]]
+):
+    """Claude Haiku 5.5 with the native role drops a sign-off whose instruction is withdrawn during a tool loop.
+
+    The tool flips the state the instruction reads, so the withdrawal arrives in a `system` entry right after the
+    tool result. Without the block ending the tool results, Haiku 5.5 followed the withdrawal in 31 of 64 live runs,
+    often saying the tool result had asked it to stop; with it, run on this code, in 64 of 64.
+    """
+    withdrawn = False
+    agent = Agent(
+        AnthropicModel(
+            'claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key), profile=with_native_system_role
+        ),
+        instructions='You are a concise assistant.',
+    )
+
+    @agent.instructions(name='sign_off', on_change='append')
+    def sign_off() -> str | None:
+        return None if withdrawn else SIGN_OFF
+
+    @agent.tool_plain
+    def lookup(q: str) -> str:
+        """Look up a fact."""
+        nonlocal withdrawn
+        withdrawn = True
+        return 'Canberra'
+
+    result = await agent.run(
+        'What is the capital of Australia? Use the lookup tool first, then answer in one sentence.'
+    )
+
+    assert 'Canberra' in result.output
+    assert 'Team Alpha' not in result.output
+    recorded_bodies = [request_json(request) for request in vcr.requests]
+    assert rendered_requests == [{'system': body['system'], 'messages': body['messages']} for body in recorded_bodies]
+    assert [message['role'] for message in rendered_requests[-1]['messages']] == snapshot(
+        ['user', 'assistant', 'user', 'system']
+    )
+    assert rendered_requests[-1]['messages'][-2]['content'][-1] == {'text': END_OF_TOOL_RESULTS_TEXT, 'type': 'text'}
+    assert rendered_requests[-1]['messages'][-1] == snapshot(
+        {
+            'role': 'system',
+            'content': [
+                {
+                    'text': """\
+<pyai:context id="agent:sign_off">
+This context has been withdrawn.
+</pyai:context>\
+""",
+                    'type': 'text',
+                }
+            ],
+        }
+    )
+
+
+async def test_a_system_prompt_ahead_of_tool_returns_follows_them(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette
+):
+    """A request that holds a system prompt before its tool returns still sends the `tool_result` blocks first.
+
+    Anthropic rejects a turn whose text comes before the results of the previous turn's tool calls ("tool_use ids
+    were found without tool_result blocks immediately after"). On Claude Sonnet 4.6, which takes no mid-conversation
+    system messages, the prompt becomes sealed `<system>` text in that turn, so it goes after the results.
+    """
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key)))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return 'sunny'  # pragma: no cover
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('What is the weather in Paris?')]),
+        ModelResponse(parts=[ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id='toolu_01')]),
+        ModelRequest(
+            parts=[
+                SystemPromptPart('Answer in French.'),
+                ToolReturnPart('get_weather', 'sunny', tool_call_id='toolu_01'),
+            ]
+        ),
+    ]
+
+    result = await agent.run(message_history=history)
+
+    assert result.output
+    body = single_request_body(vcr)
+    assert [block['type'] for block in body['messages'][-1]['content']] == ['tool_result', 'text']
+    assert body['messages'][-1]['content'][-1]['text'] == '<system verified>Answer in French.</system>'

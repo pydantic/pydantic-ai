@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from types import UnionType
-from typing import Any, ClassVar, Union, cast, get_args, get_origin
+from typing import Any, Union, cast, get_args, get_origin
 
 from pydantic_ai import DeferredToolRequests, ModelResponse, PendingModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.output import OutputSpec
 
@@ -56,22 +56,30 @@ def resumable_output_reason(output: object) -> str | None:
 
 
 class ServingModelRecorder(AbstractCapability[Any]):
-    """Records the model that served a sub-agent run's last request, to cancel a request it left pending.
+    """Records the model that served a sub-agent run's last request, to name it and to cancel a request it left pending.
 
     The model is the one capabilities like `BatchModelRequests` wrapped, so cancelling through it also releases the
-    request from a batch shared with other runs.
+    request from a batch shared with other runs. The names of that request's output tools are recorded too.
     """
 
     # It only observes the request, so it can be added to a sub-agent run under durable execution too.
-    _safe_at_runtime: ClassVar[bool] = True
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     def __init__(self) -> None:
         self.model: Model | None = None
+        self.answered_by: str | None = None
+        """The model that answered the last request, as `<provider_name>:<model_name>` from the response, falling back
+        to the request model's `system` and `model_name`."""
+        self.output_tools: frozenset[str] = frozenset()
 
     async def after_model_request(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        self.model = request_context.model
+        model = self.model = request_context.model
+        # A `FallbackModel` is the request's model whichever of its models answered; the response names that one.
+        self.answered_by = f'{response.provider_name or model.system}:{response.model_name or model.model_name}'
+        self.output_tools = frozenset(tool.name for tool in request_context.model_request_parameters.output_tools)
         return response
 
 

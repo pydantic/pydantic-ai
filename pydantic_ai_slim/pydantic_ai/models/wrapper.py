@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Collection, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar
 
 import anyio
 
@@ -102,12 +102,17 @@ class WrapperModel(Model):
     Does nothing on its own, used as a base class.
     """
 
+    _answers_requests_itself: ClassVar[bool] = False
+
     wrapped: Model
     """The underlying model being wrapped."""
 
-    def __init__(self, wrapped: Model | KnownModelName):
+    def __init__(self, wrapped: Model | KnownModelName | str):
         super().__init__()
         self.wrapped = infer_model(wrapped)
+
+    def _run_scope(self) -> AbstractAsyncContextManager[None]:
+        return self.wrapped._run_scope()
 
     async def __aenter__(self) -> Self:
         if not _is_borrowed(self.wrapped):
@@ -199,7 +204,7 @@ class WrapperModel(Model):
         *,
         instructions: str | None = None,
     ) -> ModelResponse:
-        return await self.wrapped.compact_messages(request_context, instructions=instructions)  # pragma: no cover
+        return await self.wrapped.compact_messages(request_context, instructions=instructions)
 
     @asynccontextmanager
     async def request_stream(
@@ -224,8 +229,10 @@ class WrapperModel(Model):
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
         return self.wrapped.prepare_request(model_settings, model_request_parameters)
 
-    def _warn_if_thinking_overridden(self, layers: Sequence[_SettingsLayer]) -> None:
-        self.wrapped._warn_if_thinking_overridden(layers)
+    def _warn_if_thinking_overridden(
+        self, layers: Sequence[_SettingsLayer], *, suppressed: Collection[str] = frozenset()
+    ) -> None:
+        self.wrapped._warn_if_thinking_overridden(layers, suppressed=suppressed)
 
     def _unified_effort(self, model_settings: ModelSettings | None) -> ThinkingEffort | None:
         return self.wrapped._unified_effort(model_settings)
@@ -242,7 +249,7 @@ class WrapperModel(Model):
 
     @property
     def provider(self) -> Provider[Any] | None:
-        return self.wrapped.provider  # pragma: no cover
+        return self.wrapped.provider
 
     @property
     def model_name(self) -> str:
@@ -265,8 +272,20 @@ class WrapperModel(Model):
         # predicate keeps deciding.
         return self.wrapped.accepts_stateless_artifacts(response, part)
 
+    def accepts_server_state(self, response: ModelResponse) -> bool:
+        return self.wrapped.accepts_server_state(response)
+
+    @property
+    def _rewrite_instructions_outside_prefix(self) -> bool:
+        return self.wrapped._rewrite_instructions_outside_prefix
+
     def _model_for_response(self, response: ModelResponse) -> Model:
         return self.wrapped._model_for_response(response)
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        return self.wrapped._durable_unit_messages(messages, model_settings)
 
     @property
     def model_id(self) -> str:
@@ -297,8 +316,8 @@ class WrapperModel(Model):
         # attribute lookup succeeds and `__getattr__` never forwards.
         return self.wrapped.resolve_cache_retention(model_settings)
 
-    def _start_request_deadline(self, model_settings: ModelSettings | None) -> RequestDeadline | None:
-        return self.wrapped._start_request_deadline(model_settings)
+    def _start_request_deadline(self, model_settings: ModelSettings | None, *, stream: bool) -> RequestDeadline | None:
+        return self.wrapped._start_request_deadline(model_settings, stream=stream)
 
     def _caching_not_enabled(self, model_settings: ModelSettings | None) -> bool:
         # Defined on the base class too, so it must forward explicitly, like `resolve_cache_retention`.

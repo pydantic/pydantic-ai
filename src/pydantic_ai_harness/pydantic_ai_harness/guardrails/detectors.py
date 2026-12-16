@@ -22,33 +22,30 @@ not text, and replacing one with a scrubbed string would change its type, so
 reach for [`for_text`][pydantic_ai_harness.guardrails.detectors.for_text] to
 say what should happen there.
 
-What these cannot do is worth stating. A regex finds a credential because
-credentials have a shape; it does not find a prompt injection, which is
-ordinary language, and it does not understand context.
-
-That last point has a concrete cost for `email`, which matches anything shaped
-like an address because that is all an address is:
-
-```python
-redact_personal_data('git clone git@github.com:pydantic/pydantic-ai.git')
-# -> replaces `git@github.com`, leaving a command that no longer runs
-```
-
-An input guard rewrites the prompt in place, so the model receives the broken
-version. On an agent that handles code or paths, reach for
-`personal_data(only=['us_ssn', 'credit_card', 'iban'])`, or apply the detector
-to the output rather than the prompt. Treat all of these as one cheap layer,
-not as the answer.
+A regex finds a credential because credentials have a shape; it does not find a
+prompt injection, which is ordinary language, and it does not understand context,
+so `email` also matches `git@github.com` in a clone URL. See the guardrails docs
+for narrowing the defaults.
 """
 
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Literal
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ToolReturn
+from pydantic_ai_harness._unicode_fold import (
+    MAX_ADDED_CHARS,
+    FoldMap,
+    adds_past,
+    check_max_added_chars,
+    fold,
+    fold_spans,
+)
 from pydantic_ai_harness.guardrails._shared import GuardrailResult, TextDetector as TextDetector
 from pydantic_ai_harness.guardrails._tool_guardrail import ToolResultInfo
 from pydantic_ai_harness.guardrails._tool_return_text import (
@@ -64,6 +61,12 @@ a backslash and an `n` where the file had a newline. Requiring a real one left t
 private key arrives in a support chat unredacted.
 """
 
+_PEM_BODY = (
+    rf'(?:[A-Za-z0-9+/=\s\\]*?-----END[^-\n]*PRIVATE KEY(?: BLOCK)?-----'
+    rf'|(?:\s|\\+n)*(?:[A-Za-z0-9+/=]+(?:{_NEWLINE})?)+)'
+)
+"""What follows a PEM block's BEGIN line and any header lines: its body when it runs straight to an END marker, or else its body lines alone."""
+
 DEFAULT_SECRET_PATTERNS: Mapping[str, str] = {
     # Vendor key bodies are base64url, whose alphabet includes `_`. A class that
     # stops at `_` redacts half a key and leaves the rest under a label saying it
@@ -78,11 +81,20 @@ DEFAULT_SECRET_PATTERNS: Mapping[str, str] = {
     'slack_app_token': r'\bxapp-\d-[A-Za-z0-9-]{10,}',
     'stripe_key': r'\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}',
     'stripe_webhook_secret': r'\bwhsec_[A-Za-z0-9]{20,}',
-    'google_api_key': r'\bAIza[A-Za-z0-9_-]{35}',
+    # AI Studio has issued `AQ.` keys since May 2026, beside legacy `AIza` keys.
+    # Known ones carry 50 characters after `AQ.`, but Google does not document a
+    # length. The floor keeps a dotted name such as `AQ.average_response_time`
+    # from being taken for a key. The ceiling keeps the scan linear, and the
+    # match must end there, so a longer run is left whole, not half redacted.
+    'google_api_key': r'\b(?:AIza[A-Za-z0-9_-]{35}|AQ\.[A-Za-z0-9_-]{40,200}(?![A-Za-z0-9_-]))',
     'google_oauth_secret': r'\bGOCSPX-[A-Za-z0-9_-]{20,}',
-    'jwt': r'\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}',
-    # A PEM block, terminated or not. The newline after the header is required
-    # so prose naming both markers in one sentence is not swallowed as a key.
+    # A `-` directly before `eyJ` ends the header segment, so a failed match does
+    # not rescan the rest of the token from each `eyJ` in it. A header segment
+    # that contains `-eyJ` is not matched.
+    'jwt': r'\beyJ(?:[A-Za-z0-9_]|-(?!eyJ)){10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}',
+    # A PEM block, terminated or not. The newline after the BEGIN line is
+    # required so prose naming both markers in one sentence is not swallowed as
+    # a key.
     # The optional header lines are RFC 1421 fields (`Proc-Type`, `DEK-Info`),
     # which an encrypted key carries and whose `:` and `,` the body class stops
     # at.
@@ -91,19 +103,42 @@ DEFAULT_SECRET_PATTERNS: Mapping[str, str] = {
     # `only` selects by name: a caller narrowing to private keys would pick the
     # terminated shape, and a key pasted without its END marker -- the usual way
     # one reaches a chat window -- would then pass through unredacted under a
-    # setting that says it is covered. Alternation is ordered, so a complete
-    # block is claimed by the first tail and the second is reached only when no
-    # END marker follows. That tail stops at the first line that is not body,
-    # since running to the end of the input would delete whatever the user wrote
-    # after the key.
+    # setting that says it is covered. Alternation is ordered, so a body that
+    # runs straight to an END marker is claimed by the first tail, and the
+    # second takes the body alone otherwise. That tail stops at the first
+    # character that is not body, since running to the end of the input would
+    # delete whatever the user wrote after the key; it starts past any blank
+    # lines, as the terminated tail does.
+    #
+    # The lines after BEGIN are read one of three ways, in order:
+    #
+    # - With real line breaks and a header line first, the header section --
+    #   every line up to the first blank one -- is taken whole, so a line in it
+    #   that is not a header, or a value quoting an END marker or holding the
+    #   two characters `\n` as a path does, does not end the block. A section
+    #   with no blank line after it, a line in it that starts with an END
+    #   marker, or a BEGIN marker anywhere in it, sends the block to the next
+    #   reading instead.
+    # - Otherwise, each header line runs to the end of its line, or, when no
+    #   real line break follows, to the last escaped one: a key pasted with
+    #   escaped newlines is a single line, so its header lines take everything
+    #   up to that last escaped line break, END marker included. The body after
+    #   them may be empty.
+    # - With no header line, the body follows the BEGIN line.
+    #
+    # A header section stops at every BEGIN marker, so sections read from
+    # different markers never overlap; a header value is read in runs, a
+    # backslash run in one step; and a header line is never split again once
+    # read. So the pattern runs in time linear in its input.
     'private_key': (
-        rf'-----BEGIN[^-\n]*PRIVATE KEY(?: BLOCK)?-----[ \t]*{_NEWLINE}'
-        rf'(?:[A-Za-z-]+: [^\n]*{_NEWLINE})*'
-        rf'(?:[A-Za-z0-9+/=\s\\]*?-----END[^-\n]*PRIVATE KEY(?: BLOCK)?-----'
-        rf'|\s*(?:[A-Za-z0-9+/=]+(?:{_NEWLINE})?)+)'
+        rf'-----BEGIN[^-\n]*PRIVATE KEY(?: BLOCK)?-----[ \t]*'
+        rf'(?:\r?\n(?=[A-Za-z-]+: )'
+        rf'(?:(?!-----(?:BEGIN|END))(?:(?!-----BEGIN)[^\r\n]|\r(?!\n))+\r?\n)++(?=\r?\n){_PEM_BODY}'
+        rf'|{_NEWLINE}(?:[A-Za-z-]+: (?>(?:[^\n\\]|\\++(?!n)|\\++n)*(?:\r?\n|(?<=\\n))))+(?:{_PEM_BODY})?'
+        rf'|{_NEWLINE}{_PEM_BODY})'
     ),
 }
-"""Credential shapes worth redacting, in the order they are applied.
+"""Credential shapes worth redacting, in tie-break order for overlapping matches that start together.
 
 Prefixed and left-anchored on a word boundary, so false positives are rare: a
 prefix is also a substring of ordinary text, and `sk-` without the boundary
@@ -117,8 +152,8 @@ than shipped as a default.
 """
 
 DEFAULT_PII_PATTERNS: Mapping[str, str] = {
-    # Before `credit_card`, whose digit groups would otherwise claim the middle
-    # of a spaced IBAN and label it as a card number. The country code is drawn
+    # A spaced IBAN starts with its country code, before any digit group
+    # `credit_card` could claim, so the merged span is labelled an IBAN. The country code is drawn
     # from the IBAN registry rather than any two letters: the set is closed, and
     # anchoring on it is what keeps a build id or a patent number from reading
     # as an account. Case-insensitive, since the printed form is uppercase but
@@ -165,7 +200,7 @@ DEFAULT_PII_PATTERNS: Mapping[str, str] = {
         r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b'
     ),
 }
-"""Personal data shapes, in the order they are applied.
+"""Personal data shapes, in tie-break order for overlapping matches that start together.
 
 Narrower than the secret set, because these overlap ordinary text. `email`
 matches anything shaped like an address, which includes `git@github.com` in a
@@ -211,18 +246,7 @@ def _compile(
     `only` has dropped that built-in -- would otherwise be judged by a check
     written for different text and silently never match.
     """
-    if only is None:
-        selected = dict(patterns)
-    else:
-        # `only` filters, it does not reorder. Both mappings document an application order
-        # that other patterns depend on -- `iban` before `credit_card` is what stops a spaced
-        # account number being labelled a card -- and building the dict by iterating `only`
-        # handed that order to the caller's argument order instead.
-        requested = set(only)
-        for name in requested:
-            if name not in patterns:
-                raise UserError(f'Unknown pattern {name!r}; available: {sorted(patterns)}.')
-        selected = {name: pattern for name, pattern in patterns.items() if name in requested}
+    selected = dict(patterns) if only is None else _select_only(patterns, only)
     if extra:
         clashes = sorted(set(extra) & set(selected))
         if clashes:
@@ -238,6 +262,18 @@ def _compile(
         (name, re.compile(pattern), None if name in overridden else _VALIDATORS.get(name))
         for name, pattern in selected.items()
     )
+
+
+def _select_only(patterns: Mapping[str, str], only: Iterable[str]) -> dict[str, str]:
+    """The `patterns` named in `only`, in the order of `patterns`; raises on a name it does not have."""
+    # `only` filters, it does not reorder: list order names the placeholder when two
+    # matches start together, and building the dict by iterating `only` would hand that
+    # choice to the caller's argument order instead.
+    requested = set(only)
+    for name in requested:
+        if name not in patterns:
+            raise UserError(f'Unknown pattern {name!r}; available: {sorted(patterns)}.')
+    return {name: pattern for name, pattern in patterns.items() if name in requested}
 
 
 def _require_text(value: object) -> str:
@@ -257,24 +293,99 @@ def _require_text(value: object) -> str:
     return value
 
 
-def _redactor(
-    compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
-) -> TextDetector:
-    """A detector that rewrites every match and allows text with none."""
+def _spans(
+    text: str,
+    folding: tuple[str, FoldMap],
+    pattern: re.Pattern[str],
+    valid: Callable[[str], bool] | None,
+) -> list[tuple[int, int]]:
+    """The spans of `text` that `pattern` validly matches, on `text` itself or on its `folding`.
+
+    Both are searched: folding can remove a boundary a pattern needs, as a zero-width space before a key does.
+    """
+    folded, fold_map = folding
+
+    def found(source: str) -> list[re.Match[str]]:
+        return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
+
+    spans = [m.span() for m in found(text)]
+    if folded != text:
+        spans += [fold_map.source(*m.span()) for m in found(folded)]
+    return spans
+
+
+_Compiled = tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...]
+
+
+def _unscanned(max_added_chars: int) -> GuardrailResult:
+    return GuardrailResult.block(
+        f'Not scanned: NFKC normalization would add over {max_added_chars:,} characters to this text.'
+    )
+
+
+def _redact_once(
+    text: str, compiled: _Compiled, placeholder: str, opaque: list[tuple[int, int]]
+) -> tuple[str, list[tuple[int, int]]]:
+    """`text` with every match on it and its fold merged and replaced, and the placeholders' spans in the result.
+
+    A match overlapping an `opaque` span, a placeholder an earlier pass inserted, is skipped, so a pattern
+    never redacts a placeholder's own text.
+    """
+    folding = fold_spans(text)
+    opaque_starts = [start for start, _ in opaque]
+
+    def clear(start: int, end: int) -> bool:
+        i = bisect_left(opaque_starts, end) - 1
+        return i < 0 or opaque[i][1] <= start
+
+    matches = sorted(
+        (start, rank, end, name)
+        for rank, (name, pattern, valid) in enumerate(compiled)
+        for start, end in _spans(text, folding, pattern, valid)
+        if clear(start, end)
+    )
+    replaced: list[tuple[int, int, str]] = []
+    for start, _, end, name in matches:
+        if replaced and start < replaced[-1][1]:
+            replaced[-1] = (replaced[-1][0], max(replaced[-1][1], end), replaced[-1][2])
+        else:
+            replaced.append((start, end, placeholder.replace('{name}', name)))
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    kept = length = 0
+    edges = sorted([(start, end, None) for start, end in opaque] + replaced, key=lambda edge: edge[0])
+    for start, end, out in edges:
+        parts.append(text[kept:start])
+        length += start - kept
+        piece = text[start:end] if out is None else out
+        parts.append(piece)
+        if piece:
+            spans.append((length, length + len(piece)))
+        length += len(piece)
+        kept = end
+    return ''.join(parts) + text[kept:], spans
+
+
+def _redactor(compiled: _Compiled, placeholder: str, max_added_chars: int) -> TextDetector:
+    """A detector that rewrites every match and allows text with none.
+
+    Every pattern matches the unchanged text, so one redaction cannot hide part of another match. Overlapping
+    matches become one placeholder, named for the earliest, and on a tie for the pattern listed first. The pass
+    repeats on its output, at most once per pattern, so a boundary a placeholder exposes is checked too; the
+    placeholders themselves are never matched again. Text NFKC lengthens by over `max_added_chars` is blocked.
+    """
+    check_max_added_chars(max_added_chars)
 
     def detect(text: object) -> GuardrailResult:
-        text = _require_text(text)
-        cleaned = text
-        for name, pattern, valid in compiled:
-            substitution = placeholder.replace('{name}', name)
-
-            def replace(match: re.Match[str], valid: Callable[[str], bool] | None = valid, out: str = substitution):
-                # A function rather than a template string: `re.sub` reads
-                # backreferences in a replacement, so a placeholder containing
-                # `\g<0>` would re-emit the very text being redacted.
-                return out if valid is None or valid(match.group()) else match.group()
-
-            cleaned = pattern.sub(replace, cleaned)
+        text = cleaned = _require_text(text)
+        if adds_past(text, max_added_chars):
+            return _unscanned(max_added_chars)
+        opaque: list[tuple[int, int]] = []
+        for _ in compiled:
+            redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque)
+            if redacted == cleaned:
+                break
+            cleaned = redacted
         return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
     return detect
@@ -285,20 +396,23 @@ def secret_data(
     only: Iterable[str] | None = None,
     extra: Mapping[str, str] | None = None,
     placeholder: str = _REDACTED,
+    max_added_chars: int = MAX_ADDED_CHARS,
 ) -> TextDetector:
     """Build a detector that rewrites credentials out of text.
 
-    Redacting rather than refusing is the useful default here: an agent that
-    quotes a key back has still done the work, and blocking the answer loses it
-    while leaving the key in the message history either way.
+    It redacts rather than refuses: an agent that quotes a key back has still
+    done the work, and blocking the answer would lose it while leaving the key
+    in the message history. Text NFKC lengthens by over `max_added_chars` is
+    blocked instead.
 
     Args:
         only: Restrict to these names from `DEFAULT_SECRET_PATTERNS`.
         extra: Additional `name -> regex` patterns to include.
         placeholder: What each match is replaced with. `{name}` in it becomes
             the pattern that matched, so a redaction says what it removed.
+        max_added_chars: How many characters NFKC normalization may add before the text is blocked unscanned.
     """
-    return _redactor(_compile(DEFAULT_SECRET_PATTERNS, only, extra), placeholder)
+    return _redactor(_compile(DEFAULT_SECRET_PATTERNS, only, extra), placeholder, max_added_chars)
 
 
 def personal_data(
@@ -306,6 +420,7 @@ def personal_data(
     only: Iterable[str] | None = None,
     extra: Mapping[str, str] | None = None,
     placeholder: str = _REDACTED,
+    max_added_chars: int = MAX_ADDED_CHARS,
 ) -> TextDetector:
     """Build a detector that rewrites personal data out of text.
 
@@ -317,7 +432,7 @@ def personal_data(
     [`secret_data`][pydantic_ai_harness.guardrails.detectors.secret_data],
     over `DEFAULT_PII_PATTERNS`.
     """
-    return _redactor(_compile(DEFAULT_PII_PATTERNS, only, extra), placeholder)
+    return _redactor(_compile(DEFAULT_PII_PATTERNS, only, extra), placeholder, max_added_chars)
 
 
 redact_secrets = secret_data()
@@ -327,12 +442,41 @@ redact_personal_data = personal_data()
 """`personal_data()` with every default pattern, for the common case."""
 
 
+def _keyword_patterns(
+    terms: tuple[str, ...], *, whole_words: bool, flags: int
+) -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    """The raw keywords, their non-empty folds, and only the folds that differ from the keyword.
+
+    Raw keywords match the raw text, so one made of hidden characters still finds them; folded keywords
+    match the folded text, so hiding or widening a keyword's letters does not dodge it. Text that is its
+    own fold needs only the folds that differ, since the raw pass covers the rest.
+    """
+
+    def compile_keyword(keyword: str) -> re.Pattern[str]:
+        # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
+        # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
+        # silently inert.
+        return re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
+
+    folds = [(term, fold(term)) for term in terms]
+    return (
+        tuple(map(compile_keyword, terms)),
+        tuple(compile_keyword(folded) for _, folded in folds if folded),
+        tuple(compile_keyword(folded) for term, folded in folds if folded and folded != term),
+    )
+
+
+def _first_match(patterns: Iterable[re.Pattern[str]], text: str) -> re.Match[str] | None:
+    return next((match for pattern in patterns if (match := pattern.search(text))), None)
+
+
 def blocked_keywords(
     keywords: Iterable[str],
     *,
     case_sensitive: bool = False,
     whole_words: bool = False,
     message: str | None = None,
+    max_added_chars: int = MAX_ADDED_CHARS,
 ) -> TextDetector:
     """Build a detector that refuses text containing any of `keywords`.
 
@@ -345,6 +489,7 @@ def blocked_keywords(
         message: The refusal text. The default names the keyword that matched,
             which is useful to an operator and visible to the model, so pass
             something neutral when the list itself is sensitive.
+        max_added_chars: How many characters NFKC normalization may add before the text is blocked unscanned.
     """
     if isinstance(keywords, str):
         raise UserError(
@@ -355,23 +500,21 @@ def blocked_keywords(
     terms = tuple(keywords)
     if any(not keyword for keyword in terms):
         raise UserError('blocked_keywords() was given an empty keyword, which would match every input.')
-    compiled = tuple(
-        # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
-        # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
-        # silently inert.
-        re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
-        for keyword in terms
-    )
-    if not compiled:
+    if not terms:
         raise UserError('blocked_keywords() was given no keywords, so it would never match anything.')
+
+    check_max_added_chars(max_added_chars)
+    raw, folded_terms, changed_terms = _keyword_patterns(terms, whole_words=whole_words, flags=flags)
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
-        for pattern in compiled:
-            match = pattern.search(text)
-            if match:
-                return GuardrailResult.block(message or f'Blocked term: {match.group()!r}.')
-        return GuardrailResult.allow()
+        if adds_past(text, max_added_chars):
+            return _unscanned(max_added_chars)
+        folded = fold(text)
+        match = _first_match(raw, text) or _first_match(changed_terms if folded == text else folded_terms, folded)
+        return (
+            GuardrailResult.block(message or f'Blocked term: {match.group()!r}.') if match else GuardrailResult.allow()
+        )
 
     return detect
 
@@ -432,30 +575,7 @@ def for_tool_result_text(
                 )
             return verdict
         if _is_text_tool_return(result):
-            # `ToolReturn`'s type parameter does not type `return_value`, so the guard cannot narrow it.
-            assert isinstance(result.return_value, str)
-            verdict = detector(result.return_value)
-            if verdict.action not in ('allow', 'replace'):
-                return verdict
-            return_value = verdict.replacement if verdict.action == 'replace' else result.return_value
-            if not isinstance(return_value, str):
-                raise UserError(
-                    'A text detector used with for_tool_result_text() must replace a tool result with text.'
-                )
-
-            content_verdict, content = _detect_tool_return_content(detector, result.content)
-            if content_verdict is not None:
-                return content_verdict
-
-            if verdict.action == 'replace' or content is not None:
-                return GuardrailResult.replace(
-                    replace(
-                        result,
-                        return_value=return_value,
-                        content=result.content if content is None else content,
-                    )
-                )
-            return GuardrailResult.allow()
+            return _tool_return_verdict(detector, result)
         if on_other == 'allow':
             return GuardrailResult.allow()
         raise UserError(
@@ -464,3 +584,32 @@ def for_tool_result_text(
         )
 
     return guard
+
+
+def _tool_return_verdict(detector: TextDetector, result: ToolReturn[str]) -> GuardrailResult:
+    """Run `detector` over a `ToolReturn`'s string `return_value` and its `content`.
+
+    The `ToolReturn` is rebuilt when either changed.
+    """
+    # `ToolReturn`'s type parameter does not type `return_value`, so the guard cannot narrow it.
+    assert isinstance(result.return_value, str)
+    verdict = detector(result.return_value)
+    if verdict.action not in ('allow', 'replace'):
+        return verdict
+    return_value = verdict.replacement if verdict.action == 'replace' else result.return_value
+    if not isinstance(return_value, str):
+        raise UserError('A text detector used with for_tool_result_text() must replace a tool result with text.')
+
+    content_verdict, content = _detect_tool_return_content(detector, result.content)
+    if content_verdict is not None:
+        return content_verdict
+
+    if verdict.action == 'replace' or content is not None:
+        return GuardrailResult.replace(
+            replace(
+                result,
+                return_value=return_value,
+                content=result.content if content is None else content,
+            )
+        )
+    return GuardrailResult.allow()

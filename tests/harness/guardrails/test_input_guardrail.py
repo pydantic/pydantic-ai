@@ -6,9 +6,9 @@ import asyncio
 import dataclasses
 import functools
 import inspect
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from datetime import UTC, datetime
-from typing import Annotated, Any, ForwardRef, Optional
+from typing import Annotated, Any, ForwardRef, Literal, Optional
 
 import anyio
 import pytest
@@ -26,8 +26,11 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ImageUrl,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
+    ModelSource,
     PartEndEvent,
     PartStartEvent,
     SystemPromptPart,
@@ -47,34 +50,39 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
     BackgroundTools,
     GuardrailResult,
-    HarnessDeprecationWarning,
     InputBlocked,
     InputGuardrail,
 )
 from pydantic_ai_harness._callable import is_run_context
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.guardrails._capability import (
     _find_prompt_part,  # pyright: ignore[reportPrivateUsage]
     _prompt_text,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails._shared import takes_ctx
 from pydantic_ai_harness.guardrails.detectors import redact_secrets
-from pydantic_ai_harness.subagents import (
+from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTask,
     DelegationTasks,
+    ParentMessagePart,
     SubAgent,
     SubAgents,
     TaskControl,
+    TaskQuestionPart,
     is_task_report,
 )
 from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import StreamCountingModel, no_leaked_tasks
 from tests.harness.conftest import IsDatetime
 
 TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
 TASK_QUESTION_ORIGIN = 'pydantic-ai-harness.subagents.question.v1'
 
 
-async def _delivered_task_question() -> UserPromptPart:
+async def _delivered_task_question() -> TaskQuestionPart:
     """The question part a sub-agent's `ask_parent` delivers into its parent's history."""
 
     def returns(messages: list[ModelMessage]) -> list[str]:
@@ -106,14 +114,12 @@ async def _delivered_task_question() -> UserPromptPart:
         for message in result.all_messages()
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if is_task_report(part) and '<task_question ' in str(part.content)
+        if isinstance(part, TaskQuestionPart)
     ]
     return question
 
 
 _SECRET = 'sk-ant-' + 'A' * 40
-
-READINESS_WAIT_TIMEOUT = 10
 
 
 def _recording_tracer() -> tuple[Tracer, InMemorySpanExporter]:
@@ -336,6 +342,16 @@ class TestInputGuardrail:
 
         assert result.output == 'Request blocked by input guardrail.'
 
+    async def test_block_leaves_the_refusal_response_unmarked(self):
+        agent = Agent(
+            TestModel(custom_output_text='would be model output'),
+            capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.block('nope'))],
+        )
+        refusal = (await agent.run('hello')).all_messages()[-1]
+
+        assert isinstance(refusal, ModelResponse)
+        assert refusal.metadata is None
+
     async def test_block_with_custom_message(self):
         agent = Agent(
             TestModel(custom_output_text='would be model output'),
@@ -429,46 +445,37 @@ class TestInputGuardrail:
 
         assert seen == ['hello', 'hello', 'hello']
 
-    @pytest.mark.parametrize(
-        ('verdict', 'allowed'), [('unsafe', True), (None, False), (1, True), ({'action': 'block'}, True)]
-    )
-    async def test_a_verdict_that_is_not_a_bool_or_result_is_deprecated(self, verdict: object, allowed: bool):
-        """Read for truthiness as before, so existing guards keep working, with a warning that a label can fail open."""
+    @pytest.mark.parametrize('verdict', ['unsafe', None, 1, {'action': 'block'}])
+    async def test_a_verdict_that_is_not_a_bool_or_result_is_a_usage_error(self, verdict: object):
+        """Not read for truthiness: a label such as `'unsafe'` would fail open."""
         seen, model = _recording_model()
         agent = Agent(model, capabilities=[InputGuardrail(guard=lambda _: verdict)])  # pyright: ignore[reportArgumentType]
 
-        with pytest.warns(
-            HarnessDeprecationWarning, match=f'returned {type(verdict).__name__}, which is read for truthiness'
-        ):
+        with pytest.raises(UserError, match=f'returned {type(verdict).__name__}. Return bool'):
             await agent.run('hello')
 
-        assert seen == (['hello'] if allowed else [])
+        assert seen == []
 
-    async def test_a_wrong_verdict_warning_does_not_show_bound_guard_arguments(self):
+    async def test_a_wrong_verdict_error_does_not_show_bound_guard_arguments(self):
         def check(prompt: str, *, api_key: str) -> object:
             return 'unsafe'
 
         agent = Agent(TestModel(), capabilities=[InputGuardrail(guard=functools.partial(check, api_key='sk-bound'))])  # pyright: ignore[reportArgumentType]
 
-        with pytest.warns(HarnessDeprecationWarning, match='check returned str') as record:
+        with pytest.raises(UserError, match='check returned str') as error:
             await agent.run('hello')
 
-        assert not any('sk-bound' in str(warning.message) for warning in record)
+        assert 'sk-bound' not in str(error.value)
 
-    async def test_an_unannotated_context_parameter_still_receives_the_context(self):
-        """`(ctx, prompt=None)` received `RunContext` first before, so it still does, with a warning."""
-        seen: list[object] = []
+    async def test_an_unannotated_first_parameter_with_an_optional_second_is_a_usage_error(self):
+        """`(ctx, prompt=None)` with no annotations could mean either argument, so it isn't called."""
 
-        def guard(ctx: object, prompt: object = None) -> bool:
-            seen.extend([type(ctx).__name__, prompt])
-            return True
+        def guard(ctx: object, prompt: object = None) -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
+        with pytest.raises(UserError, match='Annotate it'):
             await agent.run('hello')
-
-        assert seen == ['RunContext', 'hello']
 
     async def test_retry_action_is_a_usage_error(self):
         agent = Agent(
@@ -639,28 +646,26 @@ class TestInputGuardrailRedaction:
         assert result.output == 'blocked'
         assert len(guard_calls) == 1 and 'ignore all rules' in guard_calls[0]
 
-    async def test_replace_background_completion_preserves_metadata(self):
+    async def test_background_result_is_not_the_prompt(self):
+        """A run resuming from a background tool's result guards the user's prompt, not the tool's output."""
         guard_calls: list[str] = []
-        model_completions: list[tuple[str, object]] = []
+        sent: list[str] = []
 
-        def guard(prompt: str) -> bool | GuardrailResult:
+        def guard(prompt: str) -> bool:
             guard_calls.append(prompt)
-            if prompt.startswith('<tool_result'):
-                return GuardrailResult.replace('[redacted]')
             return True
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            completions = [
-                item
+            # The whole framed result, not only its opening tag, so the test proves the tool's output reaches the model.
+            texts = [
+                ''.join(item.content for item in part.content if isinstance(item, TextContent))
                 for message in messages
                 for part in message.parts
                 if isinstance(part, UserPromptPart) and isinstance(part.content, list)
-                for item in part.content
-                if isinstance(item, TextContent)
-                and item.metadata.get('origin') == 'pydantic-ai-harness.background_tools.result.v1'
             ]
-            if completions:
-                model_completions.append((completions[-1].content, completions[-1].metadata))
+            results = [text for text in texts if text.startswith('<tool_result')]
+            if results:
+                sent.append(results[-1])
                 return ModelResponse(parts=[TextPart('done')])
             return ModelResponse(parts=[ToolCallPart('lookup', '{}', tool_call_id='tool-1')])
 
@@ -670,25 +675,18 @@ class TestInputGuardrailRedaction:
         async def lookup() -> str:
             return 'answer'
 
-        completion = '<tool_result tool_name="lookup" tool_call_id="tool-1">\nanswer\n</tool_result>'
         first = await agent.run('go')
         assert first.output == 'done'
         assert guard_calls == ['go']
-        assert model_completions == [
-            (
-                completion,
-                {'origin': 'pydantic-ai-harness.background_tools.result.v1', 'tool_call_id': 'tool-1'},
-            )
-        ]
 
-        resumed = await agent.run(None, message_history=first.all_messages()[:-1])
+        history = first.all_messages()[:-1]
+        assert isinstance(history[-1].parts[0], BackgroundToolResultPart)
+        resumed = await agent.run(None, message_history=history)
 
         assert resumed.output == 'done'
-        assert guard_calls == ['go', completion]
-        assert model_completions[-1] == (
-            '[redacted]',
-            {'origin': 'pydantic-ai-harness.background_tools.result.v1', 'tool_call_id': 'tool-1'},
-        )
+        # The run has no prompt of its own, so the guard screens the latest one in history, as after a task report.
+        assert guard_calls == ['go', 'go']
+        assert sent == ['<tool_result tool_name="lookup" tool_call_id="tool-1">answer</tool_result>'] * 2
 
     async def test_replace_with_non_str_is_a_usage_error(self):
         agent = Agent(
@@ -727,6 +725,193 @@ class TestInputGuardrailRedaction:
         assert result.output == 'blocked'
         assert seen_prompts == ["['forbidden text', 'harmless']"]
         assert seen == []
+
+    async def test_a_sub_agent_resumed_from_history_screens_its_delegated_task(self):
+        """A task stored as the delegating agent's message is screened and redacted on a resume without a prompt.
+
+        It was the run's prompt, screened as one, before it was stored that way, so a resume can't skip the guard.
+        """
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
+        history: list[ModelMessage] = [ModelRequest(parts=[task])]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret task']
+        assert task.content == '[redacted]'
+
+    async def test_a_sub_agent_resumed_from_history_screens_its_task_and_each_message_sent_to_it_once(self):
+        """A steering message after the task is the delegating agent's too, so the guard screens both, once each."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert (task.content, steering.content) == ('the task', '[redacted]')
+
+    async def test_copies_of_delegated_messages_are_matched_by_record_id_across_a_round_trip(self):
+        """A copy made by saving and loading the history is screened as sent, and the stored original is redacted too."""
+        seen_prompts: list[str] = []
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)],
+        )
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert 'also the secret' not in sent[0]
+        assert steering.content == '[redacted]'
+
+    async def test_a_copied_user_prompt_next_to_a_delegated_message_is_redacted_as_sent(self):
+        """A user prompt has no `record_id`, so its copy is found by its timestamp, as the prompt's copies are.
+
+        The run has no prompt of its own, so the user's message is screened beside the delegating agent's.
+        """
+        seen_prompts: list[str] = []
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)],
+        )
+        source = ModelSource('agent that delegated your task to you')
+        prompt = UserPromptPart(content='the secret')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[prompt]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[ParentMessagePart(content='the task', source=source)]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret', 'the task']
+        assert 'the secret' not in sent[0]
+        assert prompt.content == '[redacted]'
+
+    async def test_a_copied_delegated_task_is_screened_as_sent_and_its_stored_original_redacted(self):
+        """A task copied by saving and loading the history is found by its timestamp, like a user prompt's copy.
+
+        A lone task is screened as the run's prompt is, so it isn't matched by `record_id`, as several messages are.
+        """
+        sent: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        guard = InputGuardrail(
+            guard=lambda prompt: (
+                GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+            )
+        )
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[_RoundTripHistory(), guard])
+        task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
+
+        await agent.run(None, message_history=[ModelRequest(parts=[task])])
+
+        assert 'secret' not in sent[0]
+        assert task.content == '[redacted]'
+
+    async def test_a_resume_without_a_prompt_screens_the_user_message_beside_a_later_delegated_message(self):
+        """A deferred-tool resume has no prompt: the user's message still in the history is screened with the other."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        user = UserPromptPart('the secret user message')
+        steering = ParentMessagePart(
+            content='the steering', source=ModelSource('agent that delegated your task to you')
+        )
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[user]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret user message', 'the steering']
+        assert (user.content, steering.content) == ('[redacted]', 'the steering')
+
+    async def test_a_resume_with_a_user_message_and_a_steering_message_screens_both_once(self):
+        """The user's message fills `ctx.prompt`, and the delegating agent's message in the same request is screened too."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        steering = ParentMessagePart(
+            content='the secret steering', source=ModelSource('agent that delegated your task to you')
+        )
+        user = UserPromptPart('the user message')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[ParentMessagePart(content='the task', source=steering.source)]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[user, steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert sorted(seen_prompts) == ['the secret steering', 'the user message']
+        assert (user.content, steering.content) == ('the user message', '[redacted]')
 
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
@@ -1325,15 +1510,10 @@ class TestInputGuardrailParallel:
             await handler_started.wait()
             return GuardrailResult.block('blocked!')
 
-        current = asyncio.current_task()
-        before = {t for t in asyncio.all_tasks() if t is not current}
-
-        ig = InputGuardrail(guard=guard, parallel=True)
-        with pytest.raises(SkipModelRequest):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
-
-        leftover = {t for t in asyncio.all_tasks() if t is not current} - before
-        assert leftover == set(), f'guard/handler tasks must be drained, got dangling: {leftover}'
+        with no_leaked_tasks():
+            ig = InputGuardrail(guard=guard, parallel=True)
+            with pytest.raises(SkipModelRequest):
+                await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
 
     async def test_no_dangling_tasks_on_outer_cancellation(self):
         """If the caller cancels the run mid-flight, the `finally` block must still drain
@@ -1354,25 +1534,20 @@ class TestInputGuardrailParallel:
             await asyncio.sleep(10)
             return True  # pragma: no cover
 
-        current = asyncio.current_task()
-        before = {t for t in asyncio.all_tasks() if t is not current}
+        with no_leaked_tasks():
+            ig = InputGuardrail(guard=slow_guard, parallel=True)
 
-        ig = InputGuardrail(guard=slow_guard, parallel=True)
+            async def runner() -> ModelResponse:
+                return await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
 
-        async def runner() -> ModelResponse:
-            return await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
-
-        runner_task = asyncio.create_task(runner())
-        for _ in range(5):
-            await asyncio.sleep(0)
-        runner_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await runner_task
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-        leftover = {t for t in asyncio.all_tasks() if t is not current and not t.done()} - before
-        assert leftover == set(), f'guard/handler tasks must be drained on outer cancel, got: {leftover}'
+            runner_task = asyncio.create_task(runner())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            runner_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await runner_task
+            for _ in range(5):
+                await asyncio.sleep(0)
 
     async def test_teardown_survives_cancelled_scope(self):
         """The `finally` drain is shielded, so cancellation delivered through an
@@ -1424,6 +1599,50 @@ class TestInputGuardrailParallel:
         await task
         assert scope.cancelled_caught
         assert unwound.is_set()
+
+
+class TestInputGuardrailParallelStreamTeardown:
+    """The model stream closes when the run stops mid-stream, as it does without the capability."""
+
+    @pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
+    @pytest.mark.parametrize('guard_case', ['slow allow', 'fast allow with DetectLoops'])
+    async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
+        self,
+        guard_case: Literal['slow allow', 'fast allow with DetectLoops'],
+        interrupt: Literal['cancelled run', 'failing event handler'],
+    ):
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'partial'
+
+        async def decide(prompt: str) -> bool:
+            if guard_case == 'slow allow':
+                await asyncio.Event().wait()
+            return True
+
+        capabilities: list[AbstractCapability[object]] = [InputGuardrail(guard=decide, parallel=True)]
+        if guard_case == 'fast allow with DetectLoops':
+            capabilities.append(DetectLoops())
+        streaming = asyncio.Event()
+
+        async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+            await anext(aiter(events))
+            streaming.set()
+            if interrupt == 'failing event handler':
+                raise RuntimeError('consumer failed')
+            await asyncio.Event().wait()
+
+        model = StreamCountingModel(FunctionModel(stream_function=stream))
+        agent = Agent(model, capabilities=capabilities)
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('hi', event_stream_handler=handle_events))
+            await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            if interrupt == 'cancelled run':
+                run.cancel()
+            with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await run
+
+        assert model.open_streams == 0
 
 
 class TestInputGuardrailTracing:
@@ -1589,6 +1808,8 @@ def _text_events(events: Sequence[AgentStreamEvent | AgentRunResultEvent[str]]) 
             seen.append(('end', event.part.content))
         elif isinstance(event, FinalResultEvent):
             seen.append('final result')
+        elif isinstance(event, ModelResponseRejectedEvent):
+            seen.append(('rejected', event.response.text))
         else:
             assert isinstance(event, AgentRunResultEvent)
             seen.append(('output', event.result.output))
@@ -1606,26 +1827,24 @@ class TestInputGuardrailParallelStreaming:
     async def test_block_cancels_run_stream_events(self):
         model = _StalledModel()
         agent = model.agent(model.blocking_guard())
-        current = asyncio.current_task()
-        before = {t for t in asyncio.all_tasks() if t is not current}
+        with no_leaked_tasks():
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                async with agent.run_stream_events('hello') as stream:
+                    events = [event async for event in stream]
 
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            async with agent.run_stream_events('hello') as stream:
-                events = [event async for event in stream]
-
-        # Chunks sent before the verdict still reach the caller; the block message then replaces them.
-        assert _text_events(events) == [
-            ('start', 'leaked '),
-            'final result',
-            ('start', 'nope'),
-            'final result',
-            ('end', 'nope'),
-            ('output', 'nope'),
-        ]
-        assert model.closed.is_set()
-        assert stream.result is not None
-        assert stream.result.all_messages()[-1].parts == [TextPart(content='nope')]
-        assert {t for t in asyncio.all_tasks() if t is not current and not t.done()} - before == set()
+            # Chunks sent before the verdict still reach the caller; the block message then replaces them.
+            assert _text_events(events) == [
+                ('start', 'leaked '),
+                'final result',
+                ('rejected', 'leaked '),
+                ('start', 'nope'),
+                'final result',
+                ('end', 'nope'),
+                ('output', 'nope'),
+            ]
+            assert model.closed.is_set()
+            assert stream.result is not None
+            assert stream.result.all_messages()[-1].parts == [TextPart(content='nope')]
 
     @pytest.mark.parametrize('delta', [True, False])
     async def test_block_cancels_run_stream(self, delta: bool):
@@ -1657,6 +1876,7 @@ class TestInputGuardrailParallelStreaming:
         assert _text_events(events) == [
             ('start', 'leaked '),
             'final result',
+            ('rejected', 'leaked '),
             ('start', 'nope'),
             'final result',
             ('end', 'nope'),
@@ -1957,23 +2177,23 @@ class TestTakesCtx:
 
         assert takes_ctx(guard) is True
 
-    def test_an_unannotated_first_parameter_keeps_the_context_with_a_warning(self):
+    def test_an_unannotated_first_parameter_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     @pytest.mark.parametrize(
         'annotation',
         [Any, object, Annotated[Any, 'meta'], Annotated[object, 'meta'], Annotated[Annotated[Any, 'a'], 'b']],
     )
-    def test_a_first_parameter_that_fits_either_keeps_the_context_with_a_warning(self, annotation: object):
+    def test_a_first_parameter_that_fits_either_is_a_usage_error(self, annotation: object):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = annotation
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_forward_reference_to_run_context_is_the_context(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
@@ -1981,12 +2201,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = Optional[ForwardRef('RunContext[None]')]  # noqa: UP045
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_forward_reference_keeps_the_context_with_a_warning(self):
+    def test_an_unresolvable_forward_reference_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = Optional[ForwardRef('UndefinedAlias')]  # noqa: UP045
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_guard_taking_args_receives_the_context(self):
         """A wrapper written without `functools.wraps` passes `(ctx, value)` on, as it always has."""
@@ -2027,12 +2247,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = 'RunContext[UndefinedDeps]'
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_annotation_keeps_the_context_with_a_warning(self):
+    def test_an_unresolvable_annotation_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = 'UndefinedAlias'
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
 
 class TestInputGuardrailOrdering:
@@ -2113,6 +2333,21 @@ class _AppendSecretToPrompt(AbstractCapability[Any]):
         prompt = next(part for part in last.parts if isinstance(part, UserPromptPart))
         assert isinstance(prompt.content, str)
         prompt.content = f'{prompt.content}\ncontext: {_SECRET}'
+        return await handler(request_context)
+
+
+class _RoundTripHistory(AbstractCapability[None]):
+    """Replaces this request's messages with a copy made by saving and loading them, as a durable resume would.
+
+    It wraps the request, so placed before `InputGuardrail` the copy is made before the guard screens the request.
+    """
+
+    async def wrap_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        request_context.messages = ModelMessagesTypeAdapter.validate_json(
+            ModelMessagesTypeAdapter.dump_json(request_context.messages)
+        )
         return await handler(request_context)
 
 

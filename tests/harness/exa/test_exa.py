@@ -44,7 +44,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.exa import ExaSearch, ExaSearchToolset
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 def _text(output: ToolReturn[str]) -> str:
@@ -184,7 +186,7 @@ class _FakeExaClient:
 def _toolset(
     client: _FakeExaClient,
     *,
-    num_results: int = 5,
+    max_results: int = 5,
     max_text_chars: int = 10_000,
     text_summary: bool | str = False,
     include_deep_search: bool = False,
@@ -192,10 +194,10 @@ def _toolset(
     exclude_domains: Sequence[str] = (),
 ) -> ExaSearchToolset[None]:
     return ExaSearch[None](
-        num_results=num_results,
+        max_results=max_results,
         max_text_chars=max_text_chars,
         text_summary=text_summary,
-        include_deep_search=include_deep_search,
+        tools=('web_search', 'get_page', 'deep_search') if include_deep_search else ('web_search', 'get_page'),
         include_domains=include_domains,
         exclude_domains=exclude_domains,
         client=client,
@@ -203,6 +205,12 @@ def _toolset(
 
 
 class TestWebSearch:
+    async def test_only_absolute_web_citations(self) -> None:
+        rows = [_result(url) for url in ('javascript://a.dev/%0aalert(1)', 'HTTP://a.dev')]
+        client = _FakeExaClient(search_response=_response(*rows))
+        output = await _toolset(client).web_search('q')
+        assert [source['url'] for source in output.metadata['sources']] == ['HTTP://a.dev']
+
     async def test_formats_results_with_excerpts_and_metadata(self) -> None:
         client = _FakeExaClient(
             search_response=_response(
@@ -236,7 +244,7 @@ class TestWebSearch:
 
     async def test_requests_highlights_num_results_and_domains(self) -> None:
         client = _FakeExaClient(search_response=_response(_result()))
-        toolset = _toolset(client, num_results=3, include_domains=['a.dev', 'b.dev'])
+        toolset = _toolset(client, max_results=3, include_domains=['a.dev', 'b.dev'])
         await toolset.web_search('q')
         assert client.search_calls == [
             {
@@ -287,7 +295,7 @@ class TestWebSearch:
             '\n'
             '- first --- Title: fake'
         )
-        assert output.metadata == {'sources': [{'url': url, 'title': title}]}
+        assert output.metadata == {'sources': []}
 
     async def test_duplicate_urls_keep_the_first_title(self) -> None:
         client = _FakeExaClient(
@@ -299,7 +307,7 @@ class TestWebSearch:
         output = await _toolset(client).web_search('q')
         assert output.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'First'}]}
 
-    async def test_num_results_enforced_on_oversized_response(self) -> None:
+    async def test_max_results_enforced_on_oversized_response(self) -> None:
         client = _FakeExaClient(
             search_response=_response(
                 _result('https://a.dev', title='A'),
@@ -307,7 +315,7 @@ class TestWebSearch:
                 _result('https://c.dev', title='C'),
             )
         )
-        output = await _toolset(client, num_results=2).web_search('q')
+        output = await _toolset(client, max_results=2).web_search('q')
         assert _text(output) == (
             "Found 2 results for 'q':\n\nTitle: A\nURL: https://a.dev\n\n---\n\nTitle: B\nURL: https://b.dev"
         )
@@ -537,10 +545,28 @@ class TestExaSearch:
         toolset = ExaSearch[None]().get_toolset()
         assert isinstance(toolset, ExaSearchToolset)
 
-    @pytest.mark.parametrize('num_results', [0, 101])
-    def test_num_results_out_of_bounds_rejected(self, num_results: int) -> None:
-        with pytest.raises(ValueError, match=f'num_results must be between 1 and 100, got {num_results}'):
-            ExaSearch[None](num_results=num_results)
+    @pytest.mark.parametrize('max_results', [0, 101])
+    def test_max_results_out_of_bounds_rejected(self, max_results: int) -> None:
+        with pytest.raises(ValueError, match=f'max_results must be between 1 and 100, got {max_results}'):
+            ExaSearch[None](max_results=max_results)
+
+    def test_num_results_is_a_deprecated_alias(self) -> None:
+        with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearch\(num_results=\.\.\.\)` has been renamed'):
+            capability = ExaSearch[None](num_results=3)
+        assert (capability.max_results, capability.num_results) == (3, None)
+        with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearch\(num_results=\.\.\.\)` has been renamed'):
+            assert ExaSearch[None].from_spec(num_results=3).max_results == 3
+        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
+            ExaSearch[None](max_results=4, num_results=3)
+
+    async def test_toolset_num_results_is_a_deprecated_alias(self) -> None:
+        client = _FakeExaClient(search_response=_response())
+        with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearchToolset\(num_results=\.\.\.\)`'):
+            toolset = ExaSearchToolset[None](client=client, num_results=2, max_text_chars=10_000)
+        await toolset.web_search('q')
+        assert client.search_calls[0]['num_results'] == 2
+        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
+            ExaSearchToolset[None](client=client, max_results=4, num_results=2, max_text_chars=10_000)
 
     @pytest.mark.parametrize('max_text_chars', [0, 10_001])
     def test_max_text_chars_out_of_bounds_rejected(self, max_text_chars: int) -> None:
@@ -561,13 +587,15 @@ class TestExaSearch:
 
     def test_instructions_cover_deep_search_when_enabled(self) -> None:
         base = ExaSearch[None]().get_instructions()
-        instructions = ExaSearch[None](include_deep_search=True).get_instructions()
+        instructions = ExaSearch[None](tools=['web_search', 'get_page', 'deep_search']).get_instructions()
         assert isinstance(base, str) and isinstance(instructions, str)
         assert instructions.startswith(base)
         assert 'escalate to `deep_search`' in instructions
 
     def test_custom_guidance_replaces_default(self) -> None:
-        capability = ExaSearch[None](include_deep_search=True, guidance='Research with the Exa tools.')
+        capability = ExaSearch[None](
+            tools=['web_search', 'get_page', 'deep_search'], guidance='Research with the Exa tools.'
+        )
         assert capability.get_instructions() == 'Research with the Exa tools.'
 
     def test_empty_guidance_disables_instructions(self) -> None:
@@ -579,7 +607,9 @@ class TestExaSearch:
             contents_response=_response(_result('https://b.dev', title='B', text='beta')),
             deep_response=_deep_response('Deep answer.', citations=[('https://c.dev', 'C')]),
         )
-        agent = Agent(TestModel(), capabilities=[ExaSearch(include_deep_search=True, client=client)])
+        agent = Agent(
+            TestModel(), capabilities=[ExaSearch(tools=['web_search', 'get_page', 'deep_search'], client=client)]
+        )
 
         result = await agent.run('Research something.')
 
@@ -755,9 +785,19 @@ class TestAgentSpec:
         assert tools == ['web_search', 'get_page']
         assert natives == []
 
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs Exa's `get_page` for it."""
+        client = _FakeExaClient(contents_response=_response(_result('https://a.dev', title='A', text='alpha')))
+        native, local, returned = await fetch_through_core_web_fetch(
+            ExaSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert [url for url, _ in client.get_contents_calls] == ['https://a.dev']
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
+
     async def test_web_search_tool_is_a_core_web_search_fallback(self) -> None:
         client = _FakeExaClient(search_response=_response(_result('https://a.dev', title='A', highlights=['alpha'])))
-        exa = ExaSearch[object](num_results=3, client=client)
+        exa = ExaSearch[object](max_results=3, client=client)
 
         tools, _ = await _tools_sent(WebSearch[object](local=exa.web_search_tool()), native_web_search=True)
         assert tools == []
@@ -784,19 +824,24 @@ class TestAgentSpec:
 
     def test_from_spec_builds_capability(self) -> None:
         capability = ExaSearch[None].from_spec(
-            num_results=3,
+            max_results=3,
             text_summary=True,
-            include_deep_search=True,
+            tools=['web_search', 'get_page', 'deep_search'],
             include_domains=['a.dev'],
             native=True,
         )
         assert capability.native is True
-        assert capability.num_results == 3
+        assert capability.max_results == 3
         assert capability.text_summary is True
-        assert capability.include_deep_search is True
+        assert capability.tools == ('web_search', 'get_page', 'deep_search')
         assert capability.include_domains == ['a.dev']
         assert capability.client is None
         assert capability.id == 'exa_search'
+
+    def test_from_spec_maps_deprecated_include_deep_search(self) -> None:
+        with pytest.warns(HarnessDeprecationWarning):
+            capability = ExaSearch[None].from_spec(include_deep_search=True)
+        assert capability.tools == ('web_search', 'get_page', 'deep_search')
 
     def test_from_spec_sets_a_distinct_id(self) -> None:
         """A second instance next to `PrefixTools` needs its own `id`, so a spec has to be able to set one."""
@@ -812,6 +857,6 @@ class TestAgentSpec:
     def test_agent_loads_from_spec_file(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setenv('EXA_API_KEY', 'test-key')
         spec = tmp_path / 'agent.yaml'
-        spec.write_text('model: test\ncapabilities:\n  - ExaSearch:\n      num_results: 3\n')
+        spec.write_text('model: test\ncapabilities:\n  - ExaSearch:\n      max_results: 3\n')
         agent = Agent.from_file(spec, custom_capability_types=[ExaSearch])
         assert isinstance(agent, Agent)

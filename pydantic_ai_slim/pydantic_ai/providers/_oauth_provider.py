@@ -44,6 +44,10 @@ __all__ = (
 # 30s pre-expiry refresh hint (unverified JWT `exp` is a hint, not an authority).
 _TOKEN_EXPIRY_BUFFER = timedelta(seconds=30)
 
+# Request extension naming the headers `OAuthCredentialsAuth` injected. httpx copies a request's extensions onto the
+# requests that follow its redirects.
+_INJECTED_HEADERS_EXTENSION = 'pydantic_ai.oauth_injected_headers'
+
 
 class _CredentialsError(ModelAPIError):
     """Base for OAuth credential failures.
@@ -173,15 +177,19 @@ async def post_token_request(
     """POST a form-urlencoded OAuth token request and validate the JSON response with `response`.
 
     When `http_client` is given the request goes through it (so custom transports and proxies apply
-    to refreshes too); otherwise an ephemeral client is used. Failures raise
+    to refreshes too); otherwise an ephemeral client is used. Redirects are not followed. Failures raise
     [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError], whose
     message says the grant was rejected when the error code is one of `rejected_grant_errors`.
     """
     if http_client is None:
         async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=30, connect=5)) as client:
-            result = await client.post(url, data=dict(form), headers={'Accept': 'application/json'})
+            result = await client.post(
+                url, data=dict(form), headers={'Accept': 'application/json'}, follow_redirects=False
+            )
     else:
-        result = await http_client.post(url, data=dict(form), headers={'Accept': 'application/json'})
+        result = await http_client.post(
+            url, data=dict(form), headers={'Accept': 'application/json'}, follow_redirects=False
+        )
     if result.status_code != 200:
         try:
             body = _token_error_response_ta.validate_python(result.json())
@@ -217,9 +225,23 @@ class OAuthCredentialsAuth(httpx2.Auth):
         # `httpx.Auth`'s default would send the request unauthenticated; refresh-and-replay is async.
         raise UserError(f'`{type(self._provider).__name__}` requires an async HTTP client to inject credentials.')
 
+    def _targets_provider(self, url: httpx2.URL) -> bool:
+        return url.scheme == 'https' and (url.host, url.port) == self._provider._origin  # pyright: ignore[reportPrivateUsage]
+
+    async def drop_injected_headers_for_other_hosts(self, request: httpx2.Request) -> None:
+        """Request event hook: remove the headers `async_auth_flow` injected from a request to another host.
+
+        httpx runs `auth` once per call and not for the requests a redirect follows. Those copy the
+        headers and extensions of the request before them, except `Authorization`, so this hook runs for every
+        request. It drops only the names recorded on the request by `async_auth_flow`, never a header the caller set.
+        """
+        if not self._targets_provider(request.url):
+            for name in request.extensions.get(_INJECTED_HEADERS_EXTENSION, ()):
+                request.headers.pop(name, None)
+
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         provider = self._provider
-        if request.url.scheme != 'https' or request.url.host != provider._host:  # pyright: ignore[reportPrivateUsage]
+        if not self._targets_provider(request.url):
             # Never send subscription credentials to a foreign destination or over plaintext:
             # a caller-supplied client may be reused for arbitrary requests.
             yield request
@@ -232,7 +254,9 @@ class OAuthCredentialsAuth(httpx2.Auth):
         # whatever context the provider's mode (in-memory single-flight, or application credential
         # source) needs.
         credentials, replay = await provider._prepare_request_credentials()  # pyright: ignore[reportPrivateUsage]
-        request.headers.update(provider._auth_headers(credentials))  # pyright: ignore[reportPrivateUsage]
+        headers = provider._auth_headers(credentials)  # pyright: ignore[reportPrivateUsage]
+        request.headers.update(headers)
+        request.extensions = {**request.extensions, _INJECTED_HEADERS_EXTENSION: tuple(headers)}
         response = yield request
         if response.status_code != 401:
             return
@@ -293,7 +317,12 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
             assert credentials is not None, 'Subclasses resolve default credentials before calling `__init__`'
             self._validate_credentials(credentials)
             self._credentials = credentials
-        self._host = httpx2.URL(self.base_url).host
+        url = httpx2.URL(self.base_url)
+        if url.scheme != 'https':
+            raise UserError(
+                f'`{type(self).__name__}` only sends credentials over HTTPS, got a `{url.scheme}://` `base_url`.'
+            )
+        self._origin = (url.host, url.port)
         self._revision = 0
         self._refresh_failures = 0
         self._last_refresh_error: tuple[int, Exception] | None = None
@@ -316,7 +345,7 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
                     'The `http_client` already has auth configured (it may belong to another provider); '
                     'pass a dedicated client so credentials cannot mix between providers.'
                 )
-        http_client.auth = self._auth
+        self._bind_auth(http_client)
         self._http_client = http_client
         self._client = AsyncOpenAI(
             base_url=self.base_url,
@@ -341,12 +370,15 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
     def _create_http_client(self) -> httpx2.AsyncClient:
         """Factory used when a closed provider-owned client is reopened."""
         client = create_async_httpx2_client()
-        client.auth = self._auth
         self._http_client = client
         return client
 
+    def _bind_auth(self, http_client: httpx2.AsyncClient) -> None:
+        http_client.auth = self._auth
+        http_client.event_hooks['request'].append(self._auth.drop_injected_headers_for_other_hosts)
+
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
-        http_client.auth = self._auth  # pyright: ignore[reportAttributeAccessIssue]
+        self._bind_auth(http_client)  # pyright: ignore[reportArgumentType]
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
     async def _prepare_request_credentials(self) -> tuple[CredentialsT, Callable[[], Awaitable[CredentialsT]]]:

@@ -6,7 +6,7 @@ description: "Make Pydantic AI agents durable with Restate, journaling model cal
 
 [Restate](https://restate.dev) is a lightweight durable execution runtime with first-class support for AI agents. The Pydantic AI integration is provided via the [Restate Python SDK](https://github.com/restatedev/sdk-python/tree/main/python/restate/ext/pydantic).
 
-Visit the [Restate documentation](https://docs.restate.dev/ai/patterns/durable-agents) for more information.
+Visit the [Restate documentation](https://docs.restate.dev/ai/patterns/durable-agents) for more information, or read [Build durable agents with Restate and Pydantic AI](https://pydantic.dev/articles/restate-durable-execution-pydanticai) on the Pydantic blog.
 
 ## Durable Execution
 
@@ -66,7 +66,7 @@ pip/uv-add pydantic-ai "restate_sdk[serde]" hypercorn
 
 Here is a complete example of a durable Pydantic AI agent with Restate:
 
-```python {title="restate_agent.py" test="skip" lint="skip"}
+```python {title="restate_agent.py" test="skip - needs the Restate SDK, which the docs tests do not install" lint="skip"}
 import restate
 from pydantic_ai import Agent, RunContext
 from restate.ext.pydantic import RestateAgent, restate_context

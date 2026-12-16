@@ -1,0 +1,51 @@
+name: Set up douwebot fallback tools
+description: Install the pinned OpenCode CLI, ripgrep, and Python dependencies, and on request Vibe. Caches nothing; a caller that caches restores `$RUNNER_TEMP/douwebot-tools` first and passes `cache-hit`.
+inputs:
+  cache-hit:
+    description: Skip the install because the caller restored `$RUNNER_TEMP/douwebot-tools`.
+    default: 'false'
+  vibe:
+    description: Also install Mistral's Vibe CLI, which runs a Mistral link, and put `vibe` on the tools' `bin`.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Install fallback tools
+      if: inputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/douwebot-tools"
+        mkdir -p "$tools/bin" "$tools/opencode"
+        # OpenCode 2.2.5 downloads this ripgrep build, with this sha256, when `rg` is not on PATH.
+        rg_release=ripgrep-15.1.0-x86_64-unknown-linux-musl
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/$rg_release.tar.gz" \
+          "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/$rg_release.tar.gz"
+        echo "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599  $RUNNER_TEMP/$rg_release.tar.gz" | sha256sum --check --strict
+        tar -xzf "$RUNNER_TEMP/$rg_release.tar.gz" -C "$tools/bin" --strip-components=1 "$rg_release/rg"
+        # `package-lock.json` pins OpenCode and its platform packages with integrity hashes. After a version change in
+        # `package.json`, regenerate it from the repository root with
+        # `npm install --prefix .github/actions/setup-douwebot-tools --package-lock-only --ignore-scripts`.
+        cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"
+        npm ci --prefix "$tools/opencode" --ignore-scripts --no-audit --no-fund
+        # OpenCode's postinstall only links a platform binary over its `opencode` launcher, choosing one per CPU at
+        # install time. Link the build for GitHub's x64 runners instead, so every install runs the same locked binary.
+        opencode="$tools/opencode/node_modules/@opencode"
+        ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"
+        "$tools/opencode/node_modules/.bin/opencode" --version
+        python3 -m pip install --quiet --require-hashes --no-deps --target "$tools/python" \
+          -r "$GITHUB_ACTION_PATH/../../scripts/requirements.txt"
+
+    # Writes into the cached tools' `bin`, so a caller that saves the cache must not pass `vibe`.
+    # Only `vibe` goes on `bin`: the virtual environment's own `python3` must not shadow the runner's.
+    - name: Install Vibe
+      if: inputs.vibe == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m venv "$RUNNER_TEMP/vibe"
+        "$RUNNER_TEMP/vibe/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: \
+          -r "$GITHUB_ACTION_PATH/vibe-requirements.txt"
+        mkdir -p "$RUNNER_TEMP/douwebot-tools/bin"
+        ln -sf "$RUNNER_TEMP/vibe/bin/vibe" "$RUNNER_TEMP/douwebot-tools/bin/vibe"
+        "$RUNNER_TEMP/douwebot-tools/bin/vibe" --version

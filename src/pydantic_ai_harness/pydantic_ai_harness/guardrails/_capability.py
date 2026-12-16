@@ -31,29 +31,38 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, assert_never
+from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
+from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
 
 import anyio
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    DurableTraits,
     Instrumentation,
     WrapModelRequestHandler,
     WrapperCapability,
+    durable_operation,
 )
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserContent, UserPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
+from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
     GuardrailResult,
+    RecordedVerdict,
     as_guards,
     evaluate_all,
+    record_verdict,
+    replay_verdict,
     trace_block,
     trace_redaction,
 )
@@ -61,7 +70,19 @@ from pydantic_ai_harness.guardrails._shared import (
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.output import OutputContext
+    from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
 
+
+class GuardedInputRefusal(SkipModelRequest):
+    """The `SkipModelRequest` an `InputGuardrail` raises to end a run with its refusal of a blocked prompt.
+
+    It is the refusal's own type, so a capability around the guard can tell it from any other skip, and record that it
+    ended the run (as `DelegatedTask` does) without changing what an `InputGuardrail` user's refusal looks like.
+    """
+
+
+_PromptPart: TypeAlias = 'UserPromptPart | ParentMessagePart'
+"""What an input guard screens as the prompt: the user's, or a sub-agent's task from the delegating agent."""
 
 _DEFAULT_INPUT_BLOCK_MESSAGE = 'Request blocked by input guardrail.'
 _DEFAULT_OUTPUT_BLOCK_MESSAGE = 'Output blocked by output guardrail.'
@@ -105,7 +126,7 @@ def _require_prompt_text(replacement: object, position: int) -> str:
 
 def _find_prompt_part(
     ctx: RunContext[AgentDepsT], messages: Sequence[ModelMessage]
-) -> tuple[list[UserPromptPart], UserPromptPart | None]:
+) -> tuple[list[_PromptPart], _PromptPart | None]:
     """The user's prompt for this run as it appears in this request, and its history original if separate.
 
     The parts are usually one. The original is set only when it is a different object from the
@@ -113,8 +134,10 @@ def _find_prompt_part(
 
     The prompt is the most recent `UserPromptPart` in the run's history, `ctx.messages`. `messages`
     is this request's copy of the history, where an outer capability can add a `UserPromptPart` for
-    this request only (`SystemReminders`, `Planning` and `Memory` append one to the last request).
-    That part is not the user's prompt, so the prompt is found by identity: the guard neither
+    this request only, and capabilities enqueue records around the prompt (`Memory` and `Planning` put
+    their run-start records before it, `SystemReminders` appends its reminders after it), so the prompt
+    is not necessarily the request's last part. An added part is not the user's prompt, so the prompt
+    is found by identity: the guard neither
     screens nor overwrites the added part. A prompt an outer capability rewrote in place is still
     the same object, so the guard reads the rewritten text, and there is no separate original.
 
@@ -128,28 +151,38 @@ def _find_prompt_part(
     the most recent part in `messages` used, with no original: nothing ties that part to the
     history.
     """
-    skip_task_reports = ctx.prompt is None
-    latest = _latest_prompt_parts(ctx.messages, skip_task_reports=skip_task_reports)
+    skip_harness_data = ctx.prompt is None
+    latest = _latest_prompt_parts(ctx.messages, skip_harness_data=skip_harness_data)
     if not latest:
-        return _latest_prompt_parts(messages, skip_task_reports=skip_task_reports), None
+        return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+    if _screened_separately(latest):
+        return [copy for copy, _ in _sent_copies(messages, latest)] or latest, None
     prompt = latest[0]
+    copies = _request_copies(prompt, messages)
+    if copies:
+        return copies, None if copies[0] is prompt else prompt
+    return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+
+
+def _request_copies(prompt: _PromptPart, messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """`prompt` itself if `messages` carries it, else its copies in the most recent message holding its timestamp.
+
+    Returns none when no part can be told to be a copy (see `_find_copies`).
+    """
     if any(part is prompt for request in messages for part in request.parts):
-        return [prompt], None
+        return [prompt]
     holder = next(
         (
             message
             for message in reversed(messages)
-            if any(isinstance(part, UserPromptPart) and part.timestamp == prompt.timestamp for part in message.parts)
+            if any(isinstance(part, type(prompt)) and part.timestamp == prompt.timestamp for part in message.parts)
         ),
         None,
     )
-    copies = [] if holder is None else _find_copies(prompt, holder.parts)
-    if copies:
-        return copies, prompt
-    return _latest_prompt_parts(messages, skip_task_reports=skip_task_reports), None
+    return [] if holder is None else _find_copies(prompt, holder.parts)
 
 
-def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPromptPart]:
+def _find_copies(prompt: _PromptPart, parts: Sequence[object]) -> list[_PromptPart]:
     """The copies of `prompt` among `parts`, told apart by their timestamp, or none.
 
     A copy made with `dataclasses.replace` keeps the prompt's timestamp, even when its text was
@@ -159,7 +192,7 @@ def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPr
     each; a changed copy beside them is not, as the guard did not screen its text. When none of
     them has the prompt's text, the copy cannot be told apart.
     """
-    candidates = [part for part in parts if isinstance(part, UserPromptPart) and part.timestamp == prompt.timestamp]
+    candidates = [part for part in parts if isinstance(part, type(prompt)) and part.timestamp == prompt.timestamp]
     same_text = [part for part in candidates if part.content == prompt.content]
     if same_text:
         return same_text
@@ -182,39 +215,136 @@ def _history_prompt_parts(ctx: RunContext[AgentDepsT]) -> int:
     )
 
 
-def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_task_reports: bool) -> list[UserPromptPart]:
+def _parent_message_type() -> type[ParentMessagePart]:
+    # Imported here: `sub_agents` imports this module's package while it loads.
+    from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
+
+    return ParentMessagePart
+
+
+def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data: bool) -> list[_PromptPart]:
     """The most recent `UserPromptPart` in `messages`, as a list of at most one.
 
-    `skip_task_reports` is set only for a run without a prompt of its own. `ctx.prompt` is always
+    `skip_harness_data` is set only for a run without a prompt of its own. `ctx.prompt` is always
     guarded, whatever metadata it carries, including a prompt taken from a request that ends
     `message_history`. Earlier history is trusted as the caller's own (untrusted client history
     goes through a UI adapter first), so a part there that carries a `SubAgents` task report's
-    metadata is taken for one: a child agent's output, not the prompt.
+    metadata is taken for one: a child agent's output, not the prompt. Peer messages with host-supplied
+    provenance are skipped for the same reason; their text is not the user's prompt.
     """
     for message in reversed(messages):
-        for part in reversed(message.parts):
-            if isinstance(part, UserPromptPart) and not (skip_task_reports and is_task_report(part)):
-                return [part]
+        if (found := _prompt_parts_in(message, messages, skip_harness_data=skip_harness_data)) is not None:
+            return found
     return []
 
 
+def _prompt_parts_in(
+    message: ModelMessage, messages: Sequence[ModelMessage], *, skip_harness_data: bool
+) -> list[_PromptPart] | None:
+    """`_latest_prompt_parts` for one message of `messages`, or `None` if it holds no prompt."""
+    for part in reversed(message.parts):
+        if isinstance(part, UserPromptPart) and not (
+            skip_harness_data and (is_task_report(part) or is_peer_message(part))
+        ):
+            return [part]
+        # A sub-agent's task and the messages sent to it are stored as the delegating agent's messages, not as user
+        # text, so a run resuming from its history without a prompt screens each of them, as it screened the task
+        # as a prompt before. They're all the user's authority on entering a request, so none is left out for
+        # another being the latest.
+        if not isinstance(part, _parent_message_type()):
+            continue
+        if skip_harness_data:
+            return _delegated_and_user_messages(messages)
+        # A sub-agent run's task is recorded this way from its first request on, so with a prompt and no user
+        # prompt beside it in that request, it is the task the run started from.
+        if not any(isinstance(other, UserPromptPart) for other in message.parts):
+            return [part]
+    return None
+
+
+def _delegated_and_user_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """Every message a delegating agent sent, and the latest user prompt, in history order.
+
+    A deferred-tool resume has no prompt of its own, so the user's message that is still in the history enters the
+    request beside the delegating agent's: each is the user's authority on entering a request, and none is left out.
+    """
+    delegated = _parent_message_type()
+    user = next(
+        (
+            part
+            for message in reversed(messages)
+            for part in reversed(message.parts)
+            if isinstance(part, UserPromptPart) and not (is_task_report(part) or is_peer_message(part))
+        ),
+        None,
+    )
+    held: list[_PromptPart] = []
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, delegated) or (isinstance(part, UserPromptPart) and part is user):
+                held.append(part)
+    return held
+
+
+def _delegated_in_latest_request(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """The messages a delegating agent sent that are in the history's last request, in order."""
+    delegated = _parent_message_type()
+    return [part for part in messages[-1].parts if isinstance(part, delegated)] if messages else []
+
+
+def _sent_copies(
+    messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
+) -> list[tuple[_PromptPart, _PromptPart]]:
+    """What this request sends for each part of `held`, paired with that part: its copies in `messages`, else itself.
+
+    A delegating agent's message is matched by `record_id`: a copy keeps the record id of the part it was made from,
+    also across a save and load of the history, which an object's identity doesn't survive. A user prompt has no record
+    id, so its copies are found by `_request_copies`, as the prompt's are. A held part no request carries is still
+    screened.
+    """
+    delegated = _parent_message_type()
+    sent: dict[str, list[_PromptPart]] = {}
+    for request in messages:
+        for part in request.parts:
+            if isinstance(part, delegated):
+                sent.setdefault(part.record_id, []).append(part)
+    return [(copy, part) for part in held for copy in _copies_of(part, messages, sent) or [part]]
+
+
+def _copies_of(
+    part: _PromptPart, messages: Sequence[ModelMessage], by_record_id: dict[str, list[_PromptPart]]
+) -> list[_PromptPart]:
+    """The copies of the held `part` that `messages` sends, or none."""
+    if isinstance(part, UserPromptPart):
+        return _request_copies(part, messages)
+    return by_record_id.get(part.record_id, [])
+
+
+def _screened_separately(parts: Sequence[object]) -> bool:
+    """Whether `parts` are several messages, some a delegating agent's, which are each screened on their own."""
+    return len(parts) > 1 and any(isinstance(part, _parent_message_type()) for part in parts)
+
+
 def _prompt_text(content: str | Sequence[UserContent]) -> str:
-    """The text a guard sees for a prompt: a background completion's text, or the prompt rendered as text."""
+    """The text a guard sees for a prompt: the prompt rendered as text.
+
+    A background result an earlier version delivered as user text is its own text.
+    """
     completion = get_background_completion(content)
     if completion is not None:
         return completion.content
     return content if isinstance(content, str) else str(content)
 
 
-def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
+def _replace_prompt(part: _PromptPart, new_content: str) -> None:
     """Rewrite the user prompt `part` to `new_content`.
 
     A multimodal prompt is refused rather than rewritten. Its `content` is a
     sequence of parts, and a `str` written over it would send the model the
     replacement text alone -- the images, documents and audio the user attached
     would be gone, with nothing in the run to say so.
-    Singleton native background completions are rewritten in place, preserving
-    their metadata.
+    A background result an earlier version delivered as user text is rewritten in
+    place, preserving its metadata.
     """
     if isinstance(part.content, str):
         part.content = new_content
@@ -231,6 +361,7 @@ def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
     )
 
 
+@positional_args_deprecated('guard', 'parallel')
 @dataclass
 class InputGuardrail(AbstractCapability[AgentDepsT]):
     """Validate the user prompt before it reaches the model.
@@ -240,14 +371,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     the model and the original in the run's message history, so a redacted
     secret is not retained or replayed on a later step. When an outer
     capability sent the model a copy of the prompt part with changed text, the
-    guard is called again on the original's own text, so a guard with side
-    effects or a per-call cost (an LLM classifier) runs twice for that request.
-    Only a redaction from that call is written to the history, so the copy's
-    request-only text never reaches it; `allow` leaves the original as it was,
-    and `block` blocks the run before anything is rewritten. A request rebuilt
-    with a new prompt part is not tied to the history, so only the part sent to
-    the model is rewritten. A later guard in a chain that blocks ends the chain
-    before any rewrite happens.
+    guard is called again on the original's own text, so it runs twice for that
+    request (see "Capability ordering" in the docs). A later guard in a chain
+    that blocks ends the chain before any rewrite happens.
 
     `retry` is not valid for an input guardrail, and neither is `replace` on a
     multimodal prompt, including the history's original of a text copy: the
@@ -277,15 +403,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     policy, `messages` for conversation-aware checks. The parameter is detected
     from the signature, so prompt-only guards stay as-is.
 
-    Set `parallel=True` to run the guard concurrently with the model call
-    rather than before it, overlapping a slow guard (an LLM classifier, a
-    network call) with the model round-trip so it adds no latency on the pass
-    path. The model call is cancelled the moment the guard reports a
-    violation. Trade-off: sequential mode never calls the model on a blocked
-    prompt, whereas parallel mode has already started it -- if the guard trips
-    only after the model has responded, those tokens were still spent. Tool
-    calls still wait for the verdict, including the nested ones `CodeMode`
-    starts while the model streams. Prefer sequential for fast local guards.
+    Set `parallel=True` to run the guard concurrently with the model call, so
+    a slow guard (an LLM classifier, a network call) adds no latency when it
+    allows. The model call is cancelled when the guard blocks, but tokens it
+    already spent are not recovered. Tool calls still wait for the verdict,
+    including the nested ones `CodeMode` starts while the model streams.
     `replace` (redaction) is incompatible with `parallel=True`, since the
     model call has already started with the original prompt.
 
@@ -298,11 +420,10 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     input either, so its first request screens the most recent prompt in the
     history again.
 
-    Ordering: declares `position='innermost'` so any capability that rewrites
-    the user prompt (a prompt rewriter, a history processor) runs first and the
-    guard sees the rewritten text. A `UserPromptPart` that an outer capability
-    adds to this request only, such as a `SystemReminders` reminder, is not the
-    user's prompt: the guard neither screens nor rewrites it.
+    Declares `position='innermost'` so any capability that rewrites the user
+    prompt runs first and the guard sees the rewritten text. A `UserPromptPart`
+    an outer capability adds to this request only, such as a `SystemReminders`
+    reminder, is neither screened nor rewritten.
     """
 
     guard: InputGuardrailFunc[AgentDepsT] | Sequence[InputGuardrailFunc[AgentDepsT]]
@@ -313,6 +434,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     ones after it inspect.
     """
 
+    _: KW_ONLY
     parallel: bool = False
     """Run the guard concurrently with the model request and cancel the model call on failure."""
 
@@ -322,6 +444,10 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Exclude a callable policy from YAML and JSON agent specifications."""
         return None
+
+    def durable_traits(self) -> DurableTraits:
+        # A parallel guard runs alongside the model request.
+        return DurableTraits(runs_concurrent_work=self.parallel)
 
     def get_ordering(self) -> CapabilityOrdering:
         """Sit innermost so message-morphing capabilities run first and the guard sees the final prompt."""
@@ -334,11 +460,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     async def _run_guard(
         self,
         ctx: RunContext[AgentDepsT],
-        parts: Sequence[UserPromptPart],
-        original: UserPromptPart | None,
+        parts: Sequence[_PromptPart],
+        original: _PromptPart | None,
         prompt: str,
         *,
         prompt_parts: int,
+        evaluate: Callable[[], Awaitable[RecordedVerdict]] | None = None,
     ) -> None:
         """Evaluate the guard and act on its verdict.
 
@@ -350,7 +477,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         evaluation happens before anything is rewritten, and the redaction spans
         are recorded once every rewrite has succeeded.
         """
-        verdict, position = await self._screen(ctx, prompt)
+        verdict, position = await self._screen(ctx, prompt, evaluate)
         if verdict.action == 'allow':
             return
         if self.parallel:
@@ -381,17 +508,19 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if own_replacement is not None:
             trace_redaction(ctx, direction='input', replacement=own_replacement)
 
-    async def _screen(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[GuardrailResult, int]:
+    async def _screen(
+        self,
+        ctx: RunContext[AgentDepsT],
+        prompt: str,
+        evaluate: Callable[[], Awaitable[RecordedVerdict]] | None = None,
+    ) -> tuple[GuardrailResult, int]:
         """Run the guard chain on `prompt`, returning an `allow` or `replace` verdict and raising for the others.
 
-        `block` raises `SkipModelRequest`; `retry` and `approve` raise `UserError`.
+        `block` raises `SkipModelRequest`; `retry` and `approve` raise `UserError`. `evaluate` runs the chain in place
+        of `_evaluate`.
         """
-        verdict, position = await evaluate_all(
-            as_guards(self.guard, capability='InputGuardrail'),
-            ctx,
-            prompt,
-            check_replacement=_require_prompt_text,
-        )
+        recorded = await (evaluate() if evaluate is not None else self._evaluate(ctx, prompt))
+        verdict, position = replay_verdict(recorded, prompt)
         match verdict.action:
             case 'allow' | 'replace':
                 return verdict, position
@@ -408,11 +537,17 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             case 'block':
                 message = verdict.message or _DEFAULT_INPUT_BLOCK_MESSAGE
                 trace_block(ctx, direction='input', message=message)
-                raise SkipModelRequest(ModelResponse(parts=[TextPart(content=message)]))
+                raise GuardedInputRefusal(ModelResponse(parts=[TextPart(content=message)]))
             case _:  # pragma: no cover - assert_never exhaustiveness guard
                 assert_never(verdict.action)
 
-    async def _history_replacement(self, ctx: RunContext[AgentDepsT], original: UserPromptPart) -> str | None:
+    @durable_operation('guard')
+    async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str) -> RecordedVerdict:
+        """Run the guard chain, as the durable operation `(id, 'guard')` inside a workflow or flow."""
+        guards = as_guards(self.guard, capability='InputGuardrail')
+        return await record_verdict(evaluate_all(guards, ctx, prompt, check_replacement=_require_prompt_text))
+
+    async def _history_replacement(self, ctx: RunContext[AgentDepsT], original: _PromptPart) -> str | None:
         """The redaction of the history's `original` of a prompt the model was sent a changed copy of.
 
         The history is what later requests in the run, and any stored conversation, replay, so a
@@ -429,6 +564,50 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return None
         return _require_prompt_text(verdict.replacement, position)
 
+    async def _screen_delegated(
+        self, ctx: RunContext[Any], messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
+    ) -> None:
+        """Screen each of `held`, as `messages` sends it, on its own, and redact the history part it was made from too."""
+        for part, original in _sent_copies(messages, held):
+            # A copy sent to the model is screened as sent, and the part in the history it was made from is redacted too.
+            await self._run_guard(
+                ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
+            )
+
+    async def _screen_delegated_parts(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request_context: ModelRequestContext,
+        parts: list[_PromptPart],
+        original: _PromptPart | None,
+    ) -> bool:
+        """Screen the delegating agent's messages in this request; `True` when they are the whole prompt."""
+        if _screened_separately(parts):
+            # Messages a delegating agent sent: each is screened, and redacted, on its own.
+            await self._screen_delegated(
+                ctx, request_context.messages, _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
+            )
+            return True
+        if ctx.prompt is not None:
+            # A user prompt doesn't leave out the delegating agent's messages that enter the same request. A sub-agent
+            # run's task is one of them and is the prompt screened below, so it isn't screened twice.
+            prompt_parts_held = {id(part) for part in (*parts, original) if part is not None}
+            await self._screen_delegated(
+                ctx,
+                request_context.messages,
+                [part for part in _delegated_in_latest_request(ctx.messages) if id(part) not in prompt_parts_held],
+            )
+        return False
+
+    async def _runs_guard_first(
+        self, ctx: RunContext[AgentDepsT], durability: BaseDurabilityCapability[Any] | None
+    ) -> bool:
+        """Whether the guard runs before the model rather than racing it.
+
+        An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
+        """
+        return not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units(ctx))
+
     async def wrap_model_request(
         self,
         ctx: RunContext[AgentDepsT],
@@ -439,7 +618,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         """Check the prompt before the first model call.
 
         Sequential mode runs the guard then the model. `parallel=True` races
-        the guard against the model call and cancels it on a violation.
+        the guard against the model call and cancels it on a violation. In a durable run, the guard runs in a
+        unit of its own (see `BaseDurabilityCapability.dispatch_concurrent_unit`), or first on an engine without them.
         """
         if ctx.run_step > 1:
             return await handler(request_context)
@@ -452,16 +632,28 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             content = ctx.prompt
         if content is None:
             return await handler(request_context)
+        if await self._screen_delegated_parts(ctx, request_context, parts, original):
+            return await handler(request_context)
         prompt = _prompt_text(content)
-        if not self.parallel:
+        durability = BaseDurabilityCapability.from_run_context(ctx)
+        durability = durability if durability is not None and durability.in_durable_context else None
+        if await self._runs_guard_first(ctx, durability):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
         async def run_handler() -> ModelResponse:
             return await handler(request_context)
 
+        # Named before the model request starts, so recovery keeps the guard's recorded steps apart from it. The unit
+        # records the verdict, as data, and the run acts on it.
+        run_unit = (
+            await durability.dispatch_concurrent_unit(ctx, durability.next_concurrent_unit_key(ctx, 'input-guard'))
+            if durability is not None
+            else None
+        )
+        evaluate = partial(run_unit, partial(self._evaluate, ctx, prompt)) if run_unit is not None else None
         guard_task: asyncio.Task[None] = asyncio.create_task(
-            self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
+            self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts, evaluate=evaluate)
         )
         self._parallel_verdict = guard_task
         handler_task: asyncio.Task[ModelResponse] = asyncio.create_task(run_handler())
@@ -596,7 +788,7 @@ class OutputGuardrail(AbstractCapability[AgentDepsT]):
         """Evaluate the guard against the processed output and act on its verdict."""
         if ctx.partial_output:
             return output
-        verdict, _ = await evaluate_all(as_guards(self.guard, capability='OutputGuardrail'), ctx, output)
+        verdict, _ = replay_verdict(await self._evaluate(ctx, output), output)
         match verdict.action:
             case 'allow':
                 return output
@@ -616,3 +808,8 @@ class OutputGuardrail(AbstractCapability[AgentDepsT]):
                 return verdict.replacement
             case _:  # pragma: no cover - assert_never exhaustiveness guard
                 assert_never(verdict.action)
+
+    @durable_operation('guard')
+    async def _evaluate(self, ctx: RunContext[AgentDepsT], output: object) -> RecordedVerdict:
+        """Run the guard chain, as the durable operation `(id, 'guard')` inside a workflow or flow."""
+        return await record_verdict(evaluate_all(as_guards(self.guard, capability='OutputGuardrail'), ctx, output))

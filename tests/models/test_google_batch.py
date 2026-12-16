@@ -20,6 +20,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, ModelRequest, ModelResponse, ToolDefinition, UserPromptPart
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.direct import model_request_batch
 from pydantic_ai.exceptions import (
@@ -40,7 +41,7 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 
 from ..batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, UNRUN_MESSAGES
-from ..conftest import try_import
+from ..conftest import caller_client_api_version, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client, errors
@@ -80,7 +81,10 @@ async def test_gemini_batch_request_is_the_generate_content_request_without_secr
     assert json.loads(encoded.body) == snapshot(
         {
             'contents': [{'parts': [{'text': 'Hello'}], 'role': 'user'}],
-            'systemInstruction': {'parts': [{'text': 'Be brief.'}], 'role': 'user'},
+            'systemInstruction': {
+                'parts': [{'text': 'Be brief.'}],
+                'role': 'user',
+            },
             'generationConfig': {
                 'maxOutputTokens': 100,
                 'stopSequences': ['END'],
@@ -107,7 +111,6 @@ async def test_gemini_batch_request_is_the_generate_content_request_without_secr
     'settings, setting',
     [
         ({'timeout': 10}, 'timeout'),
-        ({'max_retries': 0}, 'max_retries'),
         ({'extra_headers': {'x-custom': '1'}}, 'extra_headers'),
     ],
 )
@@ -115,6 +118,13 @@ async def test_gemini_batch_rejects_per_request_http_options(settings: ModelSett
     model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
     with pytest.raises(UserError, match=f'do not support per-request `{setting}`'):
         await model.batch_encode(_request(settings=settings))
+
+
+async def test_gemini_batch_ignores_max_retries() -> None:
+    """Google runs a batched request itself, so an SDK retry count is ignored rather than rejected."""
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    encoded = await model.batch_encode(_request(settings={'max_retries': 0}))
+    assert encoded == await model.batch_encode(_request())
 
 
 async def test_gemini_batch_is_not_on_google_cloud() -> None:
@@ -224,6 +234,42 @@ async def test_gemini_batch_group_is_the_credential_the_client_sends(allow_model
     assert 'tenant-key' not in groups[1]
     with pytest.raises(UserError, match='does not match the batch request group'):
         await model().batch_create([await tenant.batch_encode(_request())])
+
+
+async def test_gemini_batch_group_follows_the_http_client_headers() -> None:
+    async def group(**headers: str) -> str:
+        http_client = httpx2.AsyncClient(headers=headers)
+        model = GoogleModel(
+            'gemini-2.5-flash-lite', provider=GoogleProvider(api_key='placeholder', http_client=http_client)
+        )
+        return (await model.batch_encode(_request())).group
+
+    first = await group(**{'x-routing': 'a'})
+    assert first != await group(**{'x-routing': 'b'})
+    assert first == await group(**{'X-Routing': 'a'})
+    assert first != await group()
+
+
+async def test_gemini_batch_group_keeps_each_value_sent_under_a_differently_cased_name() -> None:
+    async def group(api_key: str) -> str:
+        client = Client(api_key=api_key, http_options=HttpOptions(headers={'X-Goog-Api-Key': 'shared'}))
+        model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(client=client))
+        return (await model.batch_encode(_request())).group
+
+    assert await group('first-key') != await group('second-key')
+    assert await group('first-key') == await group('first-key')
+
+
+async def test_gemini_batch_group_ignores_the_http_clients_accept_encoding() -> None:
+    async def group(**headers: str) -> str:
+        http_client = httpx2.AsyncClient(headers=headers)
+        model = GoogleModel(
+            'gemini-2.5-flash-lite', provider=GoogleProvider(api_key='placeholder', http_client=http_client)
+        )
+        return (await model.batch_encode(_request())).group
+
+    assert await group(**{'accept-encoding': 'gzip'}) == await group(**{'accept-encoding': 'gzip, br'})
+    assert await group(accept='application/json') != await group(accept='text/plain')
 
 
 async def test_gemini_batch_rejects_an_http_client_auth() -> None:
@@ -382,17 +428,69 @@ def test_gemini_batch_error_raises_the_error_of_its_rpc_code(
         assert exc_info.value.body == body
 
 
+def test_gemini_batch_error_sets_retry_after_from_retry_info() -> None:
+    """An errored item whose `google.rpc.Status` carries a `RetryInfo` keeps the wait the provider asked for."""
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    status = {
+        'code': 8,
+        'message': 'Quota exceeded.',
+        'details': [{'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '14s'}],
+    }
+    result = BatchResult(custom_id='item', status='errored', body=json.dumps(status))
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        model.batch_decode(result, _request())
+    assert exc_info.value.retry_after == 14.0
+
+
 def test_gemini_batch_error_suggests_a_known_model_for_an_unknown_one() -> None:
-    model = GoogleModel('gemini-2.5-flash-lit', provider=GoogleProvider(api_key='test-key'))
-    message = 'models/gemini-2.5-flash-lit is not found for API version v1beta, or is not supported.'
+    model = GoogleModel('gemini-3.5-flash-lit', provider=GoogleProvider(api_key='test-key'))
+    message = 'models/gemini-3.5-flash-lit is not found for API version v1beta, or is not supported.'
     result = BatchResult(custom_id='item', status='errored', body=json.dumps({'code': 5, 'message': message}))
     with pytest.raises(ModelHTTPError) as exc_info:
         model.batch_decode(result, _request())
     assert (exc_info.value.status_code, exc_info.value.provider_error_code) == (404, 'NOT_FOUND')
-    assert exc_info.value.suggested_model_id == 'google:gemini-2.5-flash-lite'
+    assert exc_info.value.suggested_model_id == 'google:gemini-3.5-flash-lite'
 
 
 _OK_RESPONSE = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hi!'}]}, 'finishReason': 'STOP'}]}
+
+
+@pytest.mark.parametrize(
+    ('usage_metadata', 'expected_service_tier'),
+    [
+        ({'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_STANDARD'}, 'standard'),
+        ({'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_PRIORITY'}, 'priority'),
+        ({'promptTokenCount': 6, 'serviceTier': 'standard'}, 'standard'),
+        ({'promptTokenCount': 6}, None),
+        (None, None),
+    ],
+)
+def test_gemini_batch_decode_service_tier_spellings(
+    monkeypatch: pytest.MonkeyPatch, usage_metadata: dict[str, object] | None, expected_service_tier: str | None
+) -> None:
+    """The batch output file's `SERVICE_TIER_<NAME>` spelling reaches google-genai's parser as the lowercase `ServiceTier`.
+
+    Not a VCR test: the cassette tests in `test_google_batch_vcr.py` replay the real `SERVICE_TIER_STANDARD` body, but
+    google-genai < 3.8 ignores `serviceTier`, so on the locked SDK they pass with or without the rewrite. This one
+    asserts the value handed to the parser, which holds on every SDK version, along with the spellings the recordings
+    don't reach.
+    """
+    service_tiers: list[object] = []
+    parse = google_batch._GenerateContentResponse_from_mldev  # pyright: ignore[reportPrivateUsage]
+
+    def spy(body: dict[str, object]) -> dict[str, object]:
+        usage = body.get('usageMetadata')
+        service_tiers.append(usage.get('serviceTier') if is_str_dict(usage) else None)
+        return parse(body)
+
+    monkeypatch.setattr(google_batch, '_GenerateContentResponse_from_mldev', spy)
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    body: dict[str, object] = {**_OK_RESPONSE}
+    if usage_metadata is not None:
+        body['usageMetadata'] = usage_metadata
+    result = BatchResult(custom_id='item', status='succeeded', body=json.dumps(body))
+    assert model.batch_decode(result, _request()).text == 'Hi!'
+    assert service_tiers == [expected_service_tier]
 
 
 def _fake_jobs(
@@ -526,13 +624,33 @@ async def test_gemini_batch_results_dont_delete_a_file_another_project_uploaded_
         # Built lazily, as `errors` only exists when google-genai is installed.
         (lambda: errors.ClientError(429, {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}}), True),
         (lambda: errors.ServerError(500, {'error': {'code': 500, 'status': 'INTERNAL'}}), False),
+        # What a retrying transport re-raises for the status it gave up on.
+        (
+            lambda: httpx2.HTTPStatusError(
+                'Client error 429',
+                request=httpx2.Request('POST', 'https://generativelanguage.googleapis.com/v1beta/batches'),
+                response=httpx2.Response(429),
+            ),
+            True,
+        ),
+        (
+            lambda: httpx2.HTTPStatusError(
+                'Server error 503',
+                request=httpx2.Request('POST', 'https://generativelanguage.googleapis.com/v1beta/batches'),
+                response=httpx2.Response(503),
+            ),
+            False,
+        ),
     ],
-    ids=['refused', 'server-error'],
+    ids=['refused', 'server-error', 'transport-gave-up-on-refusal', 'transport-gave-up-on-server-error'],
 )
 async def test_gemini_refused_job_deletes_its_input_file(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception], deleted: bool
 ) -> None:
-    """Nothing reads the file of a job Google refused; after a server error, the job may exist and read it."""
+    """Nothing reads the file of a job Google refused; after a server error, the job may exist and read it.
+
+    Not a VCR test: the transport raises `HTTPStatusError` itself, so there is no response to record.
+    """
     model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
     deleted_files = _fake_jobs(monkeypatch, model, {'state': 'JOB_STATE_PENDING'})
     error = make_error()
@@ -544,6 +662,30 @@ async def test_gemini_refused_job_deletes_its_input_file(
     with pytest.raises(ModelHTTPError):
         await model.batch_create([await model.batch_encode(_request())])
     assert deleted_files == (['files/input'] if deleted else [])
+
+
+async def test_gemini_refused_job_raises_its_refusal_when_deleting_its_input_file_fails(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting the input file of a refused job is best effort, so a status a retrying transport gave up on doesn't
+    replace the refusal.
+
+    Not a VCR test: the transport raises `HTTPStatusError` itself, so there is no response to record.
+    """
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    _fake_jobs(monkeypatch, model, {'state': 'JOB_STATE_PENDING'})
+
+    async def create(*, model: str, src: str, config: Any = None) -> BatchJob:
+        raise errors.ClientError(429, {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}})
+
+    async def delete(*, name: str, config: Any = None) -> None:
+        request = httpx2.Request('DELETE', f'https://generativelanguage.googleapis.com/v1beta/{name}')
+        raise httpx2.HTTPStatusError('Server error 503', request=request, response=httpx2.Response(503))
+
+    monkeypatch.setattr(model.client.aio.batches, 'create', create)
+    monkeypatch.setattr(model.client.aio.files, 'delete', delete)
+    with pytest.raises(ModelRateLimitError):
+        await model.batch_create([await model.batch_encode(_request())])
 
 
 async def test_gemini_batch_results_keep_the_input_file_of_a_job_still_running(
@@ -585,8 +727,14 @@ async def test_gemini_succeeded_job_whose_rows_all_failed(
         # Built lazily, as `errors` only exists when google-genai is installed.
         lambda: errors.ClientError(404, {'error': {'code': 404, 'message': 'Not found', 'status': 'NOT_FOUND'}}),
         lambda: httpx2.ConnectError('Connection refused'),
+        # What a retrying transport re-raises for the status it gave up on.
+        lambda: httpx2.HTTPStatusError(
+            'Server error 503',
+            request=httpx2.Request('DELETE', 'https://generativelanguage.googleapis.com/v1beta/files/input'),
+            response=httpx2.Response(503),
+        ),
     ],
-    ids=['not-found', 'connect-error'],
+    ids=['not-found', 'connect-error', 'transport-gave-up'],
 )
 async def test_gemini_batch_results_survive_failing_to_delete_the_input_file(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception]
@@ -609,6 +757,93 @@ async def test_gemini_batch_results_survive_failing_to_delete_the_input_file(
     batch = await model.batch_status(await model.batch_create([await model.batch_encode(_request('ok'))]))
     [result] = await model.batch_results(batch)
     assert result.status == 'succeeded'
+
+
+async def test_gemini_batch_caller_built_client_api_version(allow_model_requests: None) -> None:
+    """A client the caller built without a version runs every batch call on `v1beta`, as the provider's own does.
+
+    Not a VCR test: the claim is about the request paths. See `caller_client_api_version`.
+    """
+    paths: list[str] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        paths.append(f'{request.method} {request.url.path}')
+        path = request.url.path
+        if path.startswith('/upload/'):
+            upload_url = 'https://generativelanguage.googleapis.com/upload-session'
+            return httpx2.Response(200, headers={'x-goog-upload-url': upload_url})
+        if path == '/upload-session':
+            return httpx2.Response(
+                200, headers={'x-goog-upload-status': 'final'}, json={'file': {'name': 'files/input'}}
+            )
+        if path.endswith(':download'):
+            return httpx2.Response(200, content=json.dumps({'key': 'item', 'response': _OK_RESPONSE}).encode())
+        if request.method == 'DELETE' or path.endswith(':cancel'):
+            return httpx2.Response(200, json={})
+        state = 'BATCH_STATE_PENDING' if path.endswith(':batchGenerateContent') else 'BATCH_STATE_SUCCEEDED'
+        metadata = {'name': 'batches/1', 'state': state, 'output': {'responsesFile': 'files/out'}}
+        return httpx2.Response(200, json={'name': 'batches/1', 'metadata': metadata})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+        model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(client=client))
+        batch = await model.batch_status(await model.batch_create([await model.batch_encode(_request())]))
+        [result] = await model.batch_results(batch)
+        await model.batch_cancel(batch)
+
+    assert result.status == 'succeeded'
+    api_version = caller_client_api_version()
+    assert paths == [
+        f'POST /upload/{api_version}/files',
+        'POST /upload-session',
+        f'POST /{api_version}/models/gemini-2.5-flash-lite:batchGenerateContent',
+        f'GET /{api_version}/batches/1',
+        f'GET /{api_version}/batches/1',
+        f'DELETE /{api_version}/files/input',
+        f'GET /{api_version}/files/out:download',
+        f'POST /{api_version}/batches/1:cancel',
+        f'GET /{api_version}/batches/1',
+    ]
+
+
+@pytest.mark.parametrize('method', ['batch_create', 'batch_status', 'batch_results', 'batch_cancel'])
+async def test_gemini_batch_status_the_transport_gave_up_on(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """A status a retrying transport gave up on surfaces as a categorized `ModelHTTPError` with Gemini's wait.
+
+    Not a VCR test: the transport raises `HTTPStatusError` itself, so there is no response to record.
+    """
+    created_by = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    _fake_jobs(monkeypatch, created_by, {'state': 'JOB_STATE_SUCCEEDED', 'dest': {'file_name': 'files/out'}})
+    encoded = [await created_by.batch_encode(_request())]
+    batch = await created_by.batch_status(await created_by.batch_create(encoded))
+    error = {
+        'code': 429,
+        'message': 'Resource has been exhausted',
+        'status': 'RESOURCE_EXHAUSTED',
+        'details': [{'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '14s'}],
+    }
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        response = httpx2.Response(429, json={'error': error}, request=request)
+        raise httpx2.HTTPStatusError('Client error 429', request=request, response=response)
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key', http_client=http_client))
+    calls = {
+        'batch_create': lambda: model.batch_create(encoded),
+        'batch_status': lambda: model.batch_status(batch),
+        'batch_results': lambda: model.batch_results(batch),
+        'batch_cancel': lambda: model.batch_cancel(batch),
+    }
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await calls[method]()
+    assert isinstance(exc_info.value, ModelRateLimitError)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.body == {'error': error}
+    assert exc_info.value.retry_after == 14.0
+    assert isinstance(exc_info.value.__cause__, httpx2.HTTPStatusError)
 
 
 async def test_gemini_batch_size_limits(allow_model_requests: None, monkeypatch: pytest.MonkeyPatch) -> None:

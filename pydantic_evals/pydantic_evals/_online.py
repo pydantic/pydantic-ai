@@ -259,13 +259,12 @@ def sample_evaluators(
             handler = (
                 online_eval.on_sampling_error if online_eval.on_sampling_error is not None else config.on_sampling_error
             )
-            if handler is not None:
-                try:
-                    handler(exc, online_eval.evaluator)
-                except Exception:
-                    pass
-            else:
+            if handler is None:
                 raise
+            try:
+                handler(exc, online_eval.evaluator)
+            except Exception:
+                pass
     return sampled
 
 
@@ -302,6 +301,22 @@ async def _call_on_error(
         pass
 
 
+async def _call_on_max_concurrency(
+    on_max_concurrency: OnMaxConcurrencyCallback | None,
+    on_error: OnErrorCallback | None,
+    context: EvaluatorContext,
+    evaluator: Evaluator,
+) -> None:
+    if on_max_concurrency is None:
+        return
+    try:
+        result = on_max_concurrency(context)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:
+        await _call_on_error(on_error, exc, context, evaluator, 'on_max_concurrency')
+
+
 @dataclass
 class _SinkGroup:
     """Evaluators that share a sink source, batched into one `submit` call per sink.
@@ -325,6 +340,7 @@ async def _run_and_collect(
     config: OnlineEvalConfig,
     group: _SinkGroup,
     scoring_run_id: str,
+    include_content: bool,
 ) -> None:
     """Run a single evaluator, emit its OTel events, and stash the outcome on the group.
 
@@ -338,13 +354,7 @@ async def _run_and_collect(
     )
 
     if not online_eval.semaphore.acquire(blocking=False):
-        if on_max_concurrency is not None:
-            try:
-                result = on_max_concurrency(context)
-                if inspect.isawaitable(result):
-                    await result
-            except Exception as exc:
-                await _call_on_error(on_error, exc, context, evaluator, 'on_max_concurrency')
+        await _call_on_max_concurrency(on_max_concurrency, on_error, context, evaluator)
         return
 
     # Pair the acquire with a try/finally that always releases. The parent-context
@@ -358,7 +368,7 @@ async def _run_and_collect(
         # emitted events the same way without each emit having to attach independently.
         parent_ctx = build_parent_context(span_reference)
         parent_token = otel_context.attach(parent_ctx) if parent_ctx is not None else None
-        raw_result = await run_evaluator(evaluator, context)
+        raw_result = await run_evaluator(evaluator, context, include_content=include_content)
 
         if isinstance(raw_result, EvaluatorFailure):
             results: Sequence[EvaluationResult] = []
@@ -378,6 +388,7 @@ async def _run_and_collect(
                     target=target,
                     scoring_run_id=scoring_run_id,
                     include_baggage=config.include_baggage,
+                    include_content=include_content,
                 )
             except Exception as exc:  # pragma: no cover
                 # Defensive.
@@ -421,13 +432,7 @@ async def _submit_group_to_sink(
             await _call_on_error(handler, exc, payload.context, online_eval.evaluator, 'sink')
 
 
-async def dispatch_evaluators(
-    online_evaluators: Sequence[OnlineEvaluator],
-    context: EvaluatorContext,
-    span_reference: SpanReference | None,
-    target: str,
-    config: OnlineEvalConfig,
-) -> None:
+def _group_by_sink(online_evaluators: Sequence[OnlineEvaluator], config: OnlineEvalConfig) -> dict[int, _SinkGroup]:
     # Group evaluators by raw sink source so evaluators sharing a source land a
     # single batched `submit` call per sink. Keyed by `id()` of the raw source
     # (default_sink or per-evaluator `sink=` override) so user-visible identity
@@ -447,7 +452,24 @@ async def dispatch_evaluators(
             group = _SinkGroup(sinks=sinks, evaluators=[], outcomes=[])
             groups[key] = group
         group.evaluators.append(online_eval)
+    return groups
 
+
+async def dispatch_evaluators(
+    online_evaluators: Sequence[OnlineEvaluator],
+    context: EvaluatorContext,
+    span_reference: SpanReference | None,
+    target: str,
+    config: OnlineEvalConfig,
+    *,
+    include_content: bool = True,
+) -> None:
+    """Run the evaluators, emit their OTel events and submit their outcomes to their sinks.
+
+    With `include_content=False`, the evaluators' events leave out explanations and failure messages, and their
+    spans keep only an exception's type.
+    """
+    groups = _group_by_sink(online_evaluators, config)
     if not groups:
         return
 
@@ -469,6 +491,7 @@ async def dispatch_evaluators(
                         config,
                         group,
                         scoring_run_id,
+                        include_content,
                     )
                 )
 
