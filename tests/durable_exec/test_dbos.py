@@ -4402,9 +4402,9 @@ def _wait_for_external_cancel_model_fn(messages: list[ModelMessage], info: Agent
 
 
 async def test_dbos_durability_workflow_cancellation_carries_run_state(dbos: DBOS) -> None:
-    """Cancelling a DBOS workflow aborts the run with a DBOS `BaseException` rather than a `CancelledError`
-    (`DBOSWorkflowCancelledError`). The run still
-    attaches its state to it, so `RunCancelled.from_cancellation()` recovers the history inside the workflow."""
+    """Cancelling a DBOS workflow from outside aborts the run with `DBOSWorkflowCancelledError`, a DBOS
+    `BaseException`, rather than a `CancelledError`. The run still attaches its state to it, so
+    `RunCancelled.from_cancellation()` recovers the history inside the workflow."""
     in_tool = anyio.Event()
     cancelled_externally = anyio.Event()
 
