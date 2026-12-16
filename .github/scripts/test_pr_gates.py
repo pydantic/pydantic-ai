@@ -832,8 +832,10 @@ class ReviewGitHub:
         self.statuses.append((head, gate, state))
 
 
-def push(before: str, after: str, actor: review_gates.ReviewUser | None) -> review_gates.Push:
-    return review_gates.Push(before=before, after=after, actor=actor)
+def push(
+    before: str, after: str, actor: review_gates.ReviewUser | None, at: datetime = datetime(2026, 10, 26, tzinfo=UTC)
+) -> review_gates.Push:
+    return review_gates.Push(before=before, after=after, actor=actor, timestamp=at)
 
 
 def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Verdict]:
@@ -2842,7 +2844,12 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
             calls.append(args)
             match args[-1]:
                 case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
-                    activity = {'id': 1, 'ref': 'refs/heads/fix/a&b', 'activity_type': 'push'}
+                    activity = {
+                        'id': 1,
+                        'ref': 'refs/heads/fix/a&b',
+                        'activity_type': 'push',
+                        'timestamp': '2026-10-26T00:00:00Z',
+                    }
                     return json.dumps(
                         [
                             [activity | {'before': BRANCHED, 'after': HEAD, 'actor': APP.model_dump()}],
@@ -3572,3 +3579,10 @@ def test_a_package_named_like_the_global_cutoff_is_its_own_key() -> None:
     widened = pyproject(exclude__newer=LATER)
     github = cooldown_github(pyproject(), widened, pushes=pushes, pushed={BRANCHED: pyproject(exclude__newer=EARLIER)})
     assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_an_approval_that_predates_the_last_push_to_the_keys_does_not_count() -> None:
+    """GitHub can move an approval's `commit_id` to a later head; its `submitted_at` still names the earlier one."""
+    pushes = [push(BRANCHED, HEAD, WRITER, datetime(2026, 10, 28, tzinfo=UTC)), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, reviews=[review(user=MAINTAINER)])
+    assert verdicts(github)['cooldown'].failures

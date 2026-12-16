@@ -152,6 +152,7 @@ class Push(BaseModel):
     after: str
     # `None` for an account GitHub has since deleted.
     actor: ReviewUser | None
+    timestamp: datetime
 
 
 class ReviewRun(BaseModel):
@@ -426,8 +427,8 @@ def head_pushers(
     paths: list[str],
     read: Callable[[str], dict[str, str]],
     counted: Callable[[str, ReviewUser | None], bool],
-) -> dict[str, set[str]] | None:
-    """Map each counted account to the `paths` it pushed a change to that the head still carries; `None` if untraceable.
+) -> dict[str, dict[str, datetime]] | None:
+    """Map each counted account to the `paths` it pushed a change to that the head still carries, with the time of its newest such push; `None` if untraceable.
 
     `read` maps a commit to a comparable state per path. The repository activity log names the account behind each
     update of the branch, by `git push` or through the API, while a commit's author and committer are whatever its
@@ -439,7 +440,7 @@ def head_pushers(
     """
     head = pull.head.sha
     states: dict[str, dict[str, str]] = {}
-    pushed: dict[str, set[str]] = {}
+    pushed: dict[str, dict[str, datetime]] = {}
     expected = head
     for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref):
         # Updates after the evaluated head, and those of an earlier branch with the same name, lead elsewhere.
@@ -451,9 +452,10 @@ def head_pushers(
             for sha in {before, push.after, head} - states.keys():
                 states[sha] = read(sha)
             old, new, now = states[before], states[push.after], states[head]
-            pushed.setdefault(login, set()).update(
-                path for path in paths if old.get(path) != new.get(path) and old.get(path) != now.get(path)
-            )
+            changed = pushed.setdefault(login, {})
+            for path in paths:
+                if old.get(path) != new.get(path) and old.get(path) != now.get(path):
+                    changed[path] = max(push.timestamp, changed.get(path, push.timestamp))
         if push.before == NO_COMMIT:
             break
         expected = push.before
@@ -644,9 +646,13 @@ def _widened_directories(
 
 
 def _cooldown_approvers(
-    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], excluded: set[str]
+    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], excluded: set[str], changed_at: datetime
 ) -> list[str]:
-    """Users with write access whose latest decision is an approval of the current head, and who are not `excluded`."""
+    """Users with write access whose latest decision approves the head after its newest push to the keys, not `excluded`.
+
+    GitHub can move a review's `commit_id` to a later head, so the approval must also postdate the last push that
+    changed a widened key: an approval of an earlier head never covers a later change.
+    """
     latest: dict[str, Review] = {}
     for review in sorted(reviews, key=review_order):
         if review.user.type == 'User' and review.state in {'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'}:
@@ -656,6 +662,8 @@ def _cooldown_approvers(
         for login, review in latest.items()
         if review.state == 'APPROVED'
         and review.commit_id == pull.head.sha
+        and review.submitted_at is not None
+        and review.submitted_at > changed_at
         and login.lower() not in excluded
         and github.permission(login) in {'write', 'admin'}
     ]
@@ -717,7 +725,10 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
             ]
         )
     excluded = {pull.user.login.lower(), *(login.lower() for login, paths in pushed.items() if paths)}
-    approvers = _cooldown_approvers(github, pull, reviews, excluded)
+    changed_at = max(
+        (at for changed in pushed.values() for at in changed.values()), default=datetime.min.replace(tzinfo=UTC)
+    )
+    approvers = _cooldown_approvers(github, pull, reviews, excluded, changed_at)
     if approvers:
         return Verdict(summary=[f'Adds or widens a cooldown exemption ({exempted}); approved by @{approvers[0]}.'])
     return Verdict(
