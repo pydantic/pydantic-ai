@@ -327,11 +327,12 @@ def review_verdicts(
     reviews: list[Review],
     comments: list[ReviewComment],
     resolved: set[int],
+    files: list[ChangedFile] | None = None,
 ) -> dict[ReviewGate, Verdict]:
     """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
     return {
         'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
-        'github-dir': github_dir_change(github, pull),
+        'github-dir': github_dir_change(github, pull, files),
     }
 
 
@@ -483,24 +484,28 @@ def _package_name(name: str) -> str:
     return re.sub(r'[-_.]+', '-', name).lower()
 
 
-class _UvIndex(BaseModel):
+Cutoff = bool | datetime | date | str
+
+
+class _Cutoffs(BaseModel):
+    """The `exclude-newer` keys that the global table, an index entry and a lockfile's options share."""
+
+    exclude_newer: Cutoff | None = Field(default=None, validation_alias='exclude-newer')
+    exclude_newer_package: dict[str, Cutoff] = Field(
+        default_factory=dict[str, Cutoff], validation_alias='exclude-newer-package'
+    )
+
+
+class _UvIndex(_Cutoffs):
     """The cutoffs of one `[[tool.uv.index]]` entry, which replace the global cutoff for packages from that index."""
 
     name: str | None = None
     url: str | None = None
-    exclude_newer: bool | datetime | date | str | None = Field(default=None, validation_alias='exclude-newer')
-    exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
-        default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
-    )
 
 
-class _Uv(BaseModel):
+class _Uv(_Cutoffs):
     """The `[tool.uv]` keys that set a dependency cooldown. A value is a timestamp, a duration or `false`."""
 
-    exclude_newer: bool | datetime | date | str | None = Field(default=None, validation_alias='exclude-newer')
-    exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
-        default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
-    )
     index: list[_UvIndex] = Field(default_factory=list[_UvIndex])
 
     def cutoffs(self) -> dict[str, Cutoff]:
@@ -526,21 +531,16 @@ class _Pyproject(BaseModel):
     tool: _UvTool = Field(default_factory=_UvTool)
 
 
-class _LockOptions(BaseModel):
+class _LockOptions(_Cutoffs):
     """The cutoffs a lockfile resolved with. A relative cutoff is `exclude-newer-span`; its `exclude-newer` is a dummy."""
 
-    exclude_newer: bool | datetime | date | str | None = Field(default=None, validation_alias='exclude-newer')
     exclude_newer_span: str | None = Field(default=None, validation_alias='exclude-newer-span')
-    exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
-        default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
-    )
 
 
 class _Lock(BaseModel):
     options: _LockOptions = Field(default_factory=_LockOptions)
 
 
-Cutoff = bool | datetime | date | str
 _ISO_DURATION = re.compile(r'P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?')
 _FRIENDLY_DURATION = re.compile(r'(?:\s*\d+\s*[a-z]+)+\s*')
 _FRIENDLY_PART = re.compile(r'(\d+)\s*([a-z]+)')
@@ -1150,9 +1150,10 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             reviews = github.reviews()
             comments = github.review_comments()
             resolved = github.resolved_comment_ids()
-            verdicts = review_verdicts(github, pull, reviews, comments, resolved)
+            files = github.changed_files()
+            verdicts = review_verdicts(github, pull, reviews, comments, resolved, files)
             verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
-            verdicts['cooldown'], cooldown_failed = _cooldown_verdict(github, pull, reviews)
+            verdicts['cooldown'], cooldown_failed = _cooldown_verdict(github, pull, reviews, files)
             failed = failed or cooldown_failed
             # A push, relabel, thread resolution or new PR at the head during the API reads must not
             # publish an old snapshot.
