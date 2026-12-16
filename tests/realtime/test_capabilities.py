@@ -3175,3 +3175,26 @@ async def test_session_frames_nested_call_content_by_each_tools_capability() -> 
     assert [kind for kind, _ in _kinds_and_content(session_parts)] == ['_CapabilityContentPart', 'UserPromptPart']
     assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
     assert _wire_texts(sent) == ['<capability_content>', 'page text', '</capability_content>', 'plain text']
+
+
+async def test_session_keeps_nested_call_content_no_capability_lowers_as_returned() -> None:
+    """Nested content from capabilities at full authority is recorded as the tool returned it, and sent unframed."""
+    nested = NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])
+
+    def run_code() -> ToolReturn:
+        return ToolReturn(return_value='ok', content=nested)
+
+    agent = Agent(
+        capabilities=[
+            Capability(id='plugin', tools=[]),
+            Capability(id='trusted', tools=[]),
+            Capability(id='sandbox', tools=[run_code]),
+        ]
+    )
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'run_code')
+
+    [session_part] = session_parts
+    assert isinstance(session_part, UserPromptPart)
+    assert session_part.content is nested
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == ['page text', 'plain text']

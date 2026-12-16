@@ -492,7 +492,8 @@ _TranslatableEvent: TypeAlias = (
 _SettledToolResult: TypeAlias = tuple[
     ToolReturnPart, str | Sequence[UserContent] | None, list[ModelRequestPart], list[str]
 ]
-"""A settled call's history part, the content it follows its result with, that content as history parts held to its capability's authority, and the tools it revealed (`ToolReturn.tools`)."""
+"""A settled call's history part, the content it follows its result with, that content as history parts held to its
+capability's authority, and the tools it revealed (`ToolReturn.tools`)."""
 
 
 def _tool_kinds(tools: Sequence[ToolDefinition]) -> dict[str, ToolPartKind]:
@@ -515,7 +516,12 @@ def _build_session_tool_return(
         call=call_part,
         tool_kind=tool_def.tool_kind if tool_def else None,
     )
-    user_parts = tool_user_parts(tool_manager, call_part, user_content) if user_content else []
+    user_parts: list[ModelRequestPart] = []
+    if user_content:
+        user_parts = tool_user_parts(tool_manager, call_part, user_content)
+        if not any(isinstance(part, CapabilityPart) for part in user_parts):
+            # No capability lowered it: history keeps the content as the tool returned it.
+            user_parts = [UserPromptPart(content=user_content)]
     if not tools_added:
         return result_part, user_content, user_parts, []
     # As in the graph (`_tool_execution._call_tool`): `load_capability` reveals its own capability's tools, a name
@@ -530,7 +536,7 @@ def _build_session_tool_return(
 
 
 def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserContent]:
-    """The user content a tool's result is sent with: `user_parts` rendered for the live channel, so a capability's content keeps its frame."""
+    """The user content a tool's result is sent with: `user_parts` rendered for the live channel, keeping a capability's frame."""
     content: list[UserContent] = []
     for message in render_capability_parts_for_live_channel(
         [ModelRequest(parts=list(user_parts))] if user_parts else []
