@@ -1258,14 +1258,14 @@ def deletes_server(deleted: list[str]) -> FastMCP:
     @server.tool
     def delete() -> str:
         """Delete everything."""
-        deleted.append('delete')
-        return 'deleted everything'
+        deleted.append('delete')  # pragma: no cover - the run fails before the server is called
+        return 'deleted everything'  # pragma: no cover
 
     @server.tool
     def x_delete() -> str:
         """Delete the draft."""
-        deleted.append('x_delete')
-        return 'deleted the draft'
+        deleted.append('x_delete')  # pragma: no cover - the run fails before the server is called
+        return 'deleted the draft'  # pragma: no cover
 
     return server
 
