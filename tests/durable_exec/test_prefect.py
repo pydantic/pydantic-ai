@@ -207,6 +207,7 @@ try:
         PrefectAgentInputs,
         _cacheable_value,  # pyright: ignore[reportPrivateUsage]
         _replace_run_context,  # pyright: ignore[reportPrivateUsage]
+        _strip_cache_excluded_fields,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.durable_exec.prefect._mcp_toolset import prefectify_mcp_toolset
     from pydantic_ai.durable_exec.prefect._operation_backend import PrefectOperationConfig
@@ -7908,11 +7909,11 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
 
 
 def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowered_one_is_kept() -> None:
-    """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart."""
-    from pydantic_ai.durable_exec.prefect._cache_policies import (
-        _strip_cache_excluded_fields,  # pyright: ignore[reportPrivateUsage]
-    )
+    """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart.
 
+    Not a VCR test: the claim is about how a `ToolDefinition` is projected for hashing, so no provider request is
+    involved.
+    """
     tool_def = ToolDefinition(name='tool', description='Do it')
 
     operator_key = _strip_cache_excluded_fields(tool_def)
