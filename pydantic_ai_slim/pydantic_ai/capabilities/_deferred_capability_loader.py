@@ -83,11 +83,12 @@ def lowered_catalog_block_id(capability_id: str) -> str:
     A capability id of no more than 64 letters, digits, `_`, `.` or `-` is used as is. Any other id (the
     capability-id rule only forbids `:`) has its other characters replaced with `_` and is cut to 48 characters, with
     a hash of the whole id appended, so two ids that differ only in what was replaced or cut still get distinct blocks.
+    The two kinds take different prefixes, so an id used as is never collides with another id's hashed form.
     """
     if _BLOCK_ID_SAFE.fullmatch(capability_id):
         return f':deferred_description.{capability_id}'
     digest = hashlib.sha256(capability_id.encode()).hexdigest()[:12]
-    return f':deferred_description.{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
+    return f':deferred_description_hashed.{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
 
 
 @dataclass

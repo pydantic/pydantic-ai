@@ -6,6 +6,7 @@ Split out of `test_capabilities.py` per #7304.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
@@ -4751,22 +4752,43 @@ async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_alway
 
 @pytest.mark.parametrize('level', ['user', 'none'])
 async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Literal['user', 'none']):
+    """A lowered deferred capability's id and description are stated as data at its authority, not in the catalog.
+
+    The catalog keeps its guidance on loading capabilities, and the step's catalog, which a provider's own tool search
+    reads, has no description for it. Not a VCR test: the claim is about the request a `FunctionModel` receives, which
+    a recorded provider response can't show.
+    """
+
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert 'The following capabilities are deferred' in (info.instructions or '')
         assert 'catalog_demo' not in (info.instructions or '')
         assert 'Catalog marker' not in (info.instructions or '')
         assert 'catalog_demo: Catalog marker' in repr(messages)
         assert 'load_capability' in [tool.name for tool in info.function_tools]
+        assert info.model_request_parameters.deferred_capabilities == [DeferredCapabilityEntry(id='catalog_demo')]
         return ModelResponse(parts=[TextPart('ok')])
 
     plugin = Capability[object](id='catalog_demo', defer_loading=True, description='Catalog marker').with_authority(
         level
     )
-    await Agent(FunctionModel(respond), capabilities=[plugin]).run('hi')
+    result = await Agent(FunctionModel(respond), capabilities=[plugin]).run('hi')
+
+    assert [
+        part.authority
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and part.content == 'catalog_demo: Catalog marker'
+    ] == [level]
 
 
 async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_stay_distinct():
-    """Lowered ids that only differ in characters a block id can't hold, or past its length, each keep their entry."""
-    ids = ['vendor_plugin', 'vendor plugin', 'v' * 70 + 'a', 'v' * 70 + 'b']
+    """Lowered ids that only differ in characters a block id can't hold, or past its length, each keep their entry.
+
+    So does an id spelled like another id's hashed block id. Not a VCR test: the claim is about the request a
+    `FunctionModel` receives, which a recorded provider response can't show.
+    """
+    hashed_lookalike = f'vendor_plugin-{hashlib.sha256(b"vendor plugin").hexdigest()[:12]}'
+    ids = ['vendor_plugin', 'vendor plugin', hashed_lookalike, 'v' * 70 + 'a', 'v' * 70 + 'b']
     seen: list[str] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
