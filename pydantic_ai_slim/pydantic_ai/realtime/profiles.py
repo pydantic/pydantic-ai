@@ -109,6 +109,14 @@ class RealtimeModelProfile(TypedDict, total=False):
     """Whether prior images can be included when seeding a session with `message_history`."""
     supports_seeding_audio: bool
     """Whether retained user audio can be included when seeding a session with `message_history`."""
+    webrtc_attach_applies_instructions: bool
+    """Whether [`connect_webrtc`][pydantic_ai.realtime.RealtimeModel.connect_webrtc] applies the agent's instructions
+    to the call it attaches to.
+
+    OpenAI GPT-Live leaves them unapplied: a call can't be reconfigured after its offer, so the instructions are the
+    ones the offer was answered with. A session attached there can't open with the
+    [framing announcement](../realtime/turns.md#notes-on-lookalike-text) in its instructions under
+    `framing_announcement='always'`, so it sends it ahead of the first note instead. Default: `True`."""
     supports_appending_voice_instructions: bool
     """Whether the voice model the caller hears takes instructions of its own, apart from the agent's, that
     [`append_voice_instructions`][pydantic_ai.realtime.RealtimeSession.append_voice_instructions] can add to
@@ -152,6 +160,13 @@ class RealtimeModelProfile(TypedDict, total=False):
     (Gemini Live's function-declaration `response` schema). Where it can't, a tool that opted in via
     `include_return_schema` gets the schema injected into its description instead, exactly as on a
     standard [`Model`][pydantic_ai.models.Model]."""
+    context_reaches_tool_result_reply: bool
+    """Whether context sent just ahead of a tool result, such as the
+    [note on a lookalike](../realtime/turns.md#notes-on-lookalike-text) in it, reaches the reply that result asks for.
+
+    Gemini Live doesn't: context sent there is invisible to the generation the tool response starts, and waits for the
+    next turn instead. There a tool result's note goes inside the result, after its text, and the announcement waits
+    for the next note sent as context. Default: `True`."""
     supports_tool_updates: bool
     """Whether the model accepts a new list of tools mid-session, so a tool can be revealed after the session opens.
 
@@ -255,9 +270,11 @@ DEFAULT_REALTIME_PROFILE: RealtimeModelProfile = {
     'supports_webrtc': False,
     'supports_seeding_images': False,
     'supports_seeding_audio': False,
+    'webrtc_attach_applies_instructions': True,
     'supports_appending_voice_instructions': False,
     'async_tool_call_mode': 'never',
     'supports_tool_return_schema': False,
+    'context_reaches_tool_result_reply': True,
     'supports_tool_updates': False,
     'supported_native_tools': frozenset(),
     'emits_input_speech_events': False,

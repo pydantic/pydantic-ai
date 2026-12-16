@@ -1253,6 +1253,8 @@ def test_profile_allow_seeding() -> None:
         supports_seeding_images=True,
         supports_seeding_audio=True,
         supports_appending_voice_instructions=False,
+        webrtc_attach_applies_instructions=True,
+        context_reaches_tool_result_reply=True,
         supports_thinking=False,  # GA `gpt-realtime` is not a reasoning model
         async_tool_call_mode='always',  # the realtime models keep talking through a tool call
         supports_async_tool_calls=True,  # deprecated, derived from `async_tool_call_mode`

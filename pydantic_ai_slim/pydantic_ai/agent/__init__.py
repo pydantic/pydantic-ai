@@ -86,6 +86,7 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
+from .._framing import lookalike_note_announcement
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -5227,18 +5228,21 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 resolved.model_settings, resolved.model_request_parameters
             )
 
+            connect_parameters, announce_at_connect = _realtime_connect_parameters(
+                resolved, session_settings, attached=provider_session is not None
+            )
             connection_manager = (
                 resolved.model.connect(
                     messages=resolved.request_messages,
                     model_settings=session_settings,
-                    model_request_parameters=resolved.model_request_parameters,
+                    model_request_parameters=connect_parameters,
                 )
                 if provider_session is None
                 else resolved.model.connect_webrtc(
                     provider_session,
                     messages=resolved.request_messages,
                     model_settings=session_settings,
-                    model_request_parameters=resolved.model_request_parameters,
+                    model_request_parameters=connect_parameters,
                 )
             )
             async with connection_manager as connection:
@@ -5278,6 +5282,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     # settings are inspectable, respecting `include_model_request_parameters`.
                     model_request_parameters=resolved.model_request_parameters,
                     model_settings=session_settings,
+                    _announced_at_connect=announce_at_connect,
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
@@ -5807,6 +5812,36 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
         raise
     finally:
         end_captured_run(build)
+
+
+def _realtime_connect_parameters(
+    resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None, *, attached: bool
+) -> tuple[models.ModelRequestParameters, bool]:
+    """The parameters a realtime session's connection opens with, and whether they carry the framing announcement.
+
+    With `framing_announcement='always'`, the announcement of what lookalike notes mean opens the instructions, as it
+    does a standard run's. Only the connection is opened with it: the session's own instruction changes are folded onto
+    the instructions as resolved. A session with no instructions keeps opening with none, so a prompt the provider
+    holds (an ElevenLabs agent's) isn't replaced by the announcement alone; the session sends it ahead of the first note
+    instead.
+    So does a WebRTC `attached` session on a model whose attach doesn't apply the instructions it's given
+    (`webrtc_attach_applies_instructions`). The announcement goes first, as a standard run's `'always'` puts it, so the
+    application's own instructions keep the last word.
+    """
+    framing_announcement = (session_settings or {}).get('framing_announcement')
+    profile = resolved.model_profile
+    if (
+        framing_announcement != 'always'
+        or resolved.session_instructions is None
+        or (attached and not profile.get('webrtc_attach_applies_instructions', True))
+    ):
+        return resolved.model_request_parameters, False
+    parameters = resolved.model_request_parameters
+    announcement = lookalike_note_announcement(system_role=profile.get('supports_system_messages', False))
+    return replace(
+        parameters,
+        instruction_parts=[_messages.InstructionPart(content=announcement), *(parameters.instruction_parts or [])],
+    ), True
 
 
 def _merge_metadata(base: dict[str, object] | None, additional: dict[str, object] | None) -> dict[str, object] | None:

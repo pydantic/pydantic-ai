@@ -150,6 +150,14 @@ ROLE_SITES: dict[Site, str] = {
         'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
         '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
     ),
+    (CORE + 'realtime/_session.py', 'RealtimeSession._system_voice_context', SYSTEM_FRAME): (
+        "the library's own note ahead of lookalike text, or the announcement of what notes mean, as system-voice "
+        'context where the profile has `supports_system_messages`; the text it precedes stays user text'
+    ),
+    (CORE + 'realtime/_session.py', 'RealtimeSession._system_voice_context#2', SYSTEM_FRAME): (
+        'the same note or announcement, framed as `<system>` text for a model without system messages '
+        '(`supports_system_messages` unset), as a standard run delivers a system prompt there'
+    ),
     (CORE + 'realtime/_utils.py', 'SystemPromptText.__new__', SYSTEM_FRAME): (
         'tags the system-prompt text `_pending_message_text` and `_refresh_instructions` produce'
     ),
@@ -165,6 +173,10 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'realtime/openai_live.py', 'OpenAILiveConnection._send_text', ROLE_LITERAL): (
         "the `developer` role only for `SystemPromptText` (the operator's); typed text is a user message"
+    ),
+    (CORE + 'realtime/openai_live.py', 'OpenAILiveConnection._send_input', ROLE_LITERAL): (
+        "the `developer` role only for `NoteContext` (the library's own lookalike note or announcement, built by "
+        '`_system_voice_context`), asking for no response; the text it precedes is sent as a user message'
     ),
     (CORE + 'realtime/openai.py', 'OpenAIRealtimeConnection._send_text', ROLE_LITERAL): (
         "the role is `'system'` only when `send` passes `SystemPromptText` (the operator's mid-session prompt), and "
