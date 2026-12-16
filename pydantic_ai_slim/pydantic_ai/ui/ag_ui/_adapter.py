@@ -77,6 +77,7 @@ from ...tools import (
 from ...toolsets import AbstractToolset
 from .._adapter import (
     DEFAULT_ALLOWED_CONTENT_TYPES,
+    answered_tool_call_ids,
     capability_load_delta_from_payload,
     capability_load_delta_payload,
     compaction_part_from_payload,
@@ -527,8 +528,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         call, which a client sending only its new messages leaves out. The stored history's pending call
         stands in for it, so nothing the client sends decides which call it answers. A result for a call
         that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway —
-        unless the stored history already answers the call, which a client echoing the stored history back,
-        as a plain continuation does, resends, and which then drops quietly.
+        unless the stored history already answers the call, as it does for a result a client echoing the stored
+        history back, as a plain continuation does, resends. That drops quietly.
         """
         messages = self.run_input.messages
         orphaned = _orphaned_tool_call_ids(messages)
@@ -536,16 +537,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             return self.messages
         pending = [call for call in pending_tool_calls(message_history) if call.tool_call_id in orphaned]
         pending_ids = {call.tool_call_id for call in pending}
-        last_response = next((m for m in reversed(message_history) if isinstance(m, ModelResponse)), None)
-        answered_calls = (
-            {part.tool_call_id for part in last_response.parts if isinstance(part, ToolCallPart)}
-            if last_response
-            else set[str]()
-        ) - pending_ids
-        if dropped := len(orphaned - pending_ids - answered_calls):
+        if dropped := len(orphaned - pending_ids - answered_tool_call_ids(message_history)):
             warn_dropped_tool_results(dropped, stacklevel=5)
-        answered = pending_ids
-        dropped_ids = orphaned - answered
+        dropped_ids = orphaned - pending_ids
         kept = [m for m in messages if not isinstance(m, ToolMessage) or m.tool_call_id not in dropped_ids]
         if pending:
             calls = [

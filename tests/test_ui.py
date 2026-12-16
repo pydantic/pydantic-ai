@@ -2945,10 +2945,13 @@ async def test_server_message_history_plain_continuation_does_not_warn_for_alrea
         server_call,
         server_result,
     ]
+    client_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon-client', tool_call_id='server-call')]), 't1'
+    )
     client = [
         _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
         server_call,
-        server_result,
+        client_result,
         _with_ui_id(ModelRequest.user_text_prompt('thanks!'), 'u2'),
     ]
     adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')

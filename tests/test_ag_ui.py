@@ -13526,12 +13526,15 @@ async def _server_history_turn(
     return result.all_messages()
 
 
-async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answered_tool_results():
+@pytest.mark.parametrize('echoes_tool_calls', [False, True], ids=['orphaned_result', 'echoed_call'])
+async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answered_tool_results(
+    echoes_tool_calls: bool,
+):
     """A plain AG-UI continuation echoes the stored history back, server tool results included.
 
-    The client's `ToolMessage` arrives without its call, so it takes the orphaned-result path, but the
-    stored history already holds a result for the call; the copy is dropped without a warning, and the
-    model still sees the stored copy.
+    A client that sends only the `ToolMessage` leaves the result orphaned from its call, and one that also
+    echoes the assistant turn's `tool_calls` doesn't. The stored history already holds a result for the
+    call either way; the client's copy is dropped without a warning, and the model still sees the stored one.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -13552,8 +13555,14 @@ async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answe
             agent,
             create_input(
                 UserMessage(id='u1', content='what time is it?'),
-                AssistantMessage(id='a1', content=''),
-                ToolMessage(id='t1', tool_call_id='srv-1', content='noon'),
+                AssistantMessage(
+                    id='a1',
+                    content='',
+                    tool_calls=[ToolCall(id='srv-1', function=FunctionCall(name='get_time', arguments='{}'))]
+                    if echoes_tool_calls
+                    else None,
+                ),
+                ToolMessage(id='t1', tool_call_id='srv-1', content='noon-client'),
                 UserMessage(id='u2', content='thanks!'),
             ),
             stored,

@@ -653,8 +653,8 @@ def _take_new_turn(
     waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
     name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
     sent. Copies of the results kept from the cut request are dropped without a warning, as an
-    honest client resubmits them too, and so are results the history already holds for calls of that
-    response, which a client echoing the stored history back, as a plain continuation does, resends.
+    honest client resubmits them too, and so are results for calls of that response the history already
+    answers, which a client echoing the stored history back, as a plain continuation does, resends.
     Other results drop with one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
@@ -685,21 +685,12 @@ def _take_new_turn(
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
-    # A plain continuation echoes the stored history back, so it resends results the history already
-    # holds for calls of its last response; they drop quietly, like the cut request's results do.
-    last_stored_response = next((m for m in reversed(history) if isinstance(m, ModelResponse)), None)
-    answered_calls = (
-        {part.tool_call_id for part in last_stored_response.parts if isinstance(part, ToolCallPart)}
-        if last_stored_response
-        else set[str]()
-    ) - pending
+    quiet_call_ids = resubmitted_results | answered_tool_call_ids(history)
     kept: list[ModelMessage] = []
     dropped = 0
     for message in new_turn:
         assert isinstance(message, ModelRequest)
-        parts, message_dropped = _answering_parts(
-            message, calls, answerable, pending, resubmitted_results | answered_calls
-        )
+        parts, message_dropped = _answering_parts(message, calls, answerable, pending, quiet_call_ids)
         dropped += message_dropped
         if parts == message.parts:
             kept.append(message)
@@ -743,15 +734,15 @@ def _answering_parts(
     calls: Mapping[str, ToolCallPart],
     answerable: set[str],
     pending: set[str],
-    resubmitted_results: set[str],
+    quiet_call_ids: set[str],
 ) -> tuple[list[ModelRequestPart], int]:
     """The parts of a new-turn `message` that `_take_new_turn` keeps, and how many tool results it drops with a warning.
 
     Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`. A kept
     `ToolReturnPart` that doesn't match that call, found by its id in `calls`, is rebuilt from it, so it takes the
     stored call's tool name.
-    A result whose call is in `resubmitted_results` drops without a warning: `_take_new_turn` widens
-    the set with calls of the stored history's last response that the history already answers.
+    A result whose call is in `quiet_call_ids` drops without a warning: the calls of the cut request's
+    results, and the calls of the stored history's last response that the history already answers.
     """
     parts: list[ModelRequestPart] = []
     dropped = 0
@@ -760,7 +751,7 @@ def _answering_parts(
             continue
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
-                dropped += part.tool_call_id not in resubmitted_results
+                dropped += part.tool_call_id not in quiet_call_ids
                 continue
             answerable.discard(part.tool_call_id)
             pending.discard(part.tool_call_id)
@@ -880,6 +871,16 @@ def pending_tool_calls(message_history: Sequence[ModelMessage]) -> list[ToolCall
     history = list(message_history)
     last_response = max((i for i, m in enumerate(history) if isinstance(m, ModelResponse)), default=-1)
     return _dangling_tool_calls_by_response(history).get(last_response, [])
+
+
+def answered_tool_call_ids(message_history: Sequence[ModelMessage]) -> set[str]:
+    """The ids of the tool calls of `message_history`'s last response that a request after it answers."""
+    history = list(message_history)
+    last_response = [m for m in history if isinstance(m, ModelResponse)][-1:]
+    called = {
+        part.tool_call_id for response in last_response for part in response.parts if isinstance(part, ToolCallPart)
+    }
+    return called - {call.tool_call_id for call in pending_tool_calls(history)}
 
 
 def warn_dropped_tool_results(dropped: int, *, stacklevel: int) -> None:
