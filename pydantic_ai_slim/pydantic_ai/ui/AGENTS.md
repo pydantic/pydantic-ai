@@ -89,7 +89,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - One part is open at a time. A `PartStartEvent` that arrives while a part is open ends that part first, because a retried durable activity republishes its events (#14426).
 - A response turn and a request turn alternate, and `before_response` / `after_response` / `before_request` / `after_request` fire on each change.
 - When a run ends early, the stream closes the open part, then the pending tool calls, then sends the terminal event. Nothing stays open in the client.
-- A stream ends the way its protocol requires. On AG-UI, exactly one of `RUN_FINISHED` and `RUN_ERROR` ends the run, whoever emits the error (#15399, #15819). On Vercel AI, `finish` follows an `error` chunk. First-party cancellation is not an error. An exception in `on_complete` or `on_cancel` goes to `on_error` (#12541, #15806).
+- A stream ends the way its protocol requires. On AG-UI, exactly one of `RUN_FINISHED` and `RUN_ERROR` ends the run, whoever emits the error (#15399, #15819). On Vercel AI, `finish` follows an `error` chunk, except for a `ContentFilterError`, which finishes `content-filter` with no `error` chunk. First-party cancellation is not an error. An exception in `on_complete` or `on_cancel` goes to `on_error` (#12541, #15806).
 - A call the run discarded is closed without the client running it: `tool-input-error` from `sdk_version=6` (#14638).
 - A rejected response is marked with its own event and is followed by a new message (#15126).
 - Streaming and `dump_messages()` draw the same message boundaries (#11391).

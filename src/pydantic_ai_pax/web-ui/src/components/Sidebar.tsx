@@ -15,17 +15,21 @@ import {
   isUnread,
   loadSeen,
   markSeen,
+  rowTurns,
   sections,
   short,
   status,
   stored,
   type Row,
+  type RowTurn,
   type Section,
   type Status,
   type View,
   keep,
 } from '../sidebarModel'
 import { useNow } from '../workers'
+import { errorMessage } from '../format'
+import { useDismiss } from '../hooks'
 import { WorkersTree } from './WorkersTree'
 import {
   ArchiveIcon,
@@ -86,7 +90,7 @@ interface Props {
   onWorker: (id: string) => void
 }
 
-export function ago(iso: string): string {
+function ago(iso: string): string {
   const seconds = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000)
   if (seconds < 60) return 'now'
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`
@@ -162,16 +166,16 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   ref,
 ) {
   const [query, setQuery] = useState('')
-  const [view, setView] = useState<View>(() => stored('clai-sidebar-view', 'projects', isView))
+  const [view, setView] = useState<View>(() => stored('pax-sidebar-view', 'projects', isView))
   const previous = useRef<View>('projects')
   // The list paints from the last one fetched while it is fetched again.
-  const [projects, setProjects] = useState<Project[]>(() => stored('clai-sidebar-cache', [], isList))
+  const [projects, setProjects] = useState<Project[]>(() => stored('pax-sidebar-cache', [], isList))
   /** The search the listed sessions answer, so Enter never opens a result of an earlier one. */
   const [answered, setAnswered] = useState('')
   /** The search whose first result Enter asked to open before its results arrived. */
   const openFirst = useRef<string | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() =>
-    stored('clai-sidebar-collapsed', {}, isFlags),
+    stored('pax-sidebar-collapsed', {}, isFlags),
   )
   const [menu, setMenu] = useState<string | null>(null)
   const [menuUp, setMenuUp] = useState(false)
@@ -182,8 +186,8 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   const aside = useRef<HTMLElement>(null)
   const archived = view === 'archived'
 
-  useEffect(() => keep('clai-sidebar-view', view), [view])
-  useEffect(() => keep('clai-sidebar-collapsed', collapsed), [collapsed])
+  useEffect(() => keep('pax-sidebar-view', view), [view])
+  useEffect(() => keep('pax-sidebar-collapsed', collapsed), [collapsed])
 
   /** The session picked from Attention, which stays listed there while it opens and shows. */
   const pickedHere = useRef<string | null>(null)
@@ -230,12 +234,21 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
       if (id !== loading.current) return
       setProjects(found)
       setAnswered(query)
-      if (!query && !archived) keep('clai-sidebar-cache', found)
+      if (!query && !archived) {
+        keep('pax-sidebar-cache', found)
+        // Only listed projects keep their folded state.
+        const listed = new Set([REMOVED, ...flatten(found).map((row) => row.project)])
+        setCollapsed((current) =>
+          Object.keys(current).every((key) => listed.has(key))
+            ? current
+            : Object.fromEntries(Object.entries(current).filter(([key]) => listed.has(key))),
+        )
+      }
     } catch (error) {
       // An Enter waiting on this search's results is dropped with them, so a later refresh opens nothing by itself.
       if (openFirst.current === query) openFirst.current = null
       if (error instanceof ApiError && error.status === 404) setUnsaved(true)
-      else onError(error instanceof Error ? error.message : String(error))
+      else onError(errorMessage(error))
     }
   }, [query, archived, onError])
 
@@ -251,22 +264,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     return () => window.clearInterval(interval)
   }, [load, unsaved])
 
-  useEffect(() => {
-    if (!menu) return
-    const close = (event: Event) => {
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') return
-      if (event instanceof MouseEvent && (event.target as HTMLElement).closest('.session-menu, .session-more')) return
-      event.preventDefault()
-      setMenu(null)
-    }
-    // Capture phase, so Esc closes the menu before the page's own Esc handler can interrupt a turn.
-    window.addEventListener('keydown', close, true)
-    window.addEventListener('mousedown', close)
-    return () => {
-      window.removeEventListener('keydown', close, true)
-      window.removeEventListener('mousedown', close)
-    }
-  }, [menu])
+  useDismiss(menu, '.session-menu, .session-more', () => setMenu(null))
 
   useEffect(() => {
     // Typing on, or clearing the search, drops the request; only its own results open.
@@ -310,36 +308,18 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   )
   const attention = useMemo(() => rows.filter((row) => !row.archived && needsYou(row)).length, [rows, needsYou])
 
-  // Each running row's elapsed time: from its turn's start, which a turn saves, or else from when this page saw it run.
-  // A queued prompt starting its turn, or an answer resuming one, starts the count again, though the row never idled.
-  const started = useRef(new Map<string, { at: number; after: number }>())
-  const lastStates = useRef(new Map<string, Status>())
+  // Each running row's elapsed time, from its turn's start.
+  const [turns, setTurns] = useState<ReadonlyMap<string, RowTurn>>(() => new Map())
+  useEffect(() => setTurns((previous) => rowTurns(rows, states, previous, Date.now())), [rows, states])
   const anyWorking = rows.some((row) => WORKING.includes(states[row.id] ?? null))
   const now = useNow(anyWorking)
-  for (const row of rows) {
-    const state = states[row.id] ?? null
-    const last = lastStates.current.get(row.id)
-    lastStates.current.set(row.id, state)
-    if (!WORKING.includes(state)) {
-      started.current.delete(row.id)
-      continue
-    }
-    let turn = started.current.get(row.id)
-    if (turn === undefined || ((last === 'queued' || last === 'asking') && state === 'running')) {
-      // Saves before `after` belong to an earlier turn.
-      turn = { at: Date.now(), after: turn?.at ?? -Infinity }
-      started.current.set(row.id, turn)
-    }
-    const saved = Date.parse(row.updated_at)
-    if ((row.state === 'running' || row.state === 'busy') && saved > turn.after) turn.at = Math.min(turn.at, saved)
-  }
 
   const act = async (action: () => Promise<unknown>) => {
     setMenu(null)
     try {
       await action()
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
 
@@ -395,7 +375,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     const siblings = section.rows.filter(
       (other) => other.project === session.project && other.branch === session.branch && !other.archived,
     )
-    const begun = started.current.get(session.id)?.at
+    const begun = turns.get(session.id)?.at
     const time = working && begun !== undefined ? short(Math.max(0, (now - begun) / 1000)) : ago(session.updated_at)
     return (
       <div

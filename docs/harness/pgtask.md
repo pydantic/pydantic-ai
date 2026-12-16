@@ -144,6 +144,10 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   `agent.run()` called twice, pgtask numbers them 0, 1, 2, and so on, in the order they happen.
   Finish one `agent.run()` before starting the next in the same task, so the numbers come out the
   same after a crash.
+- With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+  streamed response the handlers reject now makes another attempt instead of being accepted, which
+  adds steps to the run. A task already in flight that streams with such a `ModelFallback` can
+  therefore resume with extra steps; let it finish on the previous version before upgrading.
 - A run started without `run_id=` gets a default built from the task ID, the agent's `name`, and
   how many runs that agent has started in the task so far, and its default `conversation_id` follows
   from it, so after a crash each run gets the IDs it had before. Runs are numbered in the order they
@@ -261,9 +265,15 @@ one model response at the same time, pass `parallel_execution_mode='parallel_ord
 events are sent in the order the model asked for the calls, once all of them finish. Plain
 `'parallel'` isn't supported, because the step numbers have to come out the same after a crash.
 
-Keep the default if another capability's `before_tool_execute` or `wrap_tool_execute` hook waits on
-something before the tool runs. With tools running at the same time, that wait can change which
-call of a tool gets which number, so after a crash a call could get another call's saved result.
+Each call then names its steps after its own unit (`<step>.unit-<hash>`), so
+concurrent calls' steps are numbered apart and replay to their own checkpoints whatever order they
+start in. Changing which tool calls run concurrently changes their step names, so let in-flight tasks
+finish before deploying such a change. Output tools and `durable=False` tools aren't scoped that way,
+so in a task they run one at a time, as do the calls a tool makes itself, such as `CodeMode`'s.
+Only the steps Pydantic AI manages inside the tool call are scoped to it: a step made with the engine's
+SDK directly needs a call-specific name. Stay sequential if another capability's
+`wrap_tool_execute` awaits and records a durable step before it calls `handler`: that step is named
+as usual, so concurrent calls can reach it in a different order on replay.
 
 Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
 suspension ends the run, which would cancel background tasks and lose their results.

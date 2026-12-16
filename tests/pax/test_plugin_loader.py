@@ -11,30 +11,39 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import ModuleType
+from typing import NoReturn
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import AgentContextInventory
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SavedConversation
-from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax import DEFAULT_PLUGINS, logfire_oauth
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.logfire_oauth import LogfireSignIn
+from pydantic_ai_pax.mcp.tokens import OAuthSignIn
+from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
 from pydantic_ai_pax.plugins import (
     LiveSession,
     NoSettings,
     Plugin,
+    PluginError,
     PluginHost,
+    PluginSettingsError,
     SessionCatalog,
     SessionEnd,
     SessionStart,
@@ -44,7 +53,8 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
-from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
+from pydantic_ai_pax.plugins.keys import KeySlot
+from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 
@@ -791,6 +801,16 @@ async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp
     assert menu is not None and menu.source.current(menu.source.rows()[0]) == '7'
     await harness.loader.disable('declared')
     assert harness.loader.settings_menu('declared') is None
+
+
+async def test_an_unknown_plugin_is_a_lookup_error(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    assert harness.loader.settings_menu('missing') is None
+    for change in (harness.loader.enable, harness.loader.disable, harness.loader.reload):
+        with pytest.raises(LookupError, match=r'^Unknown plugin: missing$') as raised:
+            await change('missing')
+        # Still a `ValueError`, as it was, so `/plugins` shows it as a usage error.
+        assert isinstance(raised.value, ValueError)
 
 
 async def test_concurrent_unloads_end_a_plugin_once(tmp_path: Path) -> None:
@@ -1775,9 +1795,9 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.send_input('typed')
             host.submit_prompt('submitted')
             host.interrupt()
-            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks} {host.idle}')
-            assert await host.resolve_model('chosen') == f'{host.workspace.name}:chosen'
-            assert host.model_settings('chosen') == {'temperature': 0.1 if host.workspace.name == 'a' else 0.2}
+            calls.append(f'{host.directory.name} {host.setting("theme")} {host.tasks} {host.idle}')
+            assert await host.resolve_model('chosen') == f'{host.directory.name}:chosen'
+            assert host.model_settings('chosen') == {'temperature': 0.1 if host.directory.name == 'a' else 0.2}
 
     Follows.__module__ = module.__name__
     module.__dict__['Follows'] = Follows
@@ -1821,7 +1841,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert await live.plugin.host.resolve_model('chosen') == 'a:chosen'
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
-    assert (other.running, other.workspace, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
+    assert (other.running, other.directory, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
     assert a.live_session.idle and not other.idle
     assert live.plugin.host.idle and not live.plugin.host.process_idle, 'a is idle, b is not'
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
@@ -1868,14 +1888,14 @@ def _routing_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seen: list[
 
         @classmethod
         def from_host(cls, host: PluginHost[None]) -> 'Routes':
-            seen.append(f'build {host.workspace.name}')
+            seen.append(f'build {host.directory.name}')
             return super().from_host(host)
 
         async def prepare(self) -> None:
-            seen.append(f'prepare {self.host.workspace.name}')
+            seen.append(f'prepare {self.host.directory.name}')
 
         def get_commands(self) -> list[Command]:
-            seen.append(f'collect {self.host.workspace.name}')
+            seen.append(f'collect {self.host.directory.name}')
             return []
 
     Routes.__module__ = module.__name__
@@ -2104,7 +2124,7 @@ async def test_repo_context_walks_up_to_the_nearest_listed_root(
         console=Console(file=io.StringIO()),
         settings={'walk_up': True},
         setting=values.__getitem__,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     model = TestModel(call_tools=[])
     await Agent(model, deps_type=type(None), capabilities=load_plugin(RepoContextPlugin, host).capabilities).run(
@@ -2405,7 +2425,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={'inventory_tool': True},
         setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded = load_plugin(RepoContextPlugin, host)
 
@@ -2494,7 +2514,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={'global_files': False},
         setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded_off = load_plugin(RepoContextPlugin, host_off)
     model_plugin_off = TestModel(call_tools=[])
@@ -2515,7 +2535,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={},
         setting=empty_settings.__getitem__,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded_default = load_plugin(RepoContextPlugin, host_default)
     model_default = TestModel(call_tools=[])
@@ -2857,3 +2877,204 @@ async def test_a_cancelled_load_wait_leaves_no_lock(tmp_path: Path) -> None:
             await anyio.wait_all_tasks_blocked()
             scope.cancel()
     assert process._loading == {}  # pyright: ignore[reportPrivateUsage]
+
+
+OWN_SLOT = KeySlot('removed-own', default_name='OWN_KEY', service='Own', setup='Run /own.')
+SHARED_SLOT = KeySlot('removed-shared', default_name='SHARED_KEY', service='Shared', setup='Run /shared.')
+
+
+SIGN_IN = OAuthSignIn(name='removed', service='Removed', setup='/removed login', url='https://example.com/mcp')
+
+
+PKCE = PKCESignIn(
+    client=PublicClient(
+        authorize_url='https://example.com/authorize',
+        token_url='https://example.com/token',
+        client_id='removed',
+        redirect_uri='http://localhost:53119/callback',
+    ),
+    account='removed-oauth',
+    service='Removed',
+    setup='/removed login',
+)
+
+
+class OwnSignIn:
+    """A third-party sign-in that compares by value, so it cannot be hashed."""
+
+    service = 'Own'
+    setup = '/own login'
+    signed_out = False
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, OwnSignIn)
+
+    async def sign_in(self, *, show: Callable[[str], object]) -> None:  # pragma: no cover
+        raise NotImplementedError
+
+    def signed_in(self) -> bool:
+        return not OwnSignIn.signed_out
+
+    def sign_out(self) -> None:
+        OwnSignIn.signed_out = True
+
+
+class Owner(Plugin):
+    credentials = (OWN_SLOT, SHARED_SLOT, SIGN_IN, PKCE, OwnSignIn())
+
+
+class Sharer(Plugin):
+    credentials = (KeySlot(SHARED_SLOT.account, default_name='OTHER_KEY', service='Other', setup='Run /other.'),)
+
+
+class FailingSharer(Sharer):
+    async def prepare(self) -> None:
+        raise RuntimeError('cannot load')
+
+
+ACCOUNTS = (OWN_SLOT.storage_account, SHARED_SLOT.storage_account, 'mcp-removed', 'removed-oauth')
+
+
+def save() -> None:
+    OwnSignIn.signed_out = False
+    for account in ACCOUNTS:
+        save_credentials(value='{}', account=account)
+
+
+def saved(account: str) -> bool:
+    return load_credentials(account=account) is not None
+
+
+async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_path: Path) -> None:
+    """Not a VCR test: local plugin and credential-store state, with no model request."""
+    builtin = PluginSettings(id='shipped', factory=f'{__name__}:Owner', enabled=False)
+    harness = Harness(tmp_path, builtin=(builtin,))
+    await harness.loader.load_all()
+    save()
+    await harness.loader.command(['remove', 'shipped'])
+    assert not any(map(saved, ACCOUNTS)), 'a built-in that is off is imported to read them'
+    harness.store.save_plugin(builtin.model_copy(update={'settings': {'configured': True}}))
+    save()
+    await harness.loader.command(['remove', 'shipped'])
+    assert not any(map(saved, ACCOUNTS)), 'so is one whose settings were changed'
+    assert not OwnSignIn().signed_in()
+
+    save()
+    for name, factory in (('owner', 'Owner'), ('sharer', 'Sharer')):
+        await harness.loader.command(['add', name, f'{__name__}:{factory}'])
+    await harness.loader.command(['disable', 'owner'])
+    assert all(map(saved, ACCOUNTS)), 'disabling keeps them'
+    await harness.loader.command(['enable', 'owner'])
+    assert await harness.loader.command(['remove', 'owner']) == 'Removed owner.'
+    assert [saved(account) for account in ACCOUNTS] == [False, True, False, False], 'another loaded plugin lists one'
+    await harness.loader.command(['disable', 'sharer'])
+    assert await harness.loader.command(['remove', 'sharer']) == 'Removed sharer.'
+    assert not saved(SHARED_SLOT.storage_account), 'a module declaration that is off is imported to read them'
+
+
+async def test_remove_across_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local plugin and credential-store state, with no model request."""
+    a, b = two_sessions(tmp_path)
+    for session in (a, b):
+        await session.loader.load_all()
+    for name, factory in (('owner', 'Owner'), ('sharer', 'Sharer')):
+        await a.loader.command(['add', name, f'{__name__}:{factory}'])
+    assert b.loader.loaded('owner') is not None
+    await a.loader.unload('sharer')
+    save()
+
+    def locked(self: KeySlot) -> NoReturn:
+        raise UserError('The keyring is locked.')
+
+    with monkeypatch.context() as patched:
+        patched.setattr(KeySlot, 'clear', locked)
+        with pytest.raises(UserError, match='locked'):
+            await a.loader.command(['remove', 'owner'])
+    assert 'owner' in [plugin.id for plugin in a.store.plugins()], 'a failed removal can be retried'
+
+    await a.loader.command(['remove', 'owner'])
+    assert not saved(OWN_SLOT.storage_account), "another session's instance of the plugin keeps nothing"
+    assert saved(SHARED_SLOT.storage_account), 'another plugin loaded only in another session keeps it'
+
+
+DROP_IN = """
+from pydantic_ai_pax.plugins import Plugin
+from {module} import OWN_SLOT
+
+
+class Dropped(Plugin):
+    credentials = (OWN_SLOT,)
+"""
+
+
+async def test_removing_a_drop_in_keeps_its_credentials(tmp_path: Path) -> None:
+    """Not a VCR test: a drop-in file and credential-store state, with no model request."""
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'dropped.py').write_text(DROP_IN.format(module=__name__))
+    await harness.loader.load_all()
+    assert harness.loader.loaded('dropped') is not None
+    save()
+    assert (await harness.loader.command(['remove', 'dropped'])).startswith('Disabled dropped. Delete ')
+    assert saved(OWN_SLOT.storage_account), 'removing a drop-in only disables it'
+    assert [plugin.enabled for plugin in harness.store.plugins() if plugin.id == 'dropped'] == [False]
+
+
+async def test_remove_keeps_credentials_an_enabled_builtin_that_is_not_loaded_lists(tmp_path: Path) -> None:
+    """Not a VCR test: local plugin and credential-store state, with no model request."""
+    builtin = PluginSettings(id='sharer', factory=f'{__name__}:FailingSharer')
+    harness = Harness(tmp_path, builtin=(builtin,))
+    await harness.loader.load_all()
+    assert harness.loader.loaded('sharer') is None
+    await harness.loader.command(['add', 'owner', f'{__name__}:Owner'])
+    save()
+    await harness.loader.command(['remove', 'owner'])
+    assert not saved(OWN_SLOT.storage_account)
+    assert saved(SHARED_SLOT.storage_account), 'an enabled plugin that failed to load still lists it'
+
+
+async def test_removing_each_builtin_forgets_its_credentials(tmp_path: Path) -> None:
+    """Not a VCR test: built-in declarations and credential-store state, with no model request."""
+    with_credentials: list[str] = []
+    for declaration in DEFAULT_PLUGINS:
+        module = importlib.import_module(declaration.factory.partition(':')[0])
+        listed = loader_module.credentials(module, declaration)
+        if not listed:
+            continue
+        with_credentials.append(declaration.id)
+        account = loader_module._account  # pyright: ignore[reportPrivateUsage]
+        accounts = [logfire_oauth.ACCOUNT if isinstance(c, LogfireSignIn) else str(account(c)) for c in listed]
+        harness = Harness(tmp_path / declaration.id, builtin=(declaration.model_copy(update={'enabled': False}),))
+        await harness.loader.load_all()
+        for account in accounts:
+            save_credentials(value='{}', account=account)
+        message = await harness.loader.command(['remove', declaration.id])
+        assert 'and forgot its sign-ins and key choices' in message
+        assert not any(map(saved, accounts)), declaration.id
+    assert sorted(with_credentials) == snapshot(
+        [
+            'day_ai',
+            'google_workspace',
+            'grain',
+            'linear',
+            'logfire_mcp',
+            'notion',
+            'ordinal',
+            'posthog',
+            'pylon',
+            'slack',
+        ]
+    )
+
+
+async def test_removing_a_declaration_that_no_longer_imports_says_so(tmp_path: Path) -> None:
+    """Not a VCR test: a saved declaration and the loader's notice, with no model request."""
+    harness = Harness(tmp_path)
+    harness.store.save_plugin(PluginSettings(id='gone', factory='no_such_module_for_pax:Plugin'))
+    await harness.loader.load_all()
+    await harness.loader.command(['add', 'owner', f'{__name__}:Owner'])
+    save()
+    assert await harness.loader.command(['remove', 'owner']) == 'Removed owner.'
+    assert not saved(OWN_SLOT.storage_account)
+    assert 'Could not read' not in harness.output.getvalue(), 'another declaration that does not import is quiet'
+    assert await harness.loader.command(['remove', 'gone']) == 'Removed gone.'
+    assert 'Could not read the sign-ins gone keeps' in harness.output.getvalue()

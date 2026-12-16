@@ -1,6 +1,5 @@
 """The built-in `compaction` plugin, loaded with `collect` and driven through one `chat()` run."""
 
-import asyncio
 import hashlib
 import io
 import stat
@@ -12,7 +11,6 @@ from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
-import anyio
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -93,7 +91,6 @@ from pydantic_ai_pax.plugins import (
     TaskInfo,
     TaskProgress,
     Transcript,
-    TurnEnd,
     collect,
     load_plugin,
 )
@@ -105,7 +102,6 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
-from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.pax.compaction_triggers import compacts_past_share
 from tests.pax.decision_models import (
@@ -450,13 +446,12 @@ async def test_compact_resets_without_a_model_call() -> None:
 
 
 def test_reset_strategy_runs_reset_compaction_alone() -> None:
-    """No summary to write, so no background compaction and no truncation fallback; it needs the agent's work log."""
+    """No summary to write, so no truncation fallback; it needs the agent's work log."""
     work_log = WorkLog[None](InMemoryWorkLogStore())
-    settings = CompactionSettings(strategy='reset', threshold_tokens=1000, background_compaction=True)
+    settings = CompactionSettings(strategy='reset', threshold_tokens=1000)
     chain = build_chain(settings, work_log=work_log)
     [reset] = chain.fallback_chain
     assert isinstance(reset, ResetCompaction) and reset.work_log is work_log
-    assert (chain.max_tokens, chain.max_fraction, chain.background_start) == (None, None, None)
     with pytest.raises(ValueError, match='needs the `WorkLog` registered on the agent'):
         build_chain(settings)
 
@@ -510,6 +505,20 @@ def work_log_record(key: str) -> WorkLogRecord:
         chars=len(key),
         timestamp='2026-12-10T00:00:00+00:00',
     )
+
+
+async def test_a_conversation_change_without_saved_sessions_keeps_the_in_memory_log() -> None:
+    """Without saved sessions the work log lives in memory: a conversation change keeps it, with no file to read again.
+
+    Not a VCR test: no model request is made, and a cassette can't show whether the in-memory log is read again.
+    """
+    loaded = make_plugin(Transcript(messages=[]), strategy='reset')
+    assert isinstance(loaded.plugin, CompactionPlugin)
+    store = loaded.plugin.work_log.store
+    assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, InMemoryWorkLogStore)
+    await store.files.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationChanged(conversation_id='c', title=None))
+    assert await store.files.append('c', work_log_record('2')) == 2, 'the log in memory is kept, not read again'
 
 
 async def deleted(loaded: LoadedPlugin[None], event: ConversationDeleted) -> None:
@@ -998,7 +1007,6 @@ async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_
         ({}, True, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'native': False}, False, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
-        ({'background_compaction': True}, False, [SummarizingCompaction, SlidingWindowCompaction]),
     ],
 )
 def test_native_compaction_leads_only_the_automatic_summarizing_chain(
@@ -1084,6 +1092,17 @@ async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str
     assert protected_tails(build_chain(chosen)) == [0] * strategies
     tokens = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'threshold_tokens': 120_000})
     assert build_threshold(tokens) == CompactionThreshold(tokens=120_000), 'a token count replaces the fraction'
+
+
+def test_a_declaration_with_retired_background_settings_still_loads() -> None:
+    """A declaration saved without requirement tags, or written by hand, can still hold them: they're ignored.
+
+    Not a VCR test: it only validates settings, which makes no model request.
+    """
+    declared = {'threshold': 0.7, 'background_compaction': True, 'background_start': 0.9}
+    settings = CompactionSettings.model_validate(declared)
+    assert settings == CompactionSettings(threshold=0.7)
+    assert settings.model_dump() == {'threshold': 0.7}
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
@@ -1348,15 +1367,13 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         save_settings=saved.append,
     )
     source = CompactionSource(host)
-    compact_at, strategy, protected, window, summarizer, background, start, search, native = source.rows()
+    compact_at, strategy, protected, window, summarizer, search, native = source.rows()
     assert [source.current(row) for row in source.rows()] == [
         '85%',
         'summarization',
         '0',
         '(not set)',
         '(not set)',
-        'false',
-        '0.85',
         'false',
         'true',
     ]
@@ -1367,21 +1384,15 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         '(not set)',
         'false',
-        '0.85',
-        'false',
         'true',
     ]
-    assert background.choices == ('true', 'false') and not background.allow_custom
     assert search.choices == ('true', 'false') and not search.allow_custom
     assert native.choices == ('true', 'false') and not native.allow_custom
-    assert source.problem(start, '1') == 'Input should be less than 1'
     assert strategy.choices == ('summarization', 'sliding_window', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
     assert source.apply(summarizer, 'openai:gpt-5-mini') == 'Saved Summarization model.'
     assert source.apply(strategy, 'sliding_window') == 'Saved Strategy.'
-    assert source.apply(background, 'true') == 'Saved Background compaction.'
-    assert source.apply(start, '0.9') == 'Saved Background start.'
     assert source.apply(search, 'true') == 'Saved Search history.'
     assert source.apply(native, 'false') == 'Saved Native compaction.'
     assert source.apply(compact_at, '70%') == 'Saved Compact at.'
@@ -1390,8 +1401,6 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         'context_window': 200_000,
         'summarization_model': 'openai:gpt-5-mini',
         'strategy': 'truncation',
-        'background_compaction': True,
-        'background_start': 0.9,
         'search_history': True,
         'native': False,
         'threshold': 0.7,
@@ -1665,129 +1674,8 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         await plugins.close('exit')
 
 
-@pytest.mark.parametrize(
-    ('settings', 'background_start'),
-    [
-        ({}, None),
-        ({'background_compaction': True}, 0.85),
-        ({'background_compaction': True, 'background_start': 0.7}, 0.7),
-        ({'background_compaction': True, 'strategy': 'sliding_window'}, None),
-    ],
-)
-def test_background_compaction_is_off_unless_chosen(
-    settings: dict[str, JsonValue], background_start: float | None
-) -> None:
-    """Off by default, so the chain compacts only at the threshold, as before; truncation has nothing to write ahead."""
-    assert build_chain(CompactionSettings.model_validate(settings)).background_start == background_start
-
-
-class Summaries:
-    """The summary model: the first summary, written in the background, waits for `release`.
-
-    The conversation's replies stream instead.
-    """
-
-    def __init__(self) -> None:
-        self.release = asyncio.Event()
-        self.started = asyncio.Event()
-        self.calls = 0
-        self.written = 0
-
-    async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        self.calls += 1
-        if self.calls == 1:
-            self.started.set()
-            await self.release.wait()
-        self.written += 1
-        return ModelResponse(parts=[TextPart('the gist')])
-
-
 async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'done'
-
-
-def above_the_background_start() -> list[ModelMessage]:
-    """A first turn whose response reported 7,300 input tokens, above the background start of 7,225."""
-    return [
-        ModelRequest.user_text_prompt('start'),
-        ModelResponse(parts=[TextPart('old ' * 4_000)], usage=RequestUsage(input_tokens=7_300)),
-    ]
-
-
-async def background_session(
-    model: Summaries, history: list[ModelMessage] | None = None, protected_tokens: int = 0
-) -> tuple[Session[None, str], LoadedPlugin[None]]:
-    """A session whose turn ends above the background start (85% of the 8,500-token threshold), below the threshold."""
-    session = Session(Agent(FunctionModel(model, stream_function=reply)), deps=None)
-    plugin = make_plugin(session, context_window=10_000, protected_tokens=protected_tokens, background_compaction=True)
-    session.plugins = plugin.capabilities
-    session.replace_messages(history if history is not None else above_the_background_start())
-    await session.prompt('next')
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await model.started.wait()
-    return session, plugin
-
-
-async def test_compact_uses_the_background_summary() -> None:
-    model = Summaries()
-    session, plugin = await background_session(model)
-    assert isinstance(plugin.plugin, CompactionPlugin)
-    assert session.conversation_id in plugin.plugin.chain.background_conversations
-    assert model.written == 0, 'the turn finished while the summary was still being written'
-    before = session.messages
-    model.release.set()
-    notice = await plugin.commands.execute_async('/compact')
-    assert notice.startswith('Compacted 4 messages down to ')
-    assert model.written == 1, 'the held summary was used, not a second one'
-    summaries = [part for message in session.messages for part in message.parts if isinstance(part, CompactionPart)]
-    assert [part.content for part in summaries] == ['the gist']
-    assert session.messages[-2:] == before[-2:], 'the turn that ran while the summary was written is kept verbatim'
-    assert session.conversation_id not in plugin.plugin.chain.background_conversations
-
-
-async def test_compact_with_a_focus_writes_a_new_summary() -> None:
-    model = Summaries()
-    session, plugin = await background_session(model)
-    assert isinstance(plugin.plugin, CompactionPlugin)
-    await plugin.commands.execute_async('/compact keep the auth notes')
-    assert model.written == 1, 'the held summary was dropped before it was written; the focused one was written'
-    assert session.conversation_id not in plugin.plugin.chain.background_conversations
-
-
-async def test_compact_ignores_a_background_summary_that_no_longer_applies() -> None:
-    """A stale held summary leaves `/compact` capping the protected tail at half the history, as before."""
-    model = Summaries()
-    history: list[ModelMessage] = [ModelRequest.user_text_prompt('start')]
-    for turn in range(5):
-        history.append(ModelResponse(parts=[TextPart(f'{turn} ' * 2_000)]))
-        history.append(ModelRequest.user_text_prompt(f'question {turn}'))
-    history[-2] = replace(history[-2], usage=RequestUsage(input_tokens=7_300))
-    history.pop()
-    session, plugin = await background_session(model, history, protected_tokens=3_500)
-    assert isinstance(plugin.plugin, CompactionPlugin)
-    # Rewritten since the summary started, as an edited prompt would be.
-    *kept, _, reply_ = session.messages
-    session.replace_messages([*kept, ModelRequest.user_text_prompt('edited'), reply_])
-    notice = await plugin.commands.execute_async('/compact')
-    assert notice.startswith('Compacted 12 messages down to ')
-    texts = [part.content for message in session.messages for part in message.parts if isinstance(part, TextPart)]
-    assert '1 ' * 2_000 not in texts, 'the 3,500-token tail would keep it; capped at half the history, it goes'
-    assert '2 ' * 2_000 in texts
-    assert model.written == 1, 'the held summary was cancelled; the capped chain wrote a new one'
-    assert session.conversation_id not in plugin.plugin.chain.background_conversations
-
-
-async def test_leaving_the_conversation_drops_its_background_summary() -> None:
-    model = Summaries()
-    session, plugin = await background_session(model)
-    assert isinstance(plugin.plugin, CompactionPlugin)
-    chain = plugin.plugin.chain
-    left = session.conversation_id
-    await plugin.dispatch(ConversationChanged(conversation_id=left, title='Renamed'))
-    assert left in chain.background_conversations, 'a new title is the same conversation'
-    await session.clear()
-    await plugin.dispatch(ConversationChanged(conversation_id=session.conversation_id, title=None))
-    assert left not in chain.background_conversations and model.written == 0
 
 
 @dataclass
@@ -1837,39 +1725,6 @@ def listed_task() -> TaskInfo:
     )
 
 
-async def test_a_finished_task_drops_its_background_summary() -> None:
-    """A delegated task runs as a conversation of its own; once it finishes, the next turn's end drops its summary."""
-    model = Summaries()
-    tasks = OneTask(listed_task())
-    host = PluginHost[None](
-        name='compaction',
-        console=Console(file=io.StringIO()),
-        settings={'context_window': 10_000, 'protected_tokens': 0, 'background_compaction': True},
-        tasks=lambda: tasks,
-    )
-    plugin = collect(CompactionPlugin.from_host(host))
-    assert isinstance(plugin.plugin, CompactionPlugin)
-    chain = plugin.plugin.chain
-    task = Agent(FunctionModel(model, stream_function=reply), deps_type=type(None), capabilities=plugin.capabilities)
-    await task.run('next', message_history=above_the_background_start(), conversation_id='task-1')
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await model.started.wait()
-    await plugin.dispatch(TurnEnd(text='hi', outcome='completed'))
-    assert 'task-1' in chain.background_conversations, 'the task still runs'
-    tasks.task = replace(tasks.task, status='finished')
-    await plugin.dispatch(TurnEnd(text='hi', outcome='completed'))
-    assert 'task-1' not in chain.background_conversations and model.written == 0
-
-
-async def test_unloading_cancels_the_background_summary() -> None:
-    model = Summaries()
-    session, plugin = await background_session(model)
-    assert isinstance(plugin.plugin, CompactionPlugin)
-    chain = plugin.plugin.chain
-    await plugin.dispatch(SessionEnd(reason='exit'))
-    assert session.conversation_id not in chain.background_conversations and model.written == 0
-
-
 def compaction_loader(store: SettingsStore) -> PluginLoader[None]:
     compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
     return PluginLoader[None](
@@ -1890,16 +1745,12 @@ async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> N
         assert loaded is not None
         loaded.host.save_settings(
             CompactionSettings(
-                background_compaction=True,
-                background_start=0.9,
                 threshold_tokens=150_000,
                 search_history=True,
                 native=False,
             )
         )
         assert store.plugin_requirements('compaction') == {
-            'background_compaction': ['compaction-background'],
-            'background_start': ['compaction-background'],
             'threshold_tokens': ['compaction-threshold-tokens'],
             'search_history': ['compaction-search-history'],
             'native': ['compaction-native'],
@@ -2200,22 +2051,13 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
 
 
 async def test_the_decision_models_client_closes_at_session_end() -> None:
-    """Even when closing the chain fails.
-
-    Not a VCR test: a cassette records requests, not whether the decision model's client is closed.
-    """
+    """Not a VCR test: a cassette records requests, not whether the decision model's client is closed."""
     judge = http_judge()
     loaded = await load_prepared(CompactionPlugin, decision_host('compaction', decision_model=NAME, judge=judge))
     compaction = loaded.plugin
     assert isinstance(compaction, CompactionPlugin)
     assert not judge.client.is_closed
-
-    async def fail() -> None:
-        raise RuntimeError('chain close failed')
-
-    compaction.chain.aclose = fail
-    with pytest.raises(RuntimeError, match='chain close failed'):
-        await loaded.dispatch(SessionEnd(reason='exit'))
+    await loaded.dispatch(SessionEnd(reason='exit'))
     assert judge.client.is_closed
 
 
@@ -2424,8 +2266,8 @@ async def test_compaction_records_auxiliary_usage_in_cost_usage_and_footer(tmp_p
 
 
 @pytest.mark.moves_cache_prefix(reason='compaction')
-async def test_automatic_and_background_compaction_record_usage_once(tmp_path: Path) -> None:
-    """Automatic in-run compaction and background compaction record their summary request once per conversation."""
+async def test_automatic_compaction_records_usage_once(tmp_path: Path) -> None:
+    """Automatic in-run compaction records its summary request once per conversation."""
     summary_calls = 0
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2478,57 +2320,6 @@ async def test_automatic_and_background_compaction_record_usage_once(tmp_path: P
         assert cost is not None and 'compaction 1 request, $0.0030' in cost
     finally:
         await shell.loader.close('exit')
-
-    # Background compaction: recorded once when the background task finishes, not again on take_background_compaction.
-    class PricedSummaries(Summaries):
-        async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            response = await super().__call__(messages, info)
-            return replace(
-                response,
-                model_name='gpt-4o-mini',
-                usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
-            )
-
-    bg_model = PricedSummaries()
-    bg_store = SettingsStore(tmp_path / 'bg.db')
-    bg_shell = create_shell(
-        Agent(FunctionModel(bg_model, stream_function=reply)),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=None,
-        store=bg_store,
-        builtin_plugins=[
-            PluginSettings(
-                id='compaction',
-                factory='pydantic_ai_pax.builtin_plugins.compaction',
-                settings={
-                    'protected_tokens': 0,
-                    'context_window': 10_000,
-                    'background_compaction': True,
-                },
-            )
-        ],
-        project=ProjectSettings(),
-        message_history=above_the_background_start(),
-        headless=True,
-    )
-    await bg_shell.loader.load_all()
-    try:
-        bg_shell.session.plugins = bg_shell.run_plugins()
-        await bg_shell.session.prompt('next')
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await bg_model.started.wait()
-        bg_model.release.set()
-        notice = await bg_shell.commands.execute_async('/compact')
-        assert notice is not None and notice.startswith('Compacted 4 messages down to ')
-        assert bg_model.written == 1
-        assert [entry.source for entry in bg_shell.session.auxiliary_usage] == ['compaction']
-        assert bg_shell.session.auxiliary_usage[0].usage.requests == 1
-        assert bg_shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
-    finally:
-        await bg_shell.loader.close('exit')
 
 
 async def test_relevance_compaction_records_judge_and_summary_usage() -> None:

@@ -1,4 +1,4 @@
-"""The built-in `repo_context` plugin shows when a turn reloaded an instruction file, and `/system_prompt` shows the new instructions."""
+"""The built-in `repo_context` plugin shows when a turn reloaded an instruction file, and `/system-prompt` shows the new instructions."""
 
 import sys
 from collections.abc import AsyncIterator
@@ -204,3 +204,21 @@ async def test_saved_codex_path_gets_the_override(tmp_path: Path, saved: str) ->
     sent = await _sent_after_first_turn((await _shell(tmp_path, global_file_paths=paths))[0])
     assert 'Codex override rule.' in sent
     assert 'Saved codex rule.' not in sent
+
+
+async def test_a_directorys_claude_folder_holds_its_instruction_file(tmp_path: Path) -> None:
+    shell, workspace = await _shell(tmp_path)
+    (workspace / 'AGENTS.md').unlink()
+    (workspace / '.claude').mkdir()
+    (workspace / '.claude' / 'CLAUDE.md').write_text('Claude folder rule.\n')
+    assert 'Claude folder rule.' in await _sent_after_first_turn(shell)
+
+
+async def test_global_files_off_keeps_the_global_claude_file_out_of_the_walk_up() -> None:
+    """`~/.claude/CLAUDE.md` is not the home directory's own instruction file, so the opt-out keeps it out."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True)
+    claude.write_text('Global rule.\n')
+    shell, _ = await _shell(Path.home(), global_file_paths=[])
+    await _turn(shell, 'first')
+    assert 'Global rule.' not in repr(shell.session.messages)

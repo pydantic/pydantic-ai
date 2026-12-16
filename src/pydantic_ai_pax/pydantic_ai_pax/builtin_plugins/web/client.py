@@ -25,7 +25,16 @@ from websockets.exceptions import ConnectionClosed
 from websockets.typing import Origin
 
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER, Answer, Answers, DialogAnswer, Entered, Input, Interrupted
+from pydantic_ai_pax.builtin_plugins.web.app import (
+    FORMER_HEADER,
+    HEADER,
+    Answer,
+    Answers,
+    DialogAnswer,
+    Entered,
+    Input,
+    Interrupted,
+)
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     Dialog,
@@ -53,6 +62,9 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 
 _MESSAGE: TypeAdapter[ServerMessage] = TypeAdapter(ServerMessage)
+NOTICES = 100
+"""Most notices a `SessionView` keeps, the latest."""
+
 _SNAPSHOT = TypeAdapter(Snapshot)
 _TRANSCRIPT = TypeAdapter(Transcript)
 
@@ -94,7 +106,9 @@ class WebClient:
         self.url = f'http://{parts.netloc}/'
         self._netloc = parts.netloc
         self._token = token
-        self._http = httpx.AsyncClient(base_url=f'http://{parts.netloc}', headers={HEADER: token}, trust_env=False)
+        # An older Pax only reads the former header.
+        headers = {HEADER: token, FORMER_HEADER: token}
+        self._http = httpx.AsyncClient(base_url=f'http://{parts.netloc}', headers=headers, trust_env=False)
 
     async def __aenter__(self) -> Self:
         await self._http.__aenter__()
@@ -227,7 +241,7 @@ class SessionView:
         self.last_turn: TurnEnded | None = None
         """How the last turn ended, and what it used."""
         self.notices: list[Notice] = []
-        """`/command` results and other lines, oldest first."""
+        """The latest `/command` results and other lines, oldest first."""
         self.queue: list[QueuedItem] = []
         """The input the server holds for after the running turn or command, oldest first."""
         self.closed = False
@@ -292,6 +306,7 @@ class SessionView:
                 self.dialogs.pop(message.id, None)
             case Notice():
                 self.notices.append(message)
+                del self.notices[:-NOTICES]
             case QueueChanged():
                 self._list(message.queue)
             case PluginsChanged():

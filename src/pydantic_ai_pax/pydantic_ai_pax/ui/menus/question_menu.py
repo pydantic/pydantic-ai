@@ -1,8 +1,9 @@
 """Inline question picker state and terminal rendering, shared by plugins and the shell."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
+from typing import TypeVar
 
 from rich.console import Console, ConsoleDimensions
 from rich.text import Text
@@ -14,6 +15,8 @@ from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
+
+ResultT = TypeVar('ResultT')
 
 
 @dataclass(kw_only=True)
@@ -173,15 +176,14 @@ class QuestionMenu:
             if self.details is not None:
                 # Details can outgrow the pinned rows; keep them scrollable before confirmation.
                 console.print(Text(self.details, style=theme.color(theme.MUTED)))
-            with raw_mode():
-                for key in answer_keys(
-                    surface, console, lambda: self.frame(width=console.width, height=console.height), key_source
-                ):
-                    if key == 'ctrl-c' or (key == 'escape' and not self.editing_custom):
-                        return None
-                    result = self.choose(key)
-                    if result is not None:
-                        return result
+            return run_inline_picker(
+                surface=surface,
+                console=console,
+                rows=lambda: self.frame(width=console.width, height=console.height),
+                key_source=key_source,
+                choose=self.choose,
+                cancels=lambda key: key == 'ctrl-c' or (key == 'escape' and not self.editing_custom),
+            )
         finally:
             # The panel showed the question while it was open; the transcript keeps it above the answer.
             if self.details is None:
@@ -192,28 +194,38 @@ class QuestionMenu:
                 surface.release()
 
 
-def answer_keys(
-    surface: PromptSurface, console: Console, rows: Callable[[], tuple[str, ...]], key_source: Callable[[], QuestionKey]
-) -> Iterator[str | Paste]:
-    """Pin `rows()` and yield the keys that answer, building rows again only after a key or a `console` resize.
+def run_inline_picker(
+    *,
+    surface: PromptSurface,
+    console: Console,
+    rows: Callable[[], tuple[str, ...]],
+    key_source: Callable[[], QuestionKey],
+    choose: Callable[[str | Paste], ResultT | None],
+    cancels: Callable[[str | Paste], bool],
+) -> ResultT | None:
+    """Pin `rows()` in raw mode until `choose` answers a key, or `None` once `cancels` one.
 
-    An idle poll repaints the same rows, which the surface skips unless output streamed meanwhile. Scrolling the
-    transcript or copying painted text goes to the surface and never answers.
+    Rows are built again only after a key or a `console` resize. An idle poll repaints the same rows, which the
+    surface skips unless output streamed meanwhile. Scrolling the transcript or copying painted text goes to the
+    surface and never answers.
     """
     shown: tuple[str, ...] = ()
     drawn: ConsoleDimensions | None = None
-    while True:
-        if drawn != (current := console.size):
-            shown, drawn = rows(), current
-        surface.paint(shown, select_pinned=True)
-        key = key_source()
-        if key == '':
-            continue
-        drawn = None
-        if isinstance(key, TranscriptKey):
-            surface.transcript_key(key.key, key.data)
-        else:
-            yield key
+    with raw_mode():
+        while True:
+            if drawn != (current := console.size):
+                shown, drawn = rows(), current
+            surface.paint(shown, select_pinned=True)
+            key = key_source()
+            if key == '':
+                continue
+            drawn = None
+            if isinstance(key, TranscriptKey):
+                surface.transcript_key(key.key, key.data)
+            elif cancels(key):
+                return None
+            elif (result := choose(key)) is not None:
+                return result
 
 
 @cache

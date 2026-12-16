@@ -6,22 +6,22 @@ Not VCR tests: `FunctionModel` and `TestModel` drive the runs, and what is pinne
 import io
 import logging
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from pathlib import Path
 from unittest.mock import patch
 
 import anyio
 import pytest
 from rich.console import Console
+from rich.text import Text
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessagePart
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -39,6 +39,8 @@ from pydantic_ai_pax.runtime.live_registry import (
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, peer_message_row
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_host_input import remote_shell
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Gate, until
@@ -83,7 +85,7 @@ async def test_cli_send_starts_an_idle_session_on_peer_data(
     fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', home.id[:8], '--as', 'bob', '/clear'])
             await anyio.to_thread.run_sync(cli.run)
             assert capsys.readouterr().out == 'started\n'
@@ -115,7 +117,7 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
     fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             home.send_input('go')
             await started.wait()
             path = await socket()
@@ -154,7 +156,7 @@ async def test_unknown_sessions_and_bad_messages_are_refused(
     fleet = Fleet(tmp_path)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             with pytest.raises(ControlProtocolError, match=match):
                 await request(await socket(), SendRequest(session=session or home.id, text=text, sender='bob'))
             assert fleet.runtimes[home.id].idle
@@ -165,7 +167,7 @@ async def test_sessions_accept_messages_off_refuses_them(tmp_path: Path) -> None
     fleet = Fleet(tmp_path)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             fleet.runtimes[home.id].context.settings = Settings(model=None, session_accept_messages=False)
             with pytest.raises(ControlProtocolError, match=NO_MESSAGES):
                 await request(await socket(), SendRequest(session=home.id, text='hi', sender='bob'))
@@ -200,7 +202,7 @@ async def test_a_closing_session_refuses_messages(tmp_path: Path) -> None:
     fleet = Fleet(tmp_path, builtin=(RECORDER, PluginSettings(id='gate', factory='tests.pax.test_live_runtimes:Gate')))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            held = await fleet.live.new(workspace=fleet.folder('held'))
+            held = await fleet.live.new(directory=fleet.folder('held'))
             runtime = fleet.runtimes[held.id]
             async with anyio.create_task_group() as group:
                 group.start_soon(fleet.live.close, held.id)
@@ -289,9 +291,8 @@ def test_cli_send_requires_unix_sockets(monkeypatch: pytest.MonkeyPatch) -> None
 def test_sessions_without_a_prompt_take_no_messages() -> None:
     """Not a VCR test: local live-session objects refuse with no model request."""
     host = PluginHost[None](name='peer', console=Console(file=io.StringIO()), settings={})
-    for session in (LiveRuntime(live_id='x', host=host, running=lambda: False), HostSession(host)):
-        with pytest.raises(RuntimeError, match=NO_MESSAGES):
-            session.send_message('hi', sender='bob')
+    with pytest.raises(RuntimeError, match=NO_MESSAGES):
+        LiveRuntime(live_id='x', host=host).send_message('hi', sender='bob')
 
 
 def test_a_full_queue_refuses_more() -> None:
@@ -347,7 +348,7 @@ async def test_a_message_too_late_for_a_completed_run_starts_the_next(tmp_path: 
     fleet.agents['home'] = agent
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             runtime = fleet.runtimes[home.id]
             home.send_input('go')
             await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
@@ -372,7 +373,7 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
     fleet.agents['home'] = agent
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             runtime = fleet.runtimes[home.id]
             home.send_input('go')
             await until(fleet.live, lambda: failed != [] and runtime.idle)
@@ -384,3 +385,46 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
             await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
     assert peer_parts(runtime.session.messages) == [('bob', 'during')]
     assert not runtime.session.peer_input.pending
+
+
+async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> None:
+    """Messages starting a run, steered into it, or read as it ends each print one muted row, cut to fit."""
+    peers = PeerInput[None]()
+    peers.put(peer_message('first\nlook ' + 'x' * 100, sender='reviewer', recipient='x'), steer=False)
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            peers.put(peer_message('then this', sender='bob', recipient='x'), steer=True)
+            peers.put(peer_message('at the end', sender='carol', recipient='x'), steer=False)
+            yield {0: DeltaToolCall(name='noop', json_args='{}')}
+        else:
+            yield 'ok'
+
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None, smooth=False)
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            await renderer.on_stream_event(event)
+
+    agent = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), instructions='Be brief.', capabilities=[peers]
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'done'
+
+    await agent.run(None, event_stream_handler=handler)
+    await renderer.finish()
+    rows = [line for line in Text.from_ansi(output.getvalue()).plain.splitlines() if line.startswith('message')]
+    assert rows == [
+        'message from reviewer: first look ' + 'x' * 45 + '…',
+        'message from bob: then this',
+        'message from carol: at the end',
+    ]
+    (row,) = peer_message_row(peer_message('hi', sender='bob', recipient='x')).renderables
+    assert isinstance(row, Text) and row.style == theme.color(theme.MUTED)
