@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from _pytest.mark import ParameterSet
 
 from pydantic_ai import (
     CompactionPart,
@@ -311,7 +312,7 @@ _XAI_USER_BEFORE_TOOL_RESULTS = pytest.mark.xfail(
 )
 
 
-def _cases() -> list[Any]:
+def _cases() -> list[ParameterSet]:
     return [
         pytest.param(
             provider,
@@ -380,9 +381,15 @@ async def test_a_compacted_history_has_no_bad_sequence(
     non_system = [message for message in wire.messages if message.role != 'system']
     assert non_system[0].role == 'user'
 
-    # A system message after the first turn only where the model has a system role.
-    if not _has_system_role(provider, profile):
-        assert [message for message in wire.messages if message.role == 'system'] == []
+    # A system message after the first turn only where the model has a system role, and there the note is one, after a
+    # user turn.
+    system_at = [index for index, message in enumerate(wire.messages) if message.role == 'system']
+    if _has_system_role(provider, profile):
+        note_message, _ = _first(wire.messages, NOTE)
+        assert note_message in system_at
+        assert all(any(m.role == 'user' for m in wire.messages[:index]) for index in system_at)
+    else:
+        assert system_at == []
 
     # The roles alternate where the API requires it, no assistant turn follows another, and the request ends on the user.
     roles = [message.role for message in non_system]
