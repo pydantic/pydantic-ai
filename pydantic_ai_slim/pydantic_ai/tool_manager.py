@@ -623,7 +623,7 @@ class ToolManager(Generic[AgentDepsT]):
             # A lowered MCP server's tools are folded into its bridge only now, once every `prepare_tools` hook and
             # wrapper toolset has seen them as the server's own, so they're gated like any other tool.
             tools = _drop_superseded_tools(tools, await _unloaded_tool_kinds(toolset, ctx))
-            tools = fold_bridged_tools(tools, via=toolset)
+            tools = fold_bridged_tools(tools)
         new_tm = self.__class__(
             toolset=toolset,
             root_capability=self.root_capability,
@@ -1653,10 +1653,10 @@ class ToolManager(Generic[AgentDepsT]):
             # interleaved run is driving.
             with _run_user.bind_user_id(validated.ctx.user_id):
                 if (bridge_tool := bridge_tool_of(validated.tool)) is not None:
-                    # No toolset lists the bridge tool, so its bridge runs it, sending the server call through the
-                    # toolset that listed the server's tools.
+                    # No toolset lists the bridge tool, so its bridge runs it, sending the server call through this
+                    # manager's toolset, as a native call would go.
                     tool_result = await bridge_tool.bridge.call_bridge(
-                        validated.validated_args, validated.ctx, bridge_tool
+                        validated.validated_args, validated.ctx, validated.tool, self.toolset
                     )
                 else:
                     tool_result = await self.toolset.call_tool(

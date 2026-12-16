@@ -363,7 +363,7 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A lowered MCP server's tools are searched as its bridge, so no server definition reaches the model.
-        all_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), via=self.wrapped)
+        all_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx))
 
         deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
         visible: dict[str, ToolsetTool[AgentDepsT]] = {}

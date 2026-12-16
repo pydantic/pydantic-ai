@@ -13,6 +13,8 @@ wrapper that transforms the tools it wraps (`CodeMode`, `ToolSearch`, `ToolBridg
 bridge as it would any other tool. Each call goes through a nested `ToolManager` over the tools as that pass left
 them, like a call from `run_code` or `ToolBridge`, so argument validation, tool hooks and their policies, approval and
 the tool-call span all see the server's tool, its name, its definition and its arguments, as they would for a native call.
+The nested manager calls the server's tool through the toolset of the manager that dispatched the bridge call, as that
+manager would call a native tool, so a wrapper outside an early fold (an approval wrapper, say) handles it too.
 """
 
 from __future__ import annotations
@@ -185,10 +187,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         original = replace(tool.original, tool_def=tool.tool_def)
         return await self.wrapped.call_tool(name, tool_args, ctx, original)
 
-    def _fold(
-        self, tools: dict[str, ToolsetTool[AgentDepsT]], via: AbstractToolset[AgentDepsT]
-    ) -> _BridgeTool[AgentDepsT]:
-        """The bridge tool for the server's `tools`, as the tool pass left them, which `via` listed."""
+    def _fold(self, tools: dict[str, ToolsetTool[AgentDepsT]]) -> _BridgeTool[AgentDepsT]:
+        """The bridge tool for the server's `tools`, as the tool pass left them."""
         self._folded.tool_defs = [tool.tool_def for tool in tools.values()]
         first = next(iter(tools.values()))
         return _BridgeTool(
@@ -209,15 +209,26 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             args_validator=_BRIDGE_ARGS_VALIDATOR,
             bridge=self,
             server_tools=tools,
-            via=via,
         )
 
     async def call_bridge(
-        self, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: _BridgeTool[AgentDepsT]
+        self,
+        tool_args: dict[str, Any],
+        ctx: RunContext[AgentDepsT],
+        tool: ToolsetTool[AgentDepsT],
+        toolset: AbstractToolset[AgentDepsT],
     ) -> Any:
-        """Run the bridge call `tool_args` names: one of the server's tools behind `tool`."""
+        """Run the bridge call `tool_args` names: one of the server's tools behind `tool`, which `toolset` offers.
+
+        The server call goes through `toolset`, as a native call would, not through the toolset that listed the
+        server's tools: a wrapper that folds the bridge early (`ToolSearch`, `CodeMode`, `ToolBridge`) listed them from
+        the toolset it wraps, which the wrappers outside it (an approval wrapper, say) aren't part of.
+        """
+        bridge_tool = bridge_tool_of(tool)
+        assert bridge_tool is not None, 'the tool manager only dispatches a bridge tool to its bridge'
+        server_tools = {name: _in_place_of(tool, server_tool) for name, server_tool in bridge_tool.server_tools.items()}
         tool_name: str = tool_args['tool_name']
-        if tool_name not in tool.server_tools:
+        if tool_name not in server_tools:
             raise ModelRetry(f'The server has no tool {tool_name!r}. Call one of the tools its catalog lists.')
         try:
             arguments = json.loads(tool_args['args_json'])
@@ -225,19 +236,20 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        return await self._call(ctx, tool_name, arguments, tool)
+        return await self._call(ctx, tool_name, arguments, server_tools, toolset)
 
     async def _call(
         self,
         ctx: RunContext[AgentDepsT],
         tool_name: str,
         arguments: dict[str, Any],
-        tool: _BridgeTool[AgentDepsT],
+        server_tools: dict[str, ToolsetTool[AgentDepsT]],
+        toolset: AbstractToolset[AgentDepsT],
     ) -> Any:
         """Run the server's tool through a nested `ToolManager`, so it's called as a native tool is.
 
         Its own validation, hooks, approval and span apply, under its own name, definition and arguments, and the
-        call goes through the toolset its definition was listed from, so every wrapper toolset handles it too. The
+        call goes through `toolset`, which offered the bridge, so every wrapper toolset handles it too. The
         nested manager shares the step's record of failed and successful tools, so its retries count under its own
         name. A deferral only a `HandleDeferredToolCalls` handler resolves, which sees the server's tool; with none,
         the run fails with a `UserError` rather than deferring the bridge tool, whose approval would cover whichever
@@ -251,10 +263,10 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
         pending = _PendingCalls(ctx.usage, _reserve_inner_call(ctx))
         manager = ToolManager(
-            toolset=_CountOnReturn(tool.via, pending),
+            toolset=_CountOnReturn(toolset, pending),
             root_capability=parent.root_capability,
             ctx=ctx,
-            tools=tool.server_tools,
+            tools=server_tools,
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
         )
@@ -316,8 +328,6 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
     bridge: MCPBridgeToolset[AgentDepsT]
     server_tools: dict[str, ToolsetTool[AgentDepsT]]
     """The server's tools as the tool pass left them, by the name the model gives in a bridge call."""
-    via: AbstractToolset[AgentDepsT]
-    """The toolset that listed `server_tools`, through which each server call goes."""
 
 
 def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
@@ -327,16 +337,34 @@ def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
     return tool
 
 
+def _in_place_of(tool: ToolsetTool[AgentDepsT], server_tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
+    """`server_tool` as the toolset that offers the bridge tool `tool` would offer it, in the bridge tool's place.
+
+    Each `CombinedToolset` between that toolset and the early fold wrapped the bridge tool, and finds its own tool's
+    source when it's called, so the server's tool gets the same wrapping.
+    """
+    if not isinstance(tool, _CombinedToolsetTool):
+        return server_tool
+    source = _in_place_of(tool.source_tool, server_tool)
+    return replace(
+        tool,
+        toolset=source.toolset,
+        tool_def=source.tool_def,
+        max_retries=source.max_retries,
+        args_validator=source.args_validator,
+        args_validator_func=source.args_validator_func,
+        source_tool=source,
+    )
+
+
 def bridge_tool_of(tool: ToolsetTool[AgentDepsT]) -> _BridgeTool[AgentDepsT] | None:
     """The bridge tool `tool` is, which its bridge runs rather than the toolset it's offered through, or `None`."""
     source = _source(tool)
     return source if isinstance(source, _BridgeTool) else None
 
 
-def fold_bridged_tools(
-    tools: Mapping[str, ToolsetTool[AgentDepsT]], via: AbstractToolset[AgentDepsT]
-) -> dict[str, ToolsetTool[AgentDepsT]]:
-    """Put one bridge tool in place of each lowered MCP server's tools that `tools`, listed by `via`, holds.
+def fold_bridged_tools(tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
+    """Put one bridge tool in place of each lowered MCP server's tools that `tools` holds.
 
     Every other tool stays as it was, in its place; with no bridged tool, `tools` comes back unchanged. A bridge
     takes the place of the first of its server's tools, so the order of the tools the model sees stays stable.
@@ -352,7 +380,7 @@ def fold_bridged_tools(
         return _checked(dict(tools))
     bridged = {name for _, server_tools in servers.values() for name in server_tools}
     bridges = {
-        next(iter(server_tools)): bridge._fold(server_tools, via)  # pyright: ignore[reportPrivateUsage]
+        next(iter(server_tools)): bridge._fold(server_tools)  # pyright: ignore[reportPrivateUsage]
         for bridge, server_tools in servers.values()
     }
     folded: dict[str, ToolsetTool[AgentDepsT]] = {}

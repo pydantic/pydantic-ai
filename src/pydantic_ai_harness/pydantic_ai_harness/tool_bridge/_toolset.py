@@ -124,7 +124,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         native: dict[str, ToolsetTool[AgentDepsT]] = {}
         bridged: dict[str, ToolsetTool[AgentDepsT]] = {}
         # A lowered MCP server's tools are bridged as its own bridge tool, so `tool_describe` never shows their definitions.
-        for name, tool in fold_bridged_tools(await self.wrapped.get_tools(ctx), via=self.wrapped).items():
+        for name, tool in fold_bridged_tools(await self.wrapped.get_tools(ctx)).items():
             if name in _DISPATCHERS:
                 raise UserError(f'Tool name {name!r} is reserved for `ToolBridge`. Rename the tool.')
             if await self._bridges(ctx, tool.tool_def):
