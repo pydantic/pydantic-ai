@@ -45,7 +45,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -1450,7 +1450,6 @@ steer: decide\
     async def test_only_potentially_limited_runs_probe_the_delegation_patch(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from pydantic_ai._run_durability import RunDurability
 
         probes: list[str] = []
 
@@ -1480,7 +1479,6 @@ steer: decide\
     async def test_delegation_patch_filters_each_leaf_before_deduplication(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from pydantic_ai._run_durability import RunDurability
 
         probes: list[str] = []
 
@@ -1500,7 +1498,6 @@ steer: decide\
         assert probes == ['pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'] * 3
 
     async def test_a_subclass_patch_is_not_gated_on_max_calls(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from pydantic_ai._run_durability import RunDurability
 
         probes: list[str] = []
 
@@ -1524,7 +1521,6 @@ steer: decide\
     @pytest.mark.parametrize('completed', [1, 2], ids=['newly-dispatched-refusal', 'recorded-refusal'])
     async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:
         """Replay a completed delegation and optionally a refusal, then dispatch live calls to fresh workers."""
-        from pydantic_ai._run_durability import RunDurability
         from pydantic_ai.durable_exec import DurableRunContext
 
         patch = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'

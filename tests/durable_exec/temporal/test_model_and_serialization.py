@@ -1207,6 +1207,10 @@ async def test_web_search_agent_run_in_workflow(allow_model_requests: None, clie
 
 
 async def test_tool_refusal_cannot_be_lost_before_temporal_dispatch():
+    """A custom `run_context_type` that drops `_tool_refusal` is rejected at dispatch.
+
+    A unit test, not a recorded one: it pins the dispatch-time serialization guard, which no provider exchange sees.
+    """
     from pydantic_ai.durable_exec._operation import ToolsetCallToolParams
     from pydantic_ai.durable_exec.temporal._transports import TemporalParameterTransports
 
