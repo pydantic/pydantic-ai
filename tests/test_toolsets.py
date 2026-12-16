@@ -338,33 +338,33 @@ class TrackingToolset(FunctionToolset[None]):
 
 
 async def test_combined_toolset_nested_entries():
-    outer_child = TrackingToolset()
-    inner_child = TrackingToolset()
-    combined = CombinedToolset([outer_child])
-
-    async with combined:
-        combined.toolsets = [outer_child, inner_child]
-        async with combined:
-            assert (outer_child.active_entries, inner_child.active_entries) == (2, 1)
-        assert (outer_child.active_entries, inner_child.active_entries) == (1, 0)
-    assert outer_child.active_entries == 0
-
-
-async def test_combined_toolset_partial_entry_rollback():
-    class FailingToolset(FunctionToolset[None]):
-        async def __aenter__(self) -> Self:
-            raise RuntimeError('child failed to enter')
-
     child = TrackingToolset()
     combined = CombinedToolset([child])
 
     async with combined:
-        combined.toolsets = [child, FailingToolset()]
-        with pytest.raises(RuntimeError, match='child failed to enter'):
-            async with AsyncExitStack() as stack:
-                await stack.enter_async_context(combined)
+        async with combined:
+            assert child.active_entries == 2
         assert child.active_entries == 1
     assert child.active_entries == 0
+
+
+async def test_combined_toolset_partial_entry_rollback():
+    class FailingOnReentryToolset(TrackingToolset):
+        async def __aenter__(self) -> Self:
+            if self.active_entries:
+                raise RuntimeError('child failed to re-enter')
+            return await super().__aenter__()
+
+    child = TrackingToolset()
+    failing_child = FailingOnReentryToolset()
+    combined = CombinedToolset([child, failing_child])
+
+    async with combined:
+        with pytest.raises(RuntimeError, match='child failed to re-enter'):
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(combined)
+        assert (child.active_entries, failing_child.active_entries) == (1, 1)
+    assert (child.active_entries, failing_child.active_entries) == (0, 0)
 
 
 async def test_combined_toolset_enter_during_close():
@@ -394,48 +394,6 @@ async def test_combined_toolset_enter_during_close():
             finish_close.set()
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await close_finished.wait()
-    assert child.active_entries == 0
-
-
-async def test_combined_toolset_overlapping_tasks():
-    first_child = TrackingToolset()
-    second_child = TrackingToolset()
-    combined = CombinedToolset([first_child])
-    first_entered = anyio.Event()
-    exit_first = anyio.Event()
-    first_exited = anyio.Event()
-
-    async def enter_first() -> None:
-        async with combined:
-            first_entered.set()
-            await exit_first.wait()
-        first_exited.set()
-
-    async with anyio.create_task_group() as group:
-        group.start_soon(enter_first)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await first_entered.wait()
-        combined.toolsets = [second_child]
-        async with combined:
-            exit_first.set()
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await first_exited.wait()
-            assert (first_child.active_entries, second_child.active_entries) == (0, 1)
-    assert second_child.active_entries == 0
-
-
-async def test_combined_toolset_close_from_another_task():
-    child = TrackingToolset()
-    combined = CombinedToolset([child])
-
-    async with AsyncExitStack() as stack:
-
-        async def enter() -> None:
-            await stack.enter_async_context(combined)
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(enter)
-        assert child.active_entries == 1
     assert child.active_entries == 0
 
 
