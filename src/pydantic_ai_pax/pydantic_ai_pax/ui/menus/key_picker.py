@@ -59,6 +59,8 @@ async def ask_new_key(
     # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
     with telemetry.span('key prompt', key_name=name) as span:
         placeholder = f'Paste the token; it is saved in /keys as {name}'
+        if optional:
+            placeholder += ', or leave it empty for no key'
         choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional)
         span.set('answer', answer_kind(choice))
     if not choice:

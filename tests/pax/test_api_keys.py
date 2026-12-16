@@ -209,9 +209,12 @@ async def test_compatible_connection_may_have_no_token(monkeypatch: pytest.Monke
     """ "No API key" or an empty token builds a tokenless connection. Not a VCR test: no provider request runs; the claim is local connection construction."""
     if saved:
         api_keys.save_key(name='MY_KEY', value='saved-secret')
-    script_command_dialogs(monkeypatch, [Pick(value='none') if saved else Type(text='')])
+    dialogs = script_command_dialogs(monkeypatch, [Pick(value='none') if saved else Type(text='')])
     monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
     connection = await compatible.prompt_connection()
     assert connection is not None
     assert isinstance(connection.token, SecretStr) and not connection.token.get_secret_value()
     assert list(api_keys.load_keys()) == (['MY_KEY'] if saved else [])
+    if not saved:
+        [asked] = dialogs.asked
+        assert asked.placeholder.endswith('or leave it empty for no key'), 'an empty token is allowed and says so'
