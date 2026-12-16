@@ -15,20 +15,11 @@ from pydantic_ai.capabilities import AgentCapability, Toolset
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.mcp.command import HELP, MCPCommand
-from pydantic_ai_pax.mcp.form import EXAMPLES, ServerForm, edit_form, edit_in_editor, install_form, run_form
+from pydantic_ai_pax.mcp.form import EXAMPLES, ServerForm, edit_in_editor, run_form
 from pydantic_ai_pax.mcp.menu import ServersSource, servers_menu
-from pydantic_ai_pax.mcp.runtime import MCPServers, OnDemandServers, ServerEntry, State
-from pydantic_ai_pax.mcp.settings import (
-    OAUTH_TIMEOUT,
-    HTTPServer,
-    MCPSettings,
-    RemoteServer,
-    Server,
-    ServerSettings,
-    SSEServer,
-    StdioServer,
-)
-from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PROJECT_MCP_FILE, PROJECT_MCP_FILES, MCPStore, UserFile
+from pydantic_ai_pax.mcp.runtime import MCPServers, OnDemandServers, ServerEntry
+from pydantic_ai_pax.mcp.settings import HTTPServer, MCPSettings, SSEServer, StdioServer
+from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PROJECT_MCP_FILE, MCPStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.ui.rendering import theme
@@ -40,9 +31,7 @@ __all__ = [
     'CLAUDE_MCP_FILE',
     'EXAMPLES',
     'HELP',
-    'OAUTH_TIMEOUT',
     'PROJECT_MCP_FILE',
-    'PROJECT_MCP_FILES',
     'HTTPServer',
     'MCPCommand',
     'MCPPlugin',
@@ -50,22 +39,15 @@ __all__ = [
     'MCPSettings',
     'MCPStore',
     'OAuthSignIn',
-    'RemoteServer',
     'SSEServer',
-    'Server',
     'ServerEntry',
     'ServerForm',
-    'ServerSettings',
     'ServersSource',
     'SignIn',
-    'State',
     'StdioServer',
     'TokenStore',
-    'UserFile',
-    'edit_form',
     'edit_in_editor',
     'http_client',
-    'install_form',
     'run_form',
     'servers_menu',
 ]
@@ -114,7 +96,7 @@ class MCPPlugin(Plugin[MCPSettings]):
     def __init__(self, host: PluginHost[None], settings: MCPSettings, *, store: MCPStore | None = None) -> None:
         """`store` defaults to the user's `mcp.json`, with the session's project files; tests pass their own."""
         super().__init__(host, settings)
-        self.servers = MCPServers(store or MCPStore(workspace=host.workspace), settings.servers, notify=self._notify)
+        self.servers = MCPServers(store or MCPStore(workspace=host.directory), settings.servers, notify=self._notify)
 
     def _notify(self, notice: str) -> None:
         self.host.console.print(notice, markup=False, style=theme.color(theme.WARNING))

@@ -49,7 +49,7 @@ class Worktree:
 
 
 def open_worktree(*, name: str) -> Worktree:
-    """Reopen `.worktrees/NAME`, or check it out on `clai-NAME`, reusing that branch if it exists."""
+    """Reopen `.worktrees/NAME`, or check it out on `pax-NAME`, reusing that branch (or a former `clai-NAME`) if it exists."""
     name = name or _generated_name()
     if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) is None:
         raise ValueError('Worktree names must start with a letter or digit and contain only letters, digits, - or _.')
@@ -114,7 +114,7 @@ def new_worktree(*, repo: Path, branch: str, base: str) -> Worktree:
     """Check out a new `branch` from `base` in `.worktrees/` of the checkout `repo` is in, where `pax --worktree` puts them.
 
     The folder is the branch with anything but letters, digits, `.`, `-`, and `_` turned into `-`. Without
-    a branch, the name is generated and the branch is `clai-NAME`, as with `--worktree` without NAME; without
+    a branch, the name is generated and the branch is `pax-NAME`, as with `--worktree` without NAME; without
     a base, it is the checkout's `HEAD`. Raises `ValueError` outside Git, or when the folder exists or Git refuses.
     """
     root = repository_root(repo)
@@ -132,7 +132,7 @@ def new_worktree(*, repo: Path, branch: str, base: str) -> Worktree:
         folder = re.sub(r'[^A-Za-z0-9._-]+', '-', branch)
     else:
         folder = _generated_name()
-        branch = f'clai-{folder}'
+        branch = f'pax-{folder}'
     path = root / '.worktrees' / folder
     if path.exists():
         raise ValueError(f'Cannot create worktree: {path} already exists. Pick another name.')
@@ -195,10 +195,20 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
+def holds_work(repo: Path) -> bool:
+    """Whether `repo` has linked worktrees, or commits only its own refs reach; `True` when Git fails."""
+    try:
+        return '\nworktree ' in _git('-C', str(repo), 'worktree', 'list', '--porcelain') or bool(
+            _git('-C', str(repo), 'rev-list', '-n1', '--all', 'HEAD', '--not', '--remotes')
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return True
+
+
 def _check_out(*, path: Path, name: str) -> Worktree:
-    """Add the checkout on `clai-NAME`, creating that branch from `HEAD` only if it is missing."""
-    # Flat on purpose: Git refs are paths, so a nested `clai/NAME` cannot coexist with a user's `clai` branch.
-    branch = f'clai-{name}'
+    """Add the checkout on `pax-NAME`, or an existing `clai-NAME` from before, creating `pax-NAME` from `HEAD` if neither exists."""
+    # Flat on purpose: Git refs are paths, so a nested `pax/NAME` cannot coexist with a user's `pax` branch.
+    branch = next((b for b in (f'pax-{name}', f'clai-{name}') if _git('branch', '--list', b)), f'pax-{name}')
     new_branch = not _git('branch', '--list', branch)
     if new_branch:
         _git('branch', branch, 'HEAD')

@@ -35,27 +35,25 @@ def _parse(name: str) -> ModelRef:
         raise UserError(f'{name}: {exc}') from None
 
 
-def _no_endpoint(name: str) -> UserError:
-    from pydantic_ai_pax.models.key_profiles import no_endpoint
+def no_endpoint(provider: str) -> UserError:
+    """The error for a `base_url` saved for a provider, or a chain, that cannot take one."""
+    return UserError(f'{provider} has no endpoint to override. Reset base_url in /model settings.')
 
-    return no_endpoint(name)
 
-
-def _no_api_key(name: str) -> UserError:
-    from pydantic_ai_pax.models.key_profiles import no_api_key
-
-    return no_api_key(name)
+def no_api_key(provider: str) -> UserError:
+    """The error for an `api_key` saved for a provider that takes its key some other way."""
+    return UserError(f'{provider} takes no API key from /model settings. Reset api_key in /model settings.')
 
 
 def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> None:
     """Fail when `/model settings` saved a `base_url` or `api_key` that `provider`'s models are not built with."""
     if plugin and 'base_url' in built:
-        raise _no_endpoint(provider)
+        raise no_endpoint(provider)
     if 'api_key' in built:
         from pydantic_ai_pax.models.key_profiles import takes_key
 
         if plugin or not takes_key(provider):
-            raise _no_api_key(provider)
+            raise no_api_key(provider)
 
 
 class CodexProviderHold:
@@ -197,13 +195,13 @@ class ModelResolver:
 
         if (chain := chain_name(name)) is not None:
             if await self._saved(name, 'base_url') is not None:
-                raise _no_endpoint(name)
+                raise no_endpoint(name)
             if await self._saved(name, 'api_key') is not None:
-                raise _no_api_key(name)
+                raise no_api_key(name)
             return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
         ref = _parse(name)
         if ref.profile == ALL and await self._saved(name, 'api_key') is not None:
-            raise _no_api_key(name)  # Each pooled account keeps its own key.
+            raise no_api_key(name)  # Each pooled account keeps its own key.
         members = await self._accounts(ref, probed)
         return [member.pinned(ref.name) for member in members] if members else [name]
 
