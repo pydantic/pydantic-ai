@@ -253,6 +253,8 @@ def _replaying_engine(ctx: RunContext[object]) -> tuple[str, str] | None:
     and the name keys the once-per-engine warning.
     """
     durability = ctx.durability
+    # The `is not None` checks only narrow the types: `replays_code`, `name` and `container_noun` read the same
+    # engine spec, so when it replays code both nouns are set.
     if (
         _in_replayed_durable_code(ctx)
         and (name := durability.name) is not None
