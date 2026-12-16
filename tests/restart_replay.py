@@ -12,7 +12,7 @@ on one agent built by `make_agent`, the way an application reuses its agent acro
 with `respond` and records every request it is sent: the messages, the function and output tools, the native
 tools, the output mode, whether text output is allowed, the instructions and the model settings. Then, at each cut
 point, it builds a fresh agent from `make_agent`, so no in-memory state is shared, restarts it from the history up to
-the cut, and checks the first request the restart sends equals the one the reference run sent there. The cut points,
+the cut, loaded back from JSON as a fresh process would load it, and checks the first request the restart sends equals the one the reference run sent there. The cut points,
 for each request of each turn, are:
 
 - before the request: the history the request was built from, a turn's input history or a response whose tool calls
@@ -314,9 +314,11 @@ async def restart_at(cut: Cut, make_agent: AgentFactory) -> Restart:
         raise _Stop
 
     agent = make_agent(FunctionModel(capture, model_name=MODEL_NAME))
+    # Through JSON, as a fresh process would load the history, so nothing held only in memory survives the cut.
+    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(cut.history))
     with capture_run_messages() as history:
         try:
-            await agent.run(cut.prompt, message_history=cut.history, deferred_tool_results=cut.deferred_tool_results)
+            await agent.run(cut.prompt, message_history=stored, deferred_tool_results=cut.deferred_tool_results)
         except _Stop:
             pass
     assert captured, f'{cut.name}: the restarted run ended without sending a request'
