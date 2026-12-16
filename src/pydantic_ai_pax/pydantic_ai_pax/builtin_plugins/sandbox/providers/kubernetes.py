@@ -14,6 +14,8 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from anyio import to_thread
+
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
@@ -74,13 +76,15 @@ class KubernetesProvider:
     ) -> tuple[WorkspaceRef, SandboxBackend]:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
-        backend = KubernetesSandboxBackend(
-            warm_pool=_saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME),
-            namespace=_saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default',
-            sandbox_timeout=None,
-            working_dir=self.working_dir,
-            env=SANDBOX_ENV,
-            desktop=desktop,
+        backend = await to_thread.run_sync(
+            lambda: KubernetesSandboxBackend(
+                warm_pool=_saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME),
+                namespace=_saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default',
+                sandbox_timeout=None,
+                working_dir=self.working_dir,
+                env=SANDBOX_ENV,
+                desktop=desktop,
+            )
         )
         try:
             # A claim that fails is rolled back by the backend, so only its `kubectl port-forward` is left to stop.
@@ -105,7 +109,8 @@ class KubernetesProvider:
 
         # The ref names the claim's namespace; the warm pool is only for new claims.
         namespace = ref.id.partition('/')[0]
-        await KubernetesSandbox[None](warm_pool='', namespace=namespace).destroy(ref)
+        sandbox = await to_thread.run_sync(lambda: KubernetesSandbox[None](warm_pool='', namespace=namespace))
+        await sandbox.destroy(ref)
 
 
 def _kubernetes(backend: SandboxBackend) -> 'KubernetesSandboxBackend':

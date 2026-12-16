@@ -18,6 +18,8 @@ from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from anyio import to_thread
+
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     GITHUB_HOSTS,
@@ -98,9 +100,10 @@ class OpenSandboxProvider:
 
         from pydantic_ai_harness.opensandbox_sandbox import OpenSandboxBackend
 
+        connection = await to_thread.run_sync(self._connection)
         backend = OpenSandboxBackend(
             image=IMAGE,
-            connection=self._connection(),
+            connection=connection,
             working_dir=self.working_dir,
             env=SANDBOX_ENV,
             # OpenSandbox deprecates the credential proxy in a sandbox that reaches any host, which may let a
@@ -158,4 +161,5 @@ class OpenSandboxProvider:
         from pydantic_ai_harness.opensandbox_sandbox import OpenSandbox
 
         # The sandbox's egress sidecar, and the token in its memory, go with it.
-        await OpenSandbox[None](connection=self._connection()).destroy(ref)
+        connection = await to_thread.run_sync(self._connection)
+        await OpenSandbox[None](connection=connection).destroy(ref)

@@ -224,6 +224,132 @@ def _on_event_loop() -> bool:
     return True
 
 
+@pytest.mark.parametrize(
+    ('provider', 'operation'),
+    [
+        pytest.param(
+            e2b_provider.E2BProvider(),
+            operation,
+            id=f'e2b-{operation}',
+            marks=pytest.mark.skipif(find_spec('e2b') is None, reason='e2b not installed'),
+        )
+        for operation in ('create', 'delete')
+    ]
+    + [
+        pytest.param(
+            boxd_provider.BoxdProvider(),
+            operation,
+            id=f'boxd-{operation}',
+            marks=pytest.mark.skipif(find_spec('boxd') is None, reason='boxd not installed'),
+        )
+        for operation in ('create', 'delete')
+    ]
+    + [
+        pytest.param(
+            render_provider.RenderProvider(),
+            operation,
+            id=f'render-{operation}',
+            marks=pytest.mark.skipif(find_spec('render') is None, reason='render not installed'),
+        )
+        for operation in ('create', 'delete')
+    ]
+    + [
+        pytest.param(
+            sprites_provider.SpritesProvider(),
+            operation,
+            id=f'sprites-{operation}',
+            marks=pytest.mark.skipif(find_spec('sprites') is None, reason='sprites-py not installed'),
+        )
+        for operation in ('create', 'delete')
+    ]
+    + [
+        pytest.param(
+            daytona_provider.DaytonaProvider(),
+            operation,
+            id=f'daytona-{operation}',
+            marks=pytest.mark.skipif(find_spec('daytona') is None, reason='daytona not installed'),
+        )
+        for operation in ('create', 'delete')
+    ],
+)
+async def test_async_provider_clients_are_built_off_the_event_loop(
+    provider: sandbox.SandboxProvider, operation: Literal['create', 'delete'], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built_on_loop: list[bool] = []
+
+    def client(self: object) -> None:
+        built_on_loop.append(_on_event_loop())
+        raise RuntimeError('client build stopped')
+
+    monkeypatch.setattr(type(provider), '_client', client)
+    with pytest.raises(RuntimeError, match='client build stopped'):
+        if operation == 'create':
+            await provider.create(github=None)
+        else:
+            await provider.delete(WorkspaceRef(provider=provider.name, id='sbx-1'))
+    assert built_on_loop == [False]
+
+
+@pytest.mark.skipif(find_spec('opensandbox') is None, reason='opensandbox not installed')
+@pytest.mark.parametrize('operation', ['create', 'delete'])
+async def test_opensandbox_connections_are_built_off_the_event_loop(
+    operation: Literal['create', 'delete'], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built_on_loop: list[bool] = []
+
+    def connection(self: object) -> None:
+        built_on_loop.append(_on_event_loop())
+        raise RuntimeError('connection build stopped')
+
+    provider = opensandbox_provider.OpenSandboxProvider()
+    monkeypatch.setattr(type(provider), '_connection', connection)
+    with pytest.raises(RuntimeError, match='connection build stopped'):
+        if operation == 'create':
+            await provider.create(github=None)
+        else:
+            await provider.delete(WorkspaceRef(provider=provider.name, id='sbx-1'))
+    assert built_on_loop == [False]
+
+
+@pytest.mark.skipif(
+    find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None, reason='k8s-agent-sandbox not installed'
+)
+@pytest.mark.parametrize('operation', ['create', 'delete'])
+async def test_kubernetes_config_and_clients_are_built_off_the_event_loop(
+    operation: Literal['create', 'delete'], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic_ai_harness import kubernetes_sandbox as harness_kubernetes_sandbox
+
+    built_on_loop: list[bool] = []
+
+    def build(**kwargs: object) -> None:
+        del kwargs
+        built_on_loop.append(_on_event_loop())
+        raise RuntimeError('client build stopped')
+
+    def key(name: str, legacy: str) -> str | None:
+        del legacy
+        built_on_loop.append(_on_event_loop())
+        return 'pool' if name == kubernetes_provider.WARM_POOL_NAME else None
+
+    provider = kubernetes_provider.KubernetesProvider()
+    if operation == 'create':
+        monkeypatch.setattr(harness_kubernetes_sandbox, 'KubernetesSandboxBackend', build)
+    else:
+
+        def init(self: object, **kwargs: object) -> None:
+            build(**kwargs)
+
+        monkeypatch.setattr(harness_kubernetes_sandbox.KubernetesSandbox, '__init__', init)
+    monkeypatch.setattr(kubernetes_provider, '_saved_key', key)
+    with pytest.raises(RuntimeError, match='client build stopped'):
+        if operation == 'create':
+            await provider.create(github=None)
+        else:
+            await provider.delete(WorkspaceRef(provider=provider.name, id='default/sbx-1'))
+    assert built_on_loop == ([False, False, False] if operation == 'create' else [False])
+
+
 @dataclass
 class FakeProvider:
     """Sandboxes as folders under `root`, whose Git sends `https://github.com/owner/` to `upstream`'s folder."""

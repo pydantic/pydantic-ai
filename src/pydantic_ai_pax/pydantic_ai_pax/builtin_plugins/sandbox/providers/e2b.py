@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+from anyio import to_thread
+
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     GITHUB_HOSTS,
@@ -69,8 +71,9 @@ class E2BProvider:
             }
             env = {**env, 'GH_TOKEN': 'placeholder'}  # `gh` sends a header only with a token set; the proxy replaces it
         # E2B keeps `env` on the sandbox, so commands after a reopen get it too.
+        client = await to_thread.run_sync(self._client)
         backend = E2BSandboxBackend(
-            client=self._client(), working_dir=self.working_dir, env=env, network=network, desktop=desktop
+            client=client, working_dir=self.working_dir, env=env, network=network, desktop=desktop
         )
         try:
             sandbox = await backend.get_sandbox()
@@ -92,4 +95,5 @@ class E2BProvider:
     async def delete(self, ref: WorkspaceRef) -> None:
         from pydantic_ai_harness.e2b_sandbox import E2BSandbox
 
-        await E2BSandbox[None](client=self._client()).destroy(ref)
+        client = await to_thread.run_sync(self._client)
+        await E2BSandbox[None](client=client).destroy(ref)
