@@ -833,6 +833,7 @@ jobs:
         run: >-
           uv run --no-sync pytest
           tests/test_examples.py
+          tests/test_docs_agents_run.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
           tests/harness/test_docs_installation.py
