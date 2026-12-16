@@ -2517,7 +2517,7 @@ class _NestedRunFromHook(AbstractCapability[object]):
     ) -> ModelResponse:
         if self.hook == 'wrap_model_request':
             await self._nested(ctx)
-        return await handler(request_context)
+        return await handler(request_context)  # pragma: no cover - the nested run is refused before the handler
 
 
 @pytest.mark.parametrize('hook', ['before_model_request', 'wrap_model_request'])
