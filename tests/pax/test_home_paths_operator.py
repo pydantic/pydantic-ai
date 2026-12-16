@@ -21,7 +21,7 @@ from pydantic_ai_harness.repo_context import ContextFilePart
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
-from pydantic_ai_pax.cli.acp import open_acp_agent
+from pydantic_ai_pax.cli.acp import open_acp_router
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -30,7 +30,7 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_router_v1
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
 
@@ -404,10 +404,10 @@ async def acp_turns(
         yield 'done'
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=opened, model=model, store=store, usage_limits=UsageLimits(), stock=stock
-    ) as adapter:
-        async with wire_agent(adapter, RecordingClientBase()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, RecordingClientBase()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('one')])
