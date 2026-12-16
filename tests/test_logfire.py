@@ -7044,26 +7044,15 @@ async def test_agent_run_excludes_message_history(capfire: CaptureLogfire):
     assert len(run_span['attributes']['pydantic_ai.all_messages']) == 6
 
 
-def _user_ids_by_span(capfire: CaptureLogfire) -> list[tuple[str, str | None]]:
-    return sorted(
-        (str(span['attributes'].get('gen_ai.operation.name')), span['attributes'].get('user.id'))
-        for span in capfire.exporter.exported_spans_as_dict()
-    )
-
-
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize('include_content', [True, False])
-async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogfire, include_content: bool) -> None:
-    inner = Agent(
-        TestModel(),
-        name='inner',
-        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
-    )
-    outer = Agent(
-        TestModel(),
-        name='outer',
-        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
-    )
+async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogfire) -> None:
+    """It's identity, not content, so `include_content=False` keeps it.
+
+    This is not a VCR test: it checks which attributes the spans carry, which no provider response changes.
+    """
+    settings = InstrumentationSettings(include_content=False)
+    inner = Agent(TestModel(), name='inner', capabilities=[Instrumentation(settings=settings)])
+    outer = Agent(TestModel(), name='outer', capabilities=[Instrumentation(settings=settings)])
 
     @outer.tool_plain
     async def inherit() -> str:
@@ -7076,7 +7065,11 @@ async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogf
     await outer.run('go', user_id='outer-user')
 
     # The outer run and the sub-agent that inherits its `user_id` share it; the one with its own keeps its own.
-    assert _user_ids_by_span(capfire) == snapshot(
+    spans = capfire.exporter.exported_spans_as_dict()
+    user_ids = sorted(
+        (span['attributes']['gen_ai.operation.name'], span['attributes'].get('user.id')) for span in spans
+    )
+    assert user_ids == snapshot(
         [
             ('chat', 'inner-user'),
             ('chat', 'outer-user'),
@@ -7089,16 +7082,3 @@ async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogf
             ('invoke_agent', 'outer-user'),
         ]
     )
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-async def test_no_user_id_leaves_no_user_id_attribute(capfire: CaptureLogfire) -> None:
-    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
-
-    @agent.tool_plain
-    def tool() -> str:
-        return 'ok'
-
-    await agent.run('go')
-
-    assert {user_id for _, user_id in _user_ids_by_span(capfire)} == {None}

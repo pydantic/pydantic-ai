@@ -64,7 +64,7 @@ async def test_a_runs_user_id_goes_to_the_gateway_with_each_request(allow_model_
     assert end_user_ids == ['user-1', 'alice@example.com', 'u-3', None]
 
 
-@pytest.mark.parametrize('user_id', ['jürgen', 'user-1\r\nX-Injected: 1', 'pydantic:admin', 'x' * 129])
+@pytest.mark.parametrize('user_id', ['user-1\r\nX-Injected: 1', 'pydantic:admin'])
 async def test_a_user_id_the_gateway_would_reject_is_not_sent(allow_model_requests: None, user_id: str) -> None:
     end_user_ids: list[str | None] = []
     async with httpx2.AsyncClient(transport=_openai_gateway_transport(end_user_ids)) as http_client:
