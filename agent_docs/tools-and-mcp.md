@@ -66,7 +66,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - `prepare_tools` governs every tool the availability gate admits, and tools are re-resolved when capability availability moves mid-step (#8071).
 - `max_tool_concurrency` is enforced in `ToolManager`, with a fresh limiter per run unless the caller shares one (#7007).
 - A call may be deferred only after its arguments validate: from `args_validator`, `after_tool_validate`, `wrap_tool_validate` after its handler returned, `before_tool_execute` or the tool body. Earlier (`before_tool_validate`, `on_tool_validate_error`) is a `UserError` (#6897, #6951).
-- `requires_approval=True` and external tools defer declaratively through `ToolDefinition.defer`. `ToolManager.handle_call()` applies the same gate as the graph, so a nested dispatcher that dispatches through it cannot run an unapproved tool (`ToolManager.handle_call`, #6324).
+- `requires_approval=True` and external tools defer declaratively through `ToolDefinition.defer`. Two places apply that gate: the graph, before it executes a step's calls (`_ToolCallProcessor._collect_deferred_calls`), and `ToolManager.handle_call()` (#6324). `validate_tool_call()` then `execute_tool_call()`, and `toolset.call_tool()`, do not check it: they run a `requires_approval=True` tool unapproved and raise for an external tool, deferring neither, so a nested dispatcher dispatches through `handle_call()`.
 - `ApprovalRequired` for an external tool is a `UserError`: the run cannot approve a call it does not execute (#12958).
 - Approvals, questions and external results share one deferred pipeline (#12757), and the approver is shown the validated arguments in `DeferredToolRequests.validated_args` (#13693).
 - A tool with `defer_loading=True` is callable only after the model was shown it. The first refusal per tool per run is free; later ones spend the tool's retries (#7271).
@@ -86,7 +86,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Arguments to an MCP tool are checked only to be an object (`TOOL_SCHEMA_VALIDATOR`). The server validates them.
 - Entering is reference counted, and exit is shielded so it closes the session inside a cancelled scope (#15651). The session opens on the first enter, or on the first request when `tools=` is given (#15520).
 - The tool list is cached while the toolset is entered and dropped by `notifications/tools/list_changed`; a listing in flight when the notification arrives is not cached (#14563, #16415). A pre-built `Client` gets no invalidation handler.
-- Handlers that FastMCP keeps alive hold the toolset weakly, and a kept-alive stdio session connects without the ambient `RunContext`, so a dropped toolset stops its server (#14666, #14889).
+- Handlers that FastMCP keeps alive hold the toolset weakly, and a kept-alive stdio session connects without the ambient `RunContext` or `user_id`, so a dropped toolset stops its server (#14666, #14889).
 - `auth` or `headers` given as a function makes the toolset a template: each run connects through its own copy, and the template never connects (#10846).
 - `MCPToolset` leaves server instructions off by default, because the model reads them with the application's (`'operator'`) authority. With an `id` they use `on_change='append'` (#4123, #10791). The `MCP` capability includes them by default, at the capability's authority, which `with_authority()` lowers (#14457).
 - Sampling on a kept-alive stdio session runs in the run that is making requests when there is exactly one (#15398).

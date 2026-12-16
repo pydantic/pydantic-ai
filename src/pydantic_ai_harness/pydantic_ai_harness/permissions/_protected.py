@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
+from bisect import bisect_left
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from functools import cache
@@ -15,6 +17,9 @@ from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segmen
 
 _OPERATORS = ';&|()<>'
 """Characters the shell reads as operators outside quotes, which split words like whitespace does."""
+
+_COMMAND_ENDS = ';&|()'
+"""The `_OPERATORS` that end a command; the rest, `<` and `>`, redirect."""
 
 _GROUPING_OPERATORS = ';&|<>'
 """`_OPERATORS` without parentheses, to read a pattern's group, as in `*(D)` or `@(.pax)`, as part of its word too."""
@@ -27,6 +32,9 @@ _FALLBACK_SPLIT = re.compile(r'[\s;&|()<>`=]+')
 
 _GROUPING_FALLBACK_SPLIT = re.compile(r'[\s;&|<>`=]+')
 """`_FALLBACK_SPLIT` without splitting at parentheses, as `_GROUPING_OPERATORS` is to `_OPERATORS`."""
+
+_FALLBACK_SPLITS = {False: _FALLBACK_SPLIT, True: _GROUPING_FALLBACK_SPLIT}
+"""The fallback split to use, by whether parentheses stay in words."""
 
 _QUOTES = re.compile(r'[\'"]')
 
@@ -78,6 +86,24 @@ _READING_PROGRAMS = frozenset(
 
 _SHELLS = frozenset({'bash', 'dash', 'fish', 'ksh', 'sh', 'zsh'})
 """Shells whose `-c` runs the script that follows it."""
+
+_POWERSHELLS = frozenset({'pwsh', 'powershell'})
+"""PowerShell programs, which run the text after their `-Command` or, in Windows PowerShell, first positional word."""
+
+_INVOKE_EXPRESSIONS = frozenset({'iex', 'invoke-expression'})
+"""PowerShell commands that run the string they are given."""
+
+_WINDOWS_SHELLS = _POWERSHELLS | _SHELLS | {'cmd'}
+"""The programs on Windows whose scripts are looked into."""
+
+_CMD_SWITCHES = re.compile(r'((?:[^/]*\\)?cmd(?:\.exe)?)?(?:/[a-z](?::[^/]*)?)+', re.IGNORECASE)
+"""`cmd`'s switches as it reads them, run together or after the program's name or path, as in `/d/c` or `cmd/c`."""
+
+_CMD_SCRIPT_SWITCHES = frozenset('ckr')
+"""The `cmd` switches that run the command text that follows them: `/c`, `/k` and `/r`."""
+
+_POWERSHELL_DASHES = '-\u2013\u2014\u2015/'
+"""What starts a PowerShell switch: `-`, the en dash, em dash and horizontal bar it reads as one, and `/`."""
 
 _SCRIPT_FLAG = re.compile(r'-[a-zA-Z]*c[a-zA-Z]*')
 """A shell option word that includes `-c`, as `-c`, `-lc` and `-ec` do."""
@@ -614,9 +640,10 @@ _PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IG
 def _matches_dots(command: str, words: list[str]) -> bool:
     """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
 
-    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
+    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off. The
+    words count as well as the command, so the text of an `-EncodedCommand` does too.
     """
-    folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
+    folded = ' '.join([command, *words]).lower().translate(str.maketrans('', '', '_\\\'"'))
     if any(option in folded for option in _DOT_OPTIONS):
         return True
     return any(_has_dot_qualifier(word) for word in words)
@@ -653,14 +680,24 @@ def names_variable(text: str, *, posix: bool) -> bool:
     return '$' in text or (not posix and '%' in text)
 
 
+def command_names_variable(command: str, *, posix: bool) -> bool:
+    """Whether `command` may name a variable this process expands, in its text or, on Windows, in a script it decodes."""
+    if names_variable(command, posix=False):
+        return True
+    return not posix and any(names_variable(word, posix=False) for word in _words(command, posix=posix) or ())
+
+
 def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
     """`command`'s words, their parts around a backtick or `=`, and what follows a short option's letters.
 
-    The words of a script a shell runs with `-c`, or `eval` runs, count too, as the command runs them; `None` when
-    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, or a word holds more short options than
-    `_SHORT_OPTION_LIMIT`, as the paths they name aren't looked for.
+    The words of a script a shell runs with `-c`, or `eval` runs, count too, as the command runs them, and on Windows
+    those of a script PowerShell, `cmd` or `Invoke-Expression` runs; `None` when
+    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, a word holds more short options than
+    `_SHORT_OPTION_LIMIT`, or a PowerShell's `-EncodedCommand` value can't be decoded, as the paths they name
+    aren't looked for.
     """
-    tokens = _operands(_tokens(command, posix=posix))
+    lexed = _tokens(command, posix=posix)
+    tokens = _operands(lexed)
     # The shell reads parentheses as operators outside a pattern, so a word with a group counts both ways.
     grouped = [token for token in _operands(_tokens(command, posix=posix, grouping=True)) if '(' in token]
     words: list[str] = []
@@ -669,7 +706,10 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
         if parts is None:
             return None
         words += parts
-    for script in _scripts(tokens):
+    scripts = _command_scripts(command, lexed, tokens, posix=posix)
+    if scripts is None:
+        return None
+    for script in scripts:
         inner = None if depth >= _SCRIPT_DEPTH_LIMIT else _words(script, posix=posix, depth=depth + 1)
         if inner is None:
             return None
@@ -677,9 +717,29 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
     return list(dict.fromkeys(word for word in words if word))
 
 
-def _operands(tokens: list[str]) -> list[str]:
-    """`tokens` without the operators."""
-    return [token for token in tokens if token and not set(token) <= set(_OPERATORS)]
+def _command_scripts(command: str, lexed: list[str], tokens: list[str], *, posix: bool) -> list[str] | None:
+    """The scripts `command`'s `tokens` hand a shell, `eval` or, on Windows, PowerShell, `cmd` or `Invoke-Expression`.
+
+    What Windows reads is added to what the POSIX reading finds, never instead of it. A Windows script is read with
+    only its enclosing quotes removed, so a quoted path holding a space stays whole. `None` when a PowerShell's
+    `-EncodedCommand` value can't be decoded.
+    """
+    scripts = _scripts(tokens)
+    if posix:
+        return scripts
+    quoted = _tokens(command, posix=posix, keep_quotes=True)
+    raw = _operands(quoted, of=lexed)
+    try:
+        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw), *_encoded_scripts(lexed, quoted)]))
+    except _UndecodableScript:
+        return None
+
+
+def _operands(tokens: list[str], of: list[str] | None = None) -> list[str]:
+    """`tokens` without the operators; with `of`, the tokens at the positions where `of` has operands."""
+    return [
+        token for token, kept in zip(tokens, tokens if of is None else of) if kept and not set(kept) <= set(_OPERATORS)
+    ]
 
 
 def _word_parts(token: str, *, posix: bool) -> list[str] | None:
@@ -711,22 +771,225 @@ def _code_parts(token: str) -> list[str]:
     return pieces + [single or double for single, double in _QUOTED.findall(token)]
 
 
-def _tokens(command: str, *, posix: bool, grouping: bool = False) -> list[str]:
-    """`command` split as the shell would, operators included; with `grouping`, parentheses kept in words."""
+def _tokens(command: str, *, posix: bool, grouping: bool = False, keep_quotes: bool = False) -> list[str]:
+    """`command` split as the shell would, operators included; with `grouping`, parentheses kept in words.
+
+    On Windows the quotes are removed from each word, unless `keep_quotes`; quotes that don't balance are removed
+    only from the second reading.
+    """
     try:
         lexer = shlex.shlex(command, posix=posix, punctuation_chars=_GROUPING_OPERATORS if grouping else _OPERATORS)
         lexer.whitespace_split = True
         # A `#` starts a comment only at the start of a word, and an unquoted one inside a word, as in `x#y`, is
         # part of it: with no comments, the words after a real one count too, which only asks more.
         lexer.commenters = ''
-        return [token if posix else _QUOTES.sub('', token) for token in lexer]
+        return [token if posix or keep_quotes else _QUOTES.sub('', token) for token in lexer]
     except ValueError:
         # Quotes that don't balance: every way of reading the words counts, with POSIX escapes, as `.pa\x`, too.
-        split = _GROUPING_FALLBACK_SPLIT if grouping else _FALLBACK_SPLIT
+        split = _FALLBACK_SPLITS[grouping]
         readings = [command, _QUOTES.sub('', command)]
         if posix:
             readings += [reading.replace('\\', '') for reading in readings]
         return [word for reading in readings for word in split.split(reading)]
+
+
+def _program(word: str) -> str:
+    """The program a Windows word names: its file name in lowercase, without `.exe`, or `cmd` for `cmd/c`."""
+    if (switches := _CMD_SWITCHES.fullmatch(word)) and switches[1]:
+        return 'cmd'
+    return word.replace('\\', '/').rsplit('/', 1)[-1].lower().removesuffix('.exe')
+
+
+def _powershell_switch(word: str) -> str | None:
+    """The name of the PowerShell switch `word` is, as PowerShell reads it, in lowercase; `None` for another word."""
+    if not word or word[0] not in _POWERSHELL_DASHES:
+        return None
+    name = word[1:]
+    # A second dash is dropped only when the first is a dash too, as in `--command`.
+    return name.removeprefix(word[0] if word[0] != '/' else '').lower()
+
+
+class _UndecodableScript(Exception):
+    """A PowerShell's `-EncodedCommand` value is no base64 UTF-16LE text, so the script it runs can't be read."""
+
+
+def _is_encoded_command_switch(name: str) -> bool:
+    """Whether the PowerShell switch `name` is `-EncodedCommand`, as `pwsh` reads it: `e` up to the whole name, or `ec`.
+
+    Source: `MatchSwitch` and its `-EncodedCommand` branch in PowerShell's `CommandLineParameterParser.cs`, where
+    a switch matches when it is a prefix of the name at least as long as the shortest spelling given.
+    """
+    return bool(name) and ('encodedcommand'.startswith(name) or name == 'ec')
+
+
+def _decoded_script(value: str) -> str:
+    """The script of a PowerShell `-EncodedCommand` `value`: base64 of UTF-16LE, whitespace skipped as .NET does."""
+    try:
+        return base64.b64decode(''.join(value.split()), validate=True).decode('utf-16-le')
+    except ValueError as error:
+        raise _UndecodableScript from error
+
+
+def _script_text(word: str) -> str:
+    """A Windows word with its enclosing quotes removed, and no others, so a quoted path with a space stays whole."""
+    return word[1:-1] if len(word) > 1 and word[0] in '\'"' and word[-1] == word[0] else word
+
+
+def _is_script_switch(program: str, word: str) -> bool:
+    """Whether `word` is a switch after which the words are a script, for the shell `program`."""
+    if program in _POWERSHELLS:
+        name = _powershell_switch(word)
+        return bool(name) and ('command'.startswith(name) or name in {'cwa', 'commandwithargs'})
+    if program == 'cmd':
+        return bool(_CMD_SWITCHES.fullmatch(word)) and not _CMD_SCRIPT_SWITCHES.isdisjoint(
+            re.findall('/([a-z])', word.lower())
+        )
+    return bool(_SCRIPT_FLAG.fullmatch(word))
+
+
+def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
+    """The scripts `eval`, `Invoke-Expression`, a shell, `cmd` or PowerShell runs among `words`, read from `raw`.
+
+    `raw` holds the same words with their quotes. Windows PowerShell runs its first positional word as its
+    `-Command`, so a PowerShell counts the words that are no switch, up to a `-File`, besides those after a
+    `-Command`. A single pass: a program with no switch among the words after it is not searched again, as no later
+    one has it either.
+    """
+    unswitched: set[str] = set()
+    positional: list[str] = []
+    scanned = 0
+    for i, word in enumerate(words):
+        program = _program(word)
+        if (evaluated := _evaluated_scripts(program, raw, i)) is not None:
+            return [*positional, *evaluated]
+        if program not in _WINDOWS_SHELLS:
+            continue
+        if program not in unswitched and (scripts := _after_script_switch(program, words, raw, i)) is not None:
+            return [*positional, *scripts]
+        unswitched.add(program)
+        if program in _POWERSHELLS and i >= scanned:
+            found, scanned = _positional_scripts(words, raw, i)
+            positional += found
+    return positional
+
+
+def _is_operator(token: str) -> bool:
+    """Whether `token` is a shell operator, as `;`, `&&` or `>`."""
+    return bool(token) and set(token) <= set(_OPERATORS)
+
+
+def _is_redirection(token: str) -> bool:
+    """Whether `token` is a redirection operator, as `>`, `2>&1`'s `>&` or `<`, whose next token is its target."""
+    return _is_operator(token) and not set(token) <= set(_COMMAND_ENDS)
+
+
+def _encoded_value(lexed: list[str], switch: int) -> int | None:
+    """The index of the value of the `-EncodedCommand` at `switch`, after any redirection, as `2>&1`; `None` if none."""
+    at = switch + 1
+    while at < len(lexed):
+        if _is_redirection(lexed[at]):
+            at += 2
+        elif len(lexed[at]) == 1 and lexed[at].isdigit() and at + 1 < len(lexed) and _is_redirection(lexed[at + 1]):
+            at += 3
+        else:
+            break
+    return at if at < len(lexed) and not _is_operator(lexed[at]) else None
+
+
+def _comment_closers(quoted: list[str]) -> list[int]:
+    """The indices of the `>` tokens that follow a token ending in `#`, as the `#>` of a block comment lexes."""
+    return [k for k in range(1, len(quoted)) if quoted[k] == '>' and quoted[k - 1].endswith('#')]
+
+
+def _block_comment_end(quoted: list[str], start: int, closers: list[int]) -> int | None:
+    """The index of the `>` that ends the `<#` block comment opened at `start`; `None` if none opens or ends one."""
+    if quoted[start] != '<' or start + 1 >= len(quoted) or not quoted[start + 1].startswith('#'):
+        return None
+    first = bisect_left(closers, start + 2)
+    return next((end for end in closers[first : first + 2] if end > start + 2 or len(quoted[start + 1]) > 1), None)
+
+
+def _skipped_to(quoted: list[str], at: int, closers: list[int]) -> int | None:
+    """The index of the last token the block comment or redirection at `at` takes with it; `None` for another token."""
+    if (end := _block_comment_end(quoted, at, closers)) is not None:
+        return end
+    return at + 1 if _is_redirection(quoted[at]) else None
+
+
+def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
+    """The scripts that the `-EncodedCommand` values of every PowerShell among the `lexed` tokens hold, decoded.
+
+    A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`, or an
+    operator that ends its command. A redirection and its target are skipped. PowerShell trims a switch's padding.
+    `raw` holds the same tokens with their quotes, so a quoted operator character is read as a word. A block comment,
+    `<# ... #>`, is skipped.
+    """
+    quoted = raw if len(raw) == len(lexed) else lexed
+    closers = _comment_closers(quoted)
+    scripts: list[str] = []
+    reading = False
+    resume = -1
+    for j, word in enumerate(lexed):
+        if j <= resume:
+            continue
+        name = _powershell_switch(word.strip())
+        if (skipped := _skipped_to(quoted, j, closers)) is not None:
+            resume = skipped
+        elif _is_operator(quoted[j]):
+            reading = False
+        elif _program(word) in _POWERSHELLS:
+            reading = True
+        elif not (reading and name):
+            continue
+        elif not _is_encoded_command_switch(name):
+            reading = not (_is_script_switch('pwsh', word.strip()) or 'file'.startswith(name))
+        elif (value := _encoded_value(quoted, j)) is not None:
+            scripts.append(_decoded_script(_script_text(quoted[value])))
+            resume = value
+    return scripts
+
+
+def _evaluated_scripts(program: str, raw: list[str], index: int) -> list[str] | None:
+    """The scripts `eval` or `Invoke-Expression` at `index` runs; `None` for another program.
+
+    `eval` joins its words into one script. `Invoke-Expression` runs one string, so each word counts alone, and so
+    does the word before it, as in `"..." | iex`.
+    """
+    if program == 'eval':
+        return [' '.join(map(_script_text, raw[index + 1 :]))]
+    if program in _INVOKE_EXPRESSIONS:
+        return list(dict.fromkeys(map(_script_text, [*raw[max(index - 1, 0) : index], *raw[index + 1 :]])))
+    return None
+
+
+def _after_script_switch(program: str, words: list[str], raw: list[str], start: int) -> list[str] | None:
+    """The scripts of the shell `program` at index `start`, from its first script switch; `None` if it has none.
+
+    A PowerShell's words that are no switch count too, as Windows PowerShell runs a positional word before the switch
+    as part of its command.
+    """
+    flag = next((j for j in range(start, len(words)) if _is_script_switch(program, words[j])), None)
+    if flag is None:
+        return None
+    positional = _positional_scripts(words, raw, start)[0] if program in _POWERSHELLS else []
+    return list(dict.fromkeys([*positional, *map(_script_text, raw[flag + 1 :])]))
+
+
+def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[list[str], int]:
+    """The words after the PowerShell at index `start` that are no switch, up to a `-File`, and where that ends.
+
+    With no such word, every word up to the end holds no other PowerShell's positional words either.
+    """
+    scripts: list[str] = []
+    end = len(words)
+    for j in range(start + 1, len(words)):
+        name = _powershell_switch(words[j])
+        if name is None:
+            scripts.append(_script_text(raw[j]))
+        elif name and 'file'.startswith(name):
+            end = j
+            break
+    return list(dict.fromkeys(scripts)), end
 
 
 def _scripts(words: list[str]) -> list[str]:

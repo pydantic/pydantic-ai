@@ -72,7 +72,7 @@ agent = Agent(
 )
 ```
 
-A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value is read for truthiness with a `HarnessDeprecationWarning`, so a classifier label such as `'unsafe'` lets the value through; a future release will raise `UserError`. Wrap NumPy or tensor score comparisons in `bool(...)`.
+A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value raises `UserError`, since a classifier label such as `'unsafe'` read for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
 
 `OutputGuardrail` receives the output unchanged, not stringified. A typed output arrives as the Pydantic model instance, so read a field or call `output.model_dump_json()`; `str(MyModel(...))` gives a repr that hides field contents from regex checks.
 
@@ -121,7 +121,7 @@ detectors.redact_personal_data  # rewrites emails, card numbers, IBANs, US SSNs
 detectors.blocked_keywords(['internal-only'])  # refuses text containing any of them
 ```
 
-The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
+The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. Text NFKC normalization lengthens by more than `max_added_chars` is blocked instead (see below). They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
 
 ```python
 from pydantic_ai_harness.guardrails.detectors import secret_data
@@ -170,10 +170,14 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 - `credit_card` matches 13 to 19 digits in any grouping, starting with 2 to 6 and passing Luhn. Some digit runs pass by chance, so a list of numbers can lose a value.
 - `iban` matches a country code and two check digits, allows spaces only where the printed form puts them, and verifies the ISO 7064 mod-97 check digits.
 - An AWS *secret* access key is not in the defaults: forty prefix-less base64 characters would match ordinary base64. Pass a pattern anchored on the name beside it (`aws_secret_access_key = ...`) through `extra=` if keys reach your agent that way.
-- `only=` selects patterns without reordering them: `iban` always runs before `credit_card`, so a spaced account number is not labelled a card.
+- Every pattern matches the input before any redaction, and overlapping matches become one placeholder named for the match that starts first, with list order breaking a tie. A spaced IBAN starts with its country code, so it is labelled `iban`, not `credit_card`. `only=` selects patterns without reordering them. Overlapping `extra=` patterns merge too: `extra={'a': 'ab', 'b': 'bc'}` turns `abc` into one `[redacted:a]`.
 - `private_key` matches real newlines or the escaped `\n` of a JSON or `.env` file, and covers a block pasted without its `END` marker.
 
 **What these do not do.** A regex finds credentials by shape. It does not find prompt injection, which is ordinary language, or understand context, so a redactor will sometimes take a string that only looks like a key. Use detectors as one layer among other controls.
+
+Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A combining mark that would make more than 30 in a row, counted after decomposition, does not compose with its letter ([Unicode's Stream-Safe Text Format](https://www.unicode.org/reports/tr15/#Stream_Safe_Text_Format)), which keeps folding linear. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
+
+Each detector blocks, without scanning, text that NFKC normalization lengthens by more than its `max_added_chars`, 1,000,000 by default: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. The added length is measured in slices, so it can come out a little high. Text that does not grow, or grows less, is scanned whatever its length. Pass a larger `max_added_chars` to the factory if you expect more.
 
 ## `GuardrailResult`
 
@@ -247,7 +251,7 @@ OutputGuardrail(guard=must_cite_sources)
 A guard may take a `RunContext` first for run state, such as `deps` for tenant- or role-aware policy or message history. It is detected from the signature:
 
 - A required second positional parameter, or `*args` alongside another parameter, means `RunContext` comes first.
-- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type still gets `RunContext`, with a `HarnessDeprecationWarning` unless the unresolved annotation names `RunContext`.
+- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type raises `UserError`, unless the unresolved annotation names `RunContext`: annotate the first parameter.
 - Keyword-only parameters are left to the guard. A guard that needs only the prompt declares no `RunContext`.
 
 ```python
@@ -538,6 +542,7 @@ Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model reque
 In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once and cannot decide differently on recovery.
 
 - The guarded value and the verdict cross the engine's serializer, so keep them serializable.
+- An `InputGuardrail(parallel=True)` guard runs in a [unit of its own](https://ai.pydantic.dev/durable_execution/dbos/#parallel-tool-execution) on DBOS, Absurd and pgtask, which number steps in the order they start, so recovery can't swap its steps with the model request's. On AWS Lambda and Hatchet, which can't, it runs before the model request, as in sequential mode.
 - On a JSON transport such as Temporal, a structured output or tool result (including a `ToolReturn`) reaches the guard as plain JSON data, so serialize it with `pydantic_core.to_json(value)`, not a model method. A replacement of the original value's type is rebuilt as that type.
 - Under Temporal the guard's `RunContext` carries only its serialized fields, without `messages` or `prompt`.
 - `GuardrailError`, `InputBlocked`, `OutputBlocked`, `ToolBlocked`, `ApprovalRequired` and `ModelRetry` raised by a guard reach the run on every engine; only these exact types are carried, not subclasses. Under Temporal any other exception type, including a subclass, fails the activity, which is retried under its retry policy (unbounded by default).
@@ -546,9 +551,30 @@ Each guardrail on a durable-capable agent needs an explicit, distinct `id`, whic
 
 ## Tracing
 
-`replace` and `block` record spans on the active OpenTelemetry tracer (`guardrail redacted input`, `guardrail blocked output`, `guardrail redacted stream`, and so on) with `guardrail.*` attributes, visible in Logfire. The replacement value and the refusal `message` are attached only when `RunContext.trace_include_content` is enabled, since they can quote guarded content. The value a redaction removed is never recorded. `retry` records no guardrail span; its retry appears as a normal model request.
+`block`, `replace`, `approve` and an output `retry` are recorded as spans on the run's tracer, so a guardrail decision shows up in Logfire traces with `pydantic_ai.guardrail.*` attributes:
 
-Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferred tool args` with `guardrail.tool_call_id`, to correlate with the `DeferredToolRequests` your application answers, and `guardrail.arguments` under the same `trace_include_content` rule. A deferred call never executes, so no `execute_tool` span records it.
+| Span | Recorded when |
+| --- | --- |
+| `guardrail blocked input`, `guardrail blocked output`, `guardrail blocked stream`, `guardrail blocked tool args`, `guardrail blocked tool result` | a guard returns `block` |
+| `guardrail redacted input`, `guardrail redacted output`, `guardrail redacted stream`, `guardrail redacted tool args`, `guardrail redacted tool result` | a guard returns `replace` |
+| `guardrail retried output` | an `OutputGuardrail` guard returns `retry` |
+| `guardrail deferred tool args` | a `ToolGuardrail` argument guard returns `approve` |
+
+| Attribute | On | Value |
+| --- | --- | --- |
+| `pydantic_ai.guardrail.direction` | every span | `input`, `output`, `stream`, `tool args` or `tool result` |
+| `pydantic_ai.guardrail.action` | every span | the verdict: `block`, `replace`, `retry` or `approve` |
+| `pydantic_ai.guardrail.guard` | every span except a redaction, which several guards can make together. A replayed durable verdict names the guard now at its recorded position, so a different one if the chain was reordered since, and none if the chain is now shorter | the deciding guard's qualified name, such as `no_secrets` (a `functools.partial` is named by the function it wraps, a callable object by its class name) |
+| `pydantic_ai.guardrail.position` | `InputGuardrail`, `OutputGuardrail` and `StreamGuardrail` spans except a redaction; a tool guardrail stage takes a single guard | the deciding guard's index in its chain, starting at 0 |
+| `gen_ai.tool.name` | tool spans, and stream spans for a tool call | the tool's name |
+| `gen_ai.tool.call.id` | `guardrail deferred tool args` | the call id, to correlate with the `DeferredToolRequests` the application answers |
+| `pydantic_ai.guardrail.message` | blocked and retried spans, content only | the refusal or retry message |
+| `pydantic_ai.guardrail.replacement` | redacted spans, content only | the replacement value: text as is, anything else as JSON |
+| `pydantic_ai.guardrail.arguments` | `guardrail deferred tool args`, content only | the call's arguments as JSON |
+
+Content attributes are attached only when `RunContext.trace_include_content` is enabled, since they can quote the content the guard exists to keep out of traces. A guardrail span never records the value a redaction removed. Core spans can still record it when content capture is on: the call's `execute_tool` span records the tool arguments it was called with, before the guard replaces them, and the model request span records the response before `OutputGuardrail` rewrites it. A `retry` on tool arguments or a tool result records no guardrail span: core records the retry on the call's `execute_tool` span, with `pydantic_ai.tool.retry.*` attributes.
+
+In an instrumented run, the call's `execute_tool` span also records the deferral, with `pydantic_ai.tool.deferral.name`; `guardrail deferred tool args` adds which guard asked for approval.
 
 `OutputGuardrail` declares `position='outermost', wrapped_by=[Instrumentation]`, so an enclosing `Instrumentation` span captures its spans whatever the list order.
 
@@ -561,6 +587,8 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 - For a request rebuilt with a new prompt part, only the part sent to the model is rewritten.
 
 `ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as `ToolOutputLimits` truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (such as another `position='innermost'` capability listed after it), except those from their error hooks; retries from capabilities ordered outside it are not screened.
+
+With `defer_loading=True` on its own, `ToolGuardrail` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## API
 

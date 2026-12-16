@@ -1,6 +1,5 @@
 """Pax lists its docs as one deferred capability, then reads them only on demand."""
 
-import inspect
 from collections.abc import AsyncIterator
 from importlib.resources import files
 from io import StringIO
@@ -31,6 +30,7 @@ from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_agent
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.customization import customization_guide
 from pydantic_ai_pax.pax_docs import CAPABILITY_ID, PaxDocs
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
@@ -68,12 +68,12 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
     if not supported:
         assert loaded.capabilities == ()
         return
-    # A plain capability function: core asks the workspace it might supply before any `for_run`.
-    factory, _sentences = loaded.capabilities
-    assert not isinstance(factory, AbstractCapability)
-    capability = factory(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
-    assert inspect.isawaitable(capability)
-    assert isinstance(await capability, RepoContext)
+    per_run, _sentences = loaded.capabilities
+    assert isinstance(per_run, AbstractCapability)
+    run = await cast('AbstractCapability[None]', per_run).for_run(
+        RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    )
+    assert isinstance(run, RepoContext)
 
 
 def tool_returns(messages: list[ModelMessage]) -> list[object]:
@@ -99,7 +99,8 @@ async def test_default_agent_lists_docs_without_reading_them(monkeypatch: pytest
     params = model.last_model_request_parameters
     assert params is not None
     assert [tool.name for tool in params.declared_function_tools] == ['load_capability']
-    assert {tool.name for tool in params.function_tools if tool.defer_loading} == DOC_TOOLS
+    # The docs capability's toolset is entered at the load, so its tools are not declared before then.
+    assert {tool.name for tool in params.function_tools} == {'load_capability'}
     instructions = '\n'.join(part.content for part in params.instruction_parts or ())
     assert 'clai_customization' not in instructions
     assert CATALOG_LINE in instructions
@@ -229,6 +230,14 @@ async def test_loading_docs_does_not_read_docs_or_inject_the_guide(monkeypatch: 
     assert loaded.content is not None
     assert 'search_pax_docs' in loaded.content and 'read_pax_docs' in loaded.content
     assert '# Customizing Pax' not in loaded.content
+
+
+def test_guide_names_the_built_in_coder_as_it_ships() -> None:
+    """Guards the shipped guide's text against the built-in declaration; no model is called, so not a VCR test."""
+    guide = files('pydantic_ai_pax').joinpath('customization.md').read_text(encoding='utf-8')
+    [coder] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    assert f'{coder.factory} (built-in)' in guide
+    assert '/plugins add coder pydantic_ai_harness' not in guide
 
 
 async def test_guide_concise_example_reads_through_the_workspace(tmp_path: Path) -> None:
