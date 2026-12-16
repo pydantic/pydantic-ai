@@ -45,7 +45,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow_async
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
@@ -141,7 +141,7 @@ def test_menu_edits_save_only_chosen_settings() -> None:
     assert saved[-1] == {'unrestricted_filesystem': True}
 
 
-def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
+async def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
     """The editor opens holding `[]`, so Enter keeps skills off."""
     saved: list[dict[str, JsonValue]] = []
     host = PluginHost[object](
@@ -160,7 +160,7 @@ def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
         choices=[],
         texts=[typed('[]'), typed('')],
     )
-    assert run_flow(menu, script.runners) == ['Reset Skill folders.']
+    assert await run_flow_async(menu, script.runners) == ['Reset Skill folders.']
     assert saved == [{}]
     assert menu.initial(skill_folders) == '', 'a setting at its default opens empty'
 

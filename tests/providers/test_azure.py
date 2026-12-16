@@ -244,6 +244,8 @@ def test_azure_foundry_gpt_oss_uses_harmony_profile(model_name: str):
     assert profile.get('supports_forced_tool_choice') is False
     assert profile.get('ignore_streamed_leading_whitespace') is True
     assert not profile.get('supports_compaction_on_demand')
+    # gpt-oss never reaches the OpenAI fallback that turns the native `system` role on for deployment names.
+    assert profile.get('supports_inline_system_prompts') is False
 
 
 @pytest.mark.parametrize('model_name', ['qwen3-32b', 'Qwen3-32B', 'QWEN3-235B-A22B'])
