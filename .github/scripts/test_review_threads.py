@@ -107,10 +107,16 @@ def test_reply_refuses_an_empty_file(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert fake.calls == []
 
 
-def test_reply_refuses_a_missing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize('content', [None, b'\xff\xfe not utf-8'])
+def test_reply_refuses_an_unreadable_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: bytes | None
+) -> None:
+    body = tmp_path / 'reply.md'
+    if content is not None:
+        body.write_bytes(content)
     fake = FakeGh()
     with pytest.raises(SystemExit) as raised:
-        run(monkeypatch, fake, 'reply', 'PRRT_1', '--body-file', str(tmp_path / 'missing.md'))
+        run(monkeypatch, fake, 'reply', 'PRRT_1', '--body-file', str(body))
     assert raised.value.code == 2
     assert fake.calls == []
 

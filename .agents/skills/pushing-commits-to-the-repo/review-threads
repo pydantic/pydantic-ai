@@ -170,8 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'reply':
         try:
             body = args.body_file.read_text()
-        except OSError as error:
-            parser.error(f'cannot read {args.body_file}: {error.strerror}')
+        except (OSError, UnicodeDecodeError) as error:
+            parser.error(f'cannot read {args.body_file}: {error}')
         if not body.strip():
             parser.error(f'{args.body_file} is empty')
 
