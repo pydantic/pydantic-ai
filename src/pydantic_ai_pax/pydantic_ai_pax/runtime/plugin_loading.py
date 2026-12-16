@@ -35,10 +35,10 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolse
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
-from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, TurnStart
+from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, PluginError, PluginSettingsError, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
-from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins, plugin_handles
+from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_handles
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 
 LOAD_TOOL = 'load_plugin'
@@ -236,12 +236,13 @@ class _Served(AbstractToolset[DepsT]):
 
 @dataclass
 class _ToolsOnly(WrapperToolset[DepsT]):
-    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
+    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt.
+
+    `_Served` never asks it for instructions; anyone exposing a `_ToolsOnly` elsewhere must keep that, or the
+    plugin's instructions would be sent twice.
+    """
 
     loaded: Callable[[], bool]
-
-    async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
-        return None
 
     async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
         return await super().get_tools(ctx) if self.loaded() else {}

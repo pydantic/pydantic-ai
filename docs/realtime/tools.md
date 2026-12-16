@@ -47,6 +47,7 @@ silently degraded: OpenAI and Azure OpenAI deliver it as a follow-up user messag
 delegated backend, which also takes documents), and Gemini Live inside the tool result, as a standard
 Gemini 3 request does. Media the model can't carry raises [`UserError`][pydantic_ai.exceptions.UserError]
 before anything is sent.
+Content a capability's tool attaches through `ToolReturn.content` is held to that capability's [authority](../capabilities/custom.md) as in a standard run: below full authority, it's recorded as that capability's data and sent in a `<capability_content>` frame behind a `<system>`-tagged note naming the capability, rendered for the live channel as [Framework frames and content fidelity](../message-history.md#framework-frames-and-content-fidelity) describes.
 If the provider cancels an in-flight call, Pydantic AI cancels the task
 and records a synthetic cancellation result locally without sending that result back to the
 provider.
@@ -86,6 +87,11 @@ result adjacent to its call even when calls finish out of order.
 When one response calls several tools, each result goes back to the model as its tool finishes, but the
 model is asked to answer only once all of them are in, so it answers them together, once, rather than
 answering the first result while its siblings are still running.
+
+On OpenAI, Azure, xAI and Eleven Realtime, a request to answer results that arrives while a response is active is
+held until that response completes, and skipped if nothing joined the conversation since the last response was
+requested: a response answers the conversation as it stands when it starts, so one with nothing new would only repeat
+the last.
 
 Whether the *model* keeps the conversation going while a tool runs — speaking (typically saying
 what it's doing) and answering the user before the result is back — depends on the model. Its

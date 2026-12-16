@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import copy
 import pickle
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -17,6 +18,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
     CapabilityInstructionSource,
@@ -68,28 +70,35 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
     ModelRequestPart,
+    ToolAvailabilityDeltaEvent,
     sanitize_messages,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import CompletedStreamedResponse, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models._batch_model import BatchedModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import DeferredToolRequests
+from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
-from .conftest import IsDatetime, IsInstance, IsStr, conversation_view
+from .conftest import IsDatetime, IsInstance, IsStr, conversation_view, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+with try_import() as ui_adapters_available:
+    from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
 
@@ -508,6 +517,47 @@ async def test_streamed_compaction_failure_falls_back():
         assert await result.get_output() == 'hello'
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['fallback']
     assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
+
+
+async def test_compaction_committed_at_handover_stays_when_the_streamed_response_is_rejected():
+    """The compaction a streamed attempt committed when it was handed over stays when its response is rejected.
+
+    The consumer acts on what it streams, so the history is committed at handover, and the compaction request is
+    settled with it. The next attempt is sent the step's messages as `before_model_request` left them, without
+    compacting again, and the run's history keeps the compaction.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield 'hello'
+
+    def is_nope(response: ModelResponse) -> bool:
+        return response.text == 'nope'
+
+    summarize = Summarize()
+    events = RecordEvents()
+    agent = Agent(
+        FunctionModel(stream_function=nope_stream, model_name='primary'),
+        capabilities=[
+            RequestOnce(),
+            summarize,
+            events,
+            ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'), fallback_on=is_nope),
+        ],
+    )
+    async with agent.run_stream_events('hi') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    result = run_result.result
+    assert result.output == 'hello'
+    assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary']
+    assert [type(event).__name__ for event in events.events] == ['CompactionStartEvent', 'CompactionEndEvent']
+    assert not any(isinstance(part, CompactionPart) for message in seen[0] for part in message.parts)
+    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
 
 
 async def test_streamed_request_is_compacted():
@@ -1260,6 +1310,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
@@ -1315,6 +1366,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
@@ -1579,6 +1631,8 @@ async def test_context_overflow_after_the_retry_falls_back_as_before():
     # The primary's compaction was discarded with its attempt, and the fallback was sent the history as it was.
     assert result.compactions == []
     assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+    # Nor does it leave its size record on the request it would have ended with, which the estimate would read.
+    assert not any('compacted_size' in str(message.metadata) for message in result.all_messages())
 
 
 async def test_context_overflow_of_a_compacted_attempt_compacts_again():
@@ -2235,7 +2289,9 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
         async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
             messages, part = summary_window(request, 'summary')
             withdrawal = InstructionDeltaPart(
-                id=InstructionId(CapabilityInstructionSource('weather')), content=None, authority='user'
+                id=InstructionId(CapabilityInstructionSource('weather')),
+                content=None,
+                source=CapabilitySource(capability_id='weather', authority='user'),
             )
             return CompactionResult(
                 messages=[ModelRequest(parts=[part, withdrawal]), *messages[1:]], part=part, handler='h'
@@ -2339,7 +2395,7 @@ class KeepLastLoadWithdrawing(AbstractCapability[None]):
         withdrawn = replace(
             load_return,
             parts=[
-                InstructionDeltaPart(id=part.id, content=None, authority=part.authority)
+                InstructionDeltaPart(id=part.id, content=None, source=part.source)
                 if isinstance(part, InstructionDeltaPart)
                 else part
                 for part in load_return.parts
@@ -2774,6 +2830,42 @@ async def test_prepare_model_request_redactions_of_kept_messages_are_sent_not_co
     assert texts(seen[1]) == ['summarize for function:model:', '[redacted]']
     assert 'the password' in texts(result.all_messages())
     assert '[redacted]' not in texts(result.all_messages())
+
+
+async def test_a_substituted_standing_system_prompt_the_compaction_keeps_is_sent_not_committed():
+    """A compaction keeps the standing system prompt in a request of its own: what's committed is the original."""
+
+    async def variant(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        first, *rest = request_context.messages
+        assert isinstance(first, ModelRequest)
+        parts = [
+            replace(part, content='variant') if isinstance(part, SystemPromptPart) else part for part in first.parts
+        ]
+        request_context.messages = [replace(first, parts=parts), *rest]
+        return request_context
+
+    @dataclass
+    class SummarizeKeepingPrompt(AbstractCapability[Any]):
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+            first = request.messages[0]
+            standing = [part for part in first.parts if isinstance(part, SystemPromptPart)]
+            part = CompactionPart(content='summary')
+            messages = [ModelRequest(parts=[*standing, part]), *request.messages[-2:]]
+            return CompactionResult(messages=messages, part=part, handler='summarize', usage=COMPACTION_USAGE)
+
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(
+        no_files(seen), capabilities=[RequestOnce(), Hooks(prepare_model_request=variant), SummarizeKeepingPrompt()]
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('original'), UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    result = await agent.run('next', message_history=history)
+
+    assert texts(seen[0]) == ['variant', 'summary', 'ok', 'next']
+    assert texts(result.all_messages()) == ['original', 'summary', 'ok', 'next', 'done']
+    assert result.all_messages()[0].parts[0] is history[0].parts[0]
 
 
 async def test_what_a_request_leaves_out_is_never_given_to_the_compaction():
@@ -3335,3 +3427,229 @@ async def test_a_request_for_a_capability_dropped_on_every_step_warns_once():
     assert [str(warning.message).split(',')[0] for warning in warned] == [
         "Compaction was requested (reason 'threshold') for Ordered only"
     ]
+
+
+def _get_forecast(city: str) -> str:
+    return f'Sunny in {city}'
+
+
+def _forecaster() -> Capability[None]:
+    return Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[Tool(_get_forecast, name='get_forecast')],
+        defer_loading=True,
+    )
+
+
+@dataclass
+class _InRequestCompaction:
+    """A provider that, on its second request, compacts inside it and returns the part in the response."""
+
+    provider_name: str = 'anthropic'
+    first_call: ToolCallPart = field(default_factory=lambda: LoadCapabilityCallPart(args={'id': 'weather'}))
+    compacts: bool = True
+    answers: bool = False
+    """Whether the compaction response is a final answer rather than a tool call."""
+    then_calls: int = 1
+    offered: list[list[str]] = field(default_factory=list[list[str]])
+    sent: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+
+    def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(self.offered)
+        self.offered.append(sorted(tool.name for tool in info.function_tools))
+        self.sent.append(copy.deepcopy(messages))
+        if step == 0:
+            return ModelResponse(parts=[self.first_call])
+        if step == 1:
+            parts = [CompactionPart(content='summary', provider_name=self.provider_name)] if self.compacts else []
+            then = TextPart('done') if self.answers else ToolCallPart('get_forecast', {'city': 'Paris'})
+            return ModelResponse(parts=[*parts, then], provider_name=self.provider_name)
+        if step <= 1 + self.then_calls:
+            return ModelResponse(parts=[ToolCallPart('get_forecast', {'city': 'Rome'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def model(self) -> FunctionModel:
+        return _ReplayingFunctionModel(self.respond)
+
+
+class _ReplayingFunctionModel(FunctionModel):
+    """Streams the function's whole response: a `stream_function` can't yield a `CompactionPart`."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        response = await self.request(messages, model_settings, model_request_parameters)
+        yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters, replay_events=True)
+
+
+def _stated(messages: list[ModelMessage]) -> int:
+    return sum('Weather runbook.' in text and '<system>' in text for text in texts(messages))
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+@pytest.mark.parametrize('provider_name', ['anthropic', 'openai'])
+async def test_capability_loads_survive_an_in_request_provider_compaction(provider_name: str, streamed: bool):
+    """A provider that compacts inside a model request keeps loaded capabilities loaded (#11494)."""
+    provider = _InRequestCompaction(provider_name, then_calls=2)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    if streamed:
+        async with agent.run_stream('hi') as stream:
+            await stream.get_output()
+        messages = stream.all_messages()
+    else:
+        messages = (await agent.run('hi')).all_messages()
+
+    assert all('get_forecast' in tools for tools in provider.offered[1:])
+    # Recorded once, on the request that offers the tools again, with the instructions stated there.
+    assert recorded_load_ids(messages) == ['weather']
+    assert recorded_load_ids(messages[4:5]) == ['weather']
+    assert [_stated(sent) for sent in provider.sent] == [0, 1, 1, 1, 1]
+
+
+async def test_a_load_from_code_survives_an_in_request_compaction():
+    provider = _InRequestCompaction(first_call=ToolCallPart('load_from_code', {}))
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+
+    @agent.tool
+    def load_from_code(ctx: RunContext[None]) -> str:
+        ctx.load_capability('weather')
+        return 'loaded'
+
+    result = await agent.run('hi')
+
+    assert all('get_forecast' in tools for tools in provider.offered[1:])
+    # The load from code's own record, then the one after the compaction.
+    assert recorded_load_ids(result.all_messages()) == ['weather', 'weather']
+
+
+async def test_records_after_an_in_request_compaction_are_emitted_as_events():
+    provider = _InRequestCompaction()
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    async with agent.run_stream_events('hi') as stream:
+        events = [event async for event in stream]
+
+    assert [event.part.loaded for event in events if isinstance(event, CapabilityLoadDeltaEvent)] == [['weather']]
+    assert [event.part.tools_added for event in events if isinstance(event, ToolAvailabilityDeltaEvent)] == [
+        ['get_forecast'],
+        ['get_forecast'],
+    ]
+
+
+async def test_tool_discoveries_survive_an_in_request_compaction():
+    provider = _InRequestCompaction(first_call=ToolCallPart('search_tools', {'queries': ['forecast']}))
+    agent = Agent(
+        provider.model(), tools=[Tool(_get_forecast, name='get_forecast', defer_loading=True)], deps_type=type(None)
+    )
+    await agent.run('hi')
+
+    assert all('get_forecast' in tools for tools in provider.offered[1:])
+
+
+@pytest.mark.parametrize('answers', [True, False])
+async def test_resuming_on_an_in_request_compaction_response_restores_the_load(answers: bool):
+    """A history that ends on the compaction response, a final answer or a tool call, restores on the next run."""
+    provider = _InRequestCompaction(answers=answers, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    history = (await agent.run('hi')).all_messages()[:4]
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+    assert recorded_load_ids(history) == []
+
+    resumed = len(provider.offered)
+
+    result = await agent.run('again' if answers else None, message_history=history)
+
+    assert 'get_forecast' in provider.offered[resumed]
+    assert recorded_load_ids(result.all_messages()) == ['weather']
+    assert _stated(provider.sent[resumed]) == 1
+
+
+def _through_vercel_ai(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+
+
+def _through_ag_ui(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+
+
+@pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
+# The lowest `ag-ui-protocol` can't carry `tool_kind` either, and says so.
+@pytest.mark.filterwarnings('ignore:ag-ui-protocol 0.1.10 predates:UserWarning')
+@pytest.mark.parametrize('round_trip', [_through_vercel_ai, _through_ag_ui])
+async def test_a_history_rebuilt_without_run_id_keeps_the_reset(
+    round_trip: Callable[[list[ModelMessage]], list[ModelMessage]],
+):
+    """A UI adapter rebuilds the history without `run_id`, so its compaction still unloads the capability.
+
+    The "a compaction resets loads" contract of #7225 and #7271 stays for such a history until the design
+    decision in https://github.com/pydantic/pydantic-ai/issues/17183.
+    """
+    provider = _InRequestCompaction(answers=True)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    history = round_trip((await agent.run('hi')).all_messages())
+    assert all(message.run_id is None for message in history if isinstance(message, ModelResponse))
+
+    result = await agent.run('again', message_history=history)
+
+    assert 'get_forecast' not in provider.offered[2]
+    assert recorded_load_ids(result.all_messages()) == []
+
+
+async def test_a_capability_no_longer_deferred_is_not_recorded_after_an_in_request_compaction():
+    provider = _InRequestCompaction(answers=True)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    history = (await agent.run('hi')).all_messages()
+    undeferred = Capability[None](id='weather', tools=[Tool(_get_forecast, name='get_forecast')])
+
+    result = await Agent(provider.model(), deps_type=type(None), capabilities=[undeferred]).run(
+        'again', message_history=history
+    )
+
+    assert recorded_load_ids(result.all_messages()) == []
+
+
+async def test_records_from_the_hook_path_are_not_repeated():
+    """A provider's compaction response through the `compact_history` hook already has the records."""
+
+    def native(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
+        return CompactionResult(
+            # A hook's response has no `run_id`; this one has, so the next request's restore looks at it too.
+            messages=[ModelResponse(parts=[part], provider_name='openai', run_id='earlier'), *request.messages[-3:]],
+            part=part,
+            handler='native',
+            kept_from=1,
+        )
+
+    model, _ = load_then('noop', 'compact_now', 'noop', 'noop')
+    agent = Agent(model, capabilities=[Weather(), Returns(native)])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert recorded_load_ids(result.all_messages()) == ['weather']
+
+
+async def test_a_run_without_a_compaction_part_records_nothing():
+    provider = _InRequestCompaction(compacts=False)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    messages = (await agent.run('hi')).all_messages()
+
+    assert recorded_load_ids(messages) == []
+    assert [[type(part).__name__ for part in message.parts] for message in messages] == snapshot(
+        [
+            ['UserPromptPart', 'InstructionBaselinePart'],
+            ['LoadCapabilityCallPart'],
+            ['LoadCapabilityReturnPart', 'ToolAvailabilityDeltaPart', 'InstructionDeltaPart'],
+            ['ToolCallPart'],
+            ['ToolReturnPart'],
+            ['ToolCallPart'],
+            ['ToolReturnPart'],
+            ['TextPart'],
+        ]
+    )

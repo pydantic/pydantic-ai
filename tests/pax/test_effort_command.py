@@ -16,6 +16,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.custom_params import custom_effort_override
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 
@@ -64,8 +65,8 @@ async def test_effort_command(tmp_path: Path, model: str, key: str | None, choic
             assert 'No reasoning effort control' in await shell.commands.execute_async(command)
         assert store.model_settings(model) == saved
         return
-    # GLM choices come from Literal introspection, whose cached order varies between Python versions.
-    assert sorted(completions[:-1]) == sorted(choices)
+    # The completions follow the served tuple exactly.
+    assert completions[:-1] == list(choices)
     assert completions[-1] == 'reset'
     assert f'({key})' in await shell.commands.execute_async('/effort')
     assert store.model_settings(model) == saved  # Viewing never materializes defaults.
@@ -112,7 +113,7 @@ async def test_effort_uses_mapped_controls_and_validation(tmp_path: Path) -> Non
     assert (shell.context.model_settings(model) or {}).get('anthropic_effort') == 'low'
     store.save_model_settings(model, {'custom_params': {'output_config.effort': 'low'}})
     assert 'Custom output_config.effort="low"' in await shell.commands.execute_async('/effort high')
-    assert (shell.context.model_overrides(model) or {}).get('extra_body') == {'output_config': {'effort': 'low'}}
+    assert shell.context.live_model_overrides(model)(None).get('extra_body') == {'output_config': {'effort': 'low'}}
     # An obsolete override does not make an unsupported control available.
     await shell.commands.execute_async('/set model test')
     store.save_model_settings('test', {'openai_reasoning_effort': 'high'})
@@ -261,12 +262,12 @@ async def test_effort_custom_parameter_precedence(
     else:
         assert 'Saved' in result
         assert store.model_settings(model) == {**saved, key: 'high'}
-    assert (shell.context.model_overrides(model) or {}).get('extra_body') == body
+    assert shell.context.live_model_overrides(model)(None).get('extra_body') == body
     reset = await shell.commands.execute_async('/effort reset')
     assert 'Reset' in reset
     assert ('overrides configured effort' in reset) is conflict
     assert store.model_settings(model) == {'custom_params': custom}
-    assert (shell.context.model_overrides(model) or {}).get('extra_body') == body
+    assert shell.context.live_model_overrides(model)(None).get('extra_body') == body
 
 
 async def test_effort_command_output(tmp_path: Path) -> None:
@@ -311,3 +312,20 @@ Custom reasoning.effort="low" overrides configured effort for openai-codex:gpt-6
             'unsupported': 'No reasoning effort control for test. Use /model settings for available controls.',
         }
     )
+
+
+def test_a_custom_effort_object_replaces_native_effort_whole() -> None:
+    assert custom_effort_override(
+        {'output_config.effort.level': 'low'}, settings_as='anthropic:claude-sonnet-4-5', key='anthropic_effort'
+    ) == ('output_config.effort', {'level': 'low'})
+
+
+@pytest.mark.parametrize('provider', ['orcarouter', 'refuseless', 'synthetic', 'deepinfra'])
+def test_a_hosted_endpoint_takes_chat_completions_effort(provider: str) -> None:
+    """Hosted endpoints run on Chat Completions, so their custom effort is the flat `reasoning_effort`.
+
+    Not a VCR test: effort path selection is pure local logic with no model request.
+    """
+    assert custom_effort_override(
+        {'reasoning_effort': 'low'}, settings_as=f'{provider}:gpt-oss-120b', key='openai_reasoning_effort'
+    ) == ('reasoning_effort', 'low')
