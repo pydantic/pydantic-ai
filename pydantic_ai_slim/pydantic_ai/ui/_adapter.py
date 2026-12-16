@@ -34,7 +34,7 @@ from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
-from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
@@ -435,7 +435,7 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
 
 RejectedResponseOutcome: TypeAlias = Literal['retried', 'replaced']
 """What followed a rejected response, as a UI rejection payload's `outcome` reports it: `'retried'` when the model was
-asked again, or `'replaced'` when a capability answered instead."""
+asked again, or `'replaced'` when a capability or another attempt at the request answered instead."""
 
 
 def model_response_rejected_payload(event: ModelResponseRejectedEvent) -> dict[str, Any]:
@@ -652,8 +652,10 @@ def _take_new_turn(
     Tool results in the new turn are kept only for calls the stored history's last response is still
     waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
     name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
-    sent. Copies of the results kept from the cut request are dropped without a warning, as an
-    honest client resubmits them too, and other results with one. Compaction parts are never kept, as
+    sent. Two kinds of result are dropped without a warning, because an honest client sends them: copies of the
+    results kept from the cut request, and results for calls of the last response that the history already
+    answers, which a plain continuation sends when it echoes the stored history back. Other results drop with
+    one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
@@ -683,11 +685,12 @@ def _take_new_turn(
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
+    quiet_call_ids = resubmitted_results | answered_tool_call_ids(history)
     kept: list[ModelMessage] = []
     dropped = 0
     for message in new_turn:
         assert isinstance(message, ModelRequest)
-        parts, message_dropped = _answering_parts(message, calls, answerable, pending, resubmitted_results)
+        parts, message_dropped = _answering_parts(message, calls, answerable, pending, quiet_call_ids)
         dropped += message_dropped
         if parts == message.parts:
             kept.append(message)
@@ -731,13 +734,15 @@ def _answering_parts(
     calls: Mapping[str, ToolCallPart],
     answerable: set[str],
     pending: set[str],
-    resubmitted_results: set[str],
+    quiet_call_ids: set[str],
 ) -> tuple[list[ModelRequestPart], int]:
     """The parts of a new-turn `message` that `_take_new_turn` keeps, and how many tool results it drops with a warning.
 
     Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`. A kept
     `ToolReturnPart` that doesn't match that call, found by its id in `calls`, is rebuilt from it, so it takes the
     stored call's tool name.
+    A result whose call is in `quiet_call_ids` drops without a warning: the calls of the cut request's
+    results, and the calls of the stored history's last response that the history already answers.
     """
     parts: list[ModelRequestPart] = []
     dropped = 0
@@ -746,7 +751,7 @@ def _answering_parts(
             continue
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
-                dropped += part.tool_call_id not in resubmitted_results
+                dropped += part.tool_call_id not in quiet_call_ids
                 continue
             answerable.discard(part.tool_call_id)
             pending.discard(part.tool_call_id)
@@ -868,6 +873,16 @@ def pending_tool_calls(message_history: Sequence[ModelMessage]) -> list[ToolCall
     return _dangling_tool_calls_by_response(history).get(last_response, [])
 
 
+def answered_tool_call_ids(message_history: Sequence[ModelMessage]) -> set[str]:
+    """The ids of the tool calls of `message_history`'s last response that a request after it answers."""
+    history = list(message_history)
+    last_response = [m for m in history if isinstance(m, ModelResponse)][-1:]
+    called = {
+        part.tool_call_id for response in last_response for part in response.parts if isinstance(part, ToolCallPart)
+    }
+    return called - {call.tool_call_id for call in pending_tool_calls(history)}
+
+
 def warn_dropped_tool_results(dropped: int, *, stacklevel: int) -> None:
     """Warn that a server-held history dropped client tool results for calls that aren't waiting on one.
 
@@ -890,10 +905,11 @@ class _DefaultUIVisibility(AbstractCapability[AgentDepsT]):
     stream sent.
     """
 
-    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
-    _safe_at_runtime: ClassVar[bool] = True
-
     visibility: ToolUIVisibility
+
+    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [

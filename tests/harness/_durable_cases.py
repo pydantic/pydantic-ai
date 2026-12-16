@@ -1,8 +1,9 @@
 """What the built-in engines' `DurableEngineSuite` subclasses share: the cases and scenarios, and how requests count.
 
-`tests/harness/test_durable_tool_io.py` runs the suite under DBOS, and `tests/harness/test_durable_temporal_replay.py`
-under Temporal. `BuiltInEngineSuite` feeds them every case D1 applies to and every scenario the public `SCENARIO_RUNS`
-and `TEST_SCENARIO_RUNS` script, and pins the units each case records to its `durable_steps`.
+`tests/harness/test_durable_tool_io.py` runs the suite under DBOS, `tests/harness/test_durable_temporal_replay.py`
+under Temporal, and `tests/harness/test_durable_prefect.py` under Prefect. `BuiltInEngineSuite` feeds them every case
+D1 applies to and every scenario the public `SCENARIO_RUNS` and `TEST_SCENARIO_RUNS` script, and pins the units each
+case records to its `durable_steps`.
 """
 
 from __future__ import annotations
@@ -110,7 +111,7 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
     aren't pinned.
     """
 
-    durable_steps: ClassVar[Literal['dbos', 'temporal']]
+    durable_steps: ClassVar[Literal['dbos', 'temporal', 'prefect']]
     """The `DurableSteps` field that pins the units each case records under the engine."""
     model_request_units: ClassVar[tuple[str, str]]
     """The engine's unit for a model request, and for a streamed one."""
@@ -135,7 +136,7 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
         case = CASES.get(name)
         if case is None or case.calls is None:
             return None
-        return case.durable_steps.dbos if self.durable_steps == 'dbos' else case.durable_steps.temporal
+        return case.durable_steps.for_engine(self.durable_steps)
 
     def expected_requests(self, name: str) -> Mapping[str, int] | None:
         case = CASES.get(name)
