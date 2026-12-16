@@ -17,7 +17,7 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -1105,8 +1105,8 @@ class TestObservability:
             judge: ToolCallJudge[None]
 
             async def before_tool_execute(
-                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-            ) -> dict[str, Any]:
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 return await self.judge.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
         tracing, exporter = instrumented(True)

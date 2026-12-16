@@ -239,7 +239,7 @@ def _make_ctx(
     return ctx.attributed_to(_CompactionCapability())
 
 
-def _enqueued(ctx: RunContext[None]) -> list[Any]:
+def _enqueued(ctx: RunContext[None]) -> list[ModelRequestPart | ModelResponsePart]:
     """The parts enqueued on `ctx`."""
     assert ctx.pending_messages is not None
     return [part for pending in ctx.pending_messages for message in pending.messages for part in message.parts]
