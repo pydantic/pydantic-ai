@@ -122,11 +122,13 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     server_history_agent,
     tool_return_identities,
     try_import,
@@ -5538,6 +5540,47 @@ async def test_run_stream_with_explicit_deferred_tool_results():
 
 
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
+async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                metadata={'user_id': 'u-metadata'},
+                parts=[TextUIPart(text='Hello')],
+            ),
+        ],
+    )
+    body = {**request.model_dump(mode='json', by_alias=True), 'user_id': 'u-body', 'userId': 'u-body'}
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    for server_user_id in (None, 'u-server'):
+        starlette_request = Request(
+            scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+            receive=receive,
+        )
+        response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, user_id=server_user_id)
+        assert isinstance(response, StreamingResponse)
+        await response.stream_response(send)
+
+    assert seen == [None, 'u-server']
+
+
+@pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_adapter_dispatch_request():
     agent = Agent(model=TestModel())
     request = SubmitMessage(
@@ -9417,6 +9460,32 @@ async def test_dispatch_request_preserve_file_data_deprecated_alias():
     with pytest.warns(PydanticAIDeprecationWarning, match='preserve_file_data'):
         response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
     assert isinstance(response, StreamingResponse)
+
+
+async def test_request_entry_points_forward_keepalive_interval():
+    """`from_request()` sets `keepalive_interval` on the adapter, and `dispatch_request()` gets it to the event stream.
+
+    The stream rejects `0` before it sends anything, so no model request is made and there is nothing to record.
+    """
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[UIMessage(id='msg1', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    agent: Agent[None, str] = Agent(model=TestModel())
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': run_input.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    adapter = await VercelAIAdapter.from_request(starlette_request, agent=agent, keepalive_interval=None)
+    assert adapter.keepalive_interval is None
+    with pytest.raises(UserError, match='`keepalive_interval` must be positive or `None`, got 0'):
+        await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, keepalive_interval=0)
 
 
 async def test_convert_user_prompt_part_uploaded_file_with_vendor_metadata():
@@ -13448,13 +13517,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -13890,6 +13960,109 @@ async def test_mixed_custody_drops_client_compaction() -> None:
     async for _ in adapter.run_stream_native():
         pass
     assert any(isinstance(part, CompactionPart) for message in received[0] for part in message.parts)
+
+
+async def test_mixed_custody_drops_client_supplied_capability_unloads() -> None:
+    """An unload in client-supplied history can't deactivate a capability the server's history loaded.
+
+    Loads in the client's messages stay, but an `unloaded` entry is stripped when trusted server-side
+    history precedes it, as compaction boundaries are.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[
+                    DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']}),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream_native(message_history=server_history):
+        pass
+    assert 'guarded' in tools_seen[0]
+
+
+@pytest.mark.parametrize('with_history', [True, False])
+async def test_a_client_supplied_unload_has_no_effect(with_history: bool) -> None:
+    """An unload is never taken from a client's messages, with or without trusted history before them.
+
+    The server enforces an unload from the history it holds, so a client's record of one leaves the capability loaded,
+    whether the server's history or the client's own messages loaded it, and a part left with no loads is dropped.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
+    unload = DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']})
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(id='u1', role='user', parts=[*([] if with_history else [load]), TextUIPart(text='hi')]),
+            UIMessage(id='a1', role='assistant', parts=[TextUIPart(text='hello')]),
+            UIMessage(id='u2', role='user', parts=[unload, TextUIPart(text='more')]),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream(
+        message_history=server_history if with_history else None, on_complete=results.append
+    ):
+        pass
+
+    [result] = results
+    assert 'guarded' in tools_seen[0]
+    assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
+    assert not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+        for message in result.all_messages()
+        for part in message.parts
+    )
 
 
 async def test_compaction_stream_matches_dumped_data_part() -> None:
@@ -15220,6 +15393,143 @@ async def test_server_message_history_follow_up(client_sends: str):
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
+
+
+async def test_client_held_history_drops_provider_part_state():
+    """A client's history reaches the model without native tool parts, part provider ids or unlisted `provider_details`.
+
+    The client's copy round-trips them all through `providerMetadata`, so the model would otherwise be sent the
+    native call's container and the items the provider stored, on the client's say-so.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    ui_history = VercelAIAdapter.dump_messages(history_with_provider_part_state())
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[*ui_history, _AND_NOW]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+        ]
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: You are in Paris.',
+            'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_server_held_history_keeps_provider_part_state():
+    """With the history on the server, the model is sent the stored native tool parts and provider state as they are."""
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    stored = history_with_provider_part_state()
+    ui_history = VercelAIAdapter.dump_messages(stored)
+
+    await _server_history_turn(agent, SubmitMessage(id='chat', messages=[*ui_history, _AND_NOW]), stored)
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', 'rs_1', {'type': 'reasoning.text', 'container_id': 'cntr_1'}),
+            ('NativeToolCallPart', 'ci_1', {'container_id': 'cntr_1'}),
+            ('NativeToolReturnPart', None, {'container_id': 'cntr_1'}),
+            ('ToolCallPart', 'fc_1', {'extra_content': {'item': 'fc_1'}}),
+            ('TextPart', 'msg_1', {'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]}),
+        ]
+    )
+
+
+async def test_client_held_history_resumes_an_approval_for_a_tool_native_tool_search_found():
+    """An approval for a tool that native tool search revealed resumes from client-held history.
+
+    Sanitizing drops other native tool parts, but keeps a tool search's call and return, without their provider ids and
+    state, so the deferred-loading tool it found is still available when the approved call runs.
+    """
+    requests: list[list[ModelMessage]] = []
+    deleted: list[str] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'Done.'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True, defer_loading=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    ui_history = VercelAIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('delete a.txt')]),
+            ModelResponse(
+                parts=[
+                    NativeToolSearchCallPart(
+                        args={'queries': ['delete']},
+                        tool_call_id='ts_1',
+                        id='ts_1',
+                        provider_name='openai',
+                        provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                    ),
+                    NativeToolSearchReturnPart(
+                        content={'discovered_tools': [{'name': 'delete_file'}]},
+                        tool_call_id='ts_1',
+                        provider_name='openai',
+                        provider_details={'id': 'tso_1', 'execution': 'server', 'status': 'completed'},
+                    ),
+                    ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1'),
+                ],
+                provider_name='openai',
+            ),
+        ]
+    )
+    # The user approved the call, so the client sends it back answered.
+    assistant = ui_history[-1]
+    assistant.parts[-1] = DynamicToolApprovalRespondedPart(
+        tool_name='delete_file',
+        tool_call_id='del-1',
+        input={'path': 'a.txt'},
+        approval=ToolApprovalResponded(id='approval-1', approved=True),
+    )
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=ui_history), sdk_version=6)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert deleted == ['a.txt']
+    sanitized = adapter.sanitize_messages(adapter.messages, deferred_tool_results=adapter.deferred_tool_results)
+    assert message(sanitized, ModelResponse, index=1).parts == snapshot(
+        [
+            NativeToolSearchCallPart(args={'queries': ['delete']}, tool_call_id='ts_1', provider_name='openai'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'delete_file'}]},
+                tool_call_id='ts_1',
+                timestamp=IsDatetime(),
+                provider_name='openai',
+            ),
+            ToolCallPart(tool_name='delete_file', args={'path': 'a.txt'}, tool_call_id='del-1'),
+        ]
+    )
+    # A model that doesn't run tool search itself is sent the search as the local `search_tools` exchange.
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: delete a.txt',
+            'call ts_1',
+            "return ts_1: {'discovered_tools': [{'name': 'delete_file'}]}",
+            'call del-1',
+            'return del-1: Deleted a.txt',
+        ]
+    )
 
 
 @pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])

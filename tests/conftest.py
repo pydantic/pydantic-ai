@@ -5,13 +5,14 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import secrets
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -67,15 +68,18 @@ from pydantic_ai.messages import (
     UserPromptPart,
     VideoUrl,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, collection_guard, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -91,6 +95,13 @@ from .function_model_prefix import RequestRecorder, check_function_model_prefix_
 # BlockBuster reports: https://github.com/pydantic/pydantic-ai/issues/7446.
 with suppress(ImportError):
     import pandas  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# `httpx` guesses the content type of each multipart upload through `mimetypes`, whose first use reads
+# `/etc/mime.types` from disk. When that first use happens inside an async test with the detector armed, the
+# read is reported as blocking, and the failed `mimetypes.init()` leaves `mimetypes` uninitialized, so each later
+# upload fails the same way. Initializing it here keeps the read off the event loop:
+# https://github.com/pydantic/pydantic-ai/issues/17383.
+mimetypes.init()
 
 # `openai` reads `aiohttp` package metadata at import (`openai/_vendor/httpx_aiohttp/transport.py`), a disk
 # read the detector reports when the first import happens inside an async test:
@@ -145,10 +156,13 @@ def pytest_runtest_setup() -> None:
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+# The built-in engines' conformance suites skip a case whose optional dependency isn't installed before the suite
+# would (the case's `requires`), and the CI jobs that run them install every extra, so a case the suite itself skips
+# for a missing module is a broken install: fail it instead.
+os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.pluginmanager.register(collection_guard, collection_guard.PLUGIN_NAME)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
@@ -732,7 +746,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('threading.Lock.acquire', 'coverage/collector.py', 'lock_data'),
     # A session, and a plugin host built outside the shell, work in the current directory unless given one.
     ('os.getcwd', 'pydantic_ai_pax/runtime/session.py', '__init__'),
-    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'workspace'),
+    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'directory'),
     # The test's model holds another writer's lock on the session database open on purpose, on its own connection.
     ('sqlite3.Connection.execute', 'tests/pax/test_sessions.py', 'model'),
 ]
@@ -785,10 +799,13 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # Installed packages' metadata, logfire's configuration, and the banner's font are read once per process or session,
     # and logfire records a plugin that fails to load with its traceback, which reads the source files it quotes.
     ('pydantic_ai_pax/cli/self_update.py', 'installed'),
+    ('pydantic_ai_pax/cli/install.py', 'tool_extras'),
     ('pydantic_ai_pax/models/model_catalog.py', 'check_installed'),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
     ('pydantic_ai_pax/ui/rendering/branding.py', 'print_banner'),
+    # The welcome banner's first launch records that it announced the version check, in the check's small cache file.
+    ('pydantic_ai/_version_check.py', 'announce'),
     # Tests' stand-ins, and the plugins tests write, set up or record what happened in small files.
     ('tests/pax/test_live_runtimes.py', 'folder'),
     ('tests/pax/test_shell_passthrough.py', 'hold'),
@@ -2342,4 +2359,95 @@ def history_with_server_system_prompts() -> list[ModelMessage]:
     ]
 
 
+def history_with_provider_part_state() -> list[ModelMessage]:
+    """A trusted stored history whose responses carry provider state on their parts.
+
+    A native code execution call and its return naming a container, provider ids, and `provider_details` keys both
+    inside and outside the list `sanitize_messages(strip_provider_part_state=True)` keeps.
+    """
+    return [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    'Let me run some code.',
+                    id='rs_1',
+                    signature='encrypted-reasoning',
+                    provider_name='openai',
+                    provider_details={'type': 'reasoning.text', 'container_id': 'cntr_1'},
+                ),
+                NativeToolCallPart(
+                    'code_execution',
+                    {'code': 'locate()'},
+                    tool_call_id='ci_1',
+                    id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                NativeToolReturnPart(
+                    'code_execution',
+                    {'output': 'Paris'},
+                    tool_call_id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                ToolCallPart(
+                    'get_location',
+                    {},
+                    tool_call_id='loc-1',
+                    id='fc_1',
+                    provider_name='openai',
+                    provider_details={'extra_content': {'item': 'fc_1'}},
+                ),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1')]),
+        ModelResponse(
+            parts=[
+                TextPart(
+                    'You are in Paris.',
+                    id='msg_1',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]},
+                )
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+
+def provider_part_state_view(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None, dict[str, Any] | None]]:
+    """The class, provider `id` and `provider_details` of each part of the responses in `messages`."""
+    return [
+        (type(part).__name__, None if isinstance(part, NativeToolReturnPart) else part.id, part.provider_details)
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ]
+
+
 # endregion
+
+
+class StreamCountingModel(WrapperModel):
+    """A model that counts the streams it has opened and not yet closed in `open_streams`."""
+
+    def __init__(self, wrapped: Model):
+        super().__init__(wrapped)
+        self.open_streams = 0
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            self.open_streams += 1
+            try:
+                yield stream
+            finally:
+                self.open_streams -= 1

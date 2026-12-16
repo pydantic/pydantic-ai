@@ -15,6 +15,7 @@ from textwrap import wrap
 from typing import Literal
 
 import anyio
+from rich.cells import get_character_cell_size
 from termflow.live import (
     KeyEvent,
     KeyState,
@@ -42,9 +43,11 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai_harness.sub_agents import DelegationTask
+from pydantic_ai_harness.sub_agents import DelegationTask, ParentMessagePart
+from pydantic_ai_pax.config.input_bindings import key_label
 from pydantic_ai_pax.plugins import TaskInfo
 from pydantic_ai_pax.runtime.tasks import Tasks, task_tree
+from pydantic_ai_pax.ui.control_hints import ControlHints, fit_hints
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
@@ -62,7 +65,12 @@ _NEEDS: dict[Action, str] = {
     'prompt': 'finished',
     'resume': 'finished',
 }
-_KEYS: dict[str, Action] = {'ctrl-x': 'stop', 'ctrl-b': 'background', 'ctrl-r': 'resume'}
+_TASK_CONTROLS = ControlHints(context='tasks')
+_KEYS: dict[str, Action] = {
+    _TASK_CONTROLS.hint('task-stop').keys[0]: 'stop',
+    _TASK_CONTROLS.hint('task-background').keys[0]: 'background',
+    _TASK_CONTROLS.hint('task-resume').keys[0]: 'resume',
+}
 _MOVES = {Key.UP: -1, Key.DOWN: 1}
 _SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 _SETTLED = {'ok': ('✓', theme.SUCCESS), 'cancelled': ('■', theme.WARNING)}
@@ -127,7 +135,7 @@ def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | N
     """
     parts = [part for message in (task.messages if messages is None else messages) for part in message.parts]
     blocks = [f'*Directory: {task.working_directory}*'] if task.working_directory is not None else []
-    if not any(isinstance(part, UserPromptPart) for part in parts):
+    if not any(isinstance(part, UserPromptPart | ParentMessagePart) for part in parts):
         blocks.append(_quote(task.prompt))
     blocks.extend(_part_block(part) for part in parts)
     if task.status == 'finished' and task.outcome != 'ok' and task.output:
@@ -138,6 +146,9 @@ def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | N
 def _part_block(part: ModelRequestPart | ModelResponsePart) -> str:
     if isinstance(part, UserPromptPart):
         return _quote(prompt_text(part))
+    if isinstance(part, ParentMessagePart):
+        # What the delegating agent told it, which it read as that agent's rather than the user's.
+        return _quote(part.content)
     if isinstance(part, TextPart):
         return part.content
     if isinstance(part, ToolCallPart | NativeToolCallPart):
@@ -188,6 +199,7 @@ class TaskView:
         self._history: tuple[tuple[str, int], Sequence[ModelMessage]] | None = None
         """The selected settled task's history, by ID and generation, read once while it stays selected."""
         self.size = size or terminal_size
+        self.controls = ControlHints(context='tasks')
         self.rows: Sequence[Row] = ()
         self.selected: str | None = None
         self.draft = ''
@@ -233,7 +245,7 @@ class TaskView:
             return 'No tasks yet: ask the agent to delegate work.'
         if self.mode is None:
             return f'{row.info.agent} cannot be resumed, so it takes no messages.'
-        return f'Type to {self.mode} {row.info.agent}{"" if self.mode == "steer" else " again"}, then Enter.'
+        return f'Type to {self.mode} {row.info.agent}{"" if self.mode == "steer" else " again"}, then {key_label("enter", keyboard=self.controls.keyboard)}.'
 
     def say(self, text: str) -> None:
         """Show `text` over the input until the selection moves, and keep it in the activity log."""
@@ -272,8 +284,14 @@ class TaskView:
         row = self.current
         mode = self.mode or ('finished' if row else 'steer')
         self.input.title = ' · '.join(filter(None, [mode.capitalize(), self.notice]))
-        hints = [*_hints(row), 'Esc close', '↑↓ tasks', 'PgUp/PgDn scroll']
-        self.app.hints = _fit(hints, self.size()[0] - len(self.app.title) - _STATUS_EDGES)
+        controls = self.controls
+        hints = [
+            *_hints(row, controls),
+            controls.hint('close', 'clear message' if self.draft else 'close').render(),
+            controls.hint('task-move').render(),
+            controls.hint('scroll').render(),
+        ]
+        self.app.hints = fit_hints(hints, width=self.size()[0] - len(self.app.title) - _STATUS_EDGES)
         if row is None:
             self.transcript.title = 'Transcript'
             self._tail.show(None, [])
@@ -290,7 +308,12 @@ class TaskView:
             return None
         key = (task.id, task.generation)
         if self._history is None or self._history[0] != key:
-            self._history = (key, self.history(task.id))
+            try:
+                messages = self.history(task.id)
+            except OSError as exc:
+                messages = []
+                self.say(f"Could not read {task.id[:8]}'s history: {exc}")
+            self._history = (key, messages)
         return self._history[1]
 
     def move(self, delta: int) -> None:
@@ -389,21 +412,16 @@ class _Sidebar(Widget):
             region.ansi(0, line * 2 + 1, detail)
 
 
-def _hints(row: Row | None) -> list[str]:
+def _hints(row: Row | None, controls: ControlHints) -> list[str]:
     """The control keys the selected task answers to."""
     if row is None:
         return []
     if row.info.status == 'running':
-        return [*(['Ctrl+B background'] if row.info.backgroundable else []), 'Ctrl+X stop']
-    return ['Ctrl+R resume'] if row.info.resumable else []
-
-
-def _fit(hints: Sequence[str], width: int) -> str:
-    """As many of the leading `hints` as `width` columns hold, joined as a footer."""
-    count = len(hints)
-    while count and len(' - '.join(hints[:count])) > width:
-        count -= 1
-    return ' - '.join(hints[:count])
+        return [
+            *([controls.hint('task-background').render()] if row.info.backgroundable else []),
+            controls.hint('task-stop').render(),
+        ]
+    return [controls.hint('task-resume').render()] if row.info.resumable else []
 
 
 def _row_lines(row: Row, *, selected: bool, frame: str, width: int) -> tuple[str, str]:
@@ -459,7 +477,7 @@ class _Input(Widget):
             view.escape()
         elif event.key in _KEYS:
             view.run(_KEYS[event.key])
-        elif event.text.isprintable():
+        elif event.text and event.text.isprintable():
             view.draft += event.text
             self.typed = True
         return True
@@ -467,9 +485,19 @@ class _Input(Widget):
     def draw(self, region: Region, focused: bool) -> None:
         view = self.view
         if view.draft:
-            region.ansi(0, 0, f'{theme.sgr(theme.ACCENT)}› {_RESET}{view.draft[-max(1, region.width - 3) :]}▌')
+            region.ansi(0, 0, f'{theme.sgr(theme.ACCENT)}› {_RESET}{_last_cells(view.draft, region.width - 3)}▌')
         else:
             region.ansi(0, 0, f'{theme.sgr(theme.MUTED)}› {terminal_text(view.placeholder, keep="")}{_RESET}')
+
+
+def _last_cells(text: str, width: int) -> str:
+    """The longest tail of `text` that fits in `width` terminal cells."""
+    cells = 0
+    for start in range(len(text) - 1, -1, -1):
+        cells += get_character_cell_size(text[start])
+        if cells > width:
+            return text[start + 1 :]
+    return text
 
 
 def _run(app: LiveApp) -> None:  # pragma: no cover
