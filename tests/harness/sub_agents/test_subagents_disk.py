@@ -13,7 +13,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ProcessHistory, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -43,9 +43,17 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
-from pydantic_ai_harness.sub_agents import AgentOverride, SubAgent, SubAgentListingPart, SubAgents
+from pydantic_ai_harness.sub_agents import (
+    AgentOverride,
+    SubAgent,
+    SubAgentListingPart,
+    SubAgents,
+    TaskAssignedEvent,
+    TaskControl,
+)
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
+from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
 
 
 def _delegate_then_finish(agent_name: str) -> FunctionModel:
@@ -914,6 +922,31 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         [listing] = _parts_of(result.all_messages(), SubAgentListingPart)
         assert (listing.agent_name, listing.source.authority) == ('researcher', 'user')
         assert isinstance(listing.source, WorkspaceSource)
+
+    async def test_user_definition_precedes_a_plain_user_task(self, tmp_path: Path) -> None:
+        @dataclass
+        class UserTask(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen: list[ModelMessage] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            seen.extend(messages)
+            return reply('found it')
+
+        parent = scripted(call('delegate_task', agent_name='researcher', task='Look up X.'), reply('done'))
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents',
+            agent_overrides={'researcher': AgentOverride(model=scripted(respond))},
+            task_control=TaskControl(),
+        )
+        await Agent(parent, capabilities=[cap, UserTask(), LocalWorkspace(tmp_path, authority='user')]).run('go')
+
+        assert _framed(seen) == ['<agent_definition>You research. Cite sources.</agent_definition>']
+        assert _parts_of(seen, UserPromptPart)[-1].content == 'Look up X.'
 
     async def test_each_definition_takes_its_own_tier(self, tmp_path: Path) -> None:
         folder = tmp_path / '.agents' / 'agents'
