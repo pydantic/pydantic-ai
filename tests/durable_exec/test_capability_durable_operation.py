@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
@@ -60,7 +61,13 @@ from pydantic_ai.durable_exec._capability_operation import (
     recover_capability,
 )
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
-from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, OperationConfigRole
+from pydantic_ai.durable_exec._operation import (
+    CapabilityOperationId,
+    DurableOperationId,
+    OperationConfigRole,
+    ParameterTransport,
+    ParameterTransports,
+)
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, in_durable_unit
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import ToolConfig
@@ -2344,6 +2351,65 @@ async def test_recorded_usage_delta_is_applied_once_per_replayed_run() -> None:
             usage.details['custom_units'],
         ) == (2, 2, {'summary_tokens': 3, 'custom_units': 7}, Decimal('0.25'), 7)
     assert capability.calls == 1
+
+
+async def test_parallel_remote_capability_operations_record_every_usage_delta() -> None:
+    """Concurrent capability operations running on copied usage each record their delta on the parent.
+
+    The first operation to finish mutates the parent's `ctx.usage`; the second must not mistake that mutation
+    for its own in-process work and drop its recorded `usage_delta`.
+    """
+    first_done = anyio.Event()
+
+    class _CopiedUsageTransport(ParameterTransport[CapabilityOperationParams, CapabilityOperationParams]):
+        def dump(self, params: CapabilityOperationParams) -> CapabilityOperationParams:
+            copied_ctx = replace(params.run_context, usage=copy.copy(params.run_context.usage))
+            return replace(params, run_context=copied_ctx)
+
+        def load(self, payload: CapabilityOperationParams, *, runtime: object) -> CapabilityOperationParams:
+            return payload
+
+    class _CopiedUsageTransports(ParameterTransports):
+        def capability_operation(
+            self, declaration: CapabilityMethodDeclaration
+        ) -> ParameterTransport[CapabilityOperationParams, Any]:
+            return _CopiedUsageTransport()
+
+    class _CopiedUsageBackend(_RecordingBackend):
+        def __init__(self, durability: RecordingDurability) -> None:
+            super().__init__(durability)
+            self._parameter_transports = _CopiedUsageTransports()
+
+    class _CopiedUsageDurability(RecordingDurability):
+        def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
+            return _CopiedUsageBackend(self)
+
+    class ParallelUsageOperation(AbstractCapability[Any]):
+        id = 'parallel_usage_operation'
+
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            async def run_first() -> None:
+                await self.record_part(ctx, calls=2, wait=False)
+                first_done.set()
+
+            async def run_second() -> None:
+                await self.record_part(ctx, calls=3, wait=True)
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_first)
+                tg.start_soon(run_second)
+
+        @durable_operation('record_part')
+        async def record_part(self, ctx: RunContext[Any], *, calls: int, wait: bool) -> None:
+            if wait:
+                await first_done.wait()
+            ctx.usage.requests += 1
+            ctx.usage.tool_calls += calls
+
+    agent = Agent(TestModel(), name='parallel_usage', capabilities=[ParallelUsageOperation(), _CopiedUsageDurability()])
+    result = await agent.run('test')
+    assert result.usage.requests == 3
+    assert result.usage.tool_calls == 5
 
 
 async def test_usage_delta_keeps_every_counter() -> None:

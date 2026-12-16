@@ -4004,6 +4004,42 @@ class TestTaskControlBoundaries:
         [failed] = recorder.of(TaskFailedEvent)
         assert result.output == f'Task {failed.task_id} (failed):\nGave up.'
 
+    def test_recorded_delegation_wire_compat_for_usage_limit_exceeded(self) -> None:
+        from pydantic_ai.durable_exec._capability_operation import (
+            CapabilityOperationResult,
+            capability_operation_result_type,
+        )
+        from pydantic_ai.durable_exec._codec import JSON_CODEC
+        from pydantic_ai_harness.sub_agents._toolset import RecordedDelegation
+
+        result_type = capability_operation_result_type(RecordedDelegation)
+        ok_dump = JSON_CODEC.dump(
+            result_type, CapabilityOperationResult(RecordedDelegation('done'), usage_delta=RunUsage(tool_calls=1))
+        )
+        assert ok_dump['value'] == {'output': 'done', 'retry': False, 'outcome': 'ok'}
+        loaded_old = JSON_CODEC.load(
+            result_type,
+            {'value': {'output': 'done', 'retry': False, 'outcome': 'ok'}, 'usage_delta': ok_dump['usage_delta']},
+        )
+        assert loaded_old.value == RecordedDelegation('done')
+
+        failed_dump = JSON_CODEC.dump(
+            result_type,
+            CapabilityOperationResult(
+                RecordedDelegation('limit hit', outcome='error', usage_limit_exceeded=True),
+                usage_delta=RunUsage(tool_calls=4),
+            ),
+        )
+        assert failed_dump['value'] == {
+            'output': 'limit hit',
+            'retry': False,
+            'outcome': 'error',
+            'usage_limit_exceeded': True,
+        }
+        assert JSON_CODEC.load(result_type, failed_dump).value == RecordedDelegation(
+            'limit hit', outcome='error', usage_limit_exceeded=True
+        )
+
     @pytest.mark.parametrize(
         'capability',
         [

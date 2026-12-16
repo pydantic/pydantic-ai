@@ -97,7 +97,7 @@ from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.function import FunctionToolsetTool
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
@@ -216,6 +216,31 @@ _T = TypeVar('_T')
 
 _executing_tool_call: ContextVar[str | None] = ContextVar('_executing_tool_call', default=None)
 """The run ID of the run whose tool call is executing here, so a call that run makes now is nested in it."""
+
+_unit_usage_targets: ContextVar[list[RunUsage] | None] = ContextVar('_unit_usage_targets', default=None)
+"""The `RunUsage` objects mutated live by a capability durable unit running in this context.
+
+Each invocation binds its own list so concurrent durable units (such as parallel Temporal activities) don't
+mask each other's recorded `usage_delta` on the shared parent `ctx.usage`.
+"""
+
+
+@contextmanager
+def _collecting_unit_usage_targets() -> Generator[list[RunUsage]]:
+    targets: list[RunUsage] = []
+    # Restored with `set` rather than `reset` so closing a suspended workflow coroutine in another Context
+    # (e.g. on Temporal cache eviction) never raises `ValueError`.
+    previous = _unit_usage_targets.get()
+    _unit_usage_targets.set(targets)
+    try:
+        yield targets
+    finally:
+        _unit_usage_targets.set(previous)
+
+
+def _mark_unit_usage_target(usage: RunUsage) -> None:
+    if (targets := _unit_usage_targets.get()) is not None:
+        targets.append(usage)
 
 
 def _unit_key(kind: str, run_id: str | None, *parts: object) -> str:
@@ -1213,6 +1238,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
+                            _mark_unit_usage_target(durable_ctx.usage)
                             with recording_unit_side_effects() as effects, history_processed_scope(params):
                                 result = await call_declaration(
                                     declaration,
@@ -1233,6 +1259,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             model_id=params.model_id,
                         )
                         usage_before = copy.copy(durable_ctx.usage)
+                        _mark_unit_usage_target(durable_ctx.usage)
                         with recording_unit_side_effects() as effects:
                             result = await call_declaration(declaration, recovered, params=semantic_params)
                     return CapabilityOperationResult(
@@ -1347,8 +1374,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not isinstance(model, Model):
             raise UserError('Durable capability operations require a non-realtime `Model` on `RunContext`.')
         model_id = ctx.model_id if ctx.model_id is not None else self._find_model_id(cast('Model[Any]', model))
-        usage_before = copy.copy(ctx.usage)
-        with unit_bodies_run_here() as run_here:
+        with unit_bodies_run_here() as run_here, _collecting_unit_usage_targets() as usage_targets:
             result = cast(
                 CapabilityOperationResult[Any],
                 await self._bound_capability_operations[key](
@@ -1362,8 +1388,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
-        usage_delta = ctx.usage - usage_before
-        if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
+        if not any(target is ctx.usage for target in usage_targets):
             # Recorded, not incremented: the operation accumulated this delta across the durable
             # boundary, where the activity's context can't reach the spans open back here.
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)

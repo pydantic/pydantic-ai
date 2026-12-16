@@ -12,10 +12,11 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
 from itertools import pairwise
-from typing import Any, Generic, Literal, Protocol, TypeVar
+from typing import Annotated, Any, Generic, Literal, Protocol, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
+from pydantic import Field
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
 from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
@@ -403,11 +404,12 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
 
 @dataclass
 class RecordedDelegation:
-    """A delegation's result as a durable engine records it, with a `ModelRetry` carried as data."""
+    """A delegation's result as a durable engine records it, with `ModelRetry` and `UsageLimitExceeded` carried as data."""
 
     output: str
     retry: bool = False
     outcome: DelegationOutcome = 'ok'
+    usage_limit_exceeded: Annotated[bool, Field(exclude_if=lambda exceeded: not exceeded)] = False
 
 
 class RecordDelegation(Protocol):
@@ -1102,10 +1104,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         *,
         managed: bool = False,
         task_authority: TaskAuthority | None = None,
+        record: DelegationTask | None = None,
     ) -> _Ended | None:
         """Run the delegation in a durable unit of its own if it gets one, else return `None`."""
-        record = self._record_delegation
-        if record is None or not ctx.in_durable_context or self._is_self(agent_name):
+        delegate = self._record_delegation
+        if delegate is None or not ctx.in_durable_context or self._is_self(agent_name):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
@@ -1114,7 +1117,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             overrides['task_authority'] = task_authority
         if layer := managed_layer_specs(ctx):
             overrides['managed_layer'] = layer
-        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, **overrides)
+        recorded = await delegate(ctx, agent_name, task, key, spec, _depth.get(), managed, **overrides)
+        if recorded.usage_limit_exceeded:
+            _record_ended(
+                self._telemetry(ctx), agent_name=agent_name, record=record, outcome=recorded.outcome, model=None
+            )
+            raise UsageLimitExceeded(recorded.output)
         cause = ModelRetry(recorded.output) if recorded.retry else None
         return _Ended(outcome=recorded.outcome, output=recorded.output, cause=cause)
 
@@ -1139,9 +1147,20 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if task_authority is not None:
             sub_agent = replace(sub_agent, task_authority=task_authority)
         with delegation_level(level), carrying_managed_layer(managed_layer):
-            ended = await self._run_delegation(
-                ctx, agent_name, sub_agent, task=task, key=key, workspace=ctx.workspace, managed=managed, in_unit=True
-            )
+            try:
+                ended = await self._run_delegation(
+                    ctx,
+                    agent_name,
+                    sub_agent,
+                    task=task,
+                    key=key,
+                    workspace=ctx.workspace,
+                    managed=managed,
+                    in_unit=True,
+                )
+            except UsageLimitExceeded as exc:
+                # Carry a shared limit failure as data so the durable unit still returns its `usage_delta` to the parent.
+                return RecordedDelegation(str(exc), outcome='error', usage_limit_exceeded=True)
         return RecordedDelegation(ended.output, retry=ended.cause is not None, outcome=ended.outcome)
 
     async def _delegation_workspace(
@@ -1382,7 +1401,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         task_id, agent_name = record.id, record.agent_name
         async with reporting_settlement(owner, record):
             ended = await self._delegate_recorded(
-                ctx, agent_name, record.prompt, key, managed=True, task_authority=changed
+                ctx, agent_name, record.prompt, key, managed=True, task_authority=changed, record=record
             )
             if ended is not None:
                 # The unit has no task record, so the task's outcome is recorded here, without the model, which the

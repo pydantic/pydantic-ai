@@ -28,6 +28,7 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import DynamicCapability, SetToolMetadata
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -399,12 +400,13 @@ budgeted_children_agent = Agent(
 @workflow.defn
 class BudgetedChildrenWorkflow:
     @workflow.run
-    async def run(self, prompt: str) -> str:
-        return (await budgeted_children_agent.run(prompt, usage_limits=PARENT_LIMITS)).output
+    async def run(self, prompt: str) -> tuple[str, int]:
+        result = await budgeted_children_agent.run(prompt, usage_limits=PARENT_LIMITS)
+        return result.output, result.usage.tool_calls
 
 
 async def test_parallel_children_stay_within_their_tool_call_budgets(client: Client) -> None:
-    """Parallel managed children each make their call within their budget, and the run replays.
+    """Parallel managed children each make their call within their budget, report their usage, and replay.
 
     A Temporal delegation reads none of the parent's reservations at launch, so this doesn't pin the starting point.
     """
@@ -417,7 +419,7 @@ async def test_parallel_children_stay_within_their_tool_call_budgets(client: Cli
         plugins=[AgentPlugin(budgeted_children_agent)],
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
     ):
-        output = await client.execute_workflow(
+        output, parent_tool_calls = await client.execute_workflow(
             BudgetedChildrenWorkflow.run,
             'go',
             id=workflow_id,
@@ -426,6 +428,7 @@ async def test_parallel_children_stay_within_their_tool_call_budgets(client: Cli
         )
     assert output.count('worked') == 2
     assert BUDGETED_WORKS == ['work', 'work']
+    assert parent_tool_calls == 4
 
     history = await client.get_workflow_handle(workflow_id).fetch_history()
     replay = await Replayer(
@@ -440,8 +443,8 @@ async def test_parallel_children_stay_within_their_tool_call_budgets(client: Cli
 UNBOUNDED_WORKS: list[str] = []
 
 
-def _unbounded_children() -> SubAgents[None]:
-    """Managed `SubAgents` whose `worker` calls `work` until a limit stops it, appending `'work'` per call."""
+def _unbounded_worker() -> Agent[None, str]:
+    """A child agent that calls `work` until a limit stops it, appending `'work'` per call."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
@@ -454,7 +457,17 @@ def _unbounded_children() -> SubAgents[None]:
         UNBOUNDED_WORKS.append('work')
         return 'done'
 
-    return SubAgents[None](agents=[SubAgent(child)], task_control=TaskControl(), agent_folders=None)
+    return child
+
+
+def _unbounded_children(*, forward_usage: bool = True) -> SubAgents[None]:
+    """Managed `SubAgents` whose `worker` calls `work` until a limit stops it, appending `'work'` per call."""
+    return SubAgents[None](
+        agents=[SubAgent(_unbounded_worker())],
+        task_control=TaskControl(),
+        forward_usage=forward_usage,
+        agent_folders=None,
+    )
 
 
 unbounded_children_agent = Agent(
@@ -468,10 +481,10 @@ unbounded_children_agent = Agent(
 @workflow.defn
 class UnboundedChildrenWorkflow:
     @workflow.run
-    async def run(self, prompt: str) -> int:
+    async def run(self, prompt: str) -> tuple[int, int]:
         usage = RunUsage()
         await unbounded_children_agent.run(prompt, usage=usage, usage_limits=UsageLimits(tool_calls_limit=4))
-        return usage.tool_calls
+        return usage.tool_calls, usage.requests
 
 
 async def test_parallel_children_each_spend_the_shared_limit_from_their_own_start(client: Client) -> None:
@@ -479,7 +492,7 @@ async def test_parallel_children_each_spend_the_shared_limit_from_their_own_star
 
     Each managed child runs in its own durable unit on a copy of the parent's usage, so it sees none of the parent's
     reservations and checks the shared `tool_calls_limit` from its own start: two children under a limit of 4 run 4
-    calls each, and a child stopped by the limit returns none of its calls to the parent.
+    calls each, and both report their usage back to the parent even after stopping on the limit.
     """
     UNBOUNDED_WORKS.clear()
     workflow_id = 'test_subagents_temporal_unbounded_children'
@@ -490,7 +503,7 @@ async def test_parallel_children_each_spend_the_shared_limit_from_their_own_star
         plugins=[AgentPlugin(unbounded_children_agent)],
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
     ):
-        parent_tool_calls = await client.execute_workflow(
+        parent_tool_calls, parent_requests = await client.execute_workflow(
             UnboundedChildrenWorkflow.run,
             'go',
             id=workflow_id,
@@ -498,7 +511,188 @@ async def test_parallel_children_each_spend_the_shared_limit_from_their_own_star
             execution_timeout=timedelta(seconds=60),
         )
     assert UNBOUNDED_WORKS == ['work'] * 8
-    assert parent_tool_calls == 2
+    assert parent_tool_calls == 10
+    assert parent_requests == 12
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[UnboundedChildrenWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert UNBOUNDED_WORKS == ['work'] * 8
+
+
+AFTER_CHILD_CALLS: list[str] = []
+
+
+def _delegate_then_call_after(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[ToolCallPart('after_child', {}, tool_call_id='after_0')])
+    return ModelResponse(
+        parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'Work on it'}, tool_call_id='delegate_0')]
+    )
+
+
+def _after_child() -> str:  # pragma: no cover
+    AFTER_CHILD_CALLS.append('after')
+    return 'after'
+
+
+enforced_after_failed_child_agent = Agent(
+    FunctionModel(_delegate_then_call_after),
+    name='enforced_after_failed_child_agent',
+    deps_type=type(None),
+    tools=[Tool(_after_child, name='after_child')],
+    capabilities=[_unbounded_children(), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class FailedChildEnforcesParentLimitWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, int, int]:
+        usage = RunUsage()
+        try:
+            await enforced_after_failed_child_agent.run(
+                prompt, usage=usage, usage_limits=UsageLimits(tool_calls_limit=4)
+            )
+        except UsageLimitExceeded as exc:
+            return str(exc), usage.tool_calls, usage.requests
+        raise AssertionError(
+            'Expected parent tool_calls_limit to fail after the child hit the limit'
+        )  # pragma: no cover
+
+
+async def test_failed_child_usage_enforces_parent_next_check(client: Client) -> None:
+    """A failed child's forwarded usage lets the parent's next limit check stop before running another tool."""
+    UNBOUNDED_WORKS.clear()
+    AFTER_CHILD_CALLS.clear()
+    workflow_id = 'test_subagents_temporal_failed_child_enforces_parent'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FailedChildEnforcesParentLimitWorkflow],
+        plugins=[AgentPlugin(enforced_after_failed_child_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        error, parent_tool_calls, parent_requests = await client.execute_workflow(
+            FailedChildEnforcesParentLimitWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'tool_calls_limit of 4' in error
+    assert UNBOUNDED_WORKS == ['work'] * 4
+    assert AFTER_CHILD_CALLS == []
+    assert parent_tool_calls == 5
+    assert parent_requests == 7
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[FailedChildEnforcesParentLimitWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+no_forward_usage_agent = Agent(
+    delegate_in_parallel('worker', 1),
+    name='no_forward_usage_agent',
+    deps_type=type(None),
+    capabilities=[_unbounded_children(forward_usage=False), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class FailedChildNoForwardUsageWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, int, int]:
+        usage = RunUsage()
+        result = await no_forward_usage_agent.run(prompt, usage=usage, usage_limits=UsageLimits(tool_calls_limit=4))
+        return result.output, usage.tool_calls, usage.requests
+
+
+async def test_failed_child_respects_forward_usage_false(client: Client) -> None:
+    """With `forward_usage=False`, a child stopped by a limit does not add its calls to the parent's usage."""
+    UNBOUNDED_WORKS.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FailedChildNoForwardUsageWorkflow],
+        plugins=[AgentPlugin(no_forward_usage_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output, parent_tool_calls, parent_requests = await client.execute_workflow(
+            FailedChildNoForwardUsageWorkflow.run,
+            'go',
+            id='test_subagents_temporal_no_forward_usage',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'UsageLimitExceeded' in output
+    assert UNBOUNDED_WORKS == ['work'] * 4
+    assert parent_tool_calls == 1
+    assert parent_requests == 2
+
+
+unmanaged_limit_agent = Agent(
+    delegate_in_parallel('worker', 1),
+    name='unmanaged_limit_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(_unbounded_worker())], dynamic_agents=DynamicAgents(), agent_folders=None),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class UnmanagedDurableLimitWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, int, int]:
+        usage = RunUsage()
+        try:
+            await unmanaged_limit_agent.run(prompt, usage=usage, usage_limits=UsageLimits(tool_calls_limit=4))
+        except UsageLimitExceeded as exc:
+            return str(exc), usage.tool_calls, usage.requests
+        raise AssertionError('Expected shared UsageLimitExceeded to propagate to the parent')  # pragma: no cover
+
+
+async def test_unmanaged_durable_child_forwards_usage_on_limit_exceeded(client: Client) -> None:
+    """An unmanaged durable delegation propagates `UsageLimitExceeded` and still forwards the child's usage."""
+    UNBOUNDED_WORKS.clear()
+    workflow_id = 'test_subagents_temporal_unmanaged_limit'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnmanagedDurableLimitWorkflow],
+        plugins=[AgentPlugin(unmanaged_limit_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        error, parent_tool_calls, parent_requests = await client.execute_workflow(
+            UnmanagedDurableLimitWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'tool_calls_limit of 4' in error
+    assert UNBOUNDED_WORKS == ['work'] * 4
+    assert parent_tool_calls == 4
+    assert parent_requests == 6
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[UnmanagedDurableLimitWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 dynamic_agent = Agent(
