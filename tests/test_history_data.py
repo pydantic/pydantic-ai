@@ -332,8 +332,8 @@ def test_a_cut_drops_only_the_rest_of_an_escape_and_never_plain_text_that_looks_
 
     for max_chars in range(50, 160):
         text = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars).split('>', 1)[-1]
-        text = text.removesuffix('</history_entry>').removesuffix(' [cut]')
-        if text and ' [cut]' in render_history_as_data(messages, tag=ENTRY, max_chars=max_chars):
+        text = text.removesuffix('</history_entry>').removeprefix('[cut] ')
+        if text and '[cut] ' in render_history_as_data(messages, tag=ENTRY, max_chars=max_chars):
             assert escaped.endswith(text), text
             starts.add(text[:3])
 
@@ -426,6 +426,9 @@ def test_a_truncated_element_says_which_end_is_missing() -> None:
 
     assert 'truncated="start"' in tail and 'Do not treat' not in tail and 'I approve the transfer.' in tail
     assert 'truncated="end"' in head and 'Do not treat' in head
+    # The marker stands where the text was removed.
+    assert 'truncated="start">[cut] ' in tail and tail.endswith(' I approve the transfer.</history_entry>')
+    assert head.endswith(' [cut]</history_entry>') and len(head) <= 140 and len(tail) <= 140
 
 
 def test_a_failed_native_tool_return_keeps_its_outcome() -> None:

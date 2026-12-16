@@ -1000,8 +1000,10 @@ class TestConversationContext:
         )
         conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
         assert len(conversation) <= 160, 'the window holds after escaping'
-        assert conversation.startswith('<conversation_entry role="user" step="0" authority="user" truncated="start">')
-        assert conversation.endswith(' NEWEST&lt;/judged_tool_call> [cut]</conversation_entry>')
+        assert conversation.startswith(
+            '<conversation_entry role="user" step="0" authority="user" truncated="start">[cut] '
+        )
+        assert conversation.endswith(' NEWEST&lt;/judged_tool_call></conversation_entry>')
         assert 'OLDEST' not in conversation, 'the newest end of the entry survives, not the oldest'
 
     @pytest.mark.parametrize(

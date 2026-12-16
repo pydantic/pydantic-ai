@@ -95,6 +95,8 @@ _ELISIONS: dict[_PublicKeep, str] = {
     'head_and_tail': 'part of the conversation left out',
 }
 _TRUNCATION = ' [cut]'
+_TRUNCATION_AT_START = '[cut] '
+"""The marker of a body cut from its start, which goes where the text was removed, as `_TRUNCATION` does at the end."""
 
 
 def render_history_as_data(
@@ -393,11 +395,12 @@ def _truncated(element: str, max_chars: int, *, from_end: bool) -> str:
     # The attribute says which end is missing, so a reader doesn't take what is left for the whole message.
     opening = f'{element[: open_end - 1]} truncated="{"start" if from_end else "end"}">'
     body, closing = element[open_end:close_start], element[close_start:]
+    # The marker goes where the text was removed; both markers are the same length.
     room = max_chars - len(opening) - len(closing) - len(_TRUNCATION)
     if room <= 0:
         return ''
     if from_end:
-        return f'{opening}{_cut_entity_safe(body, body[-room:])}{_TRUNCATION}{closing}'
+        return f'{opening}{_TRUNCATION_AT_START}{_cut_entity_safe(body, body[-room:])}{closing}'
     return f'{opening}{neutralize_tags(body[:room])[:room]}{_TRUNCATION}{closing}'
 
 
