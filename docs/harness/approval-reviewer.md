@@ -221,48 +221,67 @@ Set `include_conversation=True` when the question needs the conversation that le
 
 Turning it on widens the reviewer's own prompt-injection surface, because the transcript includes third-party content, and a reviewer that is talked into answering `no` approves the call. The instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk rather than removing it.
 
-Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the reviewer to a provider you already trust with that data.
+Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it and keep its decisions out of `past_decisions`, or route the reviewer to a provider you already trust with that data.
 
 ## Learning from the person's decisions
 
-A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of [`ApprovalDecision`][pydantic_ai_harness.approval_reviewer.ApprovalDecision]s, or a function that loads them, called for each review. The most recent `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one, and the reviewer is told to answer as that person would. The arguments in that block came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's.
+A fixed question answers for everyone. To have the reviewer decide the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of [`ApprovalDecision`][pydantic_ai_harness.approval_reviewer.ApprovalDecision]s, oldest first, or a function that loads them. A scored review calls the function twice (once to choose the path, once when scoring), so keep it cheap and free of side effects.
 
-Start in shadow mode: with `shadow=True` the reviewer reviews every selected call but approves none of them, and each review's `decision` is its prediction. Record the prediction next to the person's answer, and compare them before you let the reviewer act:
+With at least one decision on record, the reviewer stops answering `question`. It is shown the person's most recent `examples` (default 200; `0` turns the record off) decisions, on every tool, in a `<past_decisions>` block: each call's tool and arguments, the reviewer's score when it had one, and the person's decision and reason. Then it scores the call with two questions:
+
+- `approve_question`: "Judging by this person's past decisions, would this person approve this call?"
+- `harm_question`: "Could this call cause harm that is hard to undo, such as deleting data someone needs, sending private data to an untrusted party, or sending money somewhere new?"
+
+The chance the person would deny the call is `1 - P(approve) * (1 - P(harm))`, reported as `ApprovalReview.deny_probability`. The reviewer approves the call when it is below `threshold` (default 0.5), and leaves it for the person otherwise. The harm question keeps a call the record has never covered from passing just because it looks like ones the person approved. Both questions are generic, so one reviewer can cover several kinds of tool. A [decision model](#using-a-decision-model) answers each as a probability of yes; a language model writes the two numbers.
+
+With no decisions on record, the reviewer answers `question` as before. The arguments in the record came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's. Text an agent wrote into one call's arguments is shown again on every later review while that decision stays in the record.
+
+The record leaves the process too: every scored review sends its decisions, arguments included, to the reviewing model's provider, whichever tools `tools` selects. Leave decisions on tools whose arguments must not leave out of `past_decisions`.
+
+Store each review's `deny_probability` with the person's answer, so the record also shows where the reviewer was wrong:
 
 ```python {names="defined"}
 from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
 from pydantic_ai_harness.approval_reviewer import ApprovalDecision, ApprovalReview, ApprovalReviewer
 
 decisions: list[ApprovalDecision] = []
-predictions: dict[str, ApprovalReview] = {}
+reviews: dict[str, ApprovalReview] = {}
+
 
 reviewer = ApprovalReviewer(
     '{{ anthropic:small }}',
-    tools=['run_shell'],
-    question='Would this person refuse to run this command?',
+    question='Could this destroy data, spend money, or leak secrets?',
     past_decisions=decisions,
-    shadow=True,
-    on_review=lambda review: predictions.update({review.tool_call_id: review}),
+    on_review=lambda review: reviews.update({review.tool_call_id: review}),
 )
 
 
-def record(tool_name: str, call_id: str, args: dict[str, str], results: DeferredToolResults) -> bool | None:
-    """Store the person's answer as an example, and return whether the reviewer predicted it."""
+def record(tool_name: str, call_id: str, args: dict[str, str], results: DeferredToolResults) -> None:
+    """Store the person's answer to a call that reached them, with the reviewer's score for it."""
     result = results.approvals[call_id]
     approved = result is True or isinstance(result, ToolApproved)
     reason = result.message if isinstance(result, ToolDenied) else None
-    decisions.append(ApprovalDecision(tool_name=tool_name, args=args, approved=approved, reason=reason))
-    prediction = predictions.pop(call_id, None)
-    return None if prediction is None else (prediction.decision == 'approve') == approved
+    review = reviews.pop(call_id, None)
+    decisions.append(
+        ApprovalDecision(
+            tool_name=tool_name,
+            args=args,
+            approved=approved,
+            reason=reason,
+            deny_probability=review.deny_probability if review is not None else None,
+        )
+    )
 ```
 
-Most answers are approvals, so a reviewer that always predicts `approve` agrees often. Judge it by how many of the person's denials it predicted, and how often it predicted a denial the person did not give.
+Record only decisions the person made. A call the reviewer approved that ran without reaching the person is not one of their decisions, and feeding it back would teach the reviewer its own answers. `reviews` keeps every review, because a call the reviewer approved can still reach the person through `Permissions`; in a long-running app, drop the entries of calls that ran without the person. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
 
-Record only decisions the person made. Outside shadow mode, a call the reviewer approved never reaches the person, so it is not one of their decisions, and feeding it back would teach the reviewer its own answers. Matching is by tool name only, and the decisions shown are the most recent ones, not the most similar. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
+A call the reviewer approves never reaches the person, so its mistakes there go unrecorded. Set `shadow=True` to have it predict while every call still goes to the person, and compare its reviews with the person's answers before letting it act, or again later.
+
+The reviewer is still a model reading text the agent wrote. Where a rule can be written down (a recipient list, a spending limit, a path that must not be touched), check it in code first, with [`Permissions`](permissions.md), a `ToolGuardrail`, or the tool itself, and let the reviewer judge only what is left.
 
 ## Risk tiers
 
-Like `ToolCallJudge`, `ApprovalReviewer` asks one question and takes one answer rather than grading risk on a scale against a threshold: a model's self-reported severity is not calibrated across models, prompts, or days, so a threshold on it would not mean what it says.
+Without past decisions, `ApprovalReviewer` asks one question and takes one answer, like `ToolCallJudge`, rather than grading risk on a scale against a threshold: a model's self-reported severity is not calibrated across models, prompts, or days, so a threshold on it would not mean what it says. The learning mode's `threshold` is on a different number: the chance that this person would deny the call, which the person's own decisions in the prompt anchor, and which a decision model reports as a probability.
 
 Tiering is expressed with the `tools` selector instead. Calls to a tool the reviewer selects can be approved by the model; calls to a tool it does not select always go to a person. Mark tools by what a wrong approval would cost, and select only the tiers you are willing to hand to a model:
 
@@ -342,7 +361,7 @@ Each review's model usage is added to the outer run's usage and respects its usa
 
 ## Durable execution
 
-Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once.
+Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, or `.score` for a review scored against the person's past decisions, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once. With `past_decisions` set, whether the person has decisions on record is recorded as its own operation, `<agent>__capability__<id>.past_decisions`, so a record that grew before a replay does not change the recorded path. The record itself is read inside the `score` operation and is not written to the journal.
 
 A review that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the review with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
 
@@ -371,9 +390,10 @@ Every review opens a `review tool approval` span on the run's tracer:
 |---|---|
 | `approval_reviewer.tool` | tool name |
 | `approval_reviewer.tool_call_id` | call identifier |
-| `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
-| `approval_reviewer.decision` | `approve` or `ask`; in shadow mode, the prediction |
-| `approval_reviewer.shadow` | `true` when the reviewer ran in shadow mode and decided nothing |
+| `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error`; for a scored review, the deny probability (a float) or `error` |
+| `approval_reviewer.decision` | `approve` or `ask`; for a shadow review, the prediction |
+| `approval_reviewer.shadow` | `true` when the review was a prediction only (`shadow=True`) and decided nothing |
+| `approval_reviewer.deny_probability` | For a review scored against the person's past decisions: the chance the person would deny the call |
 | `approval_reviewer.confidence` | answer confidence from provider metadata, when reported |
 | `approval_reviewer.error.type` | exception type when the review failed |
 | `approval_reviewer.arguments` | the call's arguments, only when `trace_include_content` is on |
@@ -402,7 +422,7 @@ An approval a model gives is a model's decision, on input the agent partly contr
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for an optional string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `timeout`, `examples`, `shadow`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for an optional string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `timeout`, `examples`, `approve_question`, `harm_question`, `threshold`, `shadow`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.
 
 ## API reference
 

@@ -430,9 +430,11 @@ standard `ToolSelector` forms; `include_conversation=False`; `conversation_windo
 `timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
 person, and a model-settings request timeout bounds each request instead); `on_review` receives an
 `ApprovalReview`; `past_decisions` takes the person's own `ApprovalDecision`s (or a function loading
-them) and shows the most recent `examples=5` on the same tool as examples; `shadow=True` predicts
-without approving, for measuring agreement first. These types are in
-`pydantic_ai_harness.approval_reviewer`.
+them). With any on record, the reviewer stops answering `question`: it is shown the most recent
+`examples=200` on every tool and scores the call with `approve_question` and `harm_question`, approving
+when `1 - P(approve) * (1 - P(harm))` is below `threshold=0.5`. Record each review's `deny_probability`
+on the call's `ApprovalDecision`, and only calls the person decided. `shadow=True` predicts without
+deciding. These types are in `pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 

@@ -12,7 +12,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, TypeVar
 
 import anyio
 from opentelemetry.trace import Span
@@ -40,6 +40,9 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
+
+AnswerT = TypeVar('AnswerT', bound=str | float | None)
+"""What a judge returns: a `JudgeAnswer`, or a score, `None` when its deadline passed."""
 
 SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str, Any]
 """The `ToolSelector` forms an agent spec can express. A predicate is code-only."""
@@ -259,12 +262,12 @@ async def ask_claimed(
     ctx: RunContext[Any],
     span: Span,
     prefix: str,
-    ask: Callable[[], Awaitable[tuple[JudgeAnswer | None, float | None]]],
-) -> tuple[JudgeAnswer | None, float | None]:
+    ask: Callable[[], Awaitable[tuple[AnswerT, float | None]]],
+) -> tuple[AnswerT | None, float | None]:
     """Await `ask` under a `claim_request` claim and record its outcome on `span`.
 
-    Returns the answer and confidence, or `(None, None)` when the claim or the model failed or the judgement's
-    deadline passed. `ask` reports a passed deadline as an answer of `None`.
+    Returns the answer (a `JudgeAnswer`, or a score) and confidence, or `(None, None)` when the claim or the model
+    failed or the judgement's deadline passed. `ask` reports a passed deadline as an answer of `None`.
     """
     try:
         claim_request(ctx)
