@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import importlib
 import inspect
+import os
 import subprocess
 import sys
 from importlib.metadata import requires, version
@@ -233,6 +234,29 @@ async def main():
 asyncio.run(main())
 assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), '`safe_download` imported httpx'
 """
+
+
+@pytest.mark.subprocess(reason='httpx2.alias_httpx() must run before the first import of httpx')
+def test_httpx2_alias_is_not_legacy_httpx() -> None:
+    script = """
+import asyncio
+import httpx2
+
+httpx2.alias_httpx()
+
+from pydantic_ai._http import warn_if_legacy_httpx_client
+from pydantic_ai.models import safe_download
+
+
+async def main():
+    async with httpx2.AsyncClient() as client:
+        warn_if_legacy_httpx_client(client, consumer='test', stacklevel=1)
+
+
+asyncio.run(main())
+"""
+    env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
+    subprocess.run([sys.executable, '-W', 'error', '-c', script], env=env, check=True)
 
 
 @pytest.fixture(scope='module')

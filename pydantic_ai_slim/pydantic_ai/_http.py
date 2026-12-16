@@ -41,7 +41,10 @@ See https://github.com/openai/openai-python/blob/v1.54.4/src/openai/_constants.p
 """
 
 try:
-    import httpx as legacy_httpx
+    import httpx as _httpx
+
+    # httpx2.alias_httpx() makes both names refer to the same module.
+    legacy_httpx = None if _httpx is httpx2 else _httpx
 except ImportError:
     legacy_httpx = None
 
