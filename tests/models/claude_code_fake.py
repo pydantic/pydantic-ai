@@ -45,7 +45,10 @@ class FakeResponse:
     api_error_status: int | None = None
     """The HTTP status of the failed API request, which Claude Code reports with the result."""
     error_text: str = 'error'
+    rate_limit_rejected: bool = False
+    """Claude Code reports that the plan's usage limit rejected the request, before the error."""
     rate_limit_resets_at: int | None = None
+    """When the rejecting limit resets, which Claude Code doesn't always report. Setting it implies a rejection."""
     cut: Literal['error', 'exit', 'crash'] | None = None
     """After the response has started, the turn fails (as when the API request breaks off), the process exits, or
     reading from it fails."""
@@ -353,8 +356,10 @@ class FakeSession(Transport):
                     await self._call_tool(block)
 
     def _report_error(self, response: FakeResponse) -> None:
-        if response.rate_limit_resets_at is not None:
-            info = {'status': 'rejected', 'resetsAt': response.rate_limit_resets_at, 'rateLimitType': 'five_hour'}
+        if response.rate_limit_rejected or response.rate_limit_resets_at is not None:
+            info: dict[str, Any] = {'status': 'rejected', 'rateLimitType': 'five_hour'}
+            if response.rate_limit_resets_at is not None:
+                info['resetsAt'] = response.rate_limit_resets_at
             self._send({'type': 'rate_limit_event', 'rate_limit_info': info, 'uuid': 'u', 'session_id': 'fake-session'})
         message = {'role': 'assistant', 'model': 'claude', 'content': [text(response.error_text)]}
         self._send({'type': 'assistant', 'message': message, 'parent_tool_use_id': None, 'error': response.error})

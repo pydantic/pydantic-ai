@@ -1394,6 +1394,21 @@ async def test_a_plan_limit_is_not_retried():
     assert len(fake.sessions) == 1
 
 
+async def test_a_plan_limit_without_a_reset_time_is_not_retried():
+    """Claude Code doesn't always say when the limit resets: the request still fails at once, without `Retry-After`."""
+    model, fake = claude_agent(
+        FakeResponse(error='rate_limit', error_text="You've hit your limit", rate_limit_rejected=True)
+    )
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await Agent(model).run('Hello', model_settings={'max_retries': 2})
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.retry_after is None
+    assert exc_info.value.headers is not None and exc_info.value.headers['x-should-retry'] == 'false'
+    assert len(fake.sessions) == 1
+
+
 async def test_an_error_claude_code_has_no_status_for():
     model, _ = claude_agent(FakeResponse(error='a_new_kind', error_text='Something new went wrong'))
 
