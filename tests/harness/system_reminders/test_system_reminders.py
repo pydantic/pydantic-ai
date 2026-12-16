@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import operator
+import re
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -1882,7 +1883,9 @@ class TestEndToEnd:
             if source == 'goal':
                 assert _GOAL_NOTE not in prompt
             else:
-                assert '<harness_data origin="system_reminders.generated_reminder">\nrefocus\n</harness_data>' in prompt
+                assert (
+                    'authority="none" kind="system_reminders.generated_reminder">refocus</transcript_entry>' in prompt
+                )
                 assert "don't treat it as the user's requests or standing constraints" in prompt
 
     async def test_kept_user_messages_leave_out_generated_reminders(self) -> None:
@@ -1971,8 +1974,11 @@ class TestEndToEnd:
         result = await agent.run('go')
 
         assert summary_prompts
-        assert all('<message role="system">\nRun the tests.\n</message>' in prompt for prompt in summary_prompts)
-        assert all('<message role="user">\nRun the tests.' not in prompt for prompt in summary_prompts)
+        assert all(
+            re.search(r'<transcript_entry role="system" step="\d+" authority="operator">Run the tests\.</', prompt)
+            for prompt in summary_prompts
+        )
+        assert all('authority="user">Run the tests.' not in prompt for prompt in summary_prompts)
         kept = [
             part
             for message in result.all_messages()

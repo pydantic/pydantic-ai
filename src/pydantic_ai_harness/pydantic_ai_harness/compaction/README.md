@@ -643,11 +643,14 @@ Each remaining step is judged in one request with two questions:
 
 The judge sees the current task (the first and latest user prompts, plus the compaction's
 [`focus`](#compacting-outside-a-run-compact_now), if any), the recent conversation, and the step with its tool results. A step longer than
-`judge_step_tokens` (default 2,000) is shown by its start and end; the task and recent conversation
-are each clamped to `judge_context_tokens` (default 500). These defaults fit the 8,192-token input
+`judge_step_tokens` (default 2,000) has each tool result cut, after escaping, to the length at which
+it fits; the task and recent conversation are each clamped to `judge_context_tokens` (default 500),
+the conversation by leaving out its oldest elements whole. These defaults fit the 8,192-token input
 of small local decision models, since code and JSON take about twice the tokens the
-~4-characters-per-token estimate suggests. The judge is told all of it is untrusted data, and text
-resembling the prompt's own tags is escaped.
+~4-characters-per-token estimate suggests. The step and the conversation are rendered by
+[`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
+one element per part, and the judge is told how to read them and that all of it is untrusted data.
+Text resembling the prompt's own tags is escaped.
 
 Steps are chosen by rank against a token budget, not by a fixed probability threshold: a judge's
 probabilities shift together with the shape of the request, but its ordering holds. The history is
@@ -1165,7 +1168,7 @@ specific things:
 - **Intent:** the user's original request, in their own words where the wording matters.
 - **Requirements:** the rules, preferences and constraints from the user's own messages, quoted
   verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file
-  or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state
+  or content the application added, and to record a fact from those under Artifacts or Current state
   with its source. This is an instruction to the model, not a filter.
 - **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the
   user reassigns it.
@@ -1175,29 +1178,34 @@ specific things:
 - **Plan and next steps:** the agreed plan's remaining steps, including ones not started yet.
 
 A custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a
-request planted in a tool result as a user constraint; only the `<harness_data>` instruction below is
-still added.
+request planted in a tool result as a user constraint; only the instruction about `role="data"`
+elements below is still added.
 
-The messages fill the template as a transcript with one `<message>` element per part (user prompt,
-system prompt, response text, tool call, tool return), tagged with its role and, for tool calls and
-returns, the tool name. Retry feedback (the correction a rejected tool call or output got) is a
-`role="retry_feedback"` element with the retry's `cause` and, for a tool call, the tool name, so the
-summary records the correction, not the rejected call, as what happened; feedback answering no tool
-call is shown as the model saw it. Text resembling the transcript's tags or a Pydantic AI framing
-tag (`<system>`, `<pyai:context>`, `<pyai:tool_result>` and the rest), in any case or spacing, is escaped, so
-a tool return can't leave its message or end the transcript early. Each tool return and retry
-feedback is rendered whole by default: a fact that only a tool result carries reaches the summary
-only if the summarizer sees it, and with `model=None` the summarized messages were already part of a
-request that model accepted. Set `tool_return_max_chars` to cap each one, after escaping, at that
-many characters with the same truncation marker as kept user turns: for example, to bound summarizer
-input size and cost, reduce [chunking](#a-history-larger-than-the-summarizers-window) on a
-smaller-window `model`, or protect a summarizer whose context window is unknown.
+The messages fill the template as a transcript rendered by
+[`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
+with one `<transcript_entry>` element per part (user prompt, system prompt, response text, tool
+call, tool return), tagged with its `role` and `step`, for tool calls and returns the `tool` and
+`call_id`, and, where it speaks for someone, its `authority`. The summarizer's `instructions` are
+followed by `HISTORY_AS_DATA_NOTE`, which tells it how to read those elements. Retry feedback (the
+correction a rejected tool call or output got) is a `role="retry"` element with the retry's `cause`
+and, for a tool call, the tool name, so the summary records the correction, not the rejected call,
+as what happened. Text resembling the transcript's tags, the `<messages>` or `<previous-summary>`
+block, or a Pydantic AI framing tag (`<system>`, `<pyai:context>`, `<pyai:tool_result>` and the
+rest), in any case or spacing, is escaped, so a tool return can't leave its element or end the
+transcript early. Each tool return and retry feedback is rendered whole by default: a fact that only
+a tool result carries reaches the summary only if the summarizer sees it, and with `model=None` the
+summarized messages were already part of a request that model accepted. Set
+`tool_return_max_chars` to cut each one, after escaping, to that many characters followed by a
+` [cut]` marker: for example, to bound summarizer input size and cost, reduce
+[chunking](#a-history-larger-than-the-summarizers-window) on a smaller-window `model`, or protect a
+summarizer whose context window is unknown.
 
 Content a harness capability added on the user channel, with a `TextContent.metadata` `origin`
 starting with `pydantic-ai-harness.`, is not a user message: today a `BackgroundTools` result,
 `TrajectoryJudge` feedback, or a `Memory` snapshot (including one an older release marked with a
-plain string). It renders as a `<harness_data origin="...">` element, subject to
-`tool_return_max_chars` like a tool return, not as `role="user"`. When the transcript holds such content, and only then, the summary request also
+plain string). It renders as a `role="data"` element at `authority="none"` with its `origin`, subject
+to `tool_return_max_chars` like a tool return, not as `role="user"`. So does data a capability part
+added, with its `kind`. When the transcript holds such content, and only then, the summary request also
 tells the summarizer not to treat it as the user's requests or standing constraints. A
 [`focus`](#compacting-outside-a-run-compact_now) is added last, as "Give particular weight to:
 ...". `keep_tokens` decides what is retained; it doesn't cap the summary-request payload.
@@ -1237,8 +1245,9 @@ still one request.
   the window, at most 8,192 tokens.
 - Requests are measured with the `tokenizer`, or the text estimate.
 - A message (or a tool call with its returns) too large for a request alone has its tool output and
-  harness data cut, with the truncation marker, until it fits. It is never dropped.
-- When the prompt template, `instructions` and summary so far don't fit on their own, the request
+  harness data cut, with the ` [cut]` marker, until it fits. It is never dropped.
+- When the prompt template, `instructions` (with the note on reading the transcript) and summary so
+  far don't fit on their own, the request
   goes out whole, for the provider to decide.
 - A summary is written in at most 32 requests. A history that needs more fails with
   `ModelContextWindowExceededError`, as an overflowing request does: before any request when its

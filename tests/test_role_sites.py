@@ -313,14 +313,6 @@ ROLE_SITES: dict[Site, str] = {
         "UNVERIFIED: maps the browser-use sub-agent's own `SystemMessage` 1:1; browser-use keeps page state in user "
         'messages, which was not checked against its source (the package is not installed here)'
     ),
-    (HARNESS + 'compaction/_summarizing_compaction.py', '_request_part_element', ROLE_LITERAL): (
-        'labels a `SystemPromptPart` `role="system"` in the transcript the summarizer reads as a user turn; not a '
-        'role on the wire'
-    ),
-    (HARNESS + 'compaction/_summarizing_compaction.py', '_capability_part_element', ROLE_LITERAL): (
-        'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
-        'summarizer transcript; below it the transcript uses a `<harness_data>` element'
-    ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'
     ),

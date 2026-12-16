@@ -1410,8 +1410,8 @@ class TestAnswerNotes:
         )
         (prompt,) = prompts
         assert 'Keep version 16' in prompt
-        assert '<message role="user">' in prompt
-        assert '<harness_data origin=' not in prompt
+        assert '<transcript_entry role="user"' in prompt
+        assert 'role="data"' not in prompt
         retained_note = any(
             'Keep version 16' in str(part.content)
             for message in compacted

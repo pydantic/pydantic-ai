@@ -11,6 +11,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest, CompactionThreshold
 from pydantic_ai.exceptions import ModelContextWindowExceededError, UsageLimitExceeded
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -44,8 +45,11 @@ except ImportError:  # pragma: no cover
     logfire_installed = False
 
 
-_WINDOW = 2_300
-"""The summarizer's context window in these tests, far smaller than the histories they summarize."""
+_NOTE_TOKENS = len(HISTORY_AS_DATA_NOTE) // 4
+"""What the note on reading the transcript, which every summary request's instructions carry, takes of a window."""
+
+_WINDOW = 2_300 + _NOTE_TOKENS
+"""The summarizer's context window in these tests, far smaller than the histories they summarize, with room for the note."""
 
 
 class _Summarizer:
@@ -137,8 +141,11 @@ def _compaction(
     )
 
 
-_TINY_WINDOW = 200
-"""A window that a handful of short turns overflows many times over, so the request bound is reached cheaply."""
+_TINY_WINDOW = 200 + _NOTE_TOKENS
+"""A window that a handful of short turns overflows many times over, so the request bound is reached cheaply.
+
+It holds the note on reading the transcript that every summary request's instructions carry, on top of 200 tokens.
+"""
 
 
 def _tiny_compaction(
@@ -147,10 +154,14 @@ def _tiny_compaction(
     tool_return_max_chars: int | None = 500,
     tokenizer: Callable[[str], int] | None = None,
 ) -> SummarizingCompaction[None]:
-    """A compaction with a bare prompt and instructions, leaving most of `_TINY_WINDOW` to the transcript."""
+    """A compaction with a bare prompt and instructions, leaving most of `_TINY_WINDOW` to the transcript.
+
+    The summary's reserve is the 50 tokens a quarter of 200 is, so the note doesn't grow it.
+    """
     return _compaction(
         summarizer,
         tool_return_max_chars=tool_return_max_chars,
+        model_settings=ModelSettings(max_tokens=50),
         tokenizer=tokenizer,
         summary_prompt='{messages}',
         instructions='Summarize.',
@@ -261,12 +272,12 @@ class TestSummarizingCompaction:
 
         await agent.run('next', message_history=history)
 
-        assert len(summarizer.prompts) == snapshot(5)
+        assert len(summarizer.prompts) == snapshot(7)
         for index in range(40):
-            [prompt] = [prompt for prompt in summarizer.prompts if f'name="tool_{index}"' in prompt]
-            assert prompt.count(f'name="tool_{index}"') == 2
-            assert f'<message role="tool_call" name="tool_{index}">' in prompt
-            assert f'<message role="tool_return" name="tool_{index}">' in prompt
+            [prompt] = [prompt for prompt in summarizer.prompts if f'tool="tool_{index}"' in prompt]
+            assert prompt.count(f'tool="tool_{index}"') == 2
+            assert re.search(rf'<transcript_entry role="tool_call" step="\d+" tool="tool_{index}"', prompt)
+            assert re.search(rf'<transcript_entry role="tool_return" step="\d+" tool="tool_{index}"', prompt)
 
     async def test_the_summary_budget_is_left_free_in_every_request(self) -> None:
         """The summarizer's `max_tokens` is reserved for the summary, so a larger one makes smaller chunks."""
@@ -315,8 +326,8 @@ class TestSummarizingCompaction:
         assert all(tokens <= _WINDOW for tokens in summarizer.request_tokens)
         for index in range(3):
             # Each return is summarized, cut with the truncation marker rather than dropped.
-            [prompt] = [prompt for prompt in summarizer.prompts if f'name="tool_{index}"' in prompt]
-            assert re.search(rf'<message role="tool_return" name="tool_{index}">\ny+\[\.\.\.\]\n</message>', prompt)
+            [prompt] = [prompt for prompt in summarizer.prompts if f'tool="tool_{index}"' in prompt]
+            assert re.search(rf'tool="tool_{index}" [^>]*>y+ \[cut\]</transcript_entry>', prompt)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_history_that_fits_is_summarized_in_one_unchanged_request(self) -> None:
@@ -405,8 +416,8 @@ class TestSummarizingCompaction:
 
         assert len(summarizer.prompts) == snapshot(3)
         assert all(tokens <= _TINY_WINDOW for tokens in summarizer.request_tokens)
-        [prompt] = [prompt for prompt in summarizer.prompts if 'name="tool_0"' in prompt]
-        assert re.search(r'<message role="tool_return" name="tool_0">\ny+\[\.\.\.\]\n</message>', prompt)
+        [prompt] = [prompt for prompt in summarizer.prompts if 'tool="tool_0"' in prompt]
+        assert re.search(r'tool="tool_0" [^>]*>y+ \[cut\]</transcript_entry>', prompt)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_summary_never_takes_more_than_32_requests(self) -> None:
@@ -453,7 +464,7 @@ class TestSummarizingCompaction:
             requests.append(len(summarizer.prompts))
             ratios.append(sum(measured) / sum(len(prompt) for prompt in summarizer.prompts))
 
-        assert requests == snapshot([4, 10, 22])
+        assert requests == snapshot([5, 11, 23])
         assert all(ratio < 12 for ratio in ratios)
         assert ratios[-1] < 1.5 * ratios[0]
 

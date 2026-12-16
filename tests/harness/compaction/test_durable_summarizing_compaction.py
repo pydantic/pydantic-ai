@@ -235,6 +235,6 @@ async def test_dbos_records_the_summary_calls_on_the_span_on_replay(dbos: DBOS, 
     fork = await dbos.fork_workflow_async(workflow_id, summarize + 1)
     assert await fork.get_result() == 'done'
 
-    assert _summary_calls == 4
+    assert _summary_calls == 6
     spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-    assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, 4]
+    assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [6, 6]
