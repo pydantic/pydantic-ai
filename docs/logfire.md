@@ -603,18 +603,18 @@ Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage
 
 ### Workspace spans
 
-An instrumented run traces each call a tool or hook makes on its [workspace](workspace.md) as one `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists`, `realpath`, `move` or `copy`. Text helpers such as `read_text` show as the call they make. The calls a call makes in turn add no spans: not the checks a `move` or a `run` with `cwd` makes, not the calls through wrappers such as `ReadOnlyWorkspace`, and not the shell commands behind a file call on a backend that only runs commands.
+An instrumented run records each call a tool or hook makes on its [workspace](workspace.md) as one `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists`, `realpath`, `move` or `copy`. Text helpers such as `read_text` show as the call they make. Calls made inside a traced call add no spans: a wrapper's (such as `ReadOnlyWorkspace`), a `move`'s checks, a `run`'s check of its `cwd`, and the shell commands behind a file call on a backend that only runs commands.
 
-The span goes on the tracer of the run that made the call, also when several runs share one workspace. A call made outside a run, such as on [`result.workspace`][pydantic_ai.run.AgentRunResult.workspace] after it, or before `wrap_run` starts the run, is not traced. Under [Temporal](durable_execution/temporal.md), a call is traced in the activity that runs it, and replaying the workflow doesn't trace it again.
+The span goes on the run that made the call, even when several runs share one workspace. Calls outside a run, such as on [`result.workspace`][pydantic_ai.run.AgentRunResult.workspace] or before `wrap_run` starts the run, are not traced. Under [Temporal](durable_execution/temporal.md), a call is traced in the activity that runs it, and a workflow replay doesn't trace it again.
 
 | Attribute | Value |
 |-----------|-------|
 | `pydantic_ai.workspace.provider`, `pydantic_ai.workspace.id` | The workspace the call reached, as on the agent run span. Recorded with `include_content=False` too |
-| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset. The command and its `env` are never recorded, since a wrapper such as a sandbox can rewrite the command before the span sees it |
+| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset. The command and its `env` are never recorded: a wrapper such as a sandbox can turn `env` values into command arguments before the span sees them |
 | `file.path` | On file calls, the source for `move` and `copy`, only with `include_content=True` |
 | `file.size` | On `read_bytes` and `write_bytes` |
 
-An exception sets `error.type`, and an error status unless it is a `FileNotFoundError`: a missing file is an answer, often to a check for a file that may not exist, so it leaves the status unset.
+An exception sets `error.type` and an error status. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
 
 ### Adding Custom Metadata
 
