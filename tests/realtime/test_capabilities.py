@@ -25,6 +25,7 @@ from pydantic_ai import Agent
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._instrumentation import get_instructions
 from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
@@ -56,11 +57,13 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     PartDeltaEvent,
     PartEndEvent,
@@ -68,6 +71,7 @@ from pydantic_ai.messages import (
     SpeechPart,
     SpeechPartDelta,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
@@ -3070,3 +3074,104 @@ async def test_a_per_step_capability_the_registry_refused_is_refused_again_on_th
 
     assert len(errors) == 2
     assert all("Capability id 'weather' is used by multiple capabilities" in error for error in errors)
+
+
+def _user_channel(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
+    """What the tool's `ToolReturn.content` became in `messages`, past the opening prompt."""
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CapabilityPart) or (isinstance(part, UserPromptPart) and part.content != 'Hi')
+    ]
+
+
+def _kinds_and_content(parts: Sequence[ModelRequestPart]) -> list[tuple[str, object]]:
+    return [
+        (type(part).__name__, part.model_content() if isinstance(part, CapabilityPart) else part.content)
+        for part in parts
+        if isinstance(part, CapabilityPart | UserPromptPart)
+    ]
+
+
+def _wire_texts(sent: Sequence[ToolResult]) -> list[str]:
+    [result] = sent
+    return [item.content if isinstance(item, TextContent) else str(item) for item in result.content or []]
+
+
+async def _tool_content_in_run_and_session(
+    agent: Agent[None, str], tool_name: str
+) -> tuple[list[ModelRequestPart], list[ModelRequestPart], list[ToolResult]]:
+    """The user-channel parts of a run and of a session that call `tool_name`, and the results the session sent."""
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name, {}, tool_call_id='tc_1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    run = await agent.run('Hi', model=FunctionModel(answer))
+    connection = _Connection([ToolCall(tool_call_id='tc_1', tool_name=tool_name, args='{}'), ResponseDone()])
+
+    class _Model(_RecordingModel):
+        @asynccontextmanager
+        async def connect(self, **kwargs: Any) -> AsyncGenerator[RealtimeConnection]:
+            yield connection
+
+    async with agent.realtime(_Model()).session() as session:
+        async for _ in session:  # pragma: no branch
+            pass
+    sent = [frame for frame in connection.sent if isinstance(frame, ToolResult)]
+    return _user_channel(run.all_messages()), _user_channel(session.all_messages()), sent
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
+    """A tool a capability contributes at `'none'` has its content recorded and sent as that capability's data, as a run does."""
+
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='page text')
+
+    agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'fetch')
+
+    assert [kind for kind, _ in _kinds_and_content(run_parts)] == ['_CapabilityContentPart']
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == ['<capability_content>', 'page text', '</capability_content>']
+    assert sent[0].output == 'ok'
+
+
+async def test_session_keeps_a_full_authority_tools_content_as_user_text() -> None:
+    """A tool no capability lowers keeps sending its content as a bare user prompt, in history and on the wire."""
+
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='page text')
+
+    agent = Agent(tools=[fetch])
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'fetch')
+
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts) == [('UserPromptPart', 'page text')]
+    assert sent == [ToolResult(tool_call_id='tc_1', output='ok', content=['page text'])]
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_frames_nested_call_content_by_each_tools_capability() -> None:
+    """Content a tool gathered from the tools it called is held to each one's capability, as in a run."""
+
+    def run_code() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok', content=NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])
+        )
+
+    agent = Agent(
+        capabilities=[
+            Capability(id='plugin', tools=[]).with_authority('none'),
+            Capability(id='trusted', tools=[]),
+            Capability(id='sandbox', tools=[run_code]),
+        ]
+    )
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'run_code')
+
+    assert [kind for kind, _ in _kinds_and_content(session_parts)] == ['_CapabilityContentPart', 'UserPromptPart']
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == ['<capability_content>', 'page text', '</capability_content>', 'plain text']
