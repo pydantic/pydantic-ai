@@ -176,6 +176,16 @@ class Tally(AbstractCapability[None]):
         return result
 
 
+@dataclass
+class CopiedTally(Tally):
+    """A `Tally` whose state tools get a copy of, so a tool call, such as `load_capability`, works on its own copy."""
+
+    run_counts: ClassVar[CapabilityState[Tally.Counts]] = CapabilityState(Tally.Counts, tool_access='copy')
+    activation_counts: ClassVar[CapabilityState[Tally.Counts]] = CapabilityState(
+        Tally.Counts, scope='activation', tool_access='copy'
+    )
+
+
 def _loads(log: list[str], *names: str):
     """Loads each of `names` in turn, one per response, then answers."""
 
@@ -189,14 +199,17 @@ def _loads(log: list[str], *names: str):
     return model_fn
 
 
-async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again() -> None:
+@pytest.mark.parametrize('tally', [Tally, CopiedTally])
+async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again(tally: type[Tally]) -> None:
     """A load that fails deactivates what it activated, and loading again activates it from fresh state.
 
-    Run-scoped state carries on, so a limit kept there can't be reset by unloading and reloading.
+    Run-scoped state carries on, so a limit kept there can't be reset by unloading and reloading. The hooks a
+    `load_capability` call fires change the run's values, not the call's copies, so that holds for
+    `tool_access='copy'` state too.
     """
     log: list[str] = []
     group = CombinedCapability[None](
-        [Tally(log=log, id='one'), Tally(log=log, id='two', fail_activate=1)],
+        [tally(log=log, id='one'), tally(log=log, id='two', fail_activate=1)],
         id='group',
         description='A group.',
         defer_loading=True,
@@ -399,6 +412,66 @@ async def test_a_per_step_wrapper_copied_again_on_a_later_step_keeps_one_live_co
     assert seen_by_tool == [1, 2, 3]
 
 
+async def test_a_per_step_capability_copied_again_on_the_next_step_carries_run_state_but_not_activation_state() -> None:
+    @dataclass
+    class Recopied(Tally):
+        async def for_run(self, ctx: RunContext[None]) -> Recopied:
+            return copy(self)
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            run, activation = self.run_counts(ctx), self.activation_counts(ctx)
+            self.log.append(f'{self.id}: deactivate run={run.activations} activation={activation.activations}')
+
+    log: list[str] = []
+    inner = Recopied(log=log, id='inner', description='Counts activations.', defer_loading=True)
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None]:
+        # A new wrapper on every step, so `for_run` copies `inner` again while the previous step's copy is still in
+        # the tree: it's retired, and deactivated, only once the new one is in place.
+        return WrapperCapability[None](wrapped=inner)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _tool_returns(messages)
+        log.append('model request')
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'inner'})])
+        if len(returns) < 3:
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[DynamicCapability[None](factory, per_run_step=True)],
+        deps_type=type(None),
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    await agent.run('hi')
+
+    # Each copy's `on_deactivate` reads the activation it releases, and the run's count, which the next copy carries
+    # on; each copy's activation starts fresh.
+    assert log == snapshot(
+        [
+            'model request',
+            'inner: activate run=1 activation=1',
+            'inner: deactivate run=1 activation=1',
+            'inner: activate run=2 activation=1',
+            'model request',
+            'inner: deactivate run=2 activation=1',
+            'inner: activate run=3 activation=1',
+            'model request',
+            'inner: deactivate run=3 activation=1',
+            'inner: activate run=4 activation=1',
+            'model request',
+            'inner: deactivate run=4 activation=1',
+            'inner: after_run run=4 activation=0',
+        ]
+    )
+
+
 async def test_reading_state_outside_a_run_raises() -> None:
     counter = CallCounter()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -535,6 +608,35 @@ async def test_a_tool_call_changes_copy_state_on_its_own_copy() -> None:
     assert seen_by_tool == [['line 0'], ['line 0', 'line 1']]
     assert seen_by_run_during_call == [[], ['line 0']]
     assert notebook.reports == [(['line 0', 'line 1'], [], 0)]
+
+
+async def test_code_that_outlives_its_tool_call_cant_use_the_calls_copies() -> None:
+    notebook = Notebook()
+    left_behind: list[contextvars.Context] = []
+    errors: list[str] = []
+    agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook], deps_type=type(None))
+
+    @agent.tool
+    async def write(ctx: RunContext[None]) -> str:
+        if not left_behind:
+            # Stands in for a task the call starts without awaiting it, which inherits the call's context.
+            left_behind.append(contextvars.copy_context())
+            return 'started'
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        assert run_state is not None
+        # Reading the state, or snapshotting it for a durable unit the task dispatches.
+        for use in (partial(notebook.pages, ctx), run_state.snapshot):
+            with pytest.raises(UserError) as exc_info:
+                left_behind[0].run(use)
+            errors.append(str(exc_info.value))
+        return 'written'
+
+    await agent.run('write')
+
+    assert errors == [errors[0]] * 2
+    assert errors[0] == snapshot(
+        "Capability state with `tool_access='copy'` was used by code that outlived the tool call it started in, such as a task the tool started without awaiting it. The call has already written its changes back, so a change made now would be lost: await the task before the tool returns."
+    )
 
 
 async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
