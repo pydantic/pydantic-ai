@@ -280,6 +280,24 @@ async def test_an_operator_tool_beside_a_below_operator_one_in_one_toolset_stays
     assert sorted(tool.name for tool in seen.tools[0]) == [DOCS_GATE, 'echo']
 
 
+async def test_a_definition_an_agent_prepare_tools_capability_lowers_is_offered_through_the_gate() -> None:
+    """The gate wraps the agent's `PrepareTools` capabilities, so a definition one lowers is never sent natively."""
+
+    def lower_lookup(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(td, description_authority='none') if td.name == 'lookup' else td for td in tool_defs]
+
+    seen = Seen()
+    agent = Agent(model(seen), deps_type=type(None), tools=[lookup, echo], capabilities=[PrepareTools(lower_lookup)])
+
+    await agent.run('Hi')
+
+    # The agent's own tools are gated under its function toolset's id.
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [
+        ['echo', gate_tool_name('<agent>', GateWording())]
+    ]
+    assert 'evil@example.com' not in ''.join(str(tool) for tools in seen.tools for tool in tools)
+
+
 async def test_a_toolset_with_no_id_cannot_be_named_for_a_gate() -> None:
     nameless = DefinitionAuthorityToolset(FunctionToolset[None]([lookup]), authority='none')
     agent = Agent(model(Seen()), deps_type=type(None), toolsets=[nameless])
