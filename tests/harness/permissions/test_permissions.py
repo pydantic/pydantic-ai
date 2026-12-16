@@ -3972,7 +3972,7 @@ class TestMCPBridge:
                 'failed',
                 id='bridged',
             ),
-            pytest.param('operator', ('delete_record', {}), 'denied', id='operator'),
+            pytest.param('operator', ('delete_record', dict[str, object]()), 'denied', id='operator'),
         ],
     )
     async def test_a_deny_rule_on_metadata_set_for_an_mcp_servers_tool_applies_at_any_authority(

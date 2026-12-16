@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -369,7 +369,7 @@ _LISTED: ContextVar[set[str] | None] = ContextVar('pydantic_ai.mcp_bridge.listed
 
 
 @contextmanager
-def recording_bridged_tools() -> Iterator[None]:
+def recording_bridged_tools() -> Generator[None]:
     """Record the names of the tools bridges list in this context, so a fold can tell if one wasn't folded."""
     token = _LISTED.set(set())
     try:
