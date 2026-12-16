@@ -5,7 +5,7 @@ result comes back from the engine's durable unit as the same data it is in proce
 call holds it unchanged, with no file part in it, and no file is downloaded. Where the engine's harness can replay the
 run from its record, the replayed run's messages are checked the same way.
 
-`TestDBOS`, `TestTemporal`, `TestPrefect` and `TestAWSLambda` run the scenario with the rest of the suite. Hatchet's is in
+`TestDBOS`, `TestTemporal`, `TestPrefect`, `TestAWSLambda` and `TestAbsurd` run the scenario with the rest of the suite. Hatchet's is in
 `tests/durable_exec/test_hatchet.py`, with that engine's harness. Each engine's support table lists the cell.
 """
 
@@ -33,16 +33,6 @@ from ..capability_cases import (
     refusing_file_downloads,
 )
 from ..conftest import try_import
-
-with try_import() as absurd_imports:
-    import absurd_sdk
-
-    from pydantic_ai_harness.absurd import AbsurdDurability
-
-    from .absurd._task import reenter_running_task, running_task_context
-
-    # The engine's fixtures, imported so pytest finds them outside their own directory: `absurd` and what it needs.
-    from .absurd.conftest import absurd, async_conn, db_dsn, queue_name  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 with try_import() as pgtask_imports:
     import pgtask  # noqa: F401  # pyright: ignore[reportUnusedImport]
@@ -125,24 +115,6 @@ async def test_in_process() -> None:
     result = await _agent(None).run('go')
     assert result.output == FILE_SHAPED_DATA_KEPT
     assert file_shaped_data_verdict(result.all_messages()) == FILE_SHAPED_DATA_KEPT
-
-
-@pytest.mark.skipif(not absurd_imports(), reason='absurd-sdk not installed')
-async def test_absurd(absurd: absurd_sdk.AsyncAbsurd) -> None:
-    """The retry serves the tool's result from the checkpoint the first run stored."""
-    agent = _agent(AbsurdDurability[None]())
-    async with running_task_context(absurd) as context:
-        first = await agent.run('go')
-    async with reenter_running_task(absurd, context.task_id):
-        replayed = await agent.run('go')
-    _assert_kept(
-        'absurd',
-        [
-            first.output,
-            file_shaped_data_verdict(first.all_messages()),
-            file_shaped_data_verdict(replayed.all_messages()),
-        ],
-    )
 
 
 @pytest.mark.skipif(not pgtask_imports(), reason='pgtask not installed')

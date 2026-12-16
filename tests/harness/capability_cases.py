@@ -1366,7 +1366,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 7,
             ),
             absurd=(
-                *('capability__workspace.call',) * 15,
+                *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 7,
             ),

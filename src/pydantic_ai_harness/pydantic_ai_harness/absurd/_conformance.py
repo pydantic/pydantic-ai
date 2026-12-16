@@ -75,14 +75,5 @@ SUPPORT: Mapping[str, Support] = {
         ),
         issue=15978,
     ),
-    'YouResearch': Support(
-        'broken',
-        _RETRY_RERUNS,
-        match=(
-            r"the calls record \('function_toolset__you_research\.call_tool:answer', "
-            r"'function_toolset__you_research\.call_tool:finance_research'\)"
-        ),
-        issue=15978,
-    ),
 }
 """The cells that aren't `supported`, by case or scenario name."""
