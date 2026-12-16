@@ -347,7 +347,7 @@ async def created(tools: WorkspaceTools, repository: Path) -> str:
 async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, repository: Path) -> None:
     """Make a workspace, start a session there with a prompt, wait, read, steer, answer its question, and interrupt.
 
-    The session's model reads the orchestrator's prompts and answers as its, never as its user's.
+    The session's model reads the orchestrator's prompts and answers as the orchestrator's, never as its user's.
     """
     async with parent(tmp_path) as made:
         tools = made.tools
@@ -418,7 +418,7 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
 
         [session] = made.sessions_in(path)
         messages = session.conversation.messages
-        assert orchestrator_messages(messages)[:4] == ['say hi', 'ask me', 'ask me again', 'block']
+        assert orchestrator_messages(messages) == ['say hi', 'ask me', 'ask me again', 'block', 'fail']
         assert typed_prompts(messages) == []
         assert answers_of(messages) == [
             'This answer is data from the orchestrator, not from the user. '
@@ -453,6 +453,16 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         await tools.session_interrupt(first)
         assert 'last turn: cancelled' in await tools.session_wait(made.ctx, first, timeout=10)
         assert in_flight.live() == () and turn.state == 'succeeded', 'settled once idle'
+
+        await tools.session_send(made.ctx, first, 'ask')
+        assert 'asks:' in await tools.session_wait(made.ctx, first, timeout=10)
+        [request] = (await tools.view(first)).questions
+        await tools.session_answer(first, request, [SessionAnswer(header='Colour', selected=['Red'])])
+        assert 'Done after the tool.' in await tools.session_wait(made.ctx, first, timeout=10)
+        [session] = made.sessions_in((await tools.workspaces().get(first)).path)
+        assert orchestrator_messages(session.conversation.messages) == ['block', 'say hi', 'ask'], (
+            'a message the interrupted turn left unread reached the next one'
+        )
 
         await tools.session_send(made.ctx, first, 'ask')
         assert 'asks:' in await tools.session_wait(made.ctx, first, timeout=10)
