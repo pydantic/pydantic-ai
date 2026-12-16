@@ -69,6 +69,9 @@ SYSTEM_ROLE_PROVIDERS: tuple[CapturedProvider, ...] = (
     'mistral',
     'cohere',
     'openrouter',
+    'groq',
+    'huggingface',
+    'xai',
 )
 """The providers whose adapter has a mid-conversation system message to send; Google and Bedrock fold system text into one block."""
 
@@ -111,7 +114,7 @@ def _blocks(content: Any) -> list[Any]:
 
 
 def _chat_wire(body: dict[str, Any]) -> _Wire:
-    """The OpenAI-style `messages` of OpenAI Chat, Mistral, Cohere and OpenRouter."""
+    """The OpenAI-style `messages` of OpenAI Chat, Mistral, Cohere, OpenRouter, Groq and Hugging Face."""
     lead: list[str] = []
     messages: list[_Message] = []
     for raw in body['messages']:
@@ -146,6 +149,37 @@ def _responses_wire(body: dict[str, Any]) -> _Wire:
     return _Wire(lead, messages)
 
 
+def _xai_wire(body: dict[str, Any]) -> _Wire:
+    """xAI's `messages`, with `ROLE_`-prefixed roles and every content as a list of text blocks."""
+    lead: list[str] = []
+    messages: list[_Message] = []
+    for raw in body['messages']:
+        role = raw['role'].removeprefix('ROLE_').lower()
+        if role == 'system' and not messages:
+            lead.extend(_texts(raw['content']))
+        elif role == 'tool':
+            messages.append(_Message('tool', _texts(raw['content']), results=[raw['tool_call_id']]))
+        else:
+            tool_calls: list[dict[str, Any]] = raw.get('tool_calls') or []
+            messages.append(_Message(role, _texts(raw['content']), calls=[call['id'] for call in tool_calls]))
+    return _Wire(lead, messages)
+
+
+def _interactions_wire(body: dict[str, Any]) -> _Wire:
+    """The `input` steps of the Gemini Interactions API, whose `system_instruction` is one string of paragraphs."""
+    lead = [entry for entry in (body.get('system_instruction') or '').split('\n\n') if entry]
+    messages: list[_Message] = []
+    for step in body['input']:
+        if step['type'] == 'function_call':
+            messages.append(_Message('assistant', calls=[step['id']]))
+        elif step['type'] == 'function_result':
+            messages.append(_Message('tool', results=[step['call_id']]))
+        else:
+            role = 'user' if step['type'] == 'user_input' else 'assistant'
+            messages.append(_Message(role, _texts(step.get('content'))))
+    return _Wire(lead, messages)
+
+
 def _anthropic_wire(body: dict[str, Any]) -> _Wire:
     messages = [
         _block_message(
@@ -175,7 +209,11 @@ def _bedrock_wire(body: dict[str, Any]) -> _Wire:
 def _block_message(
     role: str, content: Any, *, call: str, result: str, call_id: str, result_id: str, nested: bool = False
 ) -> _Message:
-    """A message whose tool calls and results are blocks in its content, like Anthropic's and Bedrock's."""
+    """A message whose tool calls and results are blocks in its content, like Anthropic's and Bedrock's.
+
+    With `nested`, a block is a call or result by the key that holds its fields (Bedrock's `toolUse`); otherwise by its
+    `type` (Anthropic's `tool_use`), with its fields on the block itself.
+    """
     message = _Message(role)
     seen_other = False
     for block in _blocks(content):
@@ -183,10 +221,11 @@ def _block_message(
             message.texts.append(block)
             seen_other = True
             continue
-        if result in block:
+        kind = next((key for key in (result, call) if key in block), None) if nested else block.get('type')
+        if kind == result:
             message.results.append((block[result] if nested else block)[result_id])
             message.results_first = message.results_first and not seen_other
-        elif call in block:
+        elif kind == call:
             message.calls.append((block[call] if nested else block)[call_id])
             seen_other = True
         else:
@@ -225,6 +264,10 @@ _WIRES: dict[CapturedProvider, Callable[[dict[str, Any]], _Wire]] = {
     'cohere': _chat_wire,
     'bedrock': _bedrock_wire,
     'openrouter': _chat_wire,
+    'google-interactions': _interactions_wire,
+    'groq': _chat_wire,
+    'huggingface': _chat_wire,
+    'xai': _xai_wire,
 }
 
 
@@ -263,9 +306,24 @@ def _history(shape: str, *, compacted: bool) -> list[ModelMessage]:
 SHAPES = ('prompt-after-summary', 'prompt-with-summary', 'tool-turn-after-summary', 'summary-with-tool-result')
 
 
+_XAI_USER_BEFORE_TOOL_RESULTS = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "`XaiModel` sends a request's user parts ahead of its tool results, so any user text stored with a tool result "
+        '(here the summary) comes between the call and its result; a plain `UserPromptPart` there does the same.'
+    ),
+)
+
+
 def _cases() -> list[Any]:
     return [
-        pytest.param(provider, profile, shape, id=f'{provider}-{profile}-{shape}')
+        pytest.param(
+            provider,
+            profile,
+            shape,
+            id=f'{provider}-{profile}-{shape}',
+            marks=_XAI_USER_BEFORE_TOOL_RESULTS if (provider, shape) == ('xai', 'summary-with-tool-result') else (),
+        )
         for provider in CAPTURED_PROVIDERS
         for profile in PROFILES
         if profile != 'system-role' or provider in SYSTEM_ROLE_PROVIDERS
@@ -299,7 +357,7 @@ def _first(messages: list[_Message], needle: str) -> tuple[int, int]:
 def _has_system_role(provider: CapturedProvider, profile: str) -> bool:
     """Whether the request is built for a model with a mid-conversation system role."""
     if profile == 'default':
-        return provider in ('openai-chat', 'openai-responses', 'mistral', 'cohere')
+        return provider in ('openai-chat', 'openai-responses', 'mistral', 'cohere', 'huggingface')
     return profile == 'system-role'
 
 
@@ -312,8 +370,9 @@ async def test_a_compacted_history_has_no_bad_sequence(
     wire = _WIRES[provider]((await capture(provider, _history(shape, compacted=True), profile=spec)).body)
 
     # The cache prefix holds: the static system prompt and instructions are as they were, and the note isn't among them.
-    assert sorted(plain.lead) == sorted([STANDING, INSTRUCTIONS])
-    assert _without_announcement(wire.lead) == plain.lead
+    # Some models (Groq's `gpt-oss`) get the announcement on every request, compacted or not.
+    assert sorted(_without_announcement(plain.lead)) == sorted([STANDING, INSTRUCTIONS])
+    assert _without_announcement(wire.lead) == _without_announcement(plain.lead)
     assert not any(NOTE in entry for entry in wire.lead)
 
     # The note comes after the summary.
