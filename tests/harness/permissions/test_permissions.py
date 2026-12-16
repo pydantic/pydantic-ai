@@ -76,7 +76,14 @@ from pydantic_ai_harness.permissions import (
     permission_requests,
 )
 from pydantic_ai_harness.shell import Shell
-from pydantic_ai_harness.sub_agents import SubAgent, SubAgents, SubAgentToolset
+from pydantic_ai_harness.sub_agents import (
+    InMemoryTransport,
+    RemoteSubAgent,
+    SubAgent,
+    SubAgents,
+    SubAgentToolset,
+    TaskControl,
+)
 from tests.harness._deferred_tools import call_then_echo
 from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
@@ -3463,7 +3470,6 @@ def _read_only(ctx: RunContext[None]) -> PermissionMode:
 class TestRemoteDelegates:
     async def test_a_remote_delegate_is_refused_under_a_managed_layer(self) -> None:
         """Its worker runs its own agent in another process, so the parent couldn't hold it to the limits."""
-        from pydantic_ai_harness.sub_agents import InMemoryTransport, RemoteSubAgent, TaskControl
 
         def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'remote', 'task': 'clean up'})])
