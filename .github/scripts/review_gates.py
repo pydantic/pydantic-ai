@@ -671,6 +671,7 @@ class _CachedReads:
 
     github: ReviewGitHub
     texts: dict[tuple[str, str], str | None] = field(default_factory=dict[tuple[str, str], str | None])
+    bases: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
     size: int = 0
 
     def file_text(self, path: str, ref: str) -> str | None:
@@ -685,7 +686,9 @@ class _CachedReads:
         return self.texts[path, ref]
 
     def merge_base(self, base: str, head: str) -> str:
-        return self.github.merge_base(base, head)
+        if (base, head) not in self.bases:
+            self.bases[base, head] = self.github.merge_base(base, head)
+        return self.bases[base, head]
 
 
 def _cooldown_text(github: _CooldownReads, path: str, ref: str) -> str | None:
@@ -804,8 +807,9 @@ def cooldown_exemption(
     ]
     if len(files) > MAX_COOLDOWN_FILES:
         raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set a dependency cooldown.')
+    reads = _CachedReads(github)
     for file in files:
-        merge_base = github.merge_base(pull.base.sha, pull.head.sha)
+        merge_base = reads.merge_base(pull.base.sha, pull.head.sha)
         for path, ref in (
             (file.filename, pull.head.sha),
             (file.previous_filename or file.filename, merge_base),
@@ -814,7 +818,6 @@ def cooldown_exemption(
                 raise GateError(
                     f'{path} is a symbolic link at {ref[:10]}, and uv reads its target, which this gate does not judge.'
                 )
-    reads = _CachedReads(github)
     widened, sources = _widened_directories(reads, pull, files)
     if not widened:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
