@@ -36,6 +36,8 @@ try:
     )
     from openai.types.realtime.realtime_audio_config_output import VoiceID
     from websockets.asyncio.client import ClientConnection
+
+    from . import _websocket
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install the `websockets` package to use the OpenAI Realtime model, '
@@ -1937,7 +1939,7 @@ class OpenAIRealtimeModel(RealtimeModel):
                 await previous.__aexit__(None, None, None)
             headers = await self._auth_headers()
             inject_trace_context(headers)
-            opening = websockets.connect(url, additional_headers=headers)
+            opening = _websocket.RealtimeConnect(url, additional_headers=headers)
             ws = await opening.__aenter__()
             cm = opening
             # Existing WebRTC calls do not emit `session.created`; configure immediately and wait

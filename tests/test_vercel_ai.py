@@ -112,6 +112,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -15655,6 +15656,50 @@ async def test_server_message_history_regenerate_and_edit_replace_the_turn(trigg
 
     assert conversation_view(requests[-1]) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}']
     assert conversation_view(stored) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}', 'text: ok']
+
+
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one: the turn
+    is appended, and a regenerate of it is refused.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='get_location', tool_call_id='loc-1', input={}, output='Paris')
+        ],
+    )
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+    resubmitted = UIMessage(id='r1', role='user', parts=[TextUIPart(text='and now?')])
+
+    persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, _OK, resubmitted]), stored)
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+    request_count = len(requests)
+    regenerate = RegenerateMessage(trigger='regenerate-message', id='chat', messages=[where, _OK, resubmitted])
+    adapter = VercelAIAdapter(agent, regenerate, manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+    [error] = [event for event in events if isinstance(event, ErrorChunk)]
+    assert error.error_text.startswith("The message to regenerate ('r1') is not in the stored conversation")
+    assert len(requests) == request_count
 
 
 async def test_server_message_history_frontend_tool_output():

@@ -178,6 +178,14 @@ with extra steps; let it finish on the previous version before upgrading. Withou
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
 
+With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+streamed response the handlers reject makes another attempt instead of being accepted, which adds
+steps to the run. A task already in flight across the upgrade keeps accepting such a response, with
+the warning it gave then, once it has recorded a step after the response, so it resumes with the
+steps it recorded; a task that starts after the upgrade, or that stopped right after the response,
+makes the other attempt. Let a task that streams with such a `ModelFallback` reach its next step on
+the previous version before upgrading.
+
 Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
 requires approval or is external to a capability that resolves deferred tool calls, such as
 `HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
@@ -189,6 +197,11 @@ with a different step sequence: let them finish on the previous version before u
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or
   dynamic toolset needs a unique `id`; `Agent(...)` raises a `UserError` otherwise. Don't rename
   either once deployed: in-flight tasks re-run the steps whose names changed.
+- A tool call that a replay reaches with different arguments than the call its saved step recorded, for
+  example after a code change or when a Code Mode snippet takes another branch, fails the run with
+  `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
+  the call's arguments as the model or the snippet sent them, before defaults are filled in, so adding an optional
+  parameter or changing a default doesn't fail in-flight tasks.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.
@@ -270,9 +283,16 @@ step names, so let in-flight tasks finish on the previous version before deployi
 ## Parallel execution
 
 Tool calls run sequentially by default. Pass `parallel_execution_mode='parallel_ordered_events'` to
-run them concurrently; plain `'parallel'` is not supported. Stay sequential if a capability hook
-such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
-reorder concurrent calls of the same tool on replay.
+run them concurrently; plain `'parallel'` is not supported. Each tool call then names its steps after
+its own unit (`<step>.unit-<hash>`), so concurrent calls' steps are numbered apart and replay to their
+own checkpoints whatever order they start in. Changing which tool calls run concurrently changes their
+step names, so let in-flight tasks finish before deploying such a change. Output tools and
+`durable=False` tools aren't scoped that way, so in a task they run one at a time, as do the calls a
+tool makes itself, such as `CodeMode`'s.
+Only the steps Pydantic AI manages inside the tool call are scoped to it: a step made with the engine's
+SDK directly needs a call-specific name. Stay sequential if another capability's
+`wrap_tool_execute` awaits and records a durable step before it calls `handler`: that step is named
+as usual, so concurrent calls can reach it in a different order on replay.
 
 Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
 suspension ends the run, which would cancel background tasks and lose their results.
@@ -285,9 +305,10 @@ its own step, served from its checkpoint on replay, while the `run_code` body it
 ## Migrating from `pydantic-ai-absurd`
 
 Import `AbsurdDurability` and `AbsurdParallelExecutionMode` from `pydantic_ai_harness.absurd`
-instead of `pydantic_ai_absurd`. Step names and checkpoint payloads match
-[`pydantic-ai-absurd`](https://github.com/Kludex/pydantic-ai-absurd) 0.8, so tasks in flight during
-the switch resume without repeating work. A toolset without an `id` now needs one, and adding it
+instead of `pydantic_ai_absurd`. Tasks in flight during the switch from
+[`pydantic-ai-absurd`](https://github.com/Kludex/pydantic-ai-absurd) 0.8 resume without repeating work: step
+names match, and its checkpoints replay as they are. New tool steps also store a hash of the call's arguments, so
+downgrading while a task is in flight isn't supported. A toolset without an `id` now needs one, and adding it
 re-runs that toolset's steps in tasks in flight. `AbsurdAgent`, `AbsurdModel`,
 `AbsurdFunctionToolset`, and `AbsurdMCPToolset` are not ported; move to the capability first.
 

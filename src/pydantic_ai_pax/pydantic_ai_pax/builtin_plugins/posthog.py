@@ -31,21 +31,21 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.posthog import PostHog
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import (
+    checkbox,
+    choose_sign_in,
+    read_only_row,
+    server_instructions_row,
+)
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn, http_client
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import (
-    is_signed_in,
-    sign_in_now,
-    sign_in_subcommands,
-    status as sign_in_status,
-    warn_if_signed_out,
-)
+from pydantic_ai_pax.plugins.sign_in import sign_in_subcommands, status as sign_in_status, warn_if_signed_out
 
 KEY_NAME = 'POSTHOG_PERSONAL_API_KEY'
 """The `/keys` label for a new key: harness `PostHog`'s documented variable name, used as a label only."""
@@ -82,7 +82,6 @@ FEATURE_GROUPS = (
 _RequestT = TypeVar('_RequestT', httpx.Request, httpx2.Request)
 _GROUP = re.compile(r'[a-z][a-z0-9_]*')
 _ID = re.compile(r'[A-Za-z0-9-]+')
-_LOOPBACK = ('localhost', '127.0.0.1', '::1')
 
 
 class PostHogSettings(BaseModel):
@@ -107,7 +106,7 @@ class PostHogSettings(BaseModel):
     @classmethod
     def _endpoint(cls, url: str) -> str:
         parts = urlsplit(url)
-        local = parts.scheme == 'http' and parts.hostname in _LOOPBACK
+        local = parts.scheme == 'http' and parts.hostname in LOOPBACK_HOSTS
         # `?` and `#` are rejected even when empty: the feature filter is appended as the query string.
         if not (parts.scheme == 'https' or local) or not parts.hostname or '?' in url or '#' in url:
             raise ValueError('Use an https:// URL (http:// only for localhost) with no query string.')
@@ -135,6 +134,8 @@ class PostHogSettings(BaseModel):
 
 
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
+_BROWSER = OAuthSignIn(name=TOKENS, service='PostHog', setup='/posthog login', url=US_URL)
+"""The browser sign-in for the US endpoint; `browser` points it at the one the settings pick."""
 
 
 def saved_key() -> KeyReference | None:
@@ -169,9 +170,12 @@ def _bearer() -> str:
 class PostHogPlugin(Plugin[PostHogSettings]):
     """`PostHog` from the saved settings, with a settings menu and `/posthog`."""
 
+    credentials = (_KEY_SLOT, _BROWSER)
+
     def __init__(self, host: PluginHost[None], settings: PostHogSettings) -> None:
         super().__init__(host, settings)
-        self._oauth_for_run = browser(settings).for_run(
+        # The browser sign-in's capability, checked per run so signing in applies to the next prompt.
+        self.for_run = browser(settings).for_run(
             lambda mcp_client: PostHog[None](
                 defer_loading=True, client=mcp_client, include_instructions=self.settings.include_instructions
             )
@@ -205,15 +209,11 @@ class PostHogPlugin(Plugin[PostHogSettings]):
             ),
         )
 
-    async def for_run(self, ctx: RunContext[None]) -> PostHog[None] | None:
-        """The browser sign-in's capability, checked per run so signing in applies to the next prompt."""
-        return await self._oauth_for_run(ctx)
-
     def settings_menu(self) -> SettingsMenu:
         source = PostHogSource(self.host)
         return SettingsMenu(
             source=source,
-            actions={_KEY.key: source.pick_key, _AUTH.key: source.pick_auth, _FEATURES.key: source.pick_features},
+            actions={_KEY.key: pick_key, _AUTH.key: source.pick_auth, _FEATURES.key: source.pick_features},
         )
 
     async def on_session_start(self, event: SessionStart) -> None:
@@ -228,9 +228,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
 def browser(settings: PostHogSettings) -> OAuthSignIn:
     """The browser sign-in for the endpoint `settings` describe; its tokens are the `mcp-posthog_plugin` credential."""
-    return OAuthSignIn(
-        name=TOKENS, service='PostHog', setup='/posthog login', url=_url(settings), headers=_headers(settings)
-    )
+    return replace(_BROWSER, url=_url(settings), headers=_headers(settings))
 
 
 def client(settings: PostHogSettings) -> Client[StreamableHttpTransport]:
@@ -258,6 +256,14 @@ def _headers(settings: PostHogSettings) -> dict[str, str]:
     if settings.organization_id is not None:
         headers['x-posthog-organization-id'] = settings.organization_id
     return headers
+
+
+pick_key = _KEY_SLOT.pick_action(
+    label=KEY_LABEL,
+    chosen=lambda key: f'PostHog connects with {key.name} from /keys.',
+    unchanged=['PostHog key unchanged.'],
+)
+"""The API key row: pick a saved key or save a new one in `/keys`; only its name is remembered."""
 
 
 def _usable_key() -> KeyReference | str:
@@ -326,15 +332,7 @@ _ROWS = (
         choices=(US_URL, EU_URL),
         choice_labels={US_URL: 'US cloud (mcp.posthog.com)', EU_URL: 'EU cloud (mcp-eu.posthog.com)'},
     ),
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only asks PostHog to drop every tool that makes changes, such as editing feature flags.',
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
-    ),
+    read_only_row('Read-only asks PostHog to drop every tool that makes changes, such as editing feature flags.'),
     _FEATURES,
     FieldRow(
         key='mode',
@@ -360,15 +358,7 @@ _ROWS = (
         description='Pin requests to one organization. Empty lets the agent switch organizations.',
         default='(not set)',
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the PostHog server's own instructions reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
+    server_instructions_row("Whether the PostHog server's own instructions reach the agent."),
 )
 
 
@@ -390,46 +380,27 @@ class PostHogSource(ModelFieldSource[PostHogSettings]):
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
         if row.key == 'key':
-            try:
-                reference = saved_key()
-            except UserError:
-                return '(invalid)'
-            return '(none)' if reference is None else reference.name
+            return _KEY_SLOT.display(unset='(none)', invalid='(invalid)')
         if row.key == 'features':
             return ','.join(self.settings.features) if self.settings.features else 'every group'
         return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
+        """Restore one option's default, or forget the chosen key."""
         if row.key == 'key':
-            return 'The API key has no default: choose another one, or delete keys in /keys.'
+            _KEY_SLOT.clear()
+            return 'PostHog no longer uses a /keys entry; choose one again, or sign in through the browser.'
         return super().reset(row)
-
-    async def pick_key(self, dialogs: Dialogs) -> list[str]:
-        """The API key row: pick a saved key or save a new one in `/keys`; only its name is remembered."""
-        try:
-            reference = await _KEY_SLOT.choose(dialogs, label=KEY_LABEL)
-            if reference is None:
-                return ['PostHog key unchanged.']
-        except (ValueError, UserError) as exc:
-            return [str(exc)]
-        return [f'PostHog connects with {reference.name} from /keys.']
 
     async def pick_auth(self, dialogs: Dialogs) -> list[str]:
         """The Sign-in row: choosing the browser signs in now, behind a waiting screen, unless a sign-in is stored."""
-        picked = await dialogs.choose(
-            title=f'Choose {_AUTH.label}',
-            options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-            current=self.settings.auth,
+        return await choose_sign_in(
+            dialogs,
+            self,
+            _AUTH,
+            lambda picked: browser(self.settings) if picked == 'browser' else None,
             description=_AUTH.description,
         )
-        if picked is None:
-            return []
-        saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
-        method = browser(self.settings)
-        if picked != 'browser' or await is_signed_in(method):
-            return [saved]
-        return [saved, await sign_in_now(method, dialogs)]
 
     async def pick_features(self, dialogs: Dialogs) -> list[str]:
         """The Feature groups row: each pick toggles a group and saves it, until Done, every group, or backing out."""
@@ -462,12 +433,10 @@ def feature_options(selected: list[str] | None) -> list[Option]:
     chosen = set(selected or ())
     every = Option(
         value=EVERY_GROUP,
-        label=f'{"[x]" if selected is None else "[ ]"} every group (no filter)',
+        label=checkbox(selected is None, 'every group (no filter)'),
         description='Offer every group, and close the list.',
     )
-    groups = [
-        Option(value=group, label=f'{"[x]" if group in chosen else "[ ]"} {group}') for group in _listed(selected)
-    ]
+    groups = [Option(value=group, label=checkbox(group in chosen, group)) for group in _listed(selected)]
     done = Option(value=DONE, label='Done', description='Close the list. Each toggle was saved as you made it.')
     return [every, *groups, done]
 
