@@ -487,7 +487,7 @@ class Remote(AbstractCapability[None]):
         self.models: list[AbstractModel] = []
         self.conversation_ids: list[str | None] = []
 
-    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         self.models.append(ctx.model)
         self.conversation_ids.append(ctx.conversation_id)
         return self.backend
