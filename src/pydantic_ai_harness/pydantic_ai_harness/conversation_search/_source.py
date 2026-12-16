@@ -148,7 +148,12 @@ class RunScope:
     """What a `RunScopedHistorySource` returns for one search: the source to search, and a note for the model."""
 
     source: HistorySource | SearchableHistorySource
-    """The source narrowed to the searching run, such as to its agent's own history."""
+    """The source narrowed to the searching run, such as to its agent's own history.
+
+    It must be the same kind of source as the one `for_run` is called on: searchable if that one is, a plain
+    `HistorySource` if not. The tool's description and its scan options are chosen from the outer source when the
+    toolset is built.
+    """
 
     notice: str | None = None
     """Shown at the top of the search result, such as that this run's history is not being recorded."""
