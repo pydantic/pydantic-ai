@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Annotated, Literal, Union
+from typing import Annotated, ClassVar, Literal, Union
 
 from opentelemetry.trace import Span, Status, StatusCode
 from pydantic import BaseModel, Field, create_model
@@ -15,6 +15,7 @@ from pydantic_ai._instrumentation import record_uncaught_errors
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CapabilityState,
     ModelSelection,
     ModelSelector,
     durable_operation,
@@ -39,6 +40,14 @@ class ModelChoice:
 
     description: str
     """When the router should select this choice."""
+
+
+@dataclass
+class _Routing:
+    """What a run's router has picked."""
+
+    choice: str | None = None
+    """The choice `once` mode picked for this run."""
 
 
 class _Route(BaseModel):
@@ -87,8 +96,11 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
 
     _router_agent: Agent[None, _Route] = field(init=False, repr=False, compare=False)
     _run_ctx: RunContext[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    _cached_choice: str | None = field(default=None, init=False, repr=False, compare=False)
     _router_error: UserError | None = field(default=None, init=False, repr=False, compare=False)
+
+    # Only the model selector reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _routing: ClassVar[CapabilityState[_Routing]] = CapabilityState(_Routing)
 
     def __post_init__(self) -> None:
         """Validate the routing menu and build the internal router agent."""
@@ -134,8 +146,14 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
         return create_model('ModelRoute', __base__=_Route, choice=(choice_type, ...))
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ModelRouter[AgentDepsT]:
-        """Return a run-scoped router with its own selection cache."""
-        return replace_no_init(self, _run_ctx=None, _cached_choice=None)
+        """Return a run-scoped router, which `before_run` gives the run's context.
+
+        The model selector gets a `ModelSelectionContext`, which doesn't carry the run's context, so it reaches the
+        run, and the choice `once` mode keeps in per-run capability state, through the context this copy holds. The
+        agent-level instance never gets one, which is how the selector tells Pydantic AI's bootstrap selection from
+        the run's own.
+        """
+        return replace_no_init(self, _run_ctx=None)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Keep the run's context, whose capability registry is seeded by now, for the router request."""
@@ -154,8 +172,9 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
             # history ending in a response, when a run resumes with tool calls still to run: by the
             # run-scoped call, their results are the request being routed.
             return self.choices[self.default].model
-        if self.mode == 'once' and self._cached_choice is not None:
-            return self.choices[self._cached_choice].model
+        routing = self._routing(run_ctx)
+        if self.mode == 'once' and routing.choice is not None:
+            return self.choices[routing.choice].model
 
         # The router's exception message can carry request content, so it follows `include_content`.
         with (
@@ -191,7 +210,7 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
             _record(span, attributes, picked, fallback_reason)
 
         if self.mode == 'once':
-            self._cached_choice = picked
+            routing.choice = picked
         return self.choices[picked].model
 
     def _accept(self, candidate: str | None, probability: float | None) -> tuple[str, str]:

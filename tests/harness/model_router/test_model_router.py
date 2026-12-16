@@ -28,6 +28,7 @@ from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.model_router import ModelChoice, ModelRouter
 from tests.conftest import IsDatetime, IsInstance, IsStr
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import agent_run_names
 
@@ -523,6 +524,63 @@ class TestModelRouter:
         span = next(span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'model_router.select')
         assert span['attributes']['model_router.fallback_reason'] == 'error'
         assert span['attributes']['model_router.error.type'] == 'RuntimeError'
+
+    async def test_once_choice_survives_a_durable_recovery(self) -> None:
+        """A recovery replays the journaled routing, and `once` mode keeps that choice for the steps it runs again.
+
+        The run is cut off after its tool call. The recovered run asks the router nothing more: the choice the
+        replayed routing put in the run's state picks the model for the step after the tool call.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        router_calls = 0
+        tool_runs = 0
+
+        def route(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal router_calls
+            router_calls += 1
+            choice = 'fast' if router_calls == 1 else 'capable'
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'choice': choice})])
+
+        def fast(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[ToolCallPart('lookup', {})])
+            return ModelResponse(parts=[TextPart('fast finished')])
+
+        fast_model = FunctionModel(fast)
+
+        async def run() -> str:
+            router = ModelRouter[None](
+                choices={
+                    'fast': ModelChoice(fast_model, 'Use for lookups.'),
+                    'capable': ModelChoice(_answer_model('capable'), 'Use for hard work.'),
+                },
+                router_model=FunctionModel(route),
+                default='fast',
+            )
+            agent = Agent(
+                fast_model, name='parent', deps_type=type(None), capabilities=[router, JournalDurability(journal)]
+            )
+
+            @agent.tool_plain
+            def lookup() -> str:
+                nonlocal tool_runs
+                tool_runs += 1
+                return 'new information'
+
+            return (await agent.run('Research this')).output
+
+        assert await run() == 'fast finished'
+        assert (router_calls, tool_runs) == (1, 1)
+
+        # Lose everything journaled after the tool call, as a worker that crashed right after it would.
+        keys = list(journal)
+        [lookup_call] = [key for key in keys if key[0].endswith('call_tool:lookup')]
+        for key in keys[keys.index(lookup_call) + 1 :]:
+            del journal[key]
+
+        assert await run() == 'fast finished'
+        # The routing and the tool call came from the journal, and the step after them reused the routed choice.
+        assert (router_calls, tool_runs) == (1, 1)
 
     async def test_the_router_run_follows_the_parent_instrumentation(self, capfire: CaptureLogfire) -> None:
         instrumented = Agent(name='parent', capabilities=[_router(_router_model('fast')), Instrumentation()])
