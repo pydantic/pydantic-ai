@@ -497,7 +497,8 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
   (such as `Memory`'s `MemorySnapshotPart`): the harness strategies keep the latest part of each key,
   chosen by core's rule, and core adds it back after any other compaction, provider-native included. A
-  `MemorySnapshotPart` stored without a policy keeps the latest one of its scope.
+  `MemorySnapshotPart` stored by an earlier release, without that policy, is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
