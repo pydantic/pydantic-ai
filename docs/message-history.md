@@ -792,12 +792,19 @@ _(This example is complete, it can be run "as is")_
 
     A tool return also records its URL-based and [`UploadedFile`][pydantic_ai.messages.UploadedFile] items
     under `content_file_digests`, the record versions before `file_positions` read, so history you save
-    now loads with its files in those versions too.
+    now loads with its files in those versions too. Older readers ignore positions, so they can also
+    mistake a mapping for a file if both have the same JSON representation in the same result.
 
     History saved by an earlier version has no `file_positions`. One saved with `content_file_digests`
     reconstructs the items its record names, which it identifies by their saved form: such an item edited in
-    the stored JSON directly no longer matches its record, and loads as a mapping. Load the history and save it
-    again, and it lists its file positions. One saved before records existed has neither. In it, a mapping shaped like a URL-based
+    the stored JSON directly no longer matches its record, and loads as a mapping.
+
+    If a tool returned both an uploaded file and a mapping that serialized identically, the digest alone
+    can't tell which was the file. Both can load as files. Loading and saving the history again cannot
+    recover the distinction. To preserve it, rebuild that result from the original typed data and save
+    it with `file_positions`. Without the original typed data, the distinction is lost.
+
+    History saved before records existed has neither key. In it, a mapping shaped like a URL-based
     item is reconstructed only as an HTTP(S) URL with `force_download` reset, and only when it carries
     `media_type`. A mapping shaped like an uploaded file or a non-HTTP URL stays a mapping, and so do
     the uploaded files and non-HTTP URLs your tools returned before the upgrade. If that history's
@@ -812,7 +819,7 @@ _(This example is complete, it can be run "as is")_
     Every tool return saved now lists `file_positions`, an empty list if it holds no files, so only history
     from an earlier version goes without. When loading such history reconstructs a file, by its record or by
     its shape, the load warns once with a `PydanticAIDeprecationWarning`: in v3, the output of a tool return
-    without `file_positions` will load as data. To migrate saved history, load it and save it again:
+    without `file_positions` will load as data. For unambiguous history, load it and save it again:
 
     ```python {title="migrate_history.py"}
     from pydantic_ai import ModelMessagesTypeAdapter
