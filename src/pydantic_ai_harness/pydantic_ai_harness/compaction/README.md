@@ -61,9 +61,8 @@ flowchart TB
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` updates the persisted run history and replaces the current request view,
-discarding earlier request-only edits even when it has nothing to shorten. List request-only
-injectors such as `Memory` after it so they apply to the clamped request.
+`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their
+request-only edits, and the same messages in the persisted run history.
 
 ## Searching compacted history
 
@@ -530,10 +529,12 @@ It clamps two kinds of part in each `ModelResponse`:
 - **Tool-call args** (`ToolCallPart`), when `clamp_tool_call_args=True` (the default), such as a
   runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid
   function arguments; the call already executed, so only the history copy shrinks. Set
-  `clamp_tool_call_args=False` to clamp response text only. Core's framework-typed `search_tools`
-  and `load_capability` calls are never clamped: their typed args are validated when persisted
-  history is restored (for example a `StepPersistence` resume), which the `_clamped` object would
-  fail.
+  `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
+  `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when
+  persisted history is restored (for example a `StepPersistence` resume), which the `_clamped`
+  object would fail: each long string in them is clamped. Args that aren't a JSON object, such as
+  a call cut off mid-stream, are cut as one raw string, and valid args that would still be
+  oversized are left as they are.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for
@@ -672,15 +673,17 @@ updated; with `incremental=False` it is re-summarized with the steps. `receipts=
 
 Up to `judge_concurrency` (default 8) judge requests run at once. Judgements are remembered on the
 instance by task and step content, so a later compaction with the same task judges only new steps.
-`judge_capabilities` attaches capabilities to the internal judge agent (like `SummarizingCompaction`'s
-`summarization_capabilities`); the outer agent's capabilities do not run on judge requests, and because
-the judge agent is built once at construction, changing `judge_capabilities` afterward has no
-effect. A compaction's judge requests count as one request against a `UsageLimits` request limit,
-checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
-against token and cost limits. Like `SummarizingCompaction`, it declines an automatic compaction (any reason but `'manual'` or `'context_overflow'`)
-whose judge or summary request would leave no request after the one it precedes under
-`request_limit`, recording `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
-slow judge model it can take minutes.
+`judge_capabilities` attaches capabilities to the internal judge agent (like
+`SummarizingCompaction`'s `summarization_capabilities`); the outer agent's capabilities do not run
+on judge requests, and because the judge agent is built once at construction, changing
+`judge_capabilities` afterward has no effect. A compaction's judge requests count as one request
+against a `UsageLimits` request limit, checked before any is sent, plus each further request a judge
+makes, such as a retry, once it's made; their tokens are the compaction's usage, added to run usage
+and checked against token and cost limits. Like `SummarizingCompaction`, it declines an automatic
+compaction (any reason but `'manual'` or `'context_overflow'`) whose judge or summary request would
+leave no request after the one it precedes under `request_limit`, recording
+`compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests,
+so with a slow judge model it can take minutes.
 
 Its failures follow `SummarizingCompaction`'s: a judge or summary error on a `'manual'` compaction
 raises, and on any other reason is recorded as `compaction.skipped='summary_failed'` with

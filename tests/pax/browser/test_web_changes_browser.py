@@ -19,7 +19,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.file_system import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_pax.builtin_plugins.web import changes as changes_module
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
-from tests.pax.browser.conftest import Serve
+from tests.pax.browser.conftest import Serve, open_session
 from tests.pax.test_web import TOKEN
 from tests.pax.test_web_sessions import Fleet
 
@@ -38,6 +38,8 @@ TURNS: dict[str, list[tuple[str, dict[str, str]]]] = {
 """The issue's repro: each prompt, and the file tool calls its model makes."""
 HOLD = 'run a long shell command'
 """A prompt whose turn runs until the test releases it, as a long shell command's does."""
+FOLDS = {'left': 'Browser Fold Left', 'right': 'Browser Fold Right'}
+"""Two more sessions, each in a folder of its own, by folder and title."""
 
 
 async def file_turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -100,15 +102,19 @@ def changes_ui(tmp_path_factory: pytest.TempPathFactory, serve: Serve) -> Iterat
         patch.setenv('XDG_STATE_HOME', str(root / 'state'))
         patch.setattr(models, 'ALLOW_MODEL_REQUESTS', False)
         released = threading.Event()
-        agents = {'work': file_writer(root / 'work', released), 'home': Agent(TestModel(call_tools=[]))}
+        agents = {name: file_writer(root / name, released) for name in ('work', *FOLDS)} | {
+            'home': Agent(TestModel(call_tools=[]))
+        }
         fleet = Fleet(root=root, portal=portal, agents=agents)
         try:
             other = fleet.service.default().id
             session = fleet.new('work')
-            # Saved, so it can be renamed.
-            saved: list[ModelMessage] = []
-            portal.call(fleet.runtimes['work'].session.commit_messages, saved)
-            assert fleet.post(f'/api/sessions/{session}/rename', {'title': 'Browser Changes'}).status_code == 204
+            for name, title in (('work', 'Browser Changes'), *FOLDS.items()):
+                conversation = session if name == 'work' else fleet.new(name)
+                # Saved, so it can be renamed.
+                saved: list[ModelMessage] = []
+                portal.call(fleet.runtimes[name].session.commit_messages, saved)
+                assert fleet.post(f'/api/sessions/{conversation}/rename', {'title': title}).status_code == 204
             with serve(fleet) as url:
                 yield ChangesUI(url=url, session=session, released=released, other=other)
         finally:
@@ -233,9 +239,7 @@ async def post(page: Page, path: str, body: dict[str, str]) -> None:
 
 async def show_changes_session(page: Page, changes_ui: ChangesUI) -> None:
     await page.goto(f'{changes_ui.url}/?token={TOKEN}')
-    await page.locator('.sidebar').get_by_text('Browser Changes', exact=True).click()
-    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Changes')
-    await expect(page.get_by_role('combobox', name='Message Pax')).to_be_enabled()
+    await open_session(page, 'Browser Changes')
 
 
 async def test_a_tab_hidden_while_it_waits_for_a_frame_shows_what_arrives(page: Page, changes_ui: ChangesUI) -> None:
@@ -269,3 +273,32 @@ async def test_a_session_saving_in_another_folder_does_not_ask_for_these_changes
         await post(page, f'/api/sessions/{changes_ui.other}/input', {'text': 'save a turn elsewhere'})
     await page.wait_for_load_state('networkidle')
     assert asked == []
+
+    # Nor does renaming a session, which saves no turn.
+    async with page.expect_request(lambda request: '/api/sessions?' in request.url):
+        await post(page, f'/api/sessions/{changes_ui.other}/rename', {'title': 'Renamed elsewhere'})
+    await expect(page.locator('.sidebar').get_by_text('Renamed elsewhere', exact=True)).to_be_visible()
+    await page.wait_for_load_state('networkidle')
+    assert asked == []
+
+
+async def test_a_file_folded_in_one_session_follows_its_size_in_another(page: Page, changes_ui: ChangesUI) -> None:
+    await page.goto(f'{changes_ui.url}/?token={TOKEN}')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    for title in FOLDS.values():
+        await open_session(page, title)
+        await composer.fill(FIRST)
+        await composer.press('Enter')
+        await expect(page.locator('.markdown:visible').filter(has_text='Done')).to_have_count(1)
+        await expect(page.locator('.topbar-status .activity')).to_have_text('ready')
+    await page.get_by_role('button', name=re.compile(r'^Changes')).click()
+    panel = page.get_by_role('complementary', name='Changes')
+    await panel.get_by_role('tab', name='This session').click()
+    head = panel.locator('.changes-file-head').filter(has_text='a.py')
+    await head.click()
+    await expect(head).to_have_attribute('aria-expanded', 'false')
+
+    await open_session(page, FOLDS['left'])
+    files = panel.get_by_role('list', name='Changed files').get_by_role('listitem')
+    await expect(files).to_have_text(['Aa.py+2 −0', 'Ab.py+2 −0'])
+    await expect(head).to_have_attribute('aria-expanded', 'true')

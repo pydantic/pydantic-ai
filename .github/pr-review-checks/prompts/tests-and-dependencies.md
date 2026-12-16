@@ -23,7 +23,7 @@ CI already fails `tests/cost_guards.py` violations, orphan or partly played cass
 - A new `git`, `url` or `path` source, unless it pins a full commit SHA of a Pydantic repository.
 - The global `exclude-newer` removed or raised, an `exclude-newer-package` entry set to `false` for a package Pydantic does not publish, or a new cutoff with no reason comment.
 - In an npm lockfile, a `resolved` URL outside `registry.npmjs.org`, a missing `integrity`, or a `git+`, `file:` or tarball specifier.
-- A changed `.github/aw/actions-lock.json` with no workflow change, or a pin that is not a full commit SHA.
+- A changed `.github/aw/actions-lock.json` or `.github/workflows/actions.lock` with no workflow change, or a pin that is not a full commit SHA.
 
 ### `medium`: everything else this check covers
 

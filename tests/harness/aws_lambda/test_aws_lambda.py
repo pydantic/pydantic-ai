@@ -780,6 +780,7 @@ class TestBinding:
         """
         spec = AWSLambdaDurability.engine_spec
         assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+        assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
     def test_binding_does_not_mutate_the_template_capability(self) -> None:
         capability = AWSLambdaDurability()

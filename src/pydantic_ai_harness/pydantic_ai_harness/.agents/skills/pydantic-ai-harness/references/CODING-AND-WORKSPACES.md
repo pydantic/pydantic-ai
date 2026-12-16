@@ -119,7 +119,10 @@ the type is `Autonomy`),
 `unrestricted_filesystem=False` (`True` sets `FileSystem(root_dir='/', read_only_patterns=[])`),
 `repo_context=True` (`RepoContext` walking up to the repository root and surfacing nested instruction
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
-`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True` (pass a
+`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
+the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
+authority is offered as data through `list_skills`/`load_skill`; pass a `Skills` to use it in place of the bundled one, or
+`False` to leave it out; an explicit `Skills` with the same ID takes precedence), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
@@ -766,6 +769,8 @@ RepoContext()  # loads the ancestors up to the nearest `.git` too
 (`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
 `home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
+`exclude_files` names workspace files the walk-up and nested traversal skip (after symlinks), such as a home's
+`.claude/CLAUDE.md` that the application loads as a user-global file instead.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of
 trusted instructions, not `/` or all of home; repository links can select readable
