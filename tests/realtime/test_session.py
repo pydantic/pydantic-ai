@@ -11368,28 +11368,6 @@ async def test_runs_started_by_realtime_setup_hooks_are_for_the_session_user_not
     assert sorted(seen) == [('capability for_run', 'alice'), ('toolset for_run', 'alice')]
 
 
-async def test_realtime_for_run_sees_root_capability() -> None:
-    """A capability's `for_run` sees the session's root capability, holding its siblings, as in a run."""
-    siblings: list[list[AbstractCapability[object]]] = []
-
-    @dataclass
-    class InspectCapability(AbstractCapability[object]):
-        async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-            assert ctx.root_capability is not None
-            registered: list[AbstractCapability[object]] = []
-            ctx.root_capability.apply(registered.append)
-            siblings.append([capability for capability in registered if isinstance(capability, InspectCapability)])
-            return self
-
-    first, second = InspectCapability(), InspectCapability()
-    agent: Agent[object, str] = Agent(capabilities=[first, second])
-    conn = FakeRealtimeConnection([ResponseDone()])
-    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
-        _ = [e async for e in session]
-
-    assert [[id(capability) for capability in seen] for seen in siblings] == [[id(first), id(second)]] * 2
-
-
 async def test_realtime_event_listeners_start_runs_as_the_session_user_not_the_consumers() -> None:
     """`on_event` and `wrap_run_event_stream` run as the consumer iterates the session; they act for the session's user."""
     seen: list[tuple[str, str | None]] = []

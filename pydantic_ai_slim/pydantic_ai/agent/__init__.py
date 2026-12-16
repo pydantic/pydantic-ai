@@ -4798,9 +4798,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Realtime keeps its own surroundings: no `InstrumentedModel` unwrap, once-only model settings
         # (below), and the `_keep_native` drop plus the shared native ↔ local-tool swap (below). Keep
         # this in sync with the `iter` call site.
-        # The tree before `for_run`, so a `for_run` can inspect its siblings, as `iter` sets it in
-        # `_select_pre_run_workspace`.
-        _, _, run_context.root_capability = _compose_run_capabilities([base_capability], extra_capabilities)
         # `for_run` hooks a session's setup runs start nested runs as the session's user, as for a classic run.
         with _run_user.bind_user_id(user_id):
             resolved_caps = await self._resolve_run_capabilities(

@@ -529,8 +529,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     Capability implementations can use this to validate per-run additions
     (e.g. detect runtime-added capabilities that require worker registration).
 
-    In a capability's `for_run`, it's the run's tree before `for_run`: what a `for_run` or a capability
-    function returns isn't in it yet.
+    In a capability's `for_run` during an agent run, it's the run's tree before `for_run`: what a `for_run`
+    or a capability function returns isn't in it yet.
 
     Not part of the Temporal activity-boundary serialization (capabilities
     don't round-trip), but populated on the activity side from the bound
