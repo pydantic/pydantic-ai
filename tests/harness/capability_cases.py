@@ -1934,13 +1934,14 @@ CASES: dict[str, CapabilityCase] = {
         # Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS cell
         # is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records
         # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns, and AWS Lambda
-        # in its step, whose checkpoint a recovery returns.
+        # and Absurd in their step, whose checkpoint a recovery returns.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
         # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
         # run's model as `model.unprompted_request`, numbering each one after the first.
         durable_steps=DurableSteps(
             prefect=('Call Tool: browse_web',),
             aws_lambda=('function_toolset__browser_use.call_tool:browse_web',),
+            absurd=('function_toolset__browser_use.call_tool:browse_web',),
             requests=('model.unprompted_request', 'model.unprompted_request.2'),
         ),
     ),
