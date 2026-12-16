@@ -35,6 +35,7 @@ from pydantic_ai._framing import lookalike_frame_note
 from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import (
+    Authority,
     CapabilityPart,
     CapabilitySource,
     DataCapabilityPart,
@@ -198,11 +199,12 @@ A description of purr.
     assert describer.calls == 2
 
 
-async def test_files_from_a_none_authority_capabilitys_tool_are_described_as_its_data():
-    """A `'none'` capability's tool files reach the hook as that capability's content, not as a user prompt.
+@pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+async def test_files_from_a_capabilitys_tool_are_described_at_its_authority(authority: Authority):
+    """At `'none'` the file is described inside the capability's data frame, and history keeps the file in the capability content part.
 
-    The description takes the file's place inside that content, so the model still reads it as the capability's data,
-    and the history keeps the file.
+    At `'user'` and `'operator'` the content stays an ordinary user prompt (unchanged behavior) and the file is
+    described there.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -222,32 +224,42 @@ async def test_files_from_a_none_authority_capabilitys_tool_are_described_as_its
         FunctionModel(model, profile=ModelProfile(supports_image_input=False)),
         capabilities=[
             FileUnderstanding(fallback_subagent_model=FunctionModel(describer)),
-            Capability[object](id='plugin', tools=[take_screenshot]).with_authority('none'),
+            Capability[object](id='plugin', tools=[take_screenshot]).with_authority(authority),
         ],
     )
     result = await agent.run('Take a screenshot')
 
     assert describer.calls == 1
-    assert [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)] == snapshot(
-        [
-            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+    sent = [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)]
+    history = result.all_messages()[-2].parts
+    if authority == 'none':
+        assert sent == snapshot(
             [
-                TextContent(content='<capability_content>\n'),
-                TextContent(
-                    content="""\
+                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                [
+                    TextContent(content='<capability_content>\n'),
+                    TextContent(
+                        content="""\
 -----BEGIN FILE id="shot" type="text/plain"-----
 A description of shot.
 -----END FILE id="shot"-----\
 """
-                ),
-                TextContent(content='\n</capability_content>'),
-            ],
+                    ),
+                    TextContent(content='\n</capability_content>'),
+                ],
+            ]
+        )
+        [kept] = [part for part in history if isinstance(part, CapabilityPart)]
+        assert kept.kind == 'pydantic_ai.capability_content'
+        assert kept.source == CapabilitySource('plugin', authority='none')
+        assert kept.model_content() == [image]
+    else:
+        assert sent == [
+            ['-----BEGIN FILE id="shot" type="text/plain"-----\nA description of shot.\n-----END FILE id="shot"-----']
         ]
-    )
-    [kept] = [part for part in result.all_messages()[-2].parts if isinstance(part, CapabilityPart)]
-    assert kept.kind == 'pydantic_ai.capability_content'
-    assert kept.source == CapabilitySource('plugin', authority='none')
-    assert kept.model_content() == [image]
+        assert not any(isinstance(part, CapabilityPart) for part in history)
+        [original] = [part for part in history if isinstance(part, UserPromptPart)]
+        assert original.content == [image]
 
 
 @dataclass(kw_only=True)
