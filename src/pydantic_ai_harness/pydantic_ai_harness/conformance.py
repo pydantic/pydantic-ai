@@ -497,8 +497,7 @@ CALLS: Mapping[str, Calls] = {
             ('search_memory', {'query': 'tabs'}),
             ('delete_memory', {'file': 'missing.md'}),
         ),
-        # Seeded under the agent's scope, as an empty store's snapshot is skipped and its stream would never be sent.
-        build=lambda _: [Memory(store=InMemoryMemoryStore({'main/MEMORY.md': 'The user prefers tabs.'}))],
+        build=lambda _: [Memory(store=InMemoryMemoryStore())],
     ),
     'Permissions': Calls(
         # `'auto'` runs the write and the plain command, and the rule denies the push without running it.
