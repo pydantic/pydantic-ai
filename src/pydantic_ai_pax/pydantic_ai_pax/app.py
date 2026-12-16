@@ -22,7 +22,7 @@ from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
+from pydantic_ai_pax.config.project_settings import ProjectSettings, opened_project, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loads_after_trust, pending_variables, untrusted_notice
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
@@ -533,20 +533,15 @@ async def _start_session(
     # Apply launch options first, so plugins start with the conversation they name. The browser waits for
     # plugins, whose models may name its sessions, and until it picks one, telemetry has no session to assign.
     browse = resume == ''
-    restored = bool(resume)
-    notice = ''
-    if not browse and (resume is not None or session_id is not None):
-        notice = await shell.sessions.start(
-            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
-        )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh, before=before)
-        _report_project_plugins(shell.loader, console)
-        _report_own_plugins(shell.loader, console)
-        await _serve_again(shell.loader, web, console=console)
-        # Now that observability has subscribed, renderers have loaded, and plugins can hear startup events.
-        await shell.sessions.finish_start()
-        if restored:
+        async with shell.sessions.launching(
+            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork
+        ) as notice:
+            await shell.loader.load_all(fresh=fresh, before=before)
+            _report_project_plugins(shell.loader, console)
+            _report_own_plugins(shell.loader, console)
+            await _serve_again(shell.loader, web, console=console)
+        if resume:
             await shell.sessions.show_resumed()
         if browse:
             notice = await shell.sessions.start(resume='', resume_from=resume_from, session_id=session_id, fork=fork)
@@ -627,7 +622,7 @@ def _reload_shell(
             usage_limits=usage_limits,
             console=console,
             settings=settings,
-            store=SettingsStore(shell.context.store.path),
+            store=SettingsStore(shell.context.store.path, typed_paths=shell.context.store.typed_paths),
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),
@@ -697,10 +692,8 @@ def _opener(
     launched_in, launch_project = Path(shell.session.workspace), shell.context.project
 
     def build(directory: Path | None) -> SessionRuntime[DepsT, OutputT]:
-        project = (
-            with_current_approvals(launch_project, store=shell.context.store)
-            if directory in (None, launched_in)
-            else load_project_settings(directory, store=shell.context.store)
+        workspace, project = opened_project(
+            directory, launched_in=launched_in, launch_project=launch_project, store=shell.context.store
         )
         return create_shell(
             agent(),
@@ -714,7 +707,7 @@ def _opener(
             project=project,
             headless=True,
             load_plugins=load_plugins,
-            workspace=directory or launched_in,
+            workspace=workspace,
             agent_folder=shell.session.agent_folder,
             process=shell.process,
             signals=False,

@@ -376,8 +376,7 @@ async def test_configure_opens_the_settings_menu(monkeypatch: pytest.MonkeyPatch
     assert saved == [{'budgets': [{'window': 'conversation', 'usd': '2'}]}]
 
 
-async def test_a_delegated_task_is_not_charged_to_the_run_that_started_it(tmp_path: Path) -> None:
-    # Pins a known limit: `delegate_task` starts its own run and conversation, which harness keys budgets by.
+async def test_a_delegated_task_is_charged_to_the_run_that_started_it(tmp_path: Path) -> None:
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         yield REPLY
         first = messages[0]
@@ -386,8 +385,7 @@ async def test_a_delegated_task_is_not_charged_to_the_run_that_started_it(tmp_pa
         if prompt == 'parent' and len(messages) == 1:
             yield {0: DeltaToolCall(name='delegate_task', json_args='{"agent_name":"self","task":"child"}')}
 
-    # A run is checked before each request: after the parent's first and the child's, $0.0203 would stop the
-    # parent's second if they shared a counter, but the parent's own $0.0101 lets it through.
+    # A run is checked before each request: after the parent's first and the child's, $0.0203 stops the parent's second.
     limits = SpendLimits[None].from_spec(budgets=[{'window': 'run', 'usd': '0.015'}])
     shell = create_shell(
         create_stock_agent(FunctionModel(stream_function=stream, model_name=PRICED)),
@@ -406,7 +404,8 @@ async def test_a_delegated_task_is_not_charged_to_the_run_that_started_it(tmp_pa
         async with shell.tasks.router.opened(view=shell.tasks):
             shell.session.delegations = shell.tasks.owner
             ended = await shell.run_turn(TurnStart(text='parent'), headless=True)
-        assert ended.outcome == 'completed', ended.error
+        assert ended.outcome == 'failed'
+        assert 'exhausted for this run: spent $0.020310 of $0.015' in str(ended.error)
         [record] = shell.tasks.records()
         assert record.status == 'finished'
     finally:

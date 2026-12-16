@@ -64,11 +64,13 @@ CodeModeBackend = Literal['monty', 'ipython']
 CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
-INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md')
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
 """Per directory, the first that exists: Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory.
 
-https://learn.chatgpt.com/docs/agent-configuration/agents-md
+https://learn.chatgpt.com/docs/agent-configuration/agents-md and https://code.claude.com/docs/en/memory
 """
+CLAUDE_GLOBAL_FILE = '~/.claude/CLAUDE.md'
+"""Claude Code's user-global file: only `global_files` loads it, never the walk-up as `~`'s `.claude/CLAUDE.md`."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',
@@ -268,7 +270,7 @@ class Settings(BaseModel):
         default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            "install, or reach the network, always asks before changes to Pax's own settings, and gives run_code "
+            "install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code "
             'the workspace read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )

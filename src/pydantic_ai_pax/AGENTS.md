@@ -68,6 +68,9 @@ they agree in the same PR.
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  `get_workspace` does no I/O: what it needs that reads keys, files or the network
+  goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
+  before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
   `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
@@ -283,7 +286,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   can run `pax` from its shell. For the same reason `pax config` refuses a
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
-  Pax's own settings ask; extend them when Pax keeps settings somewhere new. Unapproved `instructions` go to the model as
+  Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
   The launch folder's `.env` is Pax's own configuration, not repository content: `dotenv_loading.py`
   loads that folder's own `.env` once (no parent walk, never a folder `--worktree` or `--resume` moves
@@ -427,7 +430,7 @@ one that is not.
   `PLUGINS.md` for the repository layout, trust boundary, and checkout management.
 - Anything that is "edit named, validated fields" uses `field_menu.py`: a
   `FieldSource` supplies rows, current values, validation, apply, and reset;
-  `FieldMenu` builds the widgets; `run_flow` is the loop. For Pydantic-backed
+  `FieldMenu` builds the widgets; `run_flow_async` is the loop. For Pydantic-backed
   plugin settings, use or subclass `ModelFieldSource` in `plugins/menus.py`
   rather than writing a `FieldSource` by hand. `/set` and per-model settings
   are two sources, not two editors. Do not write a third editor.
