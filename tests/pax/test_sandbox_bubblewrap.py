@@ -515,11 +515,14 @@ async def test_a_shell_line_runs_where_the_agents_workspace_is(
 
 
 class OwnRefOnly(Remote):
-    """Declines a reference that isn't its own, as `SSHWorkspace` does."""
+    """Records the references it's offered: `SSHWorkspace` declines one that isn't its own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refs: list[WorkspaceRef | None] = []
 
     def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        if ref is not None and ref != self.backend.ref:
-            return None
+        self.refs.append(ref)
         return super().get_workspace(ctx, ref=ref)
 
 
@@ -541,6 +544,7 @@ async def test_a_shell_line_in_a_conversation_resumed_from_another_folder_runs_w
     assert await shell.run() == 'exit'
 
     assert remote.backend.commands == ['touch ran']
+    assert remote.refs == [None], "the other folder's reference is not offered to the agent's workspace"
 
 
 class RemoteWorkspaceBackend(FakeWorkspace):
