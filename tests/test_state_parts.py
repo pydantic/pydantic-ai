@@ -1545,6 +1545,24 @@ async def test_a_hook_that_redacts_a_key_it_keeps_has_the_last_word_when_another
     assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[-1])
 
 
+async def test_trimming_the_only_redacted_request_does_not_restate_the_original_value():
+    received = Received()
+    deps = Deps('public')
+    first = await state_agent(received, key='doc').run('One', deps=deps)
+    deps.state = 'synthetic-secret'
+    second = await state_agent(received, key='doc').run('Two', deps=deps, message_history=first.all_messages())
+    assert [part.text for part in records(second.all_messages())] == ['public', 'synthetic-secret']
+
+    # Only the middle request needs redaction. The next hook removes that entire request.
+    await state_agent(received, _RedactInRequest('redact'), _KeepFirstAndLatestRequests(), key='doc').run(
+        'Three', deps=deps, message_history=second.all_messages()
+    )
+
+    sent = ModelMessagesTypeAdapter.dump_json(received.messages[-1])
+    assert b'Three' in sent and b'Two' not in sent
+    assert b'synthetic-secret' not in sent
+
+
 def _redacted(messages: list[ModelMessage], how: Literal['redact', 'remove']) -> list[ModelMessage]:
     """`messages` with each statement whose text has a secret in it replaced by a redacted one, or removed."""
     redacted: list[ModelMessage] = []
