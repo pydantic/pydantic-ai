@@ -136,8 +136,6 @@ class ConcurrencyLimiter(AbstractConcurrencyLimiter):
         self._max_queued = max_queued
         self._name = name
         self._tracer = tracer
-        # Lock and counter to atomically check and track waiting tasks for max_queued enforcement
-        self._queue_lock = anyio.Lock()
         self._waiting_count = 0
 
     @classmethod
@@ -214,19 +212,16 @@ class ConcurrencyLimiter(AbstractConcurrencyLimiter):
         except anyio.WouldBlock:
             pass
 
-        # We need to wait - atomically check queue limits and register ourselves as waiting
-        # This prevents a race condition where multiple tasks could pass the check before
-        # any of them actually start waiting on the limiter
-        async with self._queue_lock:
-            if self._max_queued is not None and self._waiting_count >= self._max_queued:
-                # Use limiter name if set, otherwise use source for error messages
-                display_name = self._name or source
-                raise ConcurrencyLimitExceeded(
-                    f'Concurrency queue depth ({self._waiting_count + 1}) exceeds max_queued ({self._max_queued})'
-                    + (f' for {display_name}' if display_name else '')
-                )
-            # Register ourselves as waiting before releasing the lock
-            self._waiting_count += 1
+        # Keep the failed acquire, queue check, and registration in one event loop turn.
+        # A checkpoint here would let releases make the failed acquire stale.
+        if self._max_queued is not None and self._waiting_count >= self._max_queued:
+            # Use limiter name if set, otherwise use source for error messages
+            display_name = self._name or source
+            raise ConcurrencyLimitExceeded(
+                f'Concurrency queue depth ({self._waiting_count + 1}) exceeds max_queued ({self._max_queued})'
+                + (f' for {display_name}' if display_name else '')
+            )
+        self._waiting_count += 1
 
         # Now we're registered as waiting, proceed to wait on the limiter
         # Use try/finally to ensure we decrement the counter even on cancellation
