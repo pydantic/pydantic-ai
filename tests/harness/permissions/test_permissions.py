@@ -3534,7 +3534,9 @@ class TestInheritedBySubAgents:
         def ping() -> str:
             raise NotImplementedError
 
-        child = Agent[None, str](TestModel(call_tools=[], custom_output_text='child'), name='child', tools=[ping])
+        child = Agent[None, str](
+            TestModel(call_tools=[], custom_output_text='child'), name='child', deps_type=type(None), tools=[ping]
+        )
         parent = Agent[None, str](
             _calls(('delegate_task', {'agent_name': 'child', 'task': 'go'})),
             deps_type=type(None),
