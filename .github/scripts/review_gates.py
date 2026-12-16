@@ -10,9 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
-from pathlib import Path
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
@@ -27,13 +28,14 @@ from publish_douwebot_review import (
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-ReviewGate = Literal['douwebot', 'github-dir', 'dispositions']
+ReviewGate = Literal['douwebot', 'github-dir', 'dispositions', 'cooldown']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
 REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
+    'cooldown': 'Gate: dependency cooldown exemption approved',
 }
 # The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
 # `.github/` gate guards them as well.
@@ -42,6 +44,9 @@ PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
+# uv holds every dependency to releases older than `exclude-newer`; `exclude-newer-package` sets another cutoff per
+# package, or `false` to lift it. Each lets a release that is hours old into the lock.
+COOLDOWN_FILE = 'pyproject.toml'
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
@@ -287,6 +292,7 @@ class ReviewGitHub(Protocol):
     def is_ancestor(self, commit: str, descendant: str) -> bool: ...
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
+    def file_text(self, path: str, ref: str) -> str | None: ...
     def permission(self, login: str) -> str: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
@@ -312,6 +318,7 @@ def review_verdicts(
     return {
         'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
         'github-dir': github_dir_change(github, pull),
+        'cooldown': cooldown_exemption(github, pull, reviews),
     }
 
 
@@ -391,18 +398,43 @@ def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
-    """Name each account that may not change `protected` and pushed a change to it that the head still carries.
+    """Name each account that may not change `protected` and pushed a change to it that the head still carries."""
+    permitted = {pull.user.login: True}
 
-    The repository activity log names the account behind each update of the branch, by `git push` or through the
-    API, while a commit's author and committer are whatever its creator wrote. The walk follows each update's
-    `before` back from the head to the update that created the branch, or to a commit on the base branch. A push
-    counts for a path only when it changed the file and the head still differs from the file before that push. A
-    merge of the base branch that changes only other files, or a push a later push reverts, does not count; a merge
-    that combines the base branch's change to a file with the pull request's own change to it does.
+    def forbidden(login: str, actor: ReviewUser | None) -> bool:
+        if login not in permitted:
+            permitted[login] = may_change_github_dir(github, actor)
+        return not permitted[login]
+
+    pushed = head_pushers(github, pull, protected, github.protected_files, forbidden)
+    if pushed is None:
+        return ['The repository activity log does not trace this branch back to its base, so its pushers are unknown.']
+    return [
+        f'Only a maintainer may change {PROTECTED_DESCRIPTION}; @{login} pushed {", ".join(sorted(paths))}.'
+        for login, paths in sorted(pushed.items())
+        if paths
+    ]
+
+
+def head_pushers(
+    github: ReviewGitHub,
+    pull: ReviewPullRequest,
+    paths: list[str],
+    read: Callable[[str], dict[str, str]],
+    counted: Callable[[str, ReviewUser | None], bool],
+) -> dict[str, set[str]] | None:
+    """Map each counted account to the `paths` it pushed a change to that the head still carries; `None` if untraceable.
+
+    `read` maps a commit to a comparable state per path. The repository activity log names the account behind each
+    update of the branch, by `git push` or through the API, while a commit's author and committer are whatever its
+    creator wrote. The walk follows each update's `before` back from the head to the update that created the branch,
+    or to a commit on the base branch. A push counts for a path only when it changed the path's state and the head
+    still differs from the state before that push. A merge of the base branch that changes only other paths, or a
+    push a later push reverts, does not count; a merge that combines the base branch's change to a path with the pull
+    request's own change to it does. `counted` selects which accounts to record.
     """
     head = pull.head.sha
-    permitted = {pull.user.login: True}
-    files: dict[str, dict[str, str]] = {}
+    states: dict[str, dict[str, str]] = {}
     pushed: dict[str, set[str]] = {}
     expected = head
     for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref):
@@ -410,29 +442,179 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
         if push.after != expected:
             continue
         login = push.actor.login if push.actor else 'ghost'
-        if login not in permitted:
-            permitted[login] = may_change_github_dir(github, push.actor)
-        if not permitted[login]:
+        if counted(login, push.actor):
             before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
-            for sha in {before, push.after, head} - files.keys():
-                files[sha] = github.protected_files(sha)
-            old, new, now = files[before], files[push.after], files[head]
+            for sha in {before, push.after, head} - states.keys():
+                states[sha] = read(sha)
+            old, new, now = states[before], states[push.after], states[head]
             pushed.setdefault(login, set()).update(
-                path for path in protected if old.get(path) != new.get(path) and old.get(path) != now.get(path)
+                path for path in paths if old.get(path) != new.get(path) and old.get(path) != now.get(path)
             )
         if push.before == NO_COMMIT:
             break
         expected = push.before
     else:
         if github.merge_base(pull.base.sha, expected) != expected:
-            return [
+            return None
+    return pushed
+
+
+class _Uv(BaseModel):
+    """The `[tool.uv]` keys that set a dependency cooldown. A value is a timestamp, a duration or `false`."""
+
+    exclude_newer: bool | datetime | date | str | None = Field(default=None, validation_alias='exclude-newer')
+    exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
+        default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
+    )
+
+
+class _UvTool(BaseModel):
+    uv: _Uv = Field(default_factory=_Uv)
+
+
+class _Pyproject(BaseModel):
+    tool: _UvTool = Field(default_factory=_UvTool)
+
+
+Cutoff = bool | datetime | date | str
+_ISO_DURATION = re.compile(r'P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?')
+_FRIENDLY_DURATION = re.compile(r'(?:\s*\d+\s*[a-z]+)+\s*')
+_FRIENDLY_PART = re.compile(r'(\d+)\s*([a-z]+)')
+_DURATION_UNITS = {
+    **dict.fromkeys(('w', 'week', 'weeks'), timedelta(weeks=1)),
+    **dict.fromkeys(('d', 'day', 'days'), timedelta(days=1)),
+    **dict.fromkeys(('h', 'hr', 'hrs', 'hour', 'hours'), timedelta(hours=1)),
+    **dict.fromkeys(('m', 'min', 'mins', 'minute', 'minutes'), timedelta(minutes=1)),
+    **dict.fromkeys(('s', 'sec', 'secs', 'second', 'seconds'), timedelta(seconds=1)),
+}
+
+
+def _duration(cutoff: Cutoff) -> timedelta | None:
+    """The length of a relative cutoff such as `7 days` or `P7D`; `None` for anything else."""
+    if not isinstance(cutoff, str):
+        return None
+    if iso := _ISO_DURATION.fullmatch(cutoff.upper()):
+        weeks, days, hours, minutes, seconds = (int(part or 0) for part in iso.groups())
+        return timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
+    if _FRIENDLY_DURATION.fullmatch(cutoff.lower()):
+        parts = _FRIENDLY_PART.findall(cutoff.lower())
+        if all(unit in _DURATION_UNITS for _, unit in parts):
+            return sum((int(count) * _DURATION_UNITS[unit] for count, unit in parts), timedelta())
+    return None
+
+
+def _instant(cutoff: Cutoff) -> datetime | None:
+    """The moment an absolute cutoff names, a bare date as midnight UTC; `None` for anything else."""
+    if isinstance(cutoff, bool):
+        return None
+    if isinstance(cutoff, str):
+        try:
+            cutoff = datetime.fromisoformat(cutoff)
+        except ValueError:
+            return None
+    if not isinstance(cutoff, datetime):
+        cutoff = datetime(cutoff.year, cutoff.month, cutoff.day)
+    return cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=UTC)
+
+
+def _later(old: Cutoff, new: Cutoff) -> bool:
+    """Whether cutoff `new` may admit a release that `old` held back. Cutoffs that cannot be ordered count as later."""
+    if new == old or old is False:
+        return False
+    if new is False:
+        return True
+    if (old_at := _instant(old)) is not None and (new_at := _instant(new)) is not None:
+        return new_at > old_at
+    if (old_for := _duration(old)) is not None and (new_for := _duration(new)) is not None:
+        return new_for < old_for
+    return True
+
+
+def _uv_config(path: str, text: str | None) -> _Uv:
+    """The cooldown keys of a `pyproject.toml`; a file that is absent sets none. An unreadable one fails the gate."""
+    if text is None:
+        return _Uv()
+    try:
+        return _Pyproject.model_validate(tomllib.loads(text)).tool.uv
+    except (tomllib.TOMLDecodeError, ValidationError) as error:
+        raise GateError(f'Cannot read the dependency cooldown keys of {path}: {type(error).__name__}.') from error
+
+
+def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
+    """What `new` adds to or widens in `old`: a package's new entry or later cutoff, and the global cutoff moved later.
+
+    Removing the global cutoff widens it. Removing an entry, or moving a cutoff earlier, does not.
+    """
+    names = [
+        f'`{package}`'
+        for package, cutoff in sorted(new.exclude_newer_package.items())
+        if package not in old.exclude_newer_package or _later(old.exclude_newer_package[package], cutoff)
+    ]
+    if old.exclude_newer is not None and (new.exclude_newer is None or _later(old.exclude_newer, new.exclude_newer)):
+        names.insert(0, '`exclude-newer`')
+    return names
+
+
+def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
+    """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
+
+    The trigger parses each changed `pyproject.toml` at the merge base and at the head. The approver must hold write
+    access on the current head and be neither the author nor an account that pushed a change to the exemption keys
+    that the head still carries. A review's `commit_id` ties an approval to the head.
+    """
+    files = [file for file in github.changed_files() if PurePosixPath(file.filename).name == COOLDOWN_FILE]
+    merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
+    widened: dict[str, list[str]] = {}
+    for file in files:
+        old = _uv_config(
+            file.previous_filename or file.filename,
+            github.file_text(file.previous_filename or file.filename, merge_base),
+        )
+        text = github.file_text(file.filename, pull.head.sha)
+        if text is None and file.status != 'removed':
+            raise GateError(f'Cannot read {file.filename} at the head.')
+        if names := widened_exemptions(old, _uv_config(file.filename, text)):
+            widened[file.filename] = names
+    if not widened:
+        return Verdict(summary=[f'No `{COOLDOWN_FILE}` adds or widens a dependency cooldown exemption.'])
+
+    def keys_at(sha: str) -> dict[str, str]:
+        return {
+            path: json.dumps(_uv_config(path, github.file_text(path, sha)).model_dump(mode='json'), sort_keys=True)
+            for path in widened
+        }
+
+    pushed = head_pushers(github, pull, sorted(widened), keys_at, lambda login, actor: True)
+    exempted = ', '.join(f'{path}: {", ".join(names)}' for path, names in sorted(widened.items()))
+    if pushed is None:
+        return Verdict(
+            failures=[
                 'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
             ]
-    return [
-        f'Only a maintainer may change {PROTECTED_DESCRIPTION}; @{login} pushed {", ".join(sorted(paths))}.'
-        for login, paths in sorted(pushed.items())
-        if paths
+        )
+    excluded = {pull.user.login.lower(), *(login.lower() for login, paths in pushed.items() if paths)}
+    latest: dict[str, Review] = {}
+    for review in sorted(reviews, key=review_order):
+        if review.user.type == 'User' and review.state in {'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'}:
+            latest[review.user.login] = review
+    approvers = [
+        login
+        for login, review in latest.items()
+        if review.state == 'APPROVED'
+        and review.commit_id == pull.head.sha
+        and login.lower() not in excluded
+        and github.permission(login) in {'write', 'admin'}
     ]
+    if approvers:
+        return Verdict(summary=[f'Adds or widens a cooldown exemption ({exempted}); approved by @{approvers[0]}.'])
+    return Verdict(
+        failures=[
+            f"Adds or widens a cooldown exemption ({exempted}): needs another maintainer's approval of this head.",
+            'The approver needs write access and must not be '
+            + ', '.join(f'@{login}' for login in sorted(excluded))
+            + ', the author or an account that pushed a change to these keys.',
+        ]
+    )
 
 
 def _douwebot_body_failures(review: Review, marker: re.Match[str]) -> list[str]:
@@ -859,7 +1041,16 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
         for gate_verdict in (verdict, douwebot, dispositions):
             gate_verdict.failures.append(f'{type(error).__name__}: {error}')
     publish_verdicts(
-        github, group, {'github-dir': verdict, 'douwebot': douwebot, 'dispositions': dispositions}, env, url
+        github,
+        group,
+        {
+            'github-dir': verdict,
+            'douwebot': douwebot,
+            'dispositions': dispositions,
+            'cooldown': Verdict(summary=["Judged on each pull request's head before it was enqueued."]),
+        },
+        env,
+        url,
     )
     return int(failed)
 

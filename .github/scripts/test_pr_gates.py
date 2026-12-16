@@ -27,7 +27,12 @@ WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'pr-gates.yml'
 REVIEW_WORKFLOW = WORKFLOW.with_name('pr-review-gates.yml')
 # What the pending step publishes for the cleanup step to read.
 GATE_LIST = json.dumps(
-    ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer', 'Gate: review findings dispositioned'],
+    [
+        'Gate: clean douwebot approval',
+        'Gate: .github changes by a maintainer',
+        'Gate: review findings dispositioned',
+        'Gate: dependency cooldown exemption approved',
+    ],
     separators=(',', ':'),
 )
 PATH = f'.github/api-compatibility-waivers/{"a" * 64}.json'
@@ -715,6 +720,8 @@ class ReviewGitHub:
     # `None`: the author created the branch at the head.
     pushes: list[review_gates.Push] | None = None
     trees: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    # The text of each file at each commit, by `(path, commit)`; a file missing from a commit doesn't exist there.
+    texts: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
     on_base: set[str] = field(default_factory=lambda: {OLD_HEAD})
     statuses: list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]] = field(
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
@@ -808,6 +815,9 @@ class ReviewGitHub:
     def protected_files(self, sha: str) -> dict[str, str]:
         return self.trees[sha]
 
+    def file_text(self, path: str, ref: str) -> str | None:
+        return self.texts.get((path, ref))
+
     def issue_created_at(self, number: int) -> datetime | None:
         return self.issues.get(number)
 
@@ -845,7 +855,7 @@ def test_review_bar_by_size(size: review_gates.Size):
     github = ReviewGitHub(size_label=size, current_reviews=[])
     result = verdicts(github)
     assert bool(result['douwebot'].failures) is (size != 'size: S')
-    assert set(result) == {'douwebot', 'github-dir', 'dispositions'}
+    assert set(result) == {'douwebot', 'github-dir', 'dispositions', 'cooldown'}
     github.current_reviews = [review()]
     assert all(not item.failures for item in verdicts(github).values())
 
@@ -1117,6 +1127,7 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'success'),
     ]
     github.current_reviews = [review()]
@@ -1124,9 +1135,11 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'success'),
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'success'),
     ]
 
@@ -1141,6 +1154,7 @@ def test_a_failed_disposition_lookup_leaves_the_douwebot_status_its_own():
     assert github.statuses == [
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'failure'),
     ]
 
@@ -1160,6 +1174,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'failure'),
     ]
 
     class Moving(ReviewGitHub):
@@ -1173,6 +1188,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'failure'),
     ]
 
 
@@ -1268,7 +1284,12 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
         queued={7: queued_pull()},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 def merge_group_with(carried: ReviewGitHub) -> ReviewGitHub:
@@ -1293,7 +1314,12 @@ def merge_group_with(carried: ReviewGitHub) -> ReviewGitHub:
 def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_fails(carried: ReviewGitHub):
     github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'failure',
+        'cooldown': 'success',
+    }
 
 
 @pytest.mark.parametrize('failing', [7, 8])
@@ -1346,15 +1372,21 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
         (GROUP, 'douwebot', 'success'),
         (GROUP, 'github-dir', 'success'),
         (GROUP, 'dispositions', 'success'),
+        (GROUP, 'cooldown', 'success'),
     ]
-    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 3
+    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 4
 
 
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
     github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=AHEAD_GROUP, entries=[]), ancestors=None)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     # Nothing was read, so no gate reports a pass, `douwebot` included.
-    assert merge_group_statuses(github) == {'douwebot': 'failure', 'dispositions': 'failure', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'failure',
+        'github-dir': 'failure',
+        'cooldown': 'success',
+    }
 
 
 def test_merge_group_still_judges_a_group_the_queue_lists_when_main_would_contain_it():
@@ -1454,7 +1486,12 @@ def test_a_failed_disposition_lookup_in_a_merge_group_fails_only_the_disposition
     monkeypatch.setattr(carried, 'issue_created_at', issues_down)
     github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'failure', 'github-dir': 'success'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'failure',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 def test_a_review_landing_while_the_merge_group_reads_is_judged_before_the_group_passes(
@@ -1472,7 +1509,12 @@ def test_a_review_landing_while_the_merge_group_reads_is_judged_before_the_group
     monkeypatch.setattr(carried, 'reviews', reviews)
     github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'failure', 'dispositions': 'success', 'github-dir': 'success'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatch: pytest.MonkeyPatch):
@@ -1487,7 +1529,12 @@ def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatc
     monkeypatch.setattr(carried, 'reviews', reviews)
     github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    assert merge_group_statuses(github) == {'douwebot': 'failure', 'dispositions': 'failure', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'failure',
+        'github-dir': 'failure',
+        'cooldown': 'success',
+    }
 
 
 def carried_statuses(carried: ReviewGitHub) -> dict[review_gates.ReviewGate, review_gates.CommitStatus]:
@@ -1498,19 +1545,34 @@ def carried_statuses(carried: ReviewGitHub) -> dict[review_gates.ReviewGate, rev
 
 def test_merge_group_fails_the_dispositions_gate_for_a_carried_pull_request_with_an_unanswered_finding():
     statuses = carried_statuses(queued_pull(comments=[finding()]))
-    assert statuses == {'douwebot': 'success', 'dispositions': 'failure', 'github-dir': 'success'}
+    assert statuses == {
+        'douwebot': 'success',
+        'dispositions': 'failure',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 def test_merge_group_fails_the_douwebot_gate_for_a_carried_pull_request_without_a_clean_approval():
     statuses = carried_statuses(queued_pull(current_reviews=[]))
-    assert statuses == {'douwebot': 'failure', 'dispositions': 'success', 'github-dir': 'success'}
+    assert statuses == {
+        'douwebot': 'failure',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 def test_merge_group_passes_the_review_gates_for_a_clean_carried_pull_request():
     statuses = carried_statuses(
         queued_pull(comments=[finding(), reply('Declined: covered by the type checker.', MAINTAINER)])
     )
-    assert statuses == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
+    assert statuses == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 @pytest.mark.parametrize(
@@ -2161,7 +2223,12 @@ def test_merge_group_ignores_an_entry_the_queue_has_not_built():
 )
 def test_merge_group_fails_closed(github: ReviewGitHub):
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    assert merge_group_statuses(github) == {'douwebot': 'failure', 'dispositions': 'failure', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'failure',
+        'github-dir': 'failure',
+        'cooldown': 'success',
+    }
 
 
 def test_gh_cli_reads_the_merge_queue_in_one_query():
@@ -2228,6 +2295,7 @@ def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'failure'),
     ]
 
 
@@ -3113,3 +3181,226 @@ def test_gate_uses_shared_calculator_with_base_attributes(
             review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull)
     else:
         assert review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull) == 'size: M'
+
+
+PYPROJECT = 'pyproject.toml'
+EARLIER = '2026-12-02T00:00:00Z'
+LATER = '2026-12-09T00:00:00Z'
+
+
+def pyproject(exclude_newer: str | None = '7 days', **packages: str | bool) -> str:
+    """A `pyproject.toml` with uv's cooldown keys; `__` in a keyword stands for a hyphen in a package name."""
+    lines = ['[project]', 'name = "x"', '[tool.uv]']
+    if exclude_newer is not None:
+        lines.append(f'exclude-newer = {json.dumps(exclude_newer)}')
+    if packages:
+        lines.append('[tool.uv.exclude-newer-package]')
+        lines += [f'{name.replace("__", "-")} = {json.dumps(cutoff)}' for name, cutoff in packages.items()]
+    return '\n'.join(lines)
+
+
+def cooldown_github(
+    base: str | None,
+    head: str | None,
+    *,
+    path: str = PYPROJECT,
+    status: str | None = None,
+    reviews: list[review_gates.Review] | None = None,
+    author: review_gates.ReviewUser = WRITER,
+    pushes: list[review_gates.Push] | None = None,
+    pushed: dict[str, str | None] | None = None,
+) -> ReviewGitHub:
+    """A pull request by a maintainer that changes `path` from `base` to `head` text, at the base and at the head."""
+    texts = {(path, commit): text for commit, text in {OLD_HEAD: base, HEAD: head, **(pushed or {})}.items() if text}
+    return ReviewGitHub(
+        author=(author.login, 'User'),
+        author_permission='write',
+        writers={MAINTAINER.login, WRITER.login, author.login},
+        files=[ChangedFile(filename=path, status=status)],
+        texts=texts,
+        pushes=pushes,
+        current_reviews=[review(user=MAINTAINER)] if reviews is None else reviews,
+    )
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (pyproject(), pyproject(termflow__md=LATER), True),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=LATER), True),
+        (pyproject(termflow__md=LATER), pyproject(termflow__md=EARLIER), False),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=False), True),
+        (pyproject(termflow__md=False), pyproject(termflow__md=EARLIER), False),
+        (pyproject(termflow__md=EARLIER), pyproject(), False),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=EARLIER, logfire=False), True),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=EARLIER), False),
+        (pyproject('7 days'), pyproject('1 day'), True),
+        (pyproject('7 days'), pyproject('P1D'), True),
+        (pyproject('7 days'), pyproject('2 weeks'), False),
+        (pyproject('7 days'), pyproject('7 days 1 hour'), False),
+        (pyproject('7 days'), pyproject(None), True),
+        (pyproject(None), pyproject('7 days'), False),
+        (pyproject('7 days'), pyproject(EARLIER), True),
+        (pyproject('2026-12-02'), pyproject(EARLIER), False),
+        (pyproject('2026-12-02'), pyproject(LATER), True),
+        (pyproject('7 days'), pyproject('a while'), True),
+        # The keys decide, not the text: a reordered table, a comment and an unrelated edit leave the gate alone.
+        (
+            pyproject(a=EARLIER, b=EARLIER),
+            pyproject(b=EARLIER, a=EARLIER) + '\n# exclude-newer-package = { c = false }\n',
+            False,
+        ),
+        # An inline table is the same key under another spelling.
+        (pyproject(), pyproject() + '\nexclude-newer-package = { termflow-md = false }', True),
+        (pyproject(), '[project]\nname = "x"\n[tool.uv]\nexclude-newer-package = { termflow-md = false }', True),
+        (None, pyproject(termflow__md=EARLIER), True),
+        (None, '[project]\nname = "x"\n', False),
+    ],
+    ids=[
+        'new-entry',
+        'cutoff-later',
+        'cutoff-earlier',
+        'entry-lifted',
+        'entry-restored',
+        'entry-removed',
+        'entry-added-next-to-existing',
+        'entry-unchanged',
+        'global-shorter-window',
+        'global-iso-shorter-window',
+        'global-longer-window',
+        'global-longer-sum',
+        'global-removed',
+        'global-added',
+        'global-relative-to-absolute',
+        'date-to-earlier-timestamp',
+        'date-to-later-timestamp',
+        'global-unreadable',
+        'reordered-and-commented',
+        'inline-table-added',
+        'inline-table-replaces-global-table',
+        'new-file-with-entry',
+        'new-file-without-entry',
+    ],
+)
+def test_the_cooldown_gate_triggers_on_a_parsed_exemption_that_is_added_or_widened(
+    base: str | None, head: str, triggers: bool
+) -> None:
+    result = verdicts(cooldown_github(base, head, reviews=[]))['cooldown']
+    assert bool(result.failures) is triggers
+    if not triggers:
+        assert result.summary and len(result.summary[0]) <= 140
+
+
+def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files() -> None:
+    nested = 'packages/x/pyproject.toml'
+    assert verdicts(cooldown_github(pyproject(), pyproject(a=False), path=nested, reviews=[]))['cooldown'].failures
+    other = cooldown_github(pyproject(), pyproject(a=False), path='docs/pyproject.toml.md', reviews=[])
+    assert verdicts(other)['cooldown'].summary == [
+        'No `pyproject.toml` adds or widens a dependency cooldown exemption.'
+    ]
+    assert not verdicts(other)['cooldown'].failures
+
+
+def test_the_cooldown_gate_compares_a_renamed_file_with_its_old_path() -> None:
+    github = cooldown_github(None, pyproject(a=False), path='new/pyproject.toml', reviews=[])
+    github.files = [
+        ChangedFile(filename='new/pyproject.toml', previous_filename='old/pyproject.toml', status='renamed')
+    ]
+    github.texts[('old/pyproject.toml', OLD_HEAD)] = pyproject(a=False)
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_the_cooldown_gate_passes_a_deleted_pyproject_and_fails_closed_on_a_missing_or_unreadable_head() -> None:
+    assert not verdicts(cooldown_github(pyproject(None, a=False), None, status='removed', reviews=[]))[
+        'cooldown'
+    ].failures
+    # Deleting a file that sets the global cutoff removes it.
+    assert verdicts(cooldown_github(pyproject(), None, status='removed', reviews=[]))['cooldown'].failures
+    with pytest.raises(GateError, match=re.escape('Cannot read pyproject.toml at the head')):
+        verdicts(cooldown_github(pyproject(), None, reviews=[]))
+    with pytest.raises(
+        GateError, match=re.escape('Cannot read the dependency cooldown keys of pyproject.toml: TOMLDecodeError')
+    ):
+        verdicts(cooldown_github(pyproject(), 'not = [toml', reviews=[]))
+    with pytest.raises(GateError, match='ValidationError'):
+        verdicts(cooldown_github(pyproject(), '[tool.uv]\nexclude-newer-package = 3', reviews=[]))
+
+
+WIDENED = pyproject(termflow__md=LATER)
+
+
+def test_a_second_maintainer_approval_on_the_current_head_passes_the_cooldown_gate() -> None:
+    result = verdicts(cooldown_github(pyproject(), WIDENED))['cooldown']
+    assert not result.failures
+    assert result.summary == [
+        'Adds or widens a cooldown exemption (pyproject.toml: `termflow-md`); approved by @maintainer.'
+    ]
+
+
+def test_a_widened_exemption_without_an_approval_fails_the_cooldown_gate() -> None:
+    failures = verdicts(cooldown_github(pyproject(), WIDENED, reviews=[]))['cooldown'].failures
+    assert failures == [
+        "Adds or widens a cooldown exemption (pyproject.toml: `termflow-md`): needs another maintainer's approval of this head.",
+        'The approver needs write access and must not be @writer, the author or an account that pushed a change to these keys.',
+    ]
+
+
+@pytest.mark.parametrize(
+    'reviews',
+    [
+        [review(user=WRITER)],
+        [review(user=MAINTAINER, head=OLD_HEAD)],
+        [review(user=STRANGER)],
+        [review(user=APP)],
+        [review(user=MAINTAINER, state='COMMENTED')],
+        [review(1, user=MAINTAINER), review(2, user=MAINTAINER, state='CHANGES_REQUESTED')],
+        [review(1, user=MAINTAINER), review(2, user=MAINTAINER, state='DISMISSED')],
+    ],
+    ids=['author', 'older-head', 'non-maintainer', 'app', 'comment-only', 'changes-requested-later', 'dismissed'],
+)
+def test_no_other_review_passes_the_cooldown_gate(reviews: list[review_gates.Review]) -> None:
+    assert verdicts(cooldown_github(pyproject(), WIDENED, reviews=reviews))['cooldown'].failures
+
+
+def test_a_later_approval_replaces_the_same_reviewers_earlier_change_request() -> None:
+    reviews = [review(1, user=MAINTAINER, state='CHANGES_REQUESTED'), review(2, user=MAINTAINER)]
+    assert not verdicts(cooldown_github(pyproject(), WIDENED, reviews=reviews))['cooldown'].failures
+
+
+def test_an_account_that_pushed_a_change_to_the_keys_cannot_approve_them() -> None:
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    kept = pyproject(termflow__md=EARLIER)
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: kept})
+    assert verdicts(github)['cooldown'].failures
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+    # Another maintainer's approval still counts.
+    github.current_reviews = [review(user=review_gates.ReviewUser(id=17, login='second', type='User'))]
+    github.writers.add('second')
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_an_account_that_pushed_other_changes_may_approve_the_cooldown_gate() -> None:
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: WIDENED})
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_an_untraced_branch_fails_the_cooldown_gate() -> None:
+    github = cooldown_github(pyproject(), WIDENED, pushes=[push(BRANCHED, HEAD, WRITER)])
+    assert verdicts(github)['cooldown'].failures == [
+        'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
+    ]
+
+
+def test_a_merge_group_passes_the_cooldown_gate_without_judging_the_pull_requests() -> None:
+    """Each pull request was judged on its head before it was enqueued; the queue never waits on this gate."""
+    carried = queued_pull(current_reviews=[])
+    carried.files = [ChangedFile(filename=PYPROJECT)]
+    carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): WIDENED}
+    assert verdicts(carried)['cooldown'].failures
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'success'

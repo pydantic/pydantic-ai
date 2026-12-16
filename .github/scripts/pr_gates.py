@@ -34,6 +34,8 @@ class ChangedFile(BaseModel):
     filename: str
     # Set on a rename, which changes the old path as surely as an edit in place.
     previous_filename: str | None = None
+    # GitHub's file status (`added`, `removed`, `modified`, `renamed`, ...).
+    status: str | None = None
 
 
 class Label(BaseModel):
