@@ -451,8 +451,8 @@ def _warn_stale_thinking_block_recovery(model_name: str) -> None:
         'between turns, such as instructions carrying a per-request value, or a tool added, removed or reordered '
         'mid-conversation. That same instability invalidates the prompt cache. Making the prefix stable is the real '
         'fix; to skip the rejected request instead, ask for the drop yourself: '
-        "`bedrock_additional_model_requests_fields={'thinking': {'type': 'adaptive', 'block_binding': "
-        "{'prefix_mismatch_behavior': 'drop_block'}}}`. To keep the retry and silence this warning: "
+        "`bedrock_additional_model_requests_fields={'anthropic_beta': ['thinking-binding-controls-2026-08-01'], "
+        "'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}`. To keep the retry and silence this warning: "
         "`warnings.simplefilter('ignore', AnthropicStaleThinkingBlockWarning)`. See "
         'https://pydantic.dev/docs/ai/models/bedrock/#thinking-block-binding',
         AnthropicStaleThinkingBlockWarning,
