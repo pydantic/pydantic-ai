@@ -1,5 +1,6 @@
 """Pure draft editing, undo, and history navigation for the pinned prompt."""
 
+import re
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -57,8 +58,9 @@ class PromptBuffer:
         self._group = None if group is None else (group, self.cursor)
 
     def reset(self) -> None:
-        """Empty the draft after it was submitted; its edits can no longer be undone."""
+        """Empty the draft after it was submitted, ending any recall walk; its edits can no longer be undone."""
         self.replace('')
+        self.history_index = None
         self._undo.clear()
         self._redo.clear()
         self._group = None
@@ -235,22 +237,17 @@ class PromptBuffer:
         elif key in ('end', 'ctrl-e'):
             self.cursor += after.find('\n') if '\n' in after else len(after)
         elif key in ('alt-b', 'ctrl-left'):
-            self.cursor = len(before.rstrip().rsplit(' ', 1)[0]) + 1 if ' ' in before.rstrip() else 0
+            self.cursor = _word_start(before)
         else:
-            self.cursor += len(after) - len(after.lstrip())
-            tail = self.text[self.cursor :]
-            self.cursor += tail.find(' ') if ' ' in tail else len(tail)
+            word = re.search(r'\S(?=\s|$)', after)
+            self.cursor += word.end() if word else len(after)
 
     def _kill(self, key: str) -> None:
         """Delete everything before the cursor (`ctrl-u`), after it (`ctrl-k`), or the word before it."""
         if key == 'ctrl-k':
             self.replace_range(self.cursor, len(self.text), '')
             return
-        start = 0
-        if key in ('ctrl-w', 'alt-backspace'):
-            stripped = self.text[: self.cursor].rstrip()
-            words = stripped.rsplit(maxsplit=1)
-            start = len(stripped) - len(words[-1]) if words else 0
+        start = _word_start(self.text[: self.cursor]) if key in ('ctrl-w', 'alt-backspace') else 0
         self.replace_range(start, self.cursor, '')
 
     def display(self) -> tuple[str, int]:
@@ -284,9 +281,8 @@ class PromptBuffer:
             is_cursor = index == cursor
             if index == len(text) and not is_cursor:
                 break
-            display = _painted(char, is_cursor=is_cursor)
-            size = visible_length(display)
-            if cells + size > width:
+            display, size = _painted(char, is_cursor=is_cursor)
+            if cells and cells + size > width:
                 cells, cursor_pos = _wrap_row(
                     rows, char=char, cells=cells, size=size, width=width, break_at=break_at, cursor_pos=cursor_pos
                 )
@@ -305,6 +301,13 @@ class PromptBuffer:
         cursor_row = cursor_pos[0]
         start = max(0, cursor_row - limit + 1)
         return rows[start : start + limit]
+
+
+def _word_start(text: str) -> int:
+    """Where the last word of `text` starts, skipping trailing whitespace, newlines included."""
+    stripped = text.rstrip()
+    words = stripped.rsplit(maxsplit=1)
+    return len(stripped) - len(words[-1]) if words else 0
 
 
 def _wrap_row(
@@ -336,8 +339,14 @@ def _wrap_row(
     return cells - moved, cursor_pos
 
 
-def _painted(char: str, *, is_cursor: bool) -> str:
-    """What a character paints as: a tab as four spaces, a newline as a blank under the cursor and nothing elsewhere."""
+def _painted(char: str, *, is_cursor: bool) -> tuple[str, int]:
+    """What a character paints as, and its cells: a tab as four spaces, a newline as a blank only under the cursor.
+
+    Under the cursor, a zero-width character combines with a blank so the cursor still takes a cell.
+    """
     if char == '\n':
-        return ' ' if is_cursor else ''
-    return '    ' if char == '\t' else char if char.isprintable() else '?'
+        display = ' ' if is_cursor else ''
+    else:
+        display = '    ' if char == '\t' else char if char.isprintable() else '?'
+    size = visible_length(display)
+    return (f' {display}', 1) if is_cursor and not size else (display, size)

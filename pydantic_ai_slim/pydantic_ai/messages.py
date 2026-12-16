@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import cached_property
+from functools import cached_property, wraps
 from os import PathLike
 from pathlib import Path
 from typing import (
@@ -51,7 +51,7 @@ from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
-from . import _otel_messages, _utils
+from . import _otel_messages, _state, _utils
 from ._event_registry import (
     RESERVED_EVENT_TAGS as _RESERVED_EVENT_TAGS,
     EventRegistry as _EventRegistry,
@@ -260,6 +260,14 @@ class SystemPromptPart:
     part_kind: Literal['system-prompt'] = 'system-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The application's own text, which has operator authority.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
 
@@ -368,7 +376,7 @@ class FileUrl(ABC):
                 raise
         else:
             _record_file(dumped)
-            return dumped
+            return _with_set_file_fields(dumped, info, media_type=self._media_type, identifier=self._identifier)
         # A URL with no usable extension and no given media type: `media_type` raises, and the computed field
         # reads it before any serializer of its own could step in. Dumping must not raise, or a history that
         # ran can't be saved or sent to a frontend (https://github.com/pydantic/pydantic-ai/issues/8388).
@@ -879,12 +887,12 @@ class BinaryContent:
         return self._identifier or _multi_modal_content_identifier(self.data)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         if _records_binary_files.get():
             _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, identifier=self._identifier)
 
     @property
     def data_uri(self) -> str:
@@ -1018,8 +1026,8 @@ class CachePoint:
     - Anthropic
     - Amazon Bedrock (Converse API)
     - OpenAI (GPT-5.6 models)
-    - OpenRouter (Anthropic and Gemini models via `OpenRouterModel`, plus OpenAI GPT-5.6 models when
-      using `OpenAIChatModel` or `OpenAIResponsesModel` with `OpenRouterProvider`)
+    - OpenRouter (Anthropic, Gemini and OpenAI GPT-5.6 and GPT-6 models via `OpenRouterModel`, plus OpenAI GPT-5.6 models
+      when using `OpenAIChatModel` or `OpenAIResponsesModel` with `OpenRouterProvider`)
     """
 
     kind: Literal['cache-point'] = 'cache-point'
@@ -1033,7 +1041,7 @@ class CachePoint:
     * Anthropic — see https://docs.claude.com/en/docs/build-with-claude/prompt-caching#1-hour-cache-duration for more information.
     * Amazon Bedrock (Converse API) — see https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.
     * OpenAI ignores this per-marker value and uses the request-wide `openai_prompt_cache_options['ttl']` setting instead.
-    * OpenRouter with Anthropic models (automatically omitted for Gemini models, which do not support explicit TTL).
+    * OpenRouter with Anthropic models (automatically omitted for Gemini and OpenAI GPT-5.6 and GPT-6 models, which do not support explicit TTL).
     """
 
 
@@ -1165,11 +1173,11 @@ class UploadedFile:
         return self._identifier or _multi_modal_content_identifier(self.file_id)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, media_type=self._media_type, identifier=self._identifier)
 
     @property
     def format(self) -> str:
@@ -1270,6 +1278,26 @@ _loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | No
 
 _records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
 """Whether `BinaryContent` is recorded too, which only `_recording_files` asks for."""
+
+_keeps_set_file_fields: ContextVar[bool] = ContextVar('_keeps_set_file_fields', default=False)
+"""Whether a `round_trip` dump keeps the `media_type` and `identifier` a file item's caller set.
+
+Only the dump of durable function tool arguments sets it: see `FunctionSchema.dump_json_parameters`.
+"""
+
+
+def _with_set_file_fields(
+    serialized: Any, info: pydantic.SerializationInfo, *, media_type: str | None = None, identifier: str | None = None
+) -> Any:
+    """`serialized`, with the `media_type` and `identifier` the file item's caller set, when `_keeps_set_file_fields`.
+
+    A `round_trip` dump leaves out the computed fields that read them and the excluded fields that hold them, so
+    the item validated from it would infer both again, as a different identifier or a media type that raises.
+    """
+    if not (info.round_trip and _keeps_set_file_fields.get()):
+        return serialized
+    set_fields = {'media_type': media_type, 'identifier': identifier}
+    return serialized | {key: value for key, value in set_fields.items() if value is not None}
 
 
 def _file_digest(serialized: Mapping[str, Any]) -> str | None:
@@ -1429,16 +1457,13 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-_JOURNAL_CONTEXT: Mapping[str, Any] = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-"""The validation context durable execution decodes its own journal with.
-
-A journal entry written before tool results recorded their files carries no record, and the worker that
-wrote it is the application's own, so it loads as it did then rather than losing files mid-run.
-"""
-
-
 def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`."""
+    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
+
+    Only an application passes it, for history it vouches for. Pydantic AI's own loaders, such as durable
+    execution's journal codec and the harness's stores, don't, so record-less tool results load there by
+    the default rules in `_check_file_provenance`.
+    """
     if not isinstance(context, Mapping):
         return False
     options = cast(Mapping[str, Any], context).get('pydantic_ai')
@@ -1455,8 +1480,9 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
-    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
-    or a provider file URL, such as a non-HTTP one, stays a mapping.
+    isn't a provider file URL or a YouTube URL (see `_utils.is_provider_file_url` and `_utils.is_youtube_url`),
+    with `force_download` reset. An `UploadedFile`, a provider file URL, such as a non-HTTP one, or a YouTube
+    URL stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1464,7 +1490,12 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
+        if (
+            mapping.get('kind') == 'uploaded-file'
+            or not isinstance(url, str)
+            or _utils.is_provider_file_url(url)
+            or _utils.is_youtube_url(url)
+        ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
@@ -1748,6 +1779,14 @@ class UserPromptPart:
     part_kind: Literal['user-prompt'] = 'user-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The user's own words.
+        """
+        return UserSource()
+
     def __post_init__(self) -> None:
         # Every model's message mapper walks this content and hands each item to an exhaustive match. What
         # is not `UserContent` gets there as a bare `AssertionError: Expected code to be unreachable`, and
@@ -2028,6 +2067,11 @@ RetryFeedbackCause: TypeAlias = Literal['validation_error', 'no_output', 'model_
   rejects, so it goes in the user voice too, inside a `<pyai:retry_feedback>` fence.
 
 Only `'no_output'` carries fixed framework text, so only it reaches the model in the system voice.
+
+[Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the feedback
+themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
+[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a `developer`
+message, so the model doesn't read it as a newer request.
 """
 
 RetryCauseT_co = TypeVar(
@@ -2927,8 +2971,29 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     the provider's prompt cache.
     """
 
+    answered_by: str | None = None
+    """Who answered the deferred call this return belongs to: an approval, a denial, a question, an external result, a failure or a retry.
+
+    Copied from [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by], so a
+    run resumed from stored history, or audited later, can still tell who answered. `None` when the call wasn't
+    deferred or nobody was named. Pydantic AI doesn't check the value, so authorize whoever answers before you
+    rely on it.
+
+    Metadata for your code only: it is never sent to the model, so it doesn't change the request or
+    the provider's prompt cache. It is only kept in server-held history: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    resets it on history a client sent.
+    """
+
     part_kind: Literal['tool-return'] = 'tool-return'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        What the tool returned: data, whatever the tool. This holds for the typed returns that subclass it too.
+        """
+        return ToolResultSource(tool_name=self.tool_name, tool_call_id=self.tool_call_id)
 
     def __init_subclass__(cls, *, kind: ToolKind[Any, ContentT_co, MetadataT_co] | None = None, **kwargs: Any) -> None:
         """Register a typed `ToolReturnPart` for `kind`: see [Typed tool parts](../tools-advanced.md#typed-tool-parts)."""
@@ -3092,6 +3157,14 @@ class RetryPromptPart:
     part_kind: Literal['retry-prompt'] = 'retry-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The text quotes the model's own output, so it has no authority. TODO(v3): remove with `RetryPromptPart`.
+        """
+        return ModelSource('model')
+
     @classmethod
     def from_error(
         cls,
@@ -3177,6 +3250,11 @@ class RetryFeedbackPart:
     which is what a retry rendered as bare user text never allowed
     (https://github.com/pydantic/pydantic-ai/issues/6404), and keeping the presentation out of the
     history keeps a cached prefix valid across providers.
+
+    [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the
+    feedback themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
+    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a
+    `developer` message, so the model doesn't read it as a newer request.
     """
 
     content: list[pydantic_core.ErrorDetails] | str
@@ -3187,8 +3265,8 @@ class RetryFeedbackPart:
 
     A string comes from a [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] your own code raised, and
     goes out in the user voice inside a `<pyai:retry_feedback>` fence, since output validators commonly
-    interpolate the output they reject; or, for a `'no_output'` cause, it's the framework's own fixed
-    text.
+    interpolate the output they reject (except on a decision model, as above); or, for a
+    `'no_output'` cause, it's the framework's own fixed text.
     """
 
     _: KW_ONLY
@@ -3207,6 +3285,15 @@ class RetryFeedbackPart:
 
     part_kind: Literal['retry-feedback'] = 'retry-feedback'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own text for a `'no_output'` cause whose content is the one the agent loop writes, which is
+        the application's. Otherwise it quotes the model's own output, so it has no authority.
+        """
+        return OperatorSource() if _retry_feedback_speaks_for_the_harness(self) else ModelSource('model')
 
     def model_response(self) -> str:
         """Return the text the model is shown, in the voice `retry.cause` calls for.
@@ -3656,7 +3743,7 @@ class InstructionPart:
 
 
 @dataclass(repr=False, kw_only=True)
-class InstructionDeltaPart:
+class InstructionDeltaPart(_SerializesItself):
     """Replace or withdraw one instruction block from this point in history onward.
 
     Earlier statements remain in history; the latest statement for an id is effective. History holding it is
@@ -3681,21 +3768,68 @@ class InstructionDeltaPart:
     the hashes differ and the model sends `content` in full instead.
     """
 
-    authority: Authority = 'operator'
-    """The [authority][pydantic_ai.messages.Authority] the block's text carries, stored when the change is recorded.
+    source: CapabilityPartSource = field(default_factory=lambda: OperatorSource())
+    """Who wrote the block's text, which gives it its [authority][pydantic_ai.messages.Authority], stored when the change is recorded.
 
-    `'operator'` for the agent's own instructions and those of capabilities at operator authority: the block is part of
-    the instruction prefix, and its changes reach the model in the application's voice. Below `'operator'`, the
-    block is the instructions of a capability whose authority is lowered, by
+    An [`OperatorSource`][pydantic_ai.messages.OperatorSource] for the agent's own instructions and those of
+    capabilities at operator authority: the block is part of the instruction prefix, and its changes reach the model in
+    the application's voice. A [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] when the block is the
+    instructions of a capability whose authority is lowered, by
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] or its class's `authority`, such as
     an MCP server you don't trust. Such a block never enters the prefix: every statement of it is a change like this
     one, keyed `capability:<id>`, rendered as framed data at this authority the way a
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] at that authority is, never in the application's voice.
     A compaction ends it.
+
+    A lowered block from a capability with no `id` records `':<snake_class_name>'` as its `capability_id`. It is derived
+    from the block id, so it stays the same across runs, unlike the run-local key `ctx.enqueue` uses, and the leading
+    `:` keeps it from matching any real capability id, which can't contain a colon.
+
+    The constructor also takes the deprecated `authority=`, which stands for the matching source; a history stored
+    before `source` existed, with `authority` in place of it, loads the same way.
     """
 
     part_kind: Literal['instruction-delta'] = 'instruction-delta'
     """Part type identifier, used as a discriminator for deserialization."""
+
+    if TYPE_CHECKING:
+        # The dataclass's own `__init__`, plus the deprecated `authority=` that `_init_instruction_delta` accepts.
+        @overload
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            source: CapabilityPartSource = ...,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
+
+        # TODO(v3): remove `authority=`
+        @overload
+        @deprecated(
+            '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead.'
+        )
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            authority: Authority,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
+
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            source: CapabilityPartSource | _utils.Unset = _utils.UNSET,
+            authority: Authority | _utils.Unset = _utils.UNSET,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
 
     def render(self, *, inline_system: bool = True, previous: str | None = None) -> str:
         """Render this change as a `<pyai:context>` element that replaces the block's earlier one.
@@ -3712,28 +3846,139 @@ class InstructionDeltaPart:
             previous: The block's text as the model last received it, if known.
         """
         if self.content is not None:
-            full = _context_element(self.id, self.content)
-            if (
-                previous is not None
-                and self.base_hash is not None
-                and _instruction_text_hash(previous) == self.base_hash
-            ):
-                diff = _context_diff_element(self.id, previous, self.content)
-                if len(diff) < len(full):
-                    return diff
-            return full
+            content = self.content
+            return _state.render_change(
+                full=_context_element(self.id, content),
+                previous=previous,
+                base_hash=self.base_hash,
+                diff=lambda before: _context_diff_element(self.id, before, content),
+            )
         return _context_element(self.id, _withdrawal_text(inline_system=inline_system))
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the replacement in traces only when content capture is enabled."""
         return [_otel_messages.TextPart(type='text', content=self.render())] if settings.include_content else []
 
+    @property
+    def authority(self) -> Authority:
+        """The [authority][pydantic_ai.messages.Authority] the block's text carries, derived from its `source`."""
+        return self.source.authority
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: pydantic.GetCoreSchemaHandler
+    ) -> pydantic_core.core_schema.CoreSchema:
+        """Load a part stored with `authority` in place of `source` as the matching source, and dump `authority` too.
+
+        Whichever way it's validated, a stored `authority` is honored, and when both it and `source` are present the
+        lower of the two wins: a stored level only ever goes down. Every dump carries the derived `authority` beside
+        `source`, so a reader from before `source` existed keeps the right level.
+        """
+        schema = handler(source)
+        validator = pydantic_core.core_schema.no_info_wrap_validator_function(_validate_instruction_delta, schema)
+        # TODO(v3): stop emitting the legacy `authority` key
+        validator['serialization'] = pydantic_core.core_schema.wrap_serializer_function_ser_schema(
+            _serialize_instruction_delta, schema=schema
+        )
+        return validator
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before `source` existed, as a durable engine's codec or a stored workflow input holds it, has
+        # `authority` in its state instead: it loads as the matching source, as a stored history does.
+        # One pickled before `authority` existed either has neither, and is the operator's, as `authority`'s default was.
+        state = dict(state)
+        if 'source' not in state:
+            state['source'] = _delta_source_for_authority(state.get('id'), state.pop('authority', 'operator'))
+        self.__dict__.update(state)
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
-def _instruction_text_hash(text: str) -> str:
-    """The digest an `InstructionDeltaPart.base_hash` records for the text it replaces."""
-    return hashlib.sha256(text.encode()).hexdigest()
+def _delta_source_for_authority(
+    instruction_id: InstructionId | str | None, authority: Authority
+) -> CapabilityPartSource:
+    """The `source` a stored `authority` stands for: the operator's, or the capability whose block `instruction_id` is."""
+    if authority == 'operator':
+        return OperatorSource()
+    return CapabilitySource(capability_id=_lowered_capability_id(instruction_id), authority=authority)
+
+
+def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] | None) -> str:
+    """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none.
+
+    A capability with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
+    across runs, and never a real capability id, since those can't contain a colon.
+    """
+    id_text = str(instruction_id) if instruction_id is not None else ''
+    return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
+
+
+_instruction_delta_init = InstructionDeltaPart.__init__
+
+
+@wraps(_instruction_delta_init)
+def _init_instruction_delta(
+    self: InstructionDeltaPart, *, authority: Authority | _utils.Unset = _utils.UNSET, **kwargs: Any
+) -> None:
+    # A wrapped `__init__`, not an `InitVar`: `authority` is a read-only property, which `replace()` must not pass back.
+    if not isinstance(authority, _utils.Unset):
+        if authority not in get_args(Authority):
+            # An explicit `None` or other non-level must not fall back to the default, operator source.
+            raise UserError(f'`authority` must be one of {list(get_args(Authority))}, not {authority!r}.')
+        # TODO(v3): remove `authority=`
+        warnings.warn(
+            '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead: '
+            "`OperatorSource()` by default, and `CapabilitySource(capability_id, authority)` for a lowered capability's block. "
+            'The `authority` property stays, derived from `source`.',
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
+        if 'source' in kwargs:
+            raise UserError(
+                'Pass `source` or `authority` to `InstructionDeltaPart`, not both: `authority` is derived from `source`.'
+            )
+        kwargs['source'] = _delta_source_for_authority(kwargs.get('id'), authority)
+    _instruction_delta_init(self, **kwargs)
+
+
+InstructionDeltaPart.__init__ = _init_instruction_delta
+
+
+def _translate_stored_instruction_delta(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored part with `authority` in place of `source`, with the matching source instead.
+
+    A lowered authority becomes a tagged `CapabilitySource` mapping, so validation checks the level against `Authority`
+    as the old field did: a value that isn't one is an error, not a source that renders wrongly.
+    """
+    authority = stored.pop('authority')
+    if authority != 'operator':
+        stored['source'] = {
+            'source_kind': 'capability',
+            'capability_id': _lowered_capability_id(_deserialize_instruction_id(stored.get('id'))),
+            'authority': authority,
+        }
+    return stored
+
+
+def _validate_instruction_delta(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
+    """Validate a stored `InstructionDeltaPart`, whose `authority` can stand in for `source` or only lower it."""
+    if not isinstance(value, Mapping) or 'authority' not in value:
+        return handler(value)
+    stored = dict(cast(Mapping[str, Any], value))
+    if 'source' not in stored:
+        return handler(_translate_stored_instruction_delta(stored))
+    legacy = stored.pop('authority')
+    part: Any = handler(stored)
+    if legacy == 'operator':
+        return part
+    # Validated as a source, so a level that isn't one is an error. The lower of the two levels wins.
+    without_source = {key: item for key, item in stored.items() if key != 'source'}
+    lowered: Any = handler(_translate_stored_instruction_delta({**without_source, 'authority': legacy}))
+    return lowered if _AUTHORITY_RANK[lowered.authority] < _AUTHORITY_RANK[part.authority] else part
+
+
+def _serialize_instruction_delta(part: InstructionDeltaPart, handler: pydantic.SerializerFunctionWrapHandler) -> Any:
+    return {**handler(part), 'authority': part.authority}
 
 
 def _withdrawal_text(*, inline_system: bool) -> str:
@@ -3860,6 +4105,14 @@ class ToolAvailabilityDeltaPart:
     part_kind: Literal['tool-availability-delta'] = 'tool-availability-delta'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content.
 
@@ -3868,7 +4121,9 @@ class ToolAvailabilityDeltaPart:
         call something is unreadable without them.
         """
         changes = ', '.join(f'+{name}' for name in self.tools_added)
-        return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3877,7 +4132,9 @@ class ToolAvailabilityDeltaPart:
 class CapabilityLoadDeltaPart:
     """Records a change to the set of loaded [on-demand capabilities](../capabilities/on-demand.md) at this point, without a `load_capability` call.
 
-    Additions only, in `loaded`: unloading a capability isn't supported yet.
+    Loads are in `loaded`, and unloads in `unloaded`: a capability a
+    [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
+    by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
 
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
@@ -3888,11 +4145,14 @@ class CapabilityLoadDeltaPart:
     and its model settings and hooks apply.
 
     Never sent to the model: `prepare_messages` drops it, and the model sees the capability's instructions and
-    tools instead.
+    tools instead, or, for an unload, its instructions withdrawn, its tools gone, and the catalog's change.
     """
 
     loaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities loaded at this point in history, in load order."""
+
+    unloaded: list[str] = field(default_factory=lambda: [])
+    """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
 
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""
@@ -3900,10 +4160,25 @@ class CapabilityLoadDeltaPart:
     part_kind: Literal['capability-load-delta'] = 'capability-load-delta'
     """Part type identifier, used as a discriminator for deserialization."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
-        changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
-        return [_otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}')]
+        changes = ', '.join(
+            [
+                *(f'-{capability_id}' for capability_id in self.unloaded),
+                *(f'+{capability_id}' for capability_id in self.loaded),
+            ]
+        )
+        return [
+            _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3935,10 +4210,18 @@ class ModelSettingsDeltaPart:
     part_kind: Literal['model-settings-delta'] = 'model-settings-delta'
     """Part type identifier, used as a discriminator for deserialization."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: it's configuration rather than user content, so it's always recorded."""
         changes = ', '.join(f'{key}={value!r}' for key, value in self.settings.items())
-        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}')]
+        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}', kind=self.part_kind)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3967,7 +4250,7 @@ class InstructionDigest:
     @classmethod
     def of(cls, part: InstructionPart) -> InstructionDigest:
         """The digest of a rewrite-mode `part`."""
-        return cls(id=part.id, dynamic=part.dynamic, content_hash=_instruction_text_hash(part.content))
+        return cls(id=part.id, dynamic=part.dynamic, content_hash=_state.text_hash(part.content))
 
     def matches(self, part: InstructionPart) -> bool:
         """Whether `part` is a rewrite-mode block this digest records unchanged."""
@@ -4019,6 +4302,14 @@ class InstructionBaselinePart:
 
     part_kind: Literal['instruction-baseline'] = 'instruction-baseline'
     """Part type identifier, used as a discriminator for deserialization."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Contribute nothing to traces: the instructions it records are reported with the request itself."""
@@ -4494,6 +4785,14 @@ class CompactionPart:
         self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
         self.__post_init__()
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        A summary another model wrote of what it replaces.
+        """
+        return ModelSource('summarization model')
+
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
         return bool(self.content)
@@ -4649,6 +4948,14 @@ class SpeechPart:
 
     part_kind: Literal['speech'] = 'speech'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The user's speech from a user, and the model's own words from the assistant.
+        """
+        return UserSource() if self.speaker == 'user' else ModelSource('model')
 
     @property
     def content(self) -> str:
@@ -5253,7 +5560,10 @@ class WorkspaceSource:
 
 @dataclass(frozen=True, kw_only=True)
 class ToolResultSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content is a tool's output, such as a background tool's result."""
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content is a tool's output, such as a background tool's result.
+
+    The framework makes it: it's the [`source`][pydantic_ai.messages.ToolReturnPart.source] a tool return part reports, so treat it as read-only.
+    """
 
     tool_name: str
     """The name of the tool that produced the content."""
@@ -5338,7 +5648,7 @@ class CapabilitySource:
     When a capability whose [`authority`][pydantic_ai.capabilities.AbstractCapability] is below
     `'operator'` enqueues a part whose source has more authority than that, `ctx.enqueue` stores this source in its
     place, so the history says which capability wrote the content and with how much authority. A lookalike note about
-    content below `'operator'` names the capability as its author.
+    content below `'operator'` names the capability as its author. The framework makes it, so treat it as read-only.
     """
 
     capability_id: str
@@ -6237,7 +6547,14 @@ class ModelResponse:
     """The name of the LLM provider that generated the response."""
 
     provider_url: str | None = None
-    """The base URL of the LLM provider that generated the response."""
+    """The base URL of the LLM provider that generated the response.
+
+    Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
+    which lets someone holding the history confirm a guess at a low-entropy value. Put a password in a header or the
+    `http_client`'s auth rather than the path or query. A value already in the `REDACTED-<8 hex>` form is recorded
+    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` if it may
+    contain user info or a query.
+    """
 
     pricing_provider: str | None = None
     """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
@@ -6306,15 +6623,19 @@ class ModelResponse:
 
     Set by models that continue server-side state, such as
     [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] with
-    [`openai_previous_response_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id]
-    and [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] with
+    [`openai_previous_response_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id],
+    [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] with
     [`anthropic_previous_message_id`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_previous_message_id],
-    so a later request continues from this response only while it and the messages before it are unchanged.
+    and [`XaiModel`][pydantic_ai.models.xai.XaiModel] with
+    [`xai_store_messages`][pydantic_ai.models.xai.XaiModelSettings.xai_store_messages], so a later request
+    continues from this response only while it and the messages before it are unchanged.
     With `anthropic_previous_message_id`, it also covers the response's `provider_response_id`, which a continue
     request names, and its `'thread_fingerprint'`.
     The `metadata` fields on messages, tool return parts and user prompt `TextContent` are never sent to
-    the model, so they're left out, and changing them doesn't count as a change. A request's `instructions`
-    are left out too: the server doesn't keep them with a response, so each request sends its own.
+    the model, so they're left out, and changing them doesn't count as a change. Each request's `instructions`
+    field is left out too. OpenAI and Anthropic don't keep instructions with a response, so each request sends its
+    own. xAI's stored response does hold them, so `XaiModel` digests the instructions ahead of the history, and
+    changing them counts as a change.
     Not sent to the model.
 
     Unless the model was given a key, it's a plain SHA-256, which anyone holding the stored history
@@ -6361,6 +6682,8 @@ class ModelResponse:
         # This runs for every message, so parts that need no check are passed over in one C-level pass.
         if not _CHECKED_PART_TYPES.isdisjoint(map(type, self.parts)):
             self.parts = _check_parts(self.parts, 'assistant')
+        if self.provider_url is not None:
+            self.provider_url = _utils.redact_url(self.provider_url)
 
     @property
     def text(self) -> str | None:
@@ -6424,9 +6747,9 @@ class ModelResponse:
     def cost(self) -> genai_types.PriceCalculation:
         """Calculate the cost of this response's usage with [`genai-prices`](https://github.com/pydantic/genai-prices).
 
-        Requires `model_name` to be set. On [Pydantic AI Gateway](../gateway.md#request-cost), `response.usage.cost`
-        already holds the gateway-reported cost when available, whereas `cost()` always computes a local estimate
-        via `genai-prices`.
+        Requires `model_name` to be set. On the [Pydantic AI Gateway](../gateway.md#request-cost) and
+        [OpenRouter](../models/openrouter.md#request-cost), `response.usage.cost` already holds the cost they reported
+        when available, whereas `cost()` always computes a local estimate via `genai-prices`.
 
         If `cost()` raises `LookupError` because the provider wasn't matched, set
         [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] to the `genai-prices` provider whose
@@ -7220,6 +7543,7 @@ def sanitize_messages(
     allowed_file_url_force_download: Collection[ForceDownloadMode] = (),
     allow_uploaded_files: bool = False,
     strip_workspace_refs: bool = True,
+    strip_provider_part_state: bool = False,
     resolved_tool_call_ids: Collection[str] = (),
 ) -> list[ModelMessage]:
     """Strip message parts that aren't safe to honor from untrusted input.
@@ -7234,8 +7558,10 @@ def sanitize_messages(
       `strip_system_prompts=False`). The system prompt is the server's to own; a client that can inject one can
       override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
       dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
-      isn't checked like a user prompt's. If stripping leaves a `ModelRequest` with no
-      parts, the request is dropped from history entirely.
+      isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
+      always has `unloaded` reset, and is dropped if it loads nothing: the server enforces an unload from the history
+      it holds, so a client can't unload a capability. If stripping leaves a `ModelRequest` with no parts, the
+      request is dropped from history entirely.
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
       sees why it corrected itself: feedback that reaches the model in the user voice is kept as
       sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
@@ -7268,8 +7594,8 @@ def sanitize_messages(
     - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
       resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
       Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
-      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
-      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
+      `storage.googleapis.com`, YouTube URLs, and any URL without a scheme. Other public `http(s)` URLs are kept.
+      A non-HTTP scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7283,6 +7609,9 @@ def sanitize_messages(
       resetting it to `None`. It decides what a [UI adapter](../ui/overview.md#tool-visibility) sends a client of a
       tool's result, so only the server sets it: a call from this history that the run executes, such as one the
       user approved, is stamped again from its tool's definition before it runs.
+    - [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by], resetting it to `None`.
+      It says who answered a deferred tool call, so only the server records it: a client could otherwise name
+      itself or anyone else as the approver of a call.
     - The framework-reserved `__pydantic_ai__` key from
       [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
       [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
@@ -7323,6 +7652,41 @@ def sanitize_messages(
     [Loading untrusted history](../message-history.md#loading-untrusted-history) lists them and what to do when
     the history comes from a client.
 
+    With `strip_provider_part_state=True`, which the [UI adapters](../ui/overview.md) pass, it also drops the
+    provider state that a response's parts carry and a model sends back to the provider that produced them:
+
+    - [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart]s and
+      [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]s, call and return alike, so no call is
+      left without its return. They can carry references the provider resolves to its own state, such as a code
+      execution container or a file, and opaque provider data. The text, thinking and tool calls around them are
+      kept, so the model still sees what it wrote about their results. If that leaves a response with no parts,
+      the response is dropped from history entirely. A native tool search's
+      [`NativeToolSearchCallPart`][pydantic_ai.messages.NativeToolSearchCallPart] and
+      [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart] are kept as a pair, so a
+      tool it revealed can still be called, or approved, on the next run. They keep only their queries, the names of
+      the tools found, and, in `provider_details`, Anthropic's `strategy`: their provider `id` and other
+      `provider_details` keys are dropped, and so are any other keys of `args` and `content`.
+    - The `id` of each [`TextPart`][pydantic_ai.messages.TextPart],
+      [`ThinkingPart`][pydantic_ai.messages.ThinkingPart], [`FilePart`][pydantic_ai.messages.FilePart],
+      [`SpeechPart`][pydantic_ai.messages.SpeechPart] and [`ToolCallPart`][pydantic_ai.messages.ToolCallPart],
+      resetting it to `None`. Some providers resolve these ids to items they stored, such as OpenAI Responses
+      reasoning and message items. A `ThinkingPart` keeps an `id` that names a kind of thinking rather than an
+      item: `redacted_thinking` and `redacted_content` for redacted thinking, and `content`, `reasoning` and
+      `reasoning_content` for thinking sent back in tags or in a Chat Completions field.
+    - Every key of those parts' `provider_details` except `phase`, `tool_plan`, `type`, `format`, `index` and
+      `thought_signature`: the keys models send back that hold a label or the provider's own signature rather
+      than a reference to its state, and `extra_content` when it holds nothing but Gemini's thought signature
+      (`{'google': {'thought_signature': '...'}}`), which Gemini's OpenAI-compatible API returns on a tool call.
+      Other keys are dropped, such as `citations`, which can name provider files, and any other `extra_content`,
+      which is sent to the provider as it is.
+
+    A [`ThinkingPart.signature`][pydantic_ai.messages.ThinkingPart.signature] and
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart]s are kept. Every round trip of a conversation that
+    used a native tool carries this state, so dropping it doesn't warn. Some continuity goes with it: a later
+    request doesn't continue the provider's state from an earlier native tool call, such as its code execution
+    container, and doesn't send OpenAI Responses reasoning items back. Keep the history on the server where
+    that continuity matters.
+
     Args:
         messages: Messages to sanitize.
         strip_system_prompts: Whether to strip
@@ -7350,6 +7714,9 @@ def sanitize_messages(
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
             On by default; pass `False` only when the history comes from storage the application
             trusts, so that a run continues in the environment those responses were produced in.
+        strip_provider_part_state: Whether to drop native tool parts, and the provider ids and `provider_details`
+            keys listed above, from response parts. Off by default, so history you load yourself keeps them as
+            sent; the [UI adapters](../ui/overview.md) pass `True`.
         resolved_tool_call_ids: Tool call IDs to preserve when the final response ends with tool calls.
             Use this for human-in-the-loop resumption when matching tool results are being submitted
             with the same request.
@@ -7364,6 +7731,7 @@ def sanitize_messages(
         allowed_file_url_force_download=allowed_file_url_force_download,
         allow_uploaded_files=allow_uploaded_files,
         strip_workspace_refs=strip_workspace_refs,
+        strip_provider_part_state=strip_provider_part_state,
         resolved_tool_call_ids=resolved_tool_call_ids,
     )
     return sanitized
@@ -7378,6 +7746,7 @@ def _sanitize_messages(
     allowed_file_url_force_download: Collection[ForceDownloadMode],
     allow_uploaded_files: bool,
     strip_workspace_refs: bool,
+    strip_provider_part_state: bool,
     resolved_tool_call_ids: Collection[str],
 ) -> tuple[list[ModelMessage], list[int]]:
     """Sanitize like [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], without dropping compaction parts.
@@ -7393,6 +7762,7 @@ def _sanitize_messages(
         allowed_force_download=set(allowed_file_url_force_download),
         allow_uploaded_files=allow_uploaded_files,
         strip_workspace_refs=strip_workspace_refs,
+        strip_provider_part_state=strip_provider_part_state,
     )
     resolved_ids = set(resolved_tool_call_ids)
 
@@ -7427,6 +7797,7 @@ class _SanitizeMessagesContext:
     allowed_force_download: set[ForceDownloadMode]
     allow_uploaded_files: bool
     strip_workspace_refs: bool
+    strip_provider_part_state: bool
 
     stripped_system_prompt: bool = False
     dropped_capability_part: bool = False
@@ -7467,6 +7838,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
 def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse) -> ModelResponse | None:
     new_response_parts = _sanitize_response_parts(
         message.parts,
+        strip_provider_part_state=context.strip_provider_part_state,
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
         allow_uploaded_files=context.allow_uploaded_files,
@@ -7549,8 +7921,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_provider_file_urls:
         warnings.warn(
             f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
-            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
-            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f"resolves with the application's credentials, such as a Gemini Files API, Cloud Storage or YouTube URL, or "
+            f'a URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
             f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
             f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
             f'`Agent.run`.',
@@ -7732,6 +8104,8 @@ def _sanitize_request_parts(
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
+        if (part := _without_client_unload(part)) is None:
+            continue
         if strip_system_prompts and isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart):
             stripped_system_prompt = True
             continue
@@ -7767,6 +8141,17 @@ def _sanitize_request_parts(
         else:
             new_parts.append(part)
     return new_parts, stripped_system_prompt, dropped_capability_part
+
+
+def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
+    """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
+
+    The server enforces an unload from the history it holds, so a client's record of one is never taken, whatever the
+    options: it could otherwise deactivate a capability the server loaded, a guardrail included.
+    """
+    if not isinstance(part, CapabilityLoadDeltaPart) or not part.unloaded:
+        return part
+    return replace(part, unloaded=[]) if part.loaded else None
 
 
 def _filter_user_content(
@@ -7843,7 +8228,7 @@ def _keeps_file_url(
 
     One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
     `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
-    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    credentials, such as a Gemini Files API URL, a bare `files/<id>` name or a YouTube video, is dropped like an
     [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
     that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
     """
@@ -7851,7 +8236,11 @@ def _keeps_file_url(
     if scheme and scheme not in allowed_file_url_schemes:
         disallowed_schemes.add(scheme)
         return False
-    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+    if (
+        not allow_uploaded_files
+        and scheme in ('', 'http', 'https')
+        and (_utils.is_provider_file_url(item.url) or _utils.is_youtube_url(item.url))
+    ):
         dropped_provider_file_urls.append(item)
         return False
     return True
@@ -7884,7 +8273,7 @@ def _sanitize_tool_return_part(
     dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
-    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
+    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility` and `answered_by`.
 
     See `_sanitize_tool_return_content` for the content. Typed parts are sanitized too: neither a
     client-claimed `tool_kind` nor a declared content shape guarantees the content is free of file
@@ -7903,6 +8292,9 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
+    # Only a server records who answered a deferred call, so a client's claim is dropped.
+    if isinstance(part, ToolReturnPart) and part.answered_by is not None:
+        part = replace(part, answered_by=None)
     if type(part) is base:
         return replace(part, content=content, ui_visibility=None)
     if content == part.content:
@@ -8022,6 +8414,7 @@ def _sanitize_tool_return_item(
 def _sanitize_response_parts(
     parts: Sequence[ModelResponsePart],
     *,
+    strip_provider_part_state: bool,
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
@@ -8034,7 +8427,8 @@ def _sanitize_response_parts(
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
     Strips compaction provenance stamps from `CompactionPart.provider_details`, and resets `ui_visibility`
-    on tool call and return parts. Drops
+    on tool call and return parts. With `strip_provider_part_state`, drops native tool parts and the other
+    parts' provider state, as `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
@@ -8047,6 +8441,8 @@ def _sanitize_response_parts(
     return [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata key was
     dropped.
     """
+    if strip_provider_part_state:
+        parts = _without_provider_part_state(parts)
     new_parts: list[ModelResponsePart] = []
     for part in parts:
         if (
@@ -8078,6 +8474,94 @@ def _sanitize_response_parts(
         else:
             new_parts.append(part)
     return new_parts
+
+
+def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
+    """Untrusted response `parts` without the native tool parts, provider ids and `provider_details` keys we drop."""
+    # A tool search's call and return are kept as a pair, so the tools it revealed stay available on the next run.
+    search_call_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchCallPart)}
+    search_return_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchReturnPart)}
+    paired = search_call_ids & search_return_ids
+    kept: list[ModelResponsePart] = []
+    for part in parts:
+        if isinstance(part, NativeToolSearchCallPart | NativeToolSearchReturnPart) and part.tool_call_id in paired:
+            kept.append(_tool_search_part_without_provider_state(part))
+        elif isinstance(part, NativeToolCallPart | NativeToolReturnPart):
+            # A native call and its return are both response parts, so dropping both leaves no call unanswered.
+            continue
+        elif isinstance(part, TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart):
+            kept.append(_part_without_provider_state(part))
+        else:
+            kept.append(part)
+    return kept
+
+
+_KIND_THINKING_PART_IDS = frozenset(
+    {'redacted_thinking', 'redacted_content', 'content', 'reasoning', 'reasoning_content'}
+)
+"""`ThinkingPart.id`s that name how the thinking is sent back, not an item the provider stored.
+
+See `REDACTED_THINKING_PART_IDS` and `OpenAIChatModel`'s thinking fields.
+"""
+
+_KEPT_PART_DETAILS_KEYS = frozenset({'phase', 'tool_plan', 'type', 'format', 'index', 'thought_signature'})
+"""Part `provider_details` keys models send back that hold a label or the provider's own signature, not a reference.
+
+OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and Gemini's
+`thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept too, by
+`_part_without_provider_state`.
+"""
+
+_PartWithProviderStateT = TypeVar(
+    '_PartWithProviderStateT', bound='TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart'
+)
+
+
+def _part_without_provider_state(part: _PartWithProviderStateT) -> _PartWithProviderStateT:
+    """An untrusted response part without its provider `id` and the `provider_details` keys we drop."""
+    # A client can send any JSON as the id, so check it's a string before the set lookup, which hashes it.
+    keeps_id = isinstance(part, ThinkingPart) and isinstance(part.id, str) and part.id in _KIND_THINKING_PART_IDS
+    details = part.provider_details or {}
+    provider_details = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
+    if _is_thought_signature_extra_content(details.get('extra_content')):
+        provider_details['extra_content'] = details['extra_content']
+    return replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
+
+
+def _tool_search_part_without_provider_state(
+    part: NativeToolSearchCallPart | NativeToolSearchReturnPart,
+) -> NativeToolSearchCallPart | NativeToolSearchReturnPart:
+    """An untrusted native tool search part with only its queries or the names of the tools it found.
+
+    Its provider `id` and every `provider_details` key but Anthropic's `strategy`, the search variant to replay it
+    as, are dropped, and so are any keys of `args` or `content` besides the typed ones, which the typed parts allow.
+    """
+    strategy = (part.provider_details or {}).get('strategy')
+    provider_details = {'strategy': strategy} if strategy in ('bm25', 'regex') else None
+    if isinstance(part, NativeToolSearchCallPart):
+        return replace(part, args={'queries': part.queries}, id=None, provider_details=provider_details)
+    content: ToolSearchReturnContent = {
+        'discovered_tools': [{'name': match['name']} for match in part.discovered_tools]
+    }
+    if isinstance(message := part.content.get('message'), str):
+        content['message'] = message
+    return replace(part, content=content, provider_details=provider_details)
+
+
+def _is_thought_signature_extra_content(value: object) -> bool:
+    """Whether `value` is a Chat Completions `extra_content` holding only Gemini's thought signature.
+
+    That's `{'google': {'thought_signature': '...'}}`, which Gemini's OpenAI-compatible API returns on a tool call and
+    rejects the next request without. Any other `extra_content` is sent to the provider as it is.
+    """
+    if not _utils.is_str_dict(value) or value.keys() != {'google'}:
+        return False
+    google = value['google']
+    return (
+        _utils.is_str_dict(google)
+        and google.keys() == {'thought_signature'}
+        and isinstance(google['thought_signature'], str)
+    )
 
 
 @dataclass(repr=False)
@@ -8950,6 +9434,9 @@ class ModelResponseRejectedEvent:
       output, or the response had no usable output;
     - an `after_model_request` hook or a `wrap_model_request` hook raised
       [`ModelRetry`][pydantic_ai.exceptions.ModelRetry];
+    - an `after_model_request` hook raised [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] for a
+      response the consumer streamed to the end, like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falling
+      back from it, so another attempt at the request is streamed after it;
     - a `wrap_model_request` hook replaced the response while it was being streamed, like a parallel
       input guardrail raising [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest].
 
@@ -8969,7 +9456,8 @@ class ModelResponseRejectedEvent:
     - A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] when the model is asked again with
       feedback: it's the part the next request sends.
     - A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] with `outcome='rejected'` when a
-      capability replaced the response with one of its own.
+      capability replaced the response with one of its own, or when another attempt at the request takes its place.
+      The two look the same.
     """
 
     run_step: int
@@ -9045,6 +9533,72 @@ class DeferredToolResultsEvent:
     _: KW_ONLY
 
     event_kind: Literal['deferred_tool_results'] = 'deferred_tool_results'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitStartEvent:
+    """Deferred tool calls are waiting inside the run for an answer that will arrive through a resume token.
+
+    Emitted when a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that
+    takes a resume token has handed the token on by returning `None`, right before the run starts waiting.
+    It reaches stream consumers while the run waits, so a frontend can show the pending calls and offer to
+    answer them. It isn't emitted when the handler answers in place, or when the token was already resolved
+    by the time the handler returned. A
+    [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] with the same
+    `name` and the same tool call IDs follows once the wait ends, unless the run is cancelled while it waits.
+
+    The event deliberately carries no resume token. Events reach every `event_stream_handler`, `iter()` and
+    `run_stream_events()` consumer, and, on Temporal, the Workflow Stream topic, and an app that forwards raw
+    events to a client would hand over the token, which lets whoever holds it decide the calls. The handler
+    receives the token, so your server keeps it with a record of the pending request under an ID of its own,
+    since tool call IDs can repeat across runs, and the client answers by that ID once your server has
+    authorized it.
+
+    In a durable run, the engine must support it: currently the default in-process wait and Temporal
+    with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
+    support waiting, the run waits without this event.
+
+    See [Showing the wait in a stream](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream).
+    """
+
+    requests: DeferredToolRequests
+    """The calls the answer will resolve: those still pending when the handler was called."""
+
+    name: str
+    """The wait's name, [`HandleDeferredToolCalls.name`][pydantic_ai.capabilities.HandleDeferredToolCalls.name]."""
+
+    event_kind: Literal['deferred_tool_calls_wait_start'] = 'deferred_tool_calls_wait_start'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitEndEvent:
+    """A wait a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] announced has ended.
+
+    The token was resolved, failed, or the wait timed out. It's emitted before the answer is checked, so a
+    frontend can clear the pending calls even when the answer turns out to be invalid and the run fails.
+    The run then goes on as it does after any handler: a
+    [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] for the whole handler chain,
+    and a [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for each resolved call.
+
+    Like the start event, it carries no resume token: correlate the two by `name` and the tool call IDs.
+    """
+
+    name: str
+    """The wait's name, as on its start event."""
+
+    tool_call_ids: list[str]
+    """The IDs of the calls the wait was for, in the order of its start event's `requests` (approvals first)."""
+
+    error: str | None = None
+    """Why no answer arrived, when the wait timed out or the token was failed; `None` when it was resolved."""
+
+    event_kind: Literal['deferred_tool_calls_wait_end'] = 'deferred_tool_calls_wait_end'
     """Event type identifier, used as a discriminator."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -9272,6 +9826,8 @@ HandleResponseEvent = Annotated[
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]
@@ -9788,7 +10344,8 @@ class CapabilityEvent:
     """A typed event emitted by a capability into the agent's event stream.
 
     Capability authors define dataclass subclasses with a namespace shared by their event family.
-    The emitting capability's run id is stamped by [`RunContext.emit`][pydantic_ai.tools.RunContext.emit].
+    When unset, [`RunContext.emit`][pydantic_ai.tools.RunContext.emit] stamps `capability_id` with the emitting
+    capability's run id; it records attribution, not a verified emitter.
 
     Events dispatch at their stream position by default. Decision events can instead pass
     `dispatch='immediate'` as a class argument so listeners run before
@@ -9820,10 +10377,12 @@ class CapabilityEvent:
     """The namespaced event kind, injected as the default on registered subclasses."""
 
     capability_id: str | None = None
-    """The run id of the capability that emitted this event.
+    """The run id of the capability this event is attributed to.
 
     Stamped at emission when unset; a pre-set value is preserved, so a capability re-emitting an
-    event on behalf of another instance can keep the original attribution.
+    event on behalf of another instance can keep the original attribution. That also means any
+    capability can name another one here: it says who the event is on behalf of, not who emitted it, so
+    don't use it to decide what an event is allowed to do.
     """
 
     tool_call_id: str | None = None

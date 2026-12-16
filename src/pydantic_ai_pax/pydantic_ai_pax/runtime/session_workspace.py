@@ -3,7 +3,7 @@
 The terminal shell stays in the directory it started in, except that resuming a Claude Code or Codex
 session moves it into that session's. Under `pax --web`, a session that moves
 records its new directory as its workspace, then loads its plugins again there: the coding tools,
-`repo_context`, skills, and MCP project files read it through `PluginHost.workspace`. The process's
+`repo_context`, skills, and MCP project files read it through `PluginHost.directory`. The process's
 working directory stays where Pax started, as other live sessions work in other directories.
 """
 
@@ -56,11 +56,11 @@ class SessionWorkspace(Generic[DepsT, OutputT]):
     """Whether a background fork or a delegated task runs."""
 
     def attach(self, *, sessions: Sessions[DepsT, OutputT], commands: Commands) -> None:
-        """Make `/resume ID` move into the session's directory, and add `/workspace`."""
+        """Make `/resume ID` move into the session's directory, and add `/cd`."""
         sessions.relocate = self.move
         commands.register(
             Command(
-                name='workspace',
+                name='cd',
                 description='Start a new session in DIRECTORY, an absolute path; bare, show where this one works',
                 handler=self.command,
                 raw=True,
@@ -96,7 +96,7 @@ class SessionWorkspace(Generic[DepsT, OutputT]):
         await self.loader.restart(project=project.plugins)
 
     async def command(self, args: list[str]) -> str:
-        """`/workspace DIRECTORY` starts a new session in DIRECTORY; bare, it names this session's."""
+        """`/cd DIRECTORY` starts a new session in DIRECTORY; bare, it names this session's."""
         if not args:
             return f'This session works in {self.session.workspace}.'
         await self.move(args[0])

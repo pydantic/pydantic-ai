@@ -129,7 +129,7 @@ the fallback runs.
 ### Per-tool overrides and filtering
 
 `per_tool` replaces the global band list for named tools (file reads to `head`, logs to
-`tail`); `tool_filter` (a `ToolSelector`) scopes which tools the capability touches at all.
+`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all. `tool_filter` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent
@@ -146,7 +146,7 @@ agent = Agent(
                 'read_file': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.head))],
                 'run_shell': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.tail))],
             },
-            tool_filter=['read_file', 'run_shell', 'search'],
+            tools=['read_file', 'run_shell', 'search'],
         )
     ],
 )
@@ -339,6 +339,12 @@ sandbox the files live in the sandbox. The handle is the file's absolute path, s
 such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
+With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`,
+`.pydantic-ai-harness/` is made owner-only (`0700`) and each spill file the store creates is `0600`, except a file
+already at the key, which keeps its mode, and the target of a link planted there, which gets the umask mode.
+An existing directory is made owner-only. One that another user owns is refused, and the result is
+handled by the spill's fallback. The store also refuses it when reading.
+
 To keep spills in a different workspace than the run's, pass a backend:
 
 ```python
@@ -368,8 +374,8 @@ spill marker then names that tool as it is called in the run, with the spill's p
 ```
 
 Reading a spill back with `read_file` does not spill it again. Other `read_file` calls, and
-`search_files` and `grep` calls, are reduced as usual: they bound how many lines match, not how
-long a line is.
+`search_files` and `grep` calls, are reduced as usual: `FileSystem` bounds how many lines they
+show and, with `max_line_chars`, how long each line is, but not the size of the whole result.
 
 `WorkspaceOverflowStore(workspace=...)`, `LocalFileOverflowStore` and other `OverflowStore`s keep spills where
 `FileSystem` cannot see them, so with those `read_tool_result` stays.

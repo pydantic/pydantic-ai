@@ -67,15 +67,16 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     openrouter_supports_dynamic_instruction_cache: bool
     """Whether instruction cache boundaries can exclude later dynamic instruction blocks."""
     openrouter_max_cache_points: int | None
-    """Maximum number of `cache_control` breakpoints the downstream provider allows per request.
+    """Maximum number of `cache_control` breakpoints to send per request.
 
-    Anthropic enforces a limit of 4. When set, excess breakpoints are silently removed
+    Anthropic rejects more than 4. OpenAI GPT-5.6 and GPT-6 keep only a request's last 4, which would drop the
+    instruction breakpoint first, so the cap is 4 there too. When set, excess breakpoints are silently removed
     from messages (newest kept first). `None` means no limit."""
     openrouter_system_messages_precede_generation: bool
-    """Whether the downstream provider keeps a mid-conversation `system` message only right before an assistant turn or at the end of the request.
+    """Whether a mid-conversation `system` message must go right before an assistant turn or at the end of the request, as on Anthropic's API.
 
-    OpenRouter turns one anywhere else into user text on Anthropic routes, so `OpenRouterModel` moves each one past
-    the user and tool messages that follow it, as `AnthropicModel` does. Only meaningful together with
+    On these routes `OpenRouterModel` moves each one past the user and tool messages that follow it, as
+    `AnthropicModel` does. Only meaningful together with
     `supports_inline_system_prompts`."""
     openrouter_lowest_reasoning_effort: Literal['minimal', 'low']
     """The lowest `reasoning.effort` the route accepts, which `thinking=False` sends when `thinking_always_enabled`.
@@ -257,8 +258,8 @@ the message and whether a withdrawal it carries is followed where the same text 
 
 - OpenAI routes keep it where it was sent, from GPT-4o through GPT-6.1, `-pro` variants and o3 included. One `gpt-oss`
   host dropped it from the prompt altogether.
-- Anthropic routes keep it as a native entry only where Anthropic's own API accepts one, right before an assistant turn
-  or at the end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
+- Anthropic routes take it as a native entry where Anthropic's own API does, right before an assistant turn or at the
+  end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
   serves the role on, which is the same list as `AnthropicProvider`'s. On Claude Sonnet 4.6, Opus 4.7 and Haiku 4.5,
   OpenRouter moves it into the top-level system prompt, which busts the cached prefix after it. Claude Sonnet 5 keeps
   it in place, but Anthropic documents that model as not acting on the entry. This held on every upstream OpenRouter
@@ -292,6 +293,8 @@ def _input_modalities_profile(model_name: str) -> ModelProfile | None:
 
 class OpenRouterProvider(_OpenAISDKProvider):
     """Provider for OpenRouter API."""
+
+    credential_env_vars = ('OPENROUTER_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -395,6 +398,17 @@ class OpenRouterProvider(_OpenAISDKProvider):
         # future non-Anthropic downstream can enable any of them independently without re-coupling them.
         supports_cache_control = provider in ('anthropic', 'google')
         supports_anthropic_cache = provider == 'anthropic'
+        # OpenRouter turns a text block's `cache_control` into an OpenAI `prompt_cache_breakpoint` on GPT-5.6 and
+        # newer, the models whose profile sets `openai_supports_prompt_cache_breakpoints`. Only the `cache_control`
+        # flag and the breakpoint cap are set for them: OpenRouter doesn't translate TTLs, and the unified `cache`
+        # setting stays off. OpenAI keeps only a request's last four breakpoints, which would drop the instruction
+        # breakpoint first, so the cap trims the oldest message breakpoints instead.
+        # https://openrouter.ai/docs/guides/best-practices/prompt-caching
+        supports_openai_breakpoint_cache_control = (
+            provider == 'openai'
+            and profile is not None
+            and profile.get('openai_supports_prompt_cache_breakpoints', False)
+        )
 
         # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
@@ -409,8 +423,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
         #    accepts `reasoning` universally, so the gate also forces `supports_thinking=True` so the unified `thinking`
         #    setting is always forwarded regardless of the upstream model's own thinking support. OpenRouter only
         #    accepts the older `max_tokens` field, so `openai_chat_supports_max_completion_tokens=False`.
-        #    It keeps mid-conversation system messages only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`)
-        #    and moves or rewrites them on the others, so those get the deliberate `<system>`-wrapped fallback.
+        #    Mid-conversation system messages stay native only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`),
+        #    and the others get the deliberate `<system>`-wrapped fallback.
         return merge_profile(
             OpenAIModelProfile(
                 json_schema_transformer=OpenAIJsonSchemaTransformer,
@@ -442,14 +456,16 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 supports_cache=supports_cache_control,
                 # Only Anthropic routes take a TTL; Gemini caches at its 5-minute default.
                 supported_cache_retentions=('5m', '1h') if supports_anthropic_cache else (),
-                openrouter_supports_cache_control=supports_cache_control,
+                openrouter_supports_cache_control=supports_cache_control or supports_openai_breakpoint_cache_control,
                 # On Gemini routes, a breakpoint at the end of the request doubles the billed prompt on OpenRouter's
                 # Google Vertex endpoint, so the message breakpoint goes on an earlier message.
                 openrouter_supports_trailing_cache_control=provider != 'google',
                 openrouter_supports_cache_ttl=supports_anthropic_cache,
                 openrouter_supports_tool_cache=supports_anthropic_cache,
                 openrouter_supports_dynamic_instruction_cache=supports_anthropic_cache,
-                openrouter_max_cache_points=4 if supports_anthropic_cache else None,
+                openrouter_max_cache_points=4
+                if supports_anthropic_cache or supports_openai_breakpoint_cache_control
+                else None,
                 # Anthropic errors on a forced `tool_choice` with thinking enabled; OpenRouter instead
                 # drops `reasoning` from the request and returns a response with no reasoning at all.
                 # https://platform.claude.com/docs/en/agents-and-tools/tool-use/implement-tool-use#forcing-tool-use
@@ -510,7 +526,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 provided.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('OPENROUTER_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `OPENROUTER_API_KEY` environment variable or pass it via `OpenRouterProvider(api_key=...)`'
