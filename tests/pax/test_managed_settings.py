@@ -15,6 +15,7 @@ import acp
 import anyio
 import logfire
 import pytest
+from acp import schema
 from logfire.testing import TestExporter
 from opentelemetry import propagate
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -710,7 +711,9 @@ async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: Poi
         async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('read it')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='read it')]
+            )
     [answer] = returned
     assert 'SECRET' not in answer
 
