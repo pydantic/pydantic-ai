@@ -1159,6 +1159,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         body: dict[str, object] = {'input': request_params.input}
         if not isinstance(request_params.tools, Omit):
             body['tools'] = request_params.tools
+        if (user_body := settings.get('extra_body')) is not None:
+            if not _is_str_mapping(user_body):
+                raise UserError('Responses `count_tokens` `extra_body` must have string keys.')
+            body = {**body, **user_body}
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             response = await with_max_retries(self.client, settings).responses.input_tokens.count(
                 model=request_params.model,
@@ -1171,7 +1175,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text=request_params.text,
                 truncation=request_params.truncation,
                 extra_headers=extra_headers,
-                extra_body={**body, **user_body} if _is_str_mapping(user_body := settings.get('extra_body')) else body,
+                extra_body=body,
                 timeout=timeout,
             )
 

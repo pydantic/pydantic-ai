@@ -15997,6 +15997,16 @@ async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(all
     )
 
 
+async def test_responses_count_tokens_rejects_extra_body_without_string_keys(allow_model_requests: None) -> None:
+    """A non-mapping or non-string-keyed `extra_body` raises, as the WebSocket request does, instead of being dropped."""
+    mock_client = MockOpenAIResponses.create_mock([])
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(extra_body={1: 'x'})
+
+    with pytest.raises(UserError, match='`extra_body` must have string keys'):
+        await model.count_tokens([ModelRequest.user_text_prompt('hi')], settings, ModelRequestParameters())
+
+
 async def test_responses_usage_limit_exceeded(allow_model_requests: None, openai_api_key: str) -> None:
     model = OpenAIResponsesModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model)
