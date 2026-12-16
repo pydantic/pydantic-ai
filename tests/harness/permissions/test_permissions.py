@@ -782,6 +782,17 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
+    async def test_a_windows_glob_with_backslashes_matches_as_with_slashes(self) -> None:
+        def save(path: str) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule('deny', tools=['save'], args={'path': 'Secrets\\*'})]
+        agent = _rules_agent(_calls(('save', {'path': 'C:\\p\\secrets\\k'})), rules, 'full', Tool(save))
+
+        result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
+
+        assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
     @pytest.mark.parametrize(('path', 'runs'), [('Notes\\a.txt', True), ('notes\\..\\secrets\\k', False)])
     async def test_windows_allow_path_globs_need_every_spelling_to_match(self, path: str, runs: bool) -> None:
         def save(path: str, content: str) -> str:
@@ -3510,11 +3521,13 @@ class TestInheritedInDurableUnits:
         pytest.importorskip('temporalio')
         from pydantic_ai.durable_exec.temporal import TemporalRunContext
 
+        observed: list[str] = []
+
         def run_command(command: str) -> str:
             raise AssertionError('the denied command must not run')  # pragma: no cover
 
         worker = Agent[object, str](
-            _delegating('rm -rf doomed'),
+            call_then_echo('run_command', {'command': 'rm -rf doomed'}, 'c1', 'done', observed),
             name='worker',
             tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
         )
@@ -3525,6 +3538,7 @@ class TestInheritedInDurableUnits:
             TemporalRunContext[object](deps=None, tool_name='delegate_task', agent=parent), 'worker', 'clean up'
         )
         assert result == 'done'
+        assert observed == ['A managed permission rule denied this command, so it did not run. Do not retry it.']
 
     async def test_without_capabilities_or_an_agent_nothing_is_carried(self) -> None:
         """As in a deprecated `TemporalAgent` with a custom six-argument `temporalize_toolset_func`."""
