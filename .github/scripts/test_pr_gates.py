@@ -847,6 +847,7 @@ def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Ver
     return {
         **review_gates.review_verdicts(*snapshot),
         'dispositions': review_gates.finding_dispositions(*snapshot),
+        'cooldown': review_gates.cooldown_exemption(github, snapshot[1], snapshot[2]),
     }
 
 
@@ -1127,20 +1128,20 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
-        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'cooldown', 'success'),
     ]
     github.current_reviews = [review()]
     assert review_gates.reconcile_reviews(github, ENV) == 0
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
-        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'cooldown', 'success'),
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
-        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'cooldown', 'success'),
     ]
 
 
@@ -1154,8 +1155,8 @@ def test_a_failed_disposition_lookup_leaves_the_douwebot_status_its_own():
     assert github.statuses == [
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
-        (HEAD, 'cooldown', 'success'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'success'),
     ]
 
 
@@ -3330,15 +3331,13 @@ WIDENED = pyproject(termflow__md=LATER)
 def test_a_second_maintainer_approval_on_the_current_head_passes_the_cooldown_gate() -> None:
     result = verdicts(cooldown_github(pyproject(), WIDENED))['cooldown']
     assert not result.failures
-    assert result.summary == [
-        'Adds or widens a cooldown exemption (pyproject.toml: `termflow-md`); approved by @maintainer.'
-    ]
+    assert result.summary == ['Adds or widens a cooldown exemption (./: `termflow-md`); approved by @maintainer.']
 
 
 def test_a_widened_exemption_without_an_approval_fails_the_cooldown_gate() -> None:
     failures = verdicts(cooldown_github(pyproject(), WIDENED, reviews=[]))['cooldown'].failures
     assert failures == [
-        "Adds or widens a cooldown exemption (pyproject.toml: `termflow-md`): needs another maintainer's approval of this head.",
+        "Adds or widens a cooldown exemption (./: `termflow-md`): needs another maintainer's approval of this head.",
         'The approver needs write access and must not be @writer, the author or an account that pushed a change to these keys.',
     ]
 
@@ -3464,3 +3463,32 @@ def test_gh_cli_file_text_quotes_the_path_and_does_not_read_a_missing_commit_as_
     answer[0] = 'No commit found for the ref ffff (HTTP 404)'
     with pytest.raises(GateError, match='No commit found'):
         github.file_text('pyproject.toml', 'f' * 40)
+
+
+def test_a_new_uv_toml_shadows_the_pyproject_cutoffs() -> None:
+    """uv reads `uv.toml` and ignores `[tool.uv]` next to it, so a file without the global cutoff lifts it."""
+    for shadow in ('[exclude-newer-package]\nxx = "2026-12-02T00:00:00Z"', 'exclude-newer = "1 day"'):
+        github = cooldown_github(pyproject(), pyproject(), reviews=[])
+        github.files = [ChangedFile(filename='uv.toml', status='added')]
+        github.texts[('uv.toml', HEAD)] = shadow
+        assert verdicts(github)['cooldown'].failures
+    github.texts[('uv.toml', HEAD)] = 'exclude-newer = "2 weeks"'
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_uv_toml_renamed_away_lifts_the_global_cutoff() -> None:
+    github = cooldown_github(pyproject(None), pyproject(None), reviews=[])
+    github.files = [ChangedFile(filename='x.toml', previous_filename='uv.toml', status='renamed')]
+    github.texts[('uv.toml', OLD_HEAD)] = 'exclude-newer = "7 days"'
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_file_the_cooldown_gate_cannot_read_fails_only_its_own_status() -> None:
+    github = cooldown_github(pyproject(), 'not = [toml', reviews=[review()])
+    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert {gate: state for _, gate, state in github.statuses} == {
+        'douwebot': 'success',
+        'github-dir': 'success',
+        'dispositions': 'success',
+        'cooldown': 'failure',
+    }

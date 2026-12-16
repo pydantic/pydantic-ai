@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -47,8 +46,9 @@ PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # uv holds every dependency to releases older than `exclude-newer`; `exclude-newer-package` sets another cutoff per
 # package, or `false` to lift it. Each lets a release that is hours old into the lock.
-# uv reads `uv.toml` ahead of `pyproject.toml` in the same directory, so either file can set the cutoffs.
-COOLDOWN_FILES = frozenset({'pyproject.toml', 'uv.toml'})
+# In a directory with both files, uv reads `uv.toml` and ignores `[tool.uv]` in `pyproject.toml`.
+COOLDOWN_PROJECT = 'pyproject.toml'
+COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml'})
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
@@ -320,7 +320,6 @@ def review_verdicts(
     return {
         'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
         'github-dir': github_dir_change(github, pull),
-        'cooldown': cooldown_exemption(github, pull, reviews),
     }
 
 
@@ -562,58 +561,76 @@ def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
     return names
 
 
+def _effective_cooldown(github: ReviewGitHub, directory: str, ref: str) -> _Uv | None:
+    """The cutoffs uv applies in `directory` at `ref`: `uv.toml` when it exists, else `pyproject.toml`. `None`: neither."""
+    for name in ('uv.toml', COOLDOWN_PROJECT):
+        path = str(PurePosixPath(directory, name))
+        if (text := github.file_text(path, ref)) is not None:
+            return _uv_config(path, text)
+    return None
+
+
 def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
     """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
 
-    The trigger parses each changed `pyproject.toml` and `uv.toml` at the merge base and at the head. The approver
-    must hold write access on the current head and be neither the author nor an account that pushed a change to a
-    widened key that the head still carries. A review's `commit_id` ties an approval to the head.
+    The trigger compares, for each directory with a changed `pyproject.toml` or `uv.toml`, the cutoffs uv applies
+    there at the merge base and at the head. The approver must hold write access on the current head and be neither the
+    author nor an account that pushed a change to a widened key that the head still carries. A review's `commit_id`
+    ties an approval to the head.
     """
-    files = [file for file in github.changed_files() if PurePosixPath(file.filename).name in COOLDOWN_FILES]
+    files = [
+        file
+        for file in github.changed_files()
+        if PurePosixPath(file.filename).name in COOLDOWN_FILES
+        or (file.previous_filename and PurePosixPath(file.previous_filename).name in COOLDOWN_FILES)
+    ]
     merge_base = github.merge_base(pull.base.sha, pull.head.sha) if files else ''
     widened: dict[str, list[str]] = {}
-    earlier_paths: dict[str, str] = {}
+    earlier_dirs: dict[str, str] = {}
     for file in files:
-        earlier = file.previous_filename or file.filename
-        old = _uv_config(earlier, github.file_text(earlier, merge_base))
-        text = github.file_text(file.filename, pull.head.sha)
-        if text is None and file.status != 'removed':
+        directory = str(PurePosixPath(file.filename).parent)
+        earlier = str(PurePosixPath(file.previous_filename or file.filename).parent)
+        if (
+            PurePosixPath(file.filename).name in COOLDOWN_FILES
+            and file.status != 'removed'
+            and github.file_text(file.filename, pull.head.sha) is None
+        ):
             raise GateError(f'Cannot read {file.filename} at the head.')
-        if names := widened_exemptions(old, _uv_config(file.filename, text)):
-            widened[file.filename] = names
-            earlier_paths[file.filename] = earlier
+        old = _effective_cooldown(github, earlier, merge_base) or _Uv()
+        new = _effective_cooldown(github, directory, pull.head.sha) or _Uv()
+        if names := widened_exemptions(old, new):
+            widened[directory] = names
+            earlier_dirs[directory] = earlier
     if not widened:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
 
     def keys_at(sha: str) -> dict[str, str]:
         """Each widened key's cutoff at `sha`. A file that does not parse there reads as a state of its own."""
         state: dict[str, str] = {}
-        for path, names in widened.items():
-            text = github.file_text(path, sha)
-            if text is None:
-                text = github.file_text(earlier_paths[path], sha)
+        for directory, names in widened.items():
             try:
-                config = _uv_config(path, text)
-            except GateError:
-                state |= {
-                    f'{path}:{name}': f'unreadable {hashlib.sha256((text or "").encode()).hexdigest()}'
-                    for name in names
-                }
+                config = (
+                    _effective_cooldown(github, directory, sha)
+                    or _effective_cooldown(github, earlier_dirs[directory], sha)
+                    or _Uv()
+                )
+            except GateError as error:
+                state |= {f'{directory}:{name}': f'unreadable {error}' for name in names}
                 continue
             for name in names:
                 cutoff = config.exclude_newer if name == 'exclude-newer' else config.exclude_newer_package.get(name)
-                state[f'{path}:{name}'] = json.dumps(cutoff, default=str)
+                state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
         return state
 
     pushed = head_pushers(
         github,
         pull,
-        [f'{path}:{name}' for path, names in widened.items() for name in names],
+        [f'{directory}:{name}' for directory, names in widened.items() for name in names],
         keys_at,
         lambda login, actor: True,
     )
     exempted = ', '.join(
-        f'{path}: {", ".join(f"`{name}`" for name in names)}' for path, names in sorted(widened.items())
+        f'{directory}/: {", ".join(f"`{name}`" for name in names)}' for directory, names in sorted(widened.items())
     )
     if pushed is None:
         return Verdict(
@@ -881,6 +898,14 @@ def _disposition_verdict(
         return Verdict(failures=[f'{type(error).__name__}: {error}']), True
 
 
+def _cooldown_verdict(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> tuple[Verdict, bool]:
+    """A file or lookup the cooldown gate cannot read fails only its own status and the job."""
+    try:
+        return cooldown_exemption(github, pull, reviews), False
+    except (GateError, ValidationError, OSError) as error:
+        return Verdict(failures=[f'{type(error).__name__}: {error}']), True
+
+
 def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
     """Serialize externally, read live state, and replace the statuses on that exact head."""
     url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}'
@@ -909,6 +934,8 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             resolved = github.resolved_comment_ids()
             verdicts = review_verdicts(github, pull, reviews, comments, resolved)
             verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
+            verdicts['cooldown'], cooldown_failed = _cooldown_verdict(github, pull, reviews)
+            failed = failed or cooldown_failed
             # A push, relabel, thread resolution or new PR at the head during the API reads must not
             # publish an old snapshot.
             if (
