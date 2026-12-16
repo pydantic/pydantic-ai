@@ -854,11 +854,13 @@ class TestMCPToolsetIntegration:
                     raise close_error
 
         server = FastMCP('test_server', lifespan=lifespan, instructions='server instructions')
-        toolset = MCPToolset(server, tools=[], cache_resources=False)
+        toolset = MCPToolset(server, tools=[])
 
         async def run_session() -> None:
             async with toolset:
                 assert await toolset.list_tools() == []
+                assert await toolset.list_resources() == []
+                assert await toolset.list_prompts() == []
                 assert toolset.instructions == 'server instructions'
 
         if cancel:
@@ -888,9 +890,14 @@ class TestMCPToolsetIntegration:
         def ping() -> str:
             return 'pong'
 
+        server.resource('memory://ping')(ping)
+        server.prompt(ping)
+
         async with toolset:
-            assert await toolset.list_resources() == []  # The first uncached request opens the session.
+            assert await toolset.direct_call_tool('ping', {}) == 'pong'
             assert [tool.name for tool in await toolset.list_tools()] == ['ping']
+            assert [str(resource.uri) for resource in await toolset.list_resources()] == ['memory://ping']
+            assert [prompt.name for prompt in await toolset.list_prompts()] == ['ping']
 
     async def test_run_cancelled_by_scope_closes_session(self, fastmcp_server: FastMCP[None]):
         """A plain run that a cancelled scope ends still closes its toolset's session, and a later run reconnects."""
