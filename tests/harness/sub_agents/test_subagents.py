@@ -15,6 +15,7 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, Pendin
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
+    DurableTraits,
     HandleDeferredToolCalls,
     LocalWorkspace,
     PrefixTools,
@@ -1498,6 +1499,28 @@ steer: decide\
         # The run asks once before `for_run`, for both eligible leaves, and each limited roster reads it in `for_run`.
         assert probes == ['pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'] * 3
 
+    async def test_a_subclass_patch_is_not_gated_on_max_calls(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from pydantic_ai._run_durability import RunDurability
+
+        probes: list[str] = []
+
+        async def patched(self: RunDurability, patch_id: str) -> bool:
+            probes.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', patched)
+
+        @dataclass
+        class PatchedSubAgents(SubAgents[object]):
+            def durable_traits(self) -> DurableTraits:
+                return DurableTraits(replay_patches=(*super().durable_traits().replay_patches, 'custom'))
+
+        worker = Agent[object, str](TestModel(), name='worker')
+        parent = Agent[object, str](TestModel(call_tools=[]))
+        await parent.run('go', capabilities=[PatchedSubAgents(agents=[SubAgent(worker)])])
+        # Without `max_calls` the delegation patch is skipped, but the subclass's own patch is still asked.
+        assert probes == ['custom']
+
     @pytest.mark.parametrize('completed', [1, 2], ids=['newly-dispatched-refusal', 'recorded-refusal'])
     async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:
         """Replay a completed delegation and optionally a refusal, then dispatch live calls to fresh workers."""
@@ -1518,7 +1541,7 @@ steer: decide\
 
         monkeypatch.setattr(RunDurability, '_patched', old_run)
 
-        def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover - refused first
             starts.append('worker')
             return ModelResponse(parts=[TextPart('W')])
 
