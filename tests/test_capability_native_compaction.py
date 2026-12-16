@@ -21,6 +21,7 @@ from pydantic_ai import (
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    CompactionSurvival,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -624,7 +625,12 @@ async def test_run_stream_events_request_compaction():
 
 
 @dataclass(kw_only=True)
-class SessionPart(DataCapabilityPart[str], namespace='test_native_compaction', tag='session', keep_latest=()):
+class SessionPart(
+    DataCapabilityPart[str],
+    namespace='test_native_compaction',
+    tag='session',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
     pass
 
 

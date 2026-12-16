@@ -5646,7 +5646,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
-    "CapabilityPart.survival": {
+    "CapabilityPart.compaction_survival": {
       "engines": [
         "prefect"
       ],

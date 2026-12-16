@@ -24,7 +24,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentSpec,
-    CapabilityPartSurvival,
+    CompactionSurvival,
     DeferredToolRequests,
     DeferredToolResults,
     ModelRetry,
@@ -2721,8 +2721,8 @@ class TestInjection:
         assert [len(_memory_contexts(messages)) for messages in sent] == [1, 1, 1, 1, 1]
         assert all('- likes tea' in _memory_contexts(messages)[0] for messages in sent)
         # Each memory scope and capability keeps its own latest snapshot, not just the single latest one.
-        assert {part.survival for part in _snapshot_parts(result.all_messages())} == {
-            CapabilityPartSurvival(keep_latest=('scope_hash', 'memory_id'))
+        assert {part.compaction_survival for part in _snapshot_parts(result.all_messages())} == {
+            CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id'))
         }
 
     async def test_a_snapshot_stored_before_it_could_survive_compaction_loads_as_stored(self) -> None:
@@ -2743,7 +2743,7 @@ class TestInjection:
         history = ModelMessagesTypeAdapter.validate_json(stored)
         snapshot_part = history[0].parts[1]
         assert isinstance(snapshot_part, MemorySnapshotPart)
-        assert snapshot_part.survival is None
+        assert snapshot_part.compaction_survival is None
         assert ModelMessagesTypeAdapter.dump_json(history) == stored
 
         @dataclass
