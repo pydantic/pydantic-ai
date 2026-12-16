@@ -1735,7 +1735,7 @@ jobs:
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
       # requests run every leg.
