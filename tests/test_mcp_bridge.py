@@ -451,7 +451,7 @@ async def test_approval_is_asked_for_the_servers_tool(approved: bool):
     )
 
 
-async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one_of_the_same_name():
+async def test_a_deferred_call_handler_resolves_the_servers_tool_beside_a_local_one():
     """A handler that selects tools by definition (an approval reviewer) sees the server's tool's own definition."""
     seen: list[str | None] = []
 
