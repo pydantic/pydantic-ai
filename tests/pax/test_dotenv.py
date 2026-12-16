@@ -519,11 +519,18 @@ def test_undecided_local_workspace_dotenv_is_not_loaded_where_nobody_is_asked(
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(('stdin', 'stdout'), [(False, True), (True, False)], ids=['piped input', 'redirected output'])
 def test_undecided_local_workspace_dotenv_is_not_loaded_without_a_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    stdin: bool,
+    stdout: bool,
 ) -> None:
-    """Piped input can't answer the trust prompt, so the notice is printed instead."""
-    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
+    """Piped input can't answer the trust prompt, nor can redirected output show it, so the notice is printed instead."""
+    monkeypatch.setattr('sys.stdin.isatty', lambda: stdin)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: stdout)
     assert start(monkeypatch, folder, tmp_path / 'config.db') is None
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
