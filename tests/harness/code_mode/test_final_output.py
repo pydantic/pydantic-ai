@@ -27,6 +27,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode, GuardrailResult, InputGuardrail, OutputBlocked, OutputGuardrail
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 class Invoice(BaseModel):
@@ -440,7 +441,8 @@ caught: This code already submitted the final output, or had a submission blocke
             await asyncio.Event().wait()
 
         async def guard(prompt: str) -> GuardrailResult:
-            await feed_waiting.wait()
+            # Bounded: without the eager wait, the submission's own check waits on this guard, which would hang.
+            await asyncio.wait_for(feed_waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
             return GuardrailResult.block('blocked')
 
         agent = Agent(
