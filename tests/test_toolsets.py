@@ -2151,7 +2151,9 @@ async def test_renamed_toolset_unrenamed_tool_under_mapped_name():
     """A tool listed under its own name must not be callable when the name map sends that name to another tool.
 
     `call_tool` maps every name through `name_map`, so listing `x_delete` unrenamed while the map sends
-    `x_delete` to the filtered-out `delete` would run `delete` when the model calls `x_delete`.
+    `x_delete` to the filtered-out `delete` would run `delete` when the model calls `x_delete`. A `FunctionToolset`
+    happens to dispatch to the listed tool, so this uses an in-process MCP server. The guard raises while listing
+    tools, before any model request, so there is no VCR test to write here.
     """
     ran: list[str] = []
     server = FastMCP('renamed')
