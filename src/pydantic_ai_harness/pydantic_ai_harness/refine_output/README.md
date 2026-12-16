@@ -75,7 +75,7 @@ Four kinds of run end without a review:
 
 ## Durable execution
 
-The rounds a run has used live in memory, in the instance `for_run` creates for that run. Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) the hook that counts them (`after_node_run`) runs in workflow code, so when Temporal, DBOS, or Prefect replays a run, it runs again in the same order over the journaled responses and counts the same rounds.
+The rounds a run has used live on the run, in a run-scoped [`CapabilityState`](https://pydantic.dev/docs/ai/capabilities/custom/#per-run-state-isolation). Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) the hook that counts them (`after_node_run`) runs in workflow code, so when Temporal, DBOS, or Prefect replays a run, it runs again in the same order over the journaled responses and counts the same rounds.
 
 ## Telemetry
 
