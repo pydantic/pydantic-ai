@@ -673,13 +673,15 @@ def _deferred_workspace(
     def stated_once(result: ConversationResult) -> None:
         # The load in the first run records the block with the line; the second run doesn't record it again.
         block_id = InstructionId(CapabilityInstructionSource('file_system'))
+        # Every delta of the block counts, so a later withdrawal or a restatement without the line fails too.
         statements = [
-            part
+            part.content
             for message in result.history
             for part in getattr(message, 'parts', ())
-            if isinstance(part, InstructionDeltaPart) and part.id == block_id and line in (part.content or '')
+            if isinstance(part, InstructionDeltaPart) and part.id == block_id
         ]
-        assert len(statements) == 1, f'expected the working directory stated once, found {len(statements)}'
+        assert len(statements) == 1, f'expected the block stated once, found {statements!r}'
+        assert line in (statements[0] or ''), f'expected the working directory in the block, found {statements!r}'
         # Only the second run reads the file, so this fails if the loaded capability's tools were refused there.
         reads = [
             part.content
