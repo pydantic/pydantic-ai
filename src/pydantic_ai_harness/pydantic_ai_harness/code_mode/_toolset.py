@@ -248,11 +248,16 @@ def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
 def _replaying_engine(ctx: RunContext[object]) -> tuple[str, str] | None:
     """The name of the engine replaying this code and what it calls that code, or `None` where nothing replays it.
 
-    There an elapsed-time limit could make a replay diverge, so `CodeMode` drops it. Read from `ctx.durability`, which
-    names the engine for messages, and the name keys the once-per-engine warning.
+    There an elapsed-time limit could make a replay diverge, so `CodeMode` drops it: this is the one gate for both
+    dropping the limit and warning that it's dropped. Read from `ctx.durability`, which names the engine for messages,
+    and the name keys the once-per-engine warning.
     """
     durability = ctx.durability
-    if durability.replays_code and (name := durability.name) and (container := durability.container_noun):
+    if (
+        _in_replayed_durable_code(ctx)
+        and (name := durability.name) is not None
+        and (container := durability.container_noun) is not None
+    ):
         return name, container
     if _in_temporal_agent_workflow(ctx):
         # The deprecated `TemporalAgent` attaches no durability capability, but the limit is dropped all the same.
@@ -1903,9 +1908,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # calls a live session through the portal.
         blocks_thread_wakeups = _blocks_thread_wakeups(ctx)
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(
-            configured, replayed=_in_replayed_durable_code(ctx) or _in_temporal_agent_workflow(ctx)
-        )
+        limits = replay_safe_limits(configured, replayed=_replaying_engine(ctx) is not None)
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=blocks_thread_wakeups):
             # The type checker would reject the names the restored state defines.
