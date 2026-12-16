@@ -345,6 +345,7 @@ warnings.filterwarnings('ignore', message='`TemporalAgent` is deprecated', categ
 
 # No `xdist_group`: see `temporal_env` in `conftest.py`.
 pytestmark = [
+    pytest.mark.temporal,
     pytest.mark.vcr,
     pytest.mark.filterwarnings(
         'ignore:`TemporalAgent` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning'

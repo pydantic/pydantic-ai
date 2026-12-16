@@ -1446,8 +1446,8 @@ jobs:
   # `tests/`, where the `test` job turns it on for the 3.13 cells (`test-all-extras` leaves it off).
   # The `lowest` resolution leg is the only place the declared minimum bounds
   # (`temporalio`, `dbos`, `prefect`) are proven: `test-lowest-versions` skips this directory.
-  # Each Python and resolution runs as two legs, one per `suite`, so neither suite's time counts
-  # against the other's `timeout-minutes` (#14423).
+  # Each Python and resolution runs as two legs (#14423). On Python 3.12, the Temporal leg also
+  # takes the core module that drove the durable-exec leg to its timeout (#18423).
   test-durable-exec:
     name: test ${{ matrix.suite }} on ${{ matrix.python-version }} (${{ matrix.resolution }})
     needs: classify
@@ -1463,7 +1463,8 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         resolution: [locked, lowest]
-        # `durable-exec` runs `tests/durable_exec`; `harness-temporal` runs the harness `temporal` tests.
+        # `harness-temporal` runs the harness `temporal` tests and the core module named by
+        # `CORE_TEMPORAL_MODULE`. `durable-exec` runs the rest of `tests/durable_exec`.
         suite: [durable-exec, harness-temporal]
         # A `pydantic-ai-harness`-only change runs no `durable-exec` leg but the 3.15 one below.
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
@@ -1507,6 +1508,11 @@ jobs:
         }}
       # Blocking detection already runs in the Python 3.13 slim, evals, and standard jobs.
       BLOCKBUSTER_ENABLED: false
+      # Both suites collect coverage and prepare the Temporal binaries on 3.12. Moving the
+      # ungrouped module lets it use the workers the harness Temporal group leaves free.
+      CORE_TEMPORAL_MODULE: >-
+        ${{ matrix.python-version == '3.12' && needs.classify.outputs.harness_only != 'true'
+            && 'tests/durable_exec/temporal/test_durability.py' || '' }}
       # The one leg that runs the Render local runtime tests (see that step).
       RENDER_LOCAL_RUNTIME: >-
         ${{ matrix.suite == 'durable-exec' && matrix.python-version == '3.13' && matrix.resolution == 'locked' }}
@@ -1662,12 +1668,18 @@ jobs:
             # workers don't spend over a minute collecting the rest of `tests/harness` just to deselect it.
             mapfile -t temporal_modules < <(git grep -liE 'temporal' -- 'tests/harness/**/test_*.py' 'tests/harness/test_*.py')
             (( ${#temporal_modules[@]} )) || { echo '::error::No harness module mentions Temporal.'; exit 1; }
+            if [[ -n "$CORE_TEMPORAL_MODULE" ]]; then
+              temporal_modules+=("$CORE_TEMPORAL_MODULE")
+            fi
             uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
               "${runner[@]}" --durations=20 -n logical --dist=loadgroup -m temporal "${temporal_modules[@]}"
           # A `pydantic-ai-harness`-only change runs, of `tests/durable_exec`, only the contract
           # manifest freshness test, on the leg that sets `DURABLE_EXEC_MANIFEST_FRESHNESS`: the
           # manifest also walks the Harness engines, so a harness change can leave it stale.
           elif [[ "$HARNESS_ONLY" != "true" ]]; then
+            if [[ -n "$CORE_TEMPORAL_MODULE" ]]; then
+              runner+=(--ignore "$CORE_TEMPORAL_MODULE")
+            fi
             uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
               "${runner[@]}" --durations=20 -n logical --dist=loadgroup tests/durable_exec
           elif [[ "$DURABLE_EXEC_MANIFEST_FRESHNESS" == "true" ]]; then
