@@ -10,7 +10,7 @@ The limit: restarts hand over `message_history` only. State stored beside the hi
 `assert_restart_reproduces_every_request` does the whole check. It runs a reference conversation, a list of `Turn`s,
 on one agent built by `make_agent`, the way an application reuses its agent across runs. A `FunctionModel` answers
 with `respond` and records every request it is sent: the messages, the function and output tools, the native
-tools, the output mode, whether text output is allowed, the instructions and the model settings. Then, at each cut
+tools, the output mode and structured output schema, whether text output is allowed, the instructions and the model settings. Then, at each cut
 point, it builds a fresh agent from `make_agent`, so no in-memory state is shared, restarts it from the history up to
 the cut, loaded back from JSON as a fresh process would load it, and checks the first request the restart sends equals the one the reference run sent there. The cut points,
 for each request of each turn, are:
@@ -53,7 +53,7 @@ from pydantic_ai import Agent, ModelRequestNode, capture_run_messages
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
-from pydantic_ai.output import OutputMode
+from pydantic_ai.output import OutputMode, OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, ToolDefinition
 from pydantic_graph import End
@@ -112,6 +112,7 @@ class SentRequest:
     instructions: str | None
     native_tools: list[AbstractNativeTool] = field(default_factory=list[AbstractNativeTool])
     output_mode: OutputMode | None = None
+    output_object: OutputObjectDefinition | None = None
     allow_text_output: bool = True
     model_settings: ModelSettings | None = None
 
@@ -124,6 +125,7 @@ class SentRequest:
             instructions=info.instructions,
             native_tools=copy.deepcopy(info.model_request_parameters.native_tools),
             output_mode=info.model_request_parameters.output_mode,
+            output_object=copy.deepcopy(info.model_request_parameters.output_object),
             allow_text_output=info.allow_text_output,
             model_settings=copy.deepcopy(info.model_settings),
         )
@@ -141,6 +143,7 @@ class SentRequest:
             'output_tools': _TOOL_DEFINITIONS.dump_python(self.output_tools, mode='json'),
             'native_tools': to_jsonable_python(self.native_tools),
             'output_mode': self.output_mode,
+            'output_object': to_jsonable_python(self.output_object),
             'allow_text_output': self.allow_text_output,
             'model_settings': to_jsonable_python(self.model_settings),
             'messages': _without_volatile(ModelMessagesTypeAdapter.dump_python(self.messages, mode='json')),
