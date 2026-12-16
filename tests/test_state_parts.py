@@ -1864,10 +1864,12 @@ async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_th
         ModelRequest(parts=[UserPromptPart('Two')]),
         ModelResponse(parts=[TextPart('Ok.')]),
     ]
-    await agent.run('Three', deps=Deps('the secret is 0'), message_history=history)
+    result = await agent.run('Three', deps=Deps('the secret is 0'), message_history=history)
 
     assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[0])
     assert received.texts(0)[-1] == '<state key="doc">[redacted]</state>'
+    # What's kept in history is the value, for the hook to redact again on the next request.
+    assert [part.text for part in records(result.all_messages())] == ['the secret is 0']
 
 
 @pytest.mark.parametrize('withdrawn_before', [False, True])

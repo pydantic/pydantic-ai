@@ -592,12 +592,14 @@ def record_state_after_compaction(
     committed_tail = committed[-1] if committed else None
     if committed_tail is sent_tail and _statements_by_record(shown) != _statements_by_record(history):
         committed[-1] = committed_tail = replace(sent_tail)
-    record_state(sent, shown, [sent_tail], (), ())
     if isinstance(committed_tail, ModelRequest) and committed_tail is not sent_tail:
         if any(message is committed_tail for message in sent):
             # What's sent holds it too, before a request the hooks added, so restating from `history` goes on a copy.
             committed[-1] = committed_tail = replace(committed_tail)
+        # Before what's sent is recorded: its tail can be `history`'s own request, so recording on it first would make
+        # what it sends, redacted, `history`'s latest statement.
         record_state(committed, history, [committed_tail], (), ())
+    record_state(sent, shown, [sent_tail], (), ())
 
 
 def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[StateKey, StatePart]:
