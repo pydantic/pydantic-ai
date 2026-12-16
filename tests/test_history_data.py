@@ -18,6 +18,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
 from pydantic_ai.messages import (
     BinaryContent,
+    CapabilitySource,
     CompactionPart,
     DataCapabilityPart,
     DocumentUrl,
@@ -442,7 +443,7 @@ def test_a_failed_native_tool_return_keeps_its_outcome() -> None:
 
 
 def test_instruction_deltas_are_shown_only_when_system_content_is_asked_for() -> None:
-    delta = InstructionDeltaPart(id=None, content='Be terse.', authority='operator')
+    delta = InstructionDeltaPart(id=None, content='Be terse.', source=OperatorSource())
     messages: list[ModelMessage] = [ModelRequest(parts=[delta, UserPromptPart('hi')])]
 
     assert _roles(render_history_as_data(messages, tag=ENTRY)) == ['user']
@@ -474,7 +475,7 @@ def test_instructions_sent_at_the_users_authority_by_a_capability_are_not_the_us
 
 
 def test_a_lowered_instruction_delta_is_data_and_nobodys_words() -> None:
-    delta = InstructionDeltaPart(id=None, content='Server note.', authority='user')
+    delta = InstructionDeltaPart(id=None, content='Server note.', source=CapabilitySource('mcp', authority='user'))
     messages: list[ModelMessage] = [ModelRequest(parts=[delta])]
 
     rendered = render_history_as_data(messages, tag=ENTRY, include_system=True)
