@@ -3445,8 +3445,9 @@ def _after_model_request_load_window(
     deferred or an output tool ends it first, the load is discarded, as one from a tool would be. A response without
     such calls may be final, so the window stays closed and a load there raises.
 
-    A suspended response ends the run as a `PendingModelResponse`, whose history must end on it, so an unload there
-    could never be recorded: it raises, as one does from the hooks before a continuation.
+    A suspended response ends the run, as a `PendingModelResponse` when the output type allows one and otherwise with
+    an error, and the history must end on it, so an unload there could never be recorded: it raises, as one does from
+    the hooks before a continuation.
     """
     tool_manager = run_context.tool_manager
     continues = tool_manager is not None and any(

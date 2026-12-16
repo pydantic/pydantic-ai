@@ -4191,8 +4191,10 @@ class CapabilityLoadDeltaPart:
     way, the capability is loaded from the next model request on: its tools are callable, its instructions are stated,
     and its model settings and hooks apply.
 
-    Never sent to the model: `prepare_messages` drops it, and the model sees the capability's instructions and
-    tools instead, or, for an unload, its instructions withdrawn, its tools gone, and the catalog's change.
+    Not sent to the model as it is: for a load, the model sees the capability's instructions and tools instead. For
+    an unload by a `DynamicCapability`, it sees the instructions withdrawn, the tools gone and the catalog's change.
+    For an unload by the application, it sees the instructions withdrawn and a note that the capability was unloaded,
+    saying whether it can load it again; the tools stay in what it was given, and calls to them are refused.
     """
 
     loaded: list[str] = field(default_factory=lambda: [])
