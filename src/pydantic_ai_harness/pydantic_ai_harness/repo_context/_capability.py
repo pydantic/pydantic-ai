@@ -231,6 +231,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     replaces `walk_up`'s stopping point: the walk-up goes to it whatever `walk_up` says.
     """
 
+    exclude_files: Sequence[str | Path] = ()
+    """Workspace files the walk-up and nested traversal skip, so the next of `filenames` in their directory loads instead.
+
+    For a user-global file that is also a directory's instruction file, such as `~/.claude/CLAUDE.md` with
+    `.claude/CLAUDE.md` in `filenames`, which the application loads or leaves out itself. Paths resolve as
+    `home_dir` does, and a file matches after symlinks are followed.
+    """
+
     filenames: Sequence[str] = ('AGENTS.md', 'CLAUDE.md')
     """Instruction filenames to look for. Each directory contributes only the first one that exists there."""
 
@@ -357,6 +365,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _latest_compaction: CompactionPart | None = field(default=None, init=False, repr=False, compare=False)
     """The latest compaction in history when `_pending_dirs` was last checked; a new one clears them."""
 
+    _excluded_files: frozenset[Path] = field(default=frozenset[Path](), init=False, repr=False, compare=False)
+    """`exclude_files` with symlinks resolved, for this run."""
+
     _cached_working_dir: Path | None = field(default=None, init=False, repr=False, compare=False)
     """The workspace's working directory for this run."""
 
@@ -375,6 +386,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             raise UserError(
                 f'`RepoContext.nested_exclude` takes a sequence of patterns, e.g. `({self.nested_exclude!r},)`.'
             )
+        if isinstance(self.exclude_files, (str, Path)):
+            raise UserError(f'`RepoContext.exclude_files` takes a sequence of paths, e.g. `({self.exclude_files!r},)`.')
         if isinstance(self.extra_sources, (str, Path, ContextSource)):
             raise UserError(
                 f'`RepoContext.extra_sources` takes a sequence of paths or `ContextSource`s, '
@@ -430,6 +443,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         workspace = ctx.workspace
+        self._excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
             # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its
             # files over the operator's.
@@ -470,7 +484,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # nothing to add there. A file that appears in `working_dir` later in the run is still surfaced.
         if self.nested_traversal:
             self._loaded_dirs.update(loaded_extra_dirs)
-            if await dir_context_file_path(workspace, working_dir, self.filenames) is not None:
+            if await dir_context_file_path(workspace, working_dir, self.filenames, self._excluded_files) is not None:
                 self._loaded_dirs.add(str(working_dir))
 
     async def _discover_autoload(
@@ -504,8 +518,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             resolved_extras=resolved_extras,
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
+            exclude_files=await self._resolve_excluded_files(workspace),
         )
         return discovered, loaded_extra_dirs, autoload_view
+
+    async def _resolve_excluded_files(self, workspace: Workspace) -> frozenset[Path]:
+        return frozenset([Path(await workspace.realpath(workspace_path(Path(path)))) for path in self.exclude_files])
 
     def _live_loaded_files(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
         if ctx.root_capability is None:
@@ -743,7 +761,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         written_file: Path | None = None,
     ) -> None:
         key = str(directory)
-        context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
+        context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames, self._excluded_files)
         # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
         # directory concurrently, so check again after the await.
         if self._surfaced(key, in_history):
