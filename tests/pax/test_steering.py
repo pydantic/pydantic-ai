@@ -1248,6 +1248,36 @@ async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Pa
     assert '\x1b' not in dropped, 'queued text is made inert'
 
 
+async def test_failed_steering_echo_keeps_acceptance_and_close_warning(tmp_path: Path) -> None:
+    class BrokenOutput(StringIO):
+        broken = False
+
+        def write(self, text: str, /) -> int:
+            if self.broken:
+                raise OSError('terminal unavailable')
+            return super().write(text)
+
+    reached = anyio.Event()
+
+    async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
+        reached.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = BrokenOutput()
+    shell = _headless_shell(Agent(TestModel(), capabilities=[ProcessHistory(hold)]), tmp_path, transcript, width=200)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        transcript.broken = True
+        assert shell.steer('early')
+        tasks.cancel_scope.cancel()
+    assert shell.session.unread_steering == ['early']
+    transcript.broken = False
+    await shell.close('exit')
+    assert transcript.getvalue().count('early (steering)') == 1
+
+
 async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Path) -> None:
     """Steering Pax holds until the turn's first request is listed when the turn ends before it; images show as such."""
     reached = anyio.Event()

@@ -1990,8 +1990,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self._steering is not None:
             self._steering.send_nowait(text)
         else:
-            # Direct session users have no active stream renderer to serialize against.
-            print_prompt(self.console, text)
+            # The session already accepted the correction. A failed echo must not invite a duplicate retry.
+            with suppress(UnicodeError, OSError):
+                print_prompt(self.console, text)
         return True
 
     def _released(self) -> AbstractAsyncContextManager[None]:
