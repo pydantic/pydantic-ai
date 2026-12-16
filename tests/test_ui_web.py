@@ -31,7 +31,7 @@ from pydantic_ai.tools import DeferredToolRequests
 
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
-from .conftest import try_import
+from .conftest import IsStr, try_import
 
 with try_import() as starlette_import_successful:
     import httpx2
@@ -43,6 +43,7 @@ with try_import() as starlette_import_successful:
     import pydantic_ai.ui._web.app as app_module
     from pydantic_ai.native_tools import WebSearchTool
     from pydantic_ai.ui._web import create_web_app
+    from pydantic_ai.ui._web.api import create_api_app
     from pydantic_ai.ui._web.app import _get_ui_html  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
@@ -542,6 +543,68 @@ async def test_post_chat_endpoint():
         )
 
         assert response.status_code == 200
+
+
+def _chat_message_metadata(app: Starlette, path: str = '/api/chat') -> dict[str, Any]:
+    """The `messageMetadata` the chat endpoint at `path` streams for one message."""
+    with TestClient(app, base_url=LOCAL_BASE_URL) as client:
+        response = client.post(
+            path,
+            json={
+                'trigger': 'submit-message',
+                'id': 'test-id',
+                'messages': [{'id': 'msg-1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'Hello'}]}],
+                'builtinTools': [],
+            },
+        )
+        assert response.status_code == 200
+
+    chunks = [
+        json.loads(line.removeprefix('data: ')) for line in response.text.splitlines() if line.startswith('data: {')
+    ]
+    [metadata] = [chunk['messageMetadata'] for chunk in chunks if chunk['type'] == 'message-metadata']
+    return metadata
+
+
+async def test_post_chat_reports_token_usage():
+    """By default the chat endpoint reports each run's token usage in the message metadata, for the chat UI to show.
+
+    Not a VCR test: this asserts the server→client SSE stream, which has no provider API to record. `TestModel`
+    reports a deterministic estimate of its usage.
+    """
+    metadata = _chat_message_metadata(Agent(TestModel(custom_output_text='Hello from test!')).to_web())
+
+    assert list(metadata['pydantic_ai']['run_usage'].values()) == snapshot(
+        [{'input_tokens': 51, 'output_tokens': 3, 'total_tokens': 54, 'requests': 1}]
+    )
+
+
+async def test_post_chat_keeps_token_usage_on_the_server_when_asked():
+    """`to_web(include_usage=False)` sends no usage, for an app whose users shouldn't see how much context a run sent.
+
+    Not a VCR test: this asserts the server→client SSE stream, which has no provider API to record.
+    """
+    metadata = _chat_message_metadata(
+        Agent(TestModel(custom_output_text='Hello from test!')).to_web(include_usage=False)
+    )
+
+    assert metadata == snapshot({'pydantic_ai': {'timestamp': IsStr()}})
+
+
+async def test_api_app_keeps_token_usage_on_the_server_by_default():
+    """The API app on its own, which can be deployed behind any frontend, sends no usage unless asked.
+
+    Not a VCR test: this asserts the server→client SSE stream, which has no provider API to record.
+    """
+    agent = Agent(TestModel(custom_output_text='Hello from test!'))
+
+    assert _chat_message_metadata(create_api_app(agent), path='/chat') == snapshot(
+        {'pydantic_ai': {'timestamp': IsStr()}}
+    )
+    metadata = _chat_message_metadata(create_api_app(agent, include_usage=True), path='/chat')
+    assert list(metadata['pydantic_ai']['run_usage'].values()) == snapshot(
+        [{'input_tokens': 51, 'output_tokens': 3, 'total_tokens': 54, 'requests': 1}]
+    )
 
 
 def _parse_sse_chunk_types(body: str) -> list[str]:
