@@ -21,11 +21,11 @@ from .messages import (
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
     ModelRequest,
-    PreparedToolsRecord,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    _PreparedToolsRecord,
 )
 
 if TYPE_CHECKING:
@@ -379,10 +379,10 @@ def context_code_unloaded_capability_ids(ctx: RunContext[Any]) -> dict[str, bool
     return ctx._code_unloaded_cache.get(messages)  # pyright: ignore[reportPrivateUsage]
 
 
-def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, PreparedToolsRecord | None]:
+def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, _PreparedToolsRecord | None]:
     """What the latest unload of each capability `code_unloaded_capability_ids` finds recorded of its tools.
 
-    That's [`prepared_tools`][pydantic_ai.messages.CapabilityLoadDeltaPart.prepared_tools]: what the capability's
+    That's the internal reconstruction record: what the capability's
     `prepare_tools`, which no longer runs, last made of them, which `rebuild_prepared_tools` applies. An unload from
     code names a single capability.
     """
@@ -391,7 +391,7 @@ def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, 
         return {}
     # The latest unload of each capability is the one in effect.
     return {
-        capability_id: part.prepared_tools
+        capability_id: part._prepared_tools
         for message in messages
         for part in message.parts
         if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
@@ -402,7 +402,7 @@ def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, 
 
 def prepared_tools_record(
     raw: Sequence[ToolDefinition], prepared: Sequence[ToolDefinition]
-) -> PreparedToolsRecord | None:
+) -> _PreparedToolsRecord | None:
     """What a capability's `prepare_tools` made of its tools' `raw` definitions to give the model `prepared`.
 
     `None` if it has no tools. The fields of each tool it changed, the tools it hid, and a hash of `prepared`, which
@@ -417,14 +417,14 @@ def prepared_tools_record(
         if fields := {key: value for key, value in _tool_def_json(tool_def).items() if before.get(key) != value}:
             changed[tool_def.name] = fields
     kept = {tool_def.name for tool_def in prepared}
-    return PreparedToolsRecord(
+    return _PreparedToolsRecord(
         changed=changed,
         hidden=[name for name in raw_by_name if name not in kept],
         hash=_tool_defs_hash(prepared),
     )
 
 
-def rebuild_prepared_tools(raw: Sequence[ToolDefinition], record: PreparedToolsRecord) -> list[ToolDefinition] | None:
+def rebuild_prepared_tools(raw: Sequence[ToolDefinition], record: _PreparedToolsRecord) -> list[ToolDefinition] | None:
     """The definitions `record` was made from, rebuilt from the tools' `raw` definitions now, or `None` if they differ.
 
     They differ if the tools changed since, as when a deploy changed one, or if the change the record holds can't

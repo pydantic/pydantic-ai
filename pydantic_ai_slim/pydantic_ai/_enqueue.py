@@ -543,7 +543,7 @@ class PendingMessageQueue(list[PendingMessage]):
 
         It's recorded as a `CapabilityLoadDeltaPart` with `reloadable`, followed by a `ToolAvailabilityDeltaPart`
         removing the capability's tools, if it has any. `tool_defs` are the definitions the model was last
-        given for those tools, from which the record's `prepared_tools` is made before it reaches history (see
+        given for those tools, from which the record's `_prepared_tools` is made before it reaches history (see
         `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load

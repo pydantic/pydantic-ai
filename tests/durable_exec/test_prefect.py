@@ -141,10 +141,10 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     OperatorSource,
     OperatorText,
-    PreparedToolsRecord,
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
+    _PreparedToolsRecord,
 )
 from pydantic_ai.models import (
     Model,
@@ -3086,7 +3086,7 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     """An empty `CapabilityLoadDeltaPart.unloaded` stays out of the key, so a flow retried across the upgrade that added it hits.
 
     The digests were computed before the field existed. An unload stays in the key, and so does the record of the
-    tools it kept, `prepared_tools`, once set. A unit test, as a recorded run can't show a key matching one computed
+    tools it kept, `_prepared_tools`, once set. A unit test, as a recorded run can't show a key matching one computed
     before a field existed.
     """
     cache_policy = PrefectAgentInputs()
@@ -3102,7 +3102,7 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
     assert key_for(replace(load, unloaded=['refunds'], reloadable=True)) != key_for(replace(load, unloaded=['refunds']))
     unload = replace(load, unloaded=['refunds'], reloadable=True)
-    assert key_for(replace(unload, prepared_tools=PreparedToolsRecord(hash='0'))) != key_for(unload)
+    assert key_for(replace(unload, _prepared_tools=_PreparedToolsRecord(hash='0'))) != key_for(unload)
 
 
 def test_cache_policy_keys_keep_a_set_tools_removed():

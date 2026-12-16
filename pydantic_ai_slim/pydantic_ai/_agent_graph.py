@@ -7989,7 +7989,7 @@ def _replaced_entries(
 
 
 def _with_prepared_tools_of_unloads(
-    tool_defs: list[ToolDefinition], prepared: Mapping[str, _messages.PreparedToolsRecord | None]
+    tool_defs: list[ToolDefinition], prepared: Mapping[str, _messages._PreparedToolsRecord | None]
 ) -> list[ToolDefinition]:
     """`tool_defs`, with the tools of each capability unloaded from code as its `prepare_tools` last left them.
 
@@ -8023,7 +8023,7 @@ async def _record_prepared_tools_of_unloads(
 ) -> None:
     """Record on each unload from code in `records` what the capability's `prepare_tools` last made of its tools.
 
-    That's [`prepared_tools`][pydantic_ai.messages.CapabilityLoadDeltaPart.prepared_tools], made before the record
+    That's the internal reconstruction record, made before the record
     reaches history, from the definitions the model was last given, which `RunContext.unload_capability` took from the
     step it was made in, and those the capability's toolset defines without the hook, from `resolved` if the step's
     tools were resolved without the capability, or else resolved here. An unload from `before_run`, made before any
@@ -8038,7 +8038,7 @@ async def _record_prepared_tools_of_unloads(
             isinstance(record, _messages.CapabilityLoadDeltaPart)
             and record.unloaded
             and record.reloadable is not None
-            and record.prepared_tools is None
+            and record._prepared_tools is None
         ):
             continue
         unloaded = set(record.unloaded)
@@ -8060,7 +8060,7 @@ async def _record_prepared_tools_of_unloads(
                 unloaded,
             )
         )
-        record.prepared_tools = prepared_tools_record(raw, prepared)
+        record._prepared_tools = prepared_tools_record(raw, prepared)
 
 
 async def _capability_tool_defs(
@@ -8075,7 +8075,7 @@ async def _capability_tool_defs(
 
 
 async def record_queued_unload_tools(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
-    """Record `prepared_tools` on the unloads still queued as the run ends, which record them at the end of its history."""
+    """Record `_prepared_tools` on the unloads still queued as the run ends, which record them at the end of its history."""
     queue = ctx.state.pending_messages
     if isinstance(queue, _enqueue.PendingMessageQueue) and (unloads := queue.queued_capability_unloads()):
         await _record_prepared_tools_of_unloads(ctx, build_run_context(ctx), unloads)

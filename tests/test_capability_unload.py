@@ -50,12 +50,12 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
-    PreparedToolsRecord,
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _PreparedToolsRecord,
     sanitize_messages,
 )
 from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
@@ -85,10 +85,10 @@ _REFUND_STATUS = ToolDefinition(
     capability_id='refunds',
 )
 """The definition of `refund_status` the model is given, which an unload of `refunds` records the hash of."""
-_UNCHANGED = PreparedToolsRecord(hash='3b9138675ca32135')
+_UNCHANGED = _PreparedToolsRecord(hash='3b9138675ca32135')
 """What an unload of `refunds`, which has no `prepare_tools`, records of its tools: nothing changed, and their hash."""
-_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, prepared_tools=_UNCHANGED)
-_REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, prepared_tools=_UNCHANGED)
+_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, _prepared_tools=_UNCHANGED)
+_REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, _prepared_tools=_UNCHANGED)
 _REMOVED = ToolAvailabilityDeltaPart(tools_removed=['refund_status'])
 _CATALOG_WITHDRAWN = InstructionDeltaPart(
     id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
@@ -1248,7 +1248,7 @@ async def test_an_approved_call_is_refused_when_before_run_revokes_its_capabilit
     assert unload_request.parts == snapshot(
         [
             CapabilityLoadDeltaPart(
-                unloaded=['refunds'], reloadable=False, prepared_tools=PreparedToolsRecord(hash='fefc43ee6b593ce5')
+                unloaded=['refunds'], reloadable=False, _prepared_tools=_PreparedToolsRecord(hash='fefc43ee6b593ce5')
             ),
             ToolAvailabilityDeltaPart(tools_removed=['refund']),
         ]
@@ -1492,8 +1492,8 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
     assert reveals == [ToolAvailabilityDeltaPart(tools_removed=['public_tool'])]
     # Its tools are resolved again as if it were still loaded, so the tool its `prepare_tools` hid stays hidden.
     [record] = _records(result.new_messages())
-    assert record.prepared_tools is not None
-    assert record.prepared_tools.hidden == ['hidden_tool']
+    assert record._prepared_tools is not None
+    assert record._prepared_tools.hidden == ['hidden_tool']
     assert offered == [['load_capability', 'public_tool']]
 
 
@@ -1636,7 +1636,7 @@ async def test_an_unloaded_capabilitys_tools_keep_the_definitions_its_prepare_to
     assert script.definitions[2] == script.definitions[1]
     [record] = [record for record in _records(messages) if record.unloaded]
     # Only what the hook changed is recorded, with a hash of what the model was given; no definitions.
-    assert record.prepared_tools == PreparedToolsRecord(
+    assert record._prepared_tools == _PreparedToolsRecord(
         changed={'refund_status': {'description': 'Check a refund.'}},
         hidden=['refund_override'],
         hash=snapshot('9541369d732ad705'),
@@ -1659,7 +1659,7 @@ async def test_an_unload_records_only_what_prepare_tools_changed() -> None:
             'loaded': [],
             'unloaded': ['refunds'],
             'reloadable': True,
-            'prepared_tools': {
+            '_prepared_tools': {
                 'changed': {'refund_status': {'description': 'Check a refund.'}},
                 'hidden': ['refund_override'],
                 'hash': '9541369d732ad705',
@@ -1721,8 +1721,8 @@ async def test_an_unload_records_a_tool_whose_metadata_is_not_json_and_keeps_its
     result = await agent.run('Was I refunded?')
 
     [record] = [record for record in _records(result.all_messages()) if record.unloaded]
-    assert record.prepared_tools is not None
-    assert record.prepared_tools.changed == {'refund_status': {'description': 'Check a refund.'}}
+    assert record._prepared_tools is not None
+    assert record._prepared_tools.changed == {'refund_status': {'description': 'Check a refund.'}}
     [rebuilt] = [tool_def for tool_def in script.definitions[3] if tool_def.name == 'refund_status']
     assert rebuilt.metadata == config
     assert rebuilt.metadata is not None and rebuilt.metadata['retry_condition_fn'] is retry_condition

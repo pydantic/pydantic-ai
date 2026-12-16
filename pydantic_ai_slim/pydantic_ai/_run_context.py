@@ -1774,7 +1774,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         It takes effect on the model request that follows: the capability's instructions are withdrawn, the model is
         told in a note that it was unloaded, its tools are refused with an error, and its model settings and hooks stop
         applying. Its tools keep the definitions the model was last given, as its `prepare_tools` left them: the record
-        holds what that hook changed in them, in `prepared_tools`, and a hash to check them against. Nothing already in
+        holds what that hook changed in them, internally and a hash to check them against. Nothing already in
         history is edited, so the unload survives
         [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays
         intact.

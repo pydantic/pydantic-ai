@@ -5650,7 +5650,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
-    "CapabilityLoadDeltaPart.prepared_tools": {
+    "CapabilityLoadDeltaPart._prepared_tools": {
       "engines": [
         "prefect"
       ],

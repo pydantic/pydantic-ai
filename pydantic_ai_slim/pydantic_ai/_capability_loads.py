@@ -247,7 +247,7 @@ def keep_capability_revocations(
     A revocation is an application's unload with `reloadable=False`, which only the application can end, so it
     outlives the history that recorded it: a compaction that drops its record must not let the model load the
     capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)` of its
-    own, with the `prepared_tools` its latest unload recorded, for a capability in *deferred_ids* (`None` keeps
+    own, with the `_prepared_tools` its latest unload recorded, for a capability in *deferred_ids* (`None` keeps
     every one). A no-op when nothing was lost, including on its
     own result.
     """
@@ -267,7 +267,7 @@ def keep_capability_revocations(
     revocation = ModelRequest(
         parts=[
             CapabilityLoadDeltaPart(
-                unloaded=[capability_id], reloadable=False, prepared_tools=prepared.get(capability_id)
+                unloaded=[capability_id], reloadable=False, _prepared_tools=prepared.get(capability_id)
             )
             for capability_id in lost
         ]

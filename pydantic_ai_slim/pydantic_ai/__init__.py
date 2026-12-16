@@ -185,7 +185,6 @@ from .messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
-    PreparedToolsRecord,
     RetryFeedbackPart,
     RetryInfo,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
@@ -482,7 +481,6 @@ __all__: tuple[str, ...] = (
     'PartDeltaEvent',
     'PartEndEvent',
     'PartStartEvent',
-    'PreparedToolsRecord',
     'RetryFeedbackPart',
     'RetryInfo',
     'RetryPromptPart',

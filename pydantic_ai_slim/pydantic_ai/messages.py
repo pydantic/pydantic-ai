@@ -4143,11 +4143,11 @@ class ToolAvailabilityDeltaPart:
 
 
 @dataclass(repr=False, kw_only=True)
-class PreparedToolsRecord:
+class _PreparedToolsRecord:
     """What an unloaded capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] hook last made of its tools, recorded as a change to their definitions.
 
     Recorded on the [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] of an unload from
-    application code, in [`prepared_tools`][pydantic_ai.messages.CapabilityLoadDeltaPart.prepared_tools]. The hook
+    application code, in the internal reconstruction record. The hook
     stops running with the unload, so each later request rebuilds the definitions the model was last given from the
     ones the capability's toolset defines then: it applies `changed` and leaves out `hidden`. If the rebuilt
     definitions don't hash to `hash`, as when a deploy changed a tool, the capability's tools are left out of the
@@ -4212,18 +4212,10 @@ class CapabilityLoadDeltaPart:
     load one again, which makes it reloadable again. Left out of the serialized part while `None`.
     """
 
-    prepared_tools: Annotated[
-        PreparedToolsRecord | None, pydantic.Field(exclude_if=lambda prepared_tools: prepared_tools is None)
+    _prepared_tools: Annotated[
+        _PreparedToolsRecord | None, pydantic.Field(exclude_if=lambda _prepared_tools: _prepared_tools is None)
     ] = None
-    """For an unload from application code, what the unloaded capabilities' own [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] hook last made of their tools.
-
-    The hook stops running once the capability is unloaded, and while it stays unloaded the model keeps being offered
-    the definitions it was last given, so the cached prefix holds, nothing the hook redacted or hid comes back, and
-    calls to them are refused. Those definitions aren't stored: only what the hook changed in them and a hash, from
-    which each request, a run restarted from history's included, rebuilds them. If the capability's tools have changed
-    since, so the rebuilt definitions don't match the hash, they're left out of the request instead. `None` for a
-    capability without tools; left out of the serialized part while `None`.
-    """
+    """Internal reconstruction data for tools whose preparation hook no longer runs."""
 
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""
@@ -7589,7 +7581,7 @@ def sanitize_messages(
       override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
       dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
       isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
-      always has `unloaded`, `reloadable` and `prepared_tools` reset, and is dropped if it loads nothing: only the
+      always has `unloaded`, `reloadable` and internal reconstruction data reset, and is dropped if it loads nothing: only the
       application [unloads a capability](../capabilities/on-demand.md#unloading-from-code), and the server enforces
       that from the history it holds, so a client can't unload or revoke one. If stripping leaves a `ModelRequest`
       with no parts, the request is dropped from history entirely.
@@ -8190,10 +8182,10 @@ def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
     record of an unload, a revocation with it, is never taken, whatever the options.
     """
     if not isinstance(part, CapabilityLoadDeltaPart) or not (
-        part.unloaded or part.reloadable is not None or part.prepared_tools is not None
+        part.unloaded or part.reloadable is not None or part._prepared_tools is not None
     ):
         return part
-    return replace(part, unloaded=[], reloadable=None, prepared_tools=None) if part.loaded else None
+    return replace(part, unloaded=[], reloadable=None, _prepared_tools=None) if part.loaded else None
 
 
 def _filter_user_content(
