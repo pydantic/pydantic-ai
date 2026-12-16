@@ -78,7 +78,7 @@ The parts, from the run outward:
 
 What this area owes them:
 
-- A `StatePart` round-trips through every backend unchanged and in position. A store must not deduplicate equal parts or messages within one history: each position gets its own entry, even when two messages share one stored JSON row (`ConversationEntry.id` docstring). No contract test pins this per backend yet.
+- A `StatePart` round-trips through every backend unchanged and in position. A store must not deduplicate equal parts or messages within one history: each position gets its own entry, even when two messages share one stored JSON row (`ConversationEntry.id` docstring). `ConversationStoreContract` pins one entry per position for a repeated message on every backend; the `StatePart` round trip has no contract test yet (#17799).
 - Sharing one database is already the convention: the harness backends and step stores use non-clashing names, and Pax keeps both in `sessions.db`. A `CapabilityStorage` backend could join that database the same way. No API or ruling defines that yet, so a PR that adds one is a design question.
 - Where `StepPersistence` and `ConversationStore` meet: both externalize media to a `MediaStore` with `step_persistence`'s keying and externalization code, and `step_persistence` has the importer from sessions to a store (`tests/harness/step_persistence/test_conversation_store_migration.py`). Neither reads the other's tables at run time.
 
