@@ -627,7 +627,7 @@ Each key is its own stream in the history, recorded as a [`StatePart`][pydantic_
 - **Leaving a key out withdraws it.** A key a capability stated before and doesn't state now, or states as `None`, is withdrawn: the model is told that its earlier values no longer apply.
 - **Hooks have the last word.** A statement is recorded on the request before the [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request] hooks and [history processors](../message-history.md#processing-message-history) run, as content enqueued for it is, so they see every statement and can redact or remove one. Redact one with `dataclasses.replace(part, content='[redacted]', change=None, base_hash=None)`, as its stored change carries the earlier and later text, or leave the part out. Pydantic AI doesn't state again what a hook redacted or removed. When a hook leaves out the latest statement of an `on_change='rewrite'` key, as one that keeps only the first and latest requests can, the key's earlier statements are left off the request too, so the model isn't sent a value that was replaced or withdrawn since; the history keeps them. A hook that drops whole requests, as a sliding window, a summary or one that keeps only the first and latest requests does, can take a key's latest statement with the request holding it: unless the hooks redacted or removed one of the key's statements in a request they kept, the key is stated again in full after them, on the request being sent and in the history, as after a compaction, so the model reads the current value and [`StatePart.current`][pydantic_ai.messages.StatePart.current] returns it. That statement is the history's latest as it was before the hooks, and it's made after them, so a value that must never reach the model is best left out where it's stated, in `get_state()` or the `@agent.state` function. A redaction a history processor keeps in the history is what the history last states, so the unchanged value is stated again on the next request, for the processor to redact again.
 
-A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's a `<system>` block in the user turn, in the application's voice, which the model is told has system authority, on every model: the system channel holds instructions only, and state is part of the conversation, as Claude Code's `<system-reminder>` blocks are. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. So state built from values a user or a tool controls belongs at `'user'` or `'none'`, whichever way it reaches the model: `get_state()`, `ContextState`, `@agent.state` or `ctx.enqueue(StatePart(...))`. Either way, a statement is its own part, after the user's text in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
+A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's in the application's voice, sent the way a [changed instruction](../agent.md#appending-instruction-changes) is: a system message mid-conversation where the model supports one, and a `<system>` block in the user turn, which the model is told has system authority, where it doesn't. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. So state built from values a user or a tool controls belongs at `'user'` or `'none'`, whichever way it reaches the model: `get_state()`, `ContextState`, `@agent.state` or `ctx.enqueue(StatePart(...))`. Either way, a statement is its own part, after the user's text in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
 
 To state state from your own capability, return a mapping from `get_state()`. Values are text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or anything Pydantic can serialize to JSON:
 
@@ -682,7 +682,36 @@ _(This example is complete, it can be run "as is")_
 
 Code that learns a value in the middle of a step, such as a tool, can instead [enqueue](#capability-parts) a [`StatePart`][pydantic_ai.messages.StatePart] with `ctx.enqueue`; it's recorded the same way, so a copy of a value the model already has is dropped. A key stays live until something withdraws it or a compaction would restate it, so a capability that enqueues state decides when to withdraw it, by enqueueing a statement with [`withdrawn=True`][pydantic_ai.messages.StatePart.withdrawn] and the `content` `''`.
 
-A key can carry its own source: return a [`StatePart`][pydantic_ai.messages.StatePart] as its value, such as `{'ui_state': StatePart(key='ui_state', content=..., source=UserSource())}`, and the key is stated with that source, capped by the capability's authority as [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue] caps a part, so a capability can state one key as the user's and another as its own. Subclass `StatePart` with the class arguments of a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] (`namespace`, which is required, `name`, `tag` and `note`, but not `attributes`: the frame carries the `key` alone) for a kind with its own frame tag and note. It can't add fields, as a statement is recorded and compared by its `content` alone; statements are tracked per kind and key, so two kinds can use one key, and everything above works the same for each.
+A key can carry its own source: return a [`StatePart`][pydantic_ai.messages.StatePart] as its value, such as `{'ui_state': StatePart(content=..., source=UserSource())}`, and the key is stated with that source, capped by the capability's authority as [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue] caps a part, so a capability can state one key as the user's and another as its own. Such a part takes the key it's returned under, so it can leave out `key`; one that sets it must set the same key. Subclass `StatePart` with the class arguments of a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] (`namespace`, which is required, `name`, `tag` and `note`, but not `attributes`: the frame carries the `key` alone) for a kind with its own frame tag and note. It can't add fields, as a statement is recorded and compared by its `content` alone, so it needs no `@dataclass` decorator: the subclass is made a dataclass for you. Statements are tracked per kind and key, so two kinds can use one key, and everything above works the same for each:
+
+```python {title="state_part_kind.py"}
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext, StatePart, UserSource
+from pydantic_ai.capabilities import AbstractCapability
+
+
+class CheckoutStep(StatePart, namespace='shop', tag='checkout_step'):
+    """The step of the checkout the user is on."""
+
+
+@dataclass
+class Checkout(AbstractCapability[str]):
+    def get_state(self, ctx: RunContext[str]) -> Mapping[str, Any] | None:
+        return {'checkout': CheckoutStep(content=ctx.deps, source=UserSource())}
+
+
+agent = Agent('test', deps_type=str, capabilities=[Checkout(id='checkout')])
+result = agent.run_sync('Where am I?', deps='payment')
+step = CheckoutStep.current(result.all_messages(), 'checkout')
+assert step is not None
+print(step.key, step.text)
+#> checkout payment
+```
+
+_(This example is complete, it can be run "as is")_
 
 This is the part of three kinds of state that the model sees. State a capability only needs while a run lasts (counters, resolved clients) is working memory of the run, never sent to the model and never recorded: it has no API yet. State a capability must keep across runs without showing it to the model is persisted state, which will be the same record as this with rendering off ([#13110](https://github.com/pydantic/pydantic-ai/issues/13110)). `get_state()` is where the other two become what the model sees: it reads them and returns the value to state.
 

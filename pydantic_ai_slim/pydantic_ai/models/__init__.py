@@ -62,7 +62,6 @@ from .. import _utils
 from .._canonical_system import accepts_stateless_artifact
 from .._capability_parts import (
     LookalikeNaming,
-    UserTurnSystemPromptPart,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
     lowered_text_in_system_voice,
@@ -2533,10 +2532,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 standing_prompt_count=standing_prompt_count,
                 model_request_parameters=model_request_parameters or ModelRequestParameters(),
             )
-        # State at `'operator'` is a `<system>` block in the user turn on a model with a system role too, so the system
-        # channel holds instructions only. Without one, the wrap above has already made it one.
-        messages = _wrap_user_turn_system_blocks(messages, announce=framing_announcement != 'never')
-
         messages = _order_tool_results_by_call(messages)
         # After the reorder above, so the returns land where an agent run's repair after this method puts them.
         messages = self._repair_dangling_translated_tool_search_calls(messages, untranslated)
@@ -2733,7 +2728,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # them: a genuine change in the same turn was followed more reliably with the note after them.
         precede_tool_results = self._lookalike_notes_precede_tool_results and not inline_system
         expanded = _with_capability_parts_rendered(
-            authored, request, inlines_text_file=self._inlines_text_file, file_texts=file_texts
+            authored,
+            request,
+            inline_system=inline_system,
+            inlines_text_file=self._inlines_text_file,
+            file_texts=file_texts,
         )
         # A tool or file note names the application's own mid-conversation system message in the same request, unless
         # the user's text there has a lookalike too, which "the other <system> block" would no longer pick out.
@@ -5544,43 +5543,6 @@ def _wrap_non_leading_system_prompts(
     return new_messages if changed else messages
 
 
-def _wrap_user_turn_system_blocks(messages: list[ModelMessage], *, announce: bool) -> list[ModelMessage]:
-    """Wrap each `UserTurnSystemPromptPart` as a `<system>`-tagged `UserPromptPart`, on a profile with a system role.
-
-    Without one, `_wrap_non_leading_system_prompts` has already wrapped them with every other mid-conversation system
-    prompt, and the system prompt announces them, so there's none left. Here, when `announce` is set, a native system
-    message ahead of the first block says what they are (`lookalike_note_announcement`): it's found from the history
-    alone, so it's in the same place on every later request, and the requests before it are repeated exactly. Returns
-    `messages` itself when there's none.
-    """
-    new_messages: list[ModelMessage] = []
-    pending_announcement = announce
-    changed = False
-    for message in messages:
-        if not isinstance(message, ModelRequest) or not any(
-            isinstance(part, UserTurnSystemPromptPart) for part in message.parts
-        ):
-            new_messages.append(message)
-            continue
-        parts: list[ModelRequestPart] = []
-        for part in message.parts:
-            if not isinstance(part, UserTurnSystemPromptPart):
-                parts.append(part)
-                continue
-            if pending_announcement:
-                pending_announcement = False
-                parts.append(
-                    _FrameworkNote(
-                        content=lookalike_note_announcement(system_role=True, user_turn_blocks=True),
-                        timestamp=part.timestamp,
-                    )
-                )
-            parts.append(UserPromptPart(system_frame(part.content, sealed=False), timestamp=part.timestamp))
-        new_messages.append(replace(message, parts=parts))
-        changed = True
-    return new_messages if changed else messages
-
-
 def _tool_results_first(
     authored: list[ModelMessage], messages: list[ModelMessage]
 ) -> tuple[list[ModelMessage], list[ModelMessage]]:
@@ -5758,6 +5720,7 @@ def _with_capability_parts_rendered(
     authored: ModelRequest,
     request: ModelRequest,
     *,
+    inline_system: bool,
     inlines_text_file: InlinesTextFile,
     file_texts: _FileTexts,
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
@@ -5769,7 +5732,11 @@ def _with_capability_parts_rendered(
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
-            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts))
+            expanded.extend(
+                _rendered_capability_part(
+                    part, inline_system=inline_system, inlines_text_file=inlines_text_file, file_texts=file_texts
+                )
+            )
         else:
             sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, file_texts=file_texts)
             expanded.append((original, sources, part))
@@ -5777,10 +5744,12 @@ def _with_capability_parts_rendered(
 
 
 def _rendered_capability_part(
-    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+    part: CapabilityPart, *, inline_system: bool, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """The parts `part` renders as, each with its lookalikes, the way `_with_capability_parts_rendered` lists them."""
-    rendering = render_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
+    rendering = render_capability_part(
+        part, inline_system=inline_system, inlines_text_file=inlines_text_file, file_texts=file_texts
+    )
     if rendering.body is None:
         return [(new, [], new) for new in rendering.parts]
     request_scoped = is_downgraded_request_scoped(part)

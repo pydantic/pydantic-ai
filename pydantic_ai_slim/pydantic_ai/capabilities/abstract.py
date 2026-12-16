@@ -978,10 +978,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         leaves out of the mapping, or returns with the value `None`.
 
         State reaches the model with the capability's authority (the `authority` class attribute or
-        [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]): at `'operator'` as a `<system>`
-        block in the user turn, in the application's voice with system authority, on every model (the system channel
-        holds instructions only), and below it as framed data on the user channel, with a note saying where it came
-        from. Anything the user wrote or controls, such as their name or a UI's state, belongs in a capability at
+        [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]): at `'operator'` in the
+        application's voice, as an instruction change is (a mid-conversation system message where the model supports
+        one, and a `<system>` block in the user turn where it doesn't), and below it as framed data on the user
+        channel, with a note saying where it came from. Anything the user wrote or controls, such as their name or a UI's state, belongs in a capability at
         `'user'`; state a tool or server reports in one at `'none'`. Use [`@agent.state`][pydantic_ai.agent.Agent.state] or
         [`ContextState`][pydantic_ai.capabilities.ContextState] to state state from a function of the run context without
         writing a capability.

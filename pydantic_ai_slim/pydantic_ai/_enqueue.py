@@ -42,6 +42,7 @@ from .messages import (
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     ToolAvailabilityDeltaPart,
@@ -387,12 +388,25 @@ class PendingMessage:
                 'Enqueued content must end with a `ModelRequest` (or user content / `ModelRequestPart` '
                 'items that form one), so the agent has a request to respond to.'
             )
+        _check_state_keys(messages)
         complete_messages = any(isinstance(item, ModelRequest | ModelResponse) for item in content)
         if placement == 'before_prompt':
             _check_before_prompt(messages, complete_messages=complete_messages)
         if priority != 'asap' or complete_messages:
             _tool_call = None
         return cls(messages=messages, priority=priority, placement=placement, _tool_call=_tool_call)
+
+
+def _check_state_keys(messages: Sequence[ModelMessage]) -> None:
+    """Raise if `messages` has a `StatePart` without a `key`, which only a `get_state()` value can leave out."""
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if isinstance(part, StatePart) and not part.key:
+                    raise UserError(
+                        f'The enqueued `{type(part).__name__}` has no `key`: only a value returned from `get_state()` '
+                        'can leave it out, as it takes the key it is returned under.'
+                    )
 
 
 def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:

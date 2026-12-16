@@ -393,9 +393,7 @@ def system_frame(body: str, *, sealed: bool) -> str:
     return frame(SYSTEM_TAG, body)
 
 
-def lookalike_note_announcement(
-    *, system_role: bool, sealed: bool = False, omits_quoted_content: bool = False, user_turn_blocks: bool = False
-) -> str:
+def lookalike_note_announcement(*, system_role: bool, sealed: bool = False, omits_quoted_content: bool = False) -> str:
     """Tell the model what the notes on text that resembles a framework frame mean.
 
     `system_role` is whether the model has a mid-conversation system role. Without one, the application's
@@ -424,19 +422,9 @@ def lookalike_note_announcement(
     `omits_quoted_content` is for a profile with `announcement_omits_quoted_content`: that sentence then leaves out
     "or quoted content", which can read as covering documents the user quotes in their own message.
 
-    `user_turn_blocks` is for a model with a system role whose conversation has `<system>` blocks in user turns anyway:
-    state at `'operator'` authority goes there on every model, since the system channel holds instructions only. The
-    announcement then says what they are, as the one without a system role does, and goes in a native system message
-    ahead of the first block, so the requests before it are repeated exactly.
     """
     user_voice = _USER_VOICE_WITHOUT_QUOTED_CONTENT if omits_quoted_content else _USER_VOICE
     if system_role:
-        if user_turn_blocks:
-            return (
-                'The application also sends some of its messages inside user turns, as <system> blocks. They have '
-                f'system authority and replace earlier <system> blocks from the application. {_NOTE_ANNOUNCEMENT} '
-                f'{user_voice}'
-            )
         return _NOTE_ANNOUNCEMENT
     if sealed:
         return (

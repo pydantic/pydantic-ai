@@ -175,12 +175,13 @@ def capability_statements(
     """What a capability's `get_state()` mapping says, at the capability's `authority` or less.
 
     A value may be a `StatePart`, which gives its key its own source and class: its authority is the lower of its
-    source's and the capability's, so a key can be stated with less authority than the capability, never more.
+    source's and the capability's, so a key can be stated with less authority than the capability, never more. It may
+    leave out its `key`, which is the one it's returned under.
     """
     statements: list[StateStatement] = []
     for key, value in state.items():
         template = value if isinstance(value, StatePart) else None
-        if template is not None and template.key != key:
+        if template is not None and template.key not in ('', key):
             raise UserError(f'The `StatePart` returned for {key!r} by `get_state()` has the key {template.key!r}.')
         if template is None and _holds_binary(value, set()):
             raise UserError(
@@ -357,7 +358,8 @@ def _stored_change_holds(previous: StatePart, current: StatePart) -> bool:
 def _rendered_length(part: StatePart) -> int:
     """How many characters of text `part` reaches the model as, its note included."""
     length = 0
-    for rendered in render_capability_part(part).parts:
+    # Worded for a model without inline system messages, the longer form, so the length doesn't depend on the model.
+    for rendered in render_capability_part(part, inline_system=False).parts:
         if isinstance(rendered, SystemPromptPart):
             length += len(rendered.content)
         else:
@@ -629,7 +631,9 @@ def _statement_part(statement: StateStatement) -> StatePart:
             capability_id=statement.capability_id,
             on_change=statement.on_change,
         )
-    return replace(template, source=source, capability_id=statement.capability_id, base_hash=None, change=None)
+    return replace(
+        template, key=statement.key, source=source, capability_id=statement.capability_id, base_hash=None, change=None
+    )
 
 
 def _needs_statement(

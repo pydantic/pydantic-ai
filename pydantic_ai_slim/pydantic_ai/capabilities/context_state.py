@@ -97,9 +97,9 @@ class ContextState(AbstractCapability[AgentDepsT]):
 
     Anything the user wrote or controls, such as their name (even one typed at sign-up) or the state of a UI, should be
     `'user'`: the model then reads it as data the application attached on the user's behalf, never as the
-    application's own words. Use `'none'` for state a server or tool reported. At `'operator'` it goes out as a
-    `<system>` block in the user turn, in the application's voice with system authority, so only use it for state your
-    own code decides.
+    application's own words. Use `'none'` for state a server or tool reported. At `'operator'` it goes out in the
+    application's voice with system authority, as a mid-conversation system message where the model supports one and a
+    `<system>` block in the user turn where it doesn't, so only use it for state your own code decides.
     """
 
     render: Callable[[Any], StructuredContent] | None = None

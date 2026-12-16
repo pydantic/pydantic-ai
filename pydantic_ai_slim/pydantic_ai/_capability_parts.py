@@ -140,16 +140,6 @@ class LookalikeNaming(TypedDict, total=False):
     frame_tag: str
 
 
-@dataclass(repr=False)
-class UserTurnSystemPromptPart(SystemPromptPart):
-    """A statement of state at `'operator'` authority, as `render_capability_part` renders it.
-
-    Every profile sends it as a `<system>` block in the user turn, behind the announcement of what those blocks mean,
-    rather than as a mid-conversation system message, so the system channel holds instructions only. Made fresh on
-    every request and never stored.
-    """
-
-
 @dataclass(frozen=True)
 class RenderedCapabilityPart:
     """What a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] reaches the model as, within one `prepare_messages` pass.
@@ -177,6 +167,7 @@ class RenderedCapabilityPart:
 def render_capability_part(
     part: CapabilityPart,
     *,
+    inline_system: bool,
     inlines_text_file: InlinesTextFile = lambda _item: False,
     file_texts: Callable[[UserPromptPart], list[str]] = lambda _part: [],
 ) -> RenderedCapabilityPart:
@@ -193,9 +184,10 @@ def render_capability_part(
     from `prepare_messages` naming the author its source gives. `inlines_text_file` is the adapter's answer for each
     text file in the body (`Model._inlines_text_file`), which decides whether the file is checked with its frame, and
     `file_texts` its texts about the body's files (`Model._file_texts`), which are checked as the source's author's.
+    `inline_system` is the receiving model's `supports_inline_system_prompts`, which words a withdrawal of state.
     """
     if isinstance(part, StatePart):
-        return _render_state_part(part)
+        return _render_state_part(part, inline_system=inline_system)
     rendering = part.rendering
     content = part.model_content()
     authority = effective_authority(part)
@@ -269,15 +261,17 @@ def _framed(
 _STATE_KIND = StatePart._registered_kind  # pyright: ignore[reportPrivateUsage]
 
 
-def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
+def _render_state_part(part: StatePart, *, inline_system: bool) -> RenderedCapabilityPart:
     """The parts a statement of a state key reaches the model as: its full value, its change, or its withdrawal.
 
     A stored `StatePart` is its full value (or a withdrawal), as a path that has no earlier statement to change reads
     it; `prepare_messages` renders a change as a `_RenderedStatePart` with the form it takes after the statements
     the model has.
 
-    - `'operator'`: a `<system>` block in the user turn (a `UserTurnSystemPromptPart`) with a `<pyai:context>` element
-      for the value, a `<pyai:context_diff>` for a change and a withdrawal sentence, each with the id `state:<key>`.
+    - `'operator'`: a system message, as an instruction change is: a native mid-conversation one where the model has
+      them (`inline_system`), and a `<system>` block in the user turn otherwise. It holds a `<pyai:context>` element
+      for the value, a `<pyai:context_diff>` for a change or a withdrawal sentence, each with the id `state:<key>`; a
+      withdrawal in a `<system>` block says it stays in effect, as an instruction's does.
     - Below it: framed data on the user channel behind a note, never in the application's voice.
     """
     form = part.form if isinstance(part, _RenderedStatePart) else 'full'
@@ -286,7 +280,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
     if authority == 'operator':
         element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
         if withdrawn:
-            text = _context_element(element_id, _withdrawal_text(inline_system=False))
+            text = _context_element(element_id, _withdrawal_text(inline_system=inline_system))
         elif form == 'full':
             text = f'{_context_element(element_id, part.text or "")}\n{_SUPERSESSION_SENTENCE}'
         else:
@@ -296,7 +290,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
                 id=element_id,
                 format=None if form == 'diff' else form,
             )
-        system = UserTurnSystemPromptPart(text, timestamp=part.timestamp)
+        system = SystemPromptPart(text, timestamp=part.timestamp)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     assert part.rendering.tag is not None
     attrs = part._rendered_attributes()  # pyright: ignore[reportPrivateUsage]
@@ -601,7 +595,9 @@ def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
     rendered: list[ModelRequestPart] = []
     for part in parts:
         if isinstance(part, CapabilityPart):
-            rendered.extend(render_capability_part(part).parts)
+            # No profile to ask: a second model reads a transcript, and a realtime session sends every mid-conversation
+            # system message as a `<system>` block in the user turn, so a withdrawal is worded for one.
+            rendered.extend(render_capability_part(part, inline_system=False).parts)
         else:
             rendered.append(part)
     return rendered

@@ -80,8 +80,8 @@ ROLE_SITES: dict[Site, str] = {
         'framed user body'
     ),
     (CORE + '_capability_parts.py', '_render_state_part', SYSTEM_PART): (
-        "a `StatePart` with `effective_authority(part) == 'operator'` (checked in this function), as a "
-        '`UserTurnSystemPromptPart`: the operator-authored value or change inside a `<pyai:context>` or '
+        "a `StatePart` with `effective_authority(part) == 'operator'` (checked in this function), as a system "
+        'message like an instruction change: the operator-authored value or change inside a `<pyai:context>` or '
         "`<pyai:context_diff>` element, and the framework's fixed supersession and withdrawal sentences; below it the "
         'statement is framed user text via `_framed`'
     ),
@@ -113,15 +113,6 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_FRAME): (
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
-    ),
-    (CORE + 'models/__init__.py', '_wrap_user_turn_system_blocks', SYSTEM_PART): (
-        "the framework's own announcement of user-turn `<system>` blocks (`lookalike_note_announcement`), a fixed "
-        'line that quotes no one'
-    ),
-    (CORE + 'models/__init__.py', '_wrap_user_turn_system_blocks', SYSTEM_FRAME): (
-        'wraps a `UserTurnSystemPromptPart` as `<system>`-tagged user text; only `_render_state_part` builds one, for '
-        "a `StatePart` with 'operator' authority, so the text is the same operator-authored state it would send as a "
-        'system message'
     ),
     (CORE + 'models/__init__.py', '_wrapped_system_prompt', SYSTEM_FRAME): (
         'degrades a mid-conversation `SystemPromptPart` to `<system>`-tagged user text on a model without inline '

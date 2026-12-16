@@ -6216,15 +6216,16 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     with [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue], and the same recording applies.
 
     The part reaches the model by its [authority][pydantic_ai.messages.Authority], which its source gives it: at
-    `'operator'` as a `<system>` block in the user turn, in the application's voice with system authority, on every
-    model (the system channel holds instructions only), and below it as framed data on the user channel behind a note
-    saying where it came from, never in the application's voice. Either way it's its own part after the user's text in
-    the request it's recorded in.
+    `'operator'` in the application's voice, as an instruction change is: a mid-conversation system message where the
+    model supports one, and a `<system>` block in the user turn where it doesn't. Below it, it's framed data on the user
+    channel behind a note saying where it came from, never in the application's voice. Either way it's its own part
+    after the user's text in the request it's recorded in.
 
     Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
     (`namespace`, required as `pydantic_ai` is the framework's own, `name`, `tag` and `note`, but not `attributes`: the
     frame carries the `key` alone), for a kind of state with its own frame tag and note. It can't add fields: a statement is recorded and compared by its `content`
-    alone, so a change to another field would never be recorded. Statements are tracked per kind and key, so two kinds can use the
+    alone, so a change to another field would never be recorded. So it needs no `@dataclass` decorator: the subclass is
+    made a dataclass for you, and one it's given anyway builds the same class. Statements are tracked per kind and key, so two kinds can use the
     same key, and the recording, changes, withdrawal and restatement work for every kind the same way. A subclass's
     `note` is written in the application's voice and names its frame with `{frame}`, as a data part's does; it's sent
     with a full statement, and the framework's wording describes a change or a withdrawal.
@@ -6258,11 +6259,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
                     f"tag='my_state')`."
                 )
         super().__init_subclass__(namespace=namespace, name=name, tag=tag, note=note, _register=_register, **kwargs)
+        if _register and '__dataclass_fields__' not in cls.__dict__:
+            _make_state_dataclass(cls)
 
-    key: str
+    key: str = ''
     """Identifies one stream of state within the conversation. It's shown to the model as an attribute of the frame.
 
     By convention a producer namespaces it, such as `ui_state` or `mcp.server.tool`: letters, digits and `_.:-`.
+    Required, except on a part returned as a value from
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], which takes the key it's returned under.
     """
 
     base_hash: str | None = None
@@ -6295,7 +6300,9 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     A withdrawal has the `content` `''`, such as `StatePart(key='cart', content='', withdrawn=True)`.
     """
 
-    base_kind: Literal['pydantic_ai.state'] = field(default='pydantic_ai.state', init=False)
+    # A factory rather than a default, so `__init__` sets it: on a kind whose `@dataclass(slots=True)` processed it
+    # after `_make_state_dataclass` had, the slot would hide a class-level default.
+    base_kind: Literal['pydantic_ai.state'] = field(default_factory=lambda: 'pydantic_ai.state', init=False)
     """The kind of `StatePart` itself, which every statement is stored with, whatever its own `kind`.
 
     A process that hasn't imported a subclass loads its statements as
@@ -6305,7 +6312,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if not _STATE_KEY.fullmatch(self.key):
+        # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
+        if self.key and not _STATE_KEY.fullmatch(self.key):
             raise UserError(
                 f'`StatePart.key` must be 1 to 128 letters, digits and `_.:-` characters, starting with a letter, digit '
                 f'or `_`, like `ui_state` or `mcp.server.tool`; got {self.key!r}.'
@@ -6368,6 +6376,23 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
 
 def _text_of(content: str | StructuredContent) -> str:
     return content if isinstance(content, str) else content.content
+
+
+def _make_state_dataclass(cls: type[StatePart]) -> None:
+    """Make `cls` a dataclass, as `@dataclass(repr=False, kw_only=True)` would, so a kind of state needs no decorator.
+
+    It adds no fields of its own (`_refuse_added_state_fields`), only the `kind` and `rendering` defaults registration
+    gives it. An explicit `@dataclass` on top processes the class again, so each of those fields is put back on the
+    class as the `Field` it was declared with: that pass then builds the same fields, and keeps this pass's `__init__`.
+    """
+    declared: dict[str, dataclasses.Field[Any]] = {
+        name: cast('dataclasses.Field[Any]', value)
+        for name, value in cls.__dict__.items()
+        if isinstance(value, dataclasses.Field)
+    }
+    dataclass(repr=False, kw_only=True)(cls)
+    for name, declared_field in declared.items():
+        setattr(cls, name, declared_field)
 
 
 def _refuse_added_state_fields(cls: type[StatePart]) -> None:
