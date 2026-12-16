@@ -1473,7 +1473,7 @@ steer: decide\
         assert set(probes) == {'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'}
         assert roster.durable_traits() == traits
 
-    @pytest.mark.parametrize('completed', [1, 2], ids=['pending-refusal', 'recorded-refusal'])
+    @pytest.mark.parametrize('completed', [1, 2], ids=['newly-dispatched-refusal', 'recorded-refusal'])
     async def test_old_delegation_journal_on_cold_worker(self, monkeypatch: pytest.MonkeyPatch, completed: int) -> None:
         """Replay a completed delegation and optionally a refusal, then dispatch live calls to fresh workers."""
         from pydantic_ai._run_durability import RunDurability

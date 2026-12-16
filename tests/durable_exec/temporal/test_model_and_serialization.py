@@ -1206,6 +1206,35 @@ async def test_web_search_agent_run_in_workflow(allow_model_requests: None, clie
         )
 
 
+async def test_tool_refusal_cannot_be_lost_before_temporal_dispatch():
+    from pydantic_ai.durable_exec._operation import ToolsetCallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import TemporalParameterTransports
+
+    class DroppingContext(TemporalRunContext[None]):
+        @classmethod
+        def serialize_run_context(cls, ctx: RunContext[Any]) -> dict[str, Any]:
+            data = super().serialize_run_context(ctx)
+            data.pop('_tool_refusal', None)
+            return data
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def delegate() -> str:
+        raise AssertionError('must not dispatch')  # pragma: no cover
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['delegate']
+    params = ToolsetCallToolParams('delegate', tool_args={}, ctx=ctx, tool=tool)
+    durability = TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG, run_context_type=DroppingContext)
+    transport = TemporalParameterTransports(durability).function_call(toolset)
+    payload, _ = transport.dump(params)
+    assert '_tool_refusal' not in payload.serialized_run_context
+    refused = replace(params, ctx=replace(ctx, _tool_refusal='budget exhausted'))
+    with pytest.raises(UserError, match='must preserve `_tool_refusal`'):
+        transport.dump(refused)
+
+
 def test_temporal_run_context_serialization_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Temporal serialization.
 
