@@ -3032,8 +3032,8 @@ belongs in a [gateway](../../../docs/gateway.md).
 | macOS | `/Library/Application Support/Pax/managed-settings.json` |
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
-No environment variable moves it. Without the file, nothing changes. A file the current user can write still
-applies, but `pax config show` warns that it is not locked down.
+No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
+applies, but `pax config show` warns that it is not locked down. On Windows, Pax tries the write, since file permissions there are ACLs; an elevated administrator counts as locked down, as root does elsewhere.
 
 ```json
 {
@@ -3072,11 +3072,11 @@ a message that names the file: `/set` and `/config` of a locked key, `pax config
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
 string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
 naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
-the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+the key and is dropped; the rest apply. The file's path is also protected like Pax's own settings, even when no file exists: outside `full`, a write to
 it or a command naming it asks.
 
 When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
-(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
 
 ### A decision model
 

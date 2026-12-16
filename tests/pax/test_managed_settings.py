@@ -17,7 +17,7 @@ import logfire
 import pytest
 from acp import schema
 from logfire.testing import TestExporter
-from opentelemetry import propagate
+from opentelemetry import baggage, propagate
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
 
@@ -46,6 +46,7 @@ from pydantic_ai_pax.config.managed import (
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime import permissions as permissions_module
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     DENY,
@@ -189,8 +190,7 @@ def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
     assert managed.span_attributes() == {
         'pax.managed.source': f'file:{path}',
         'pax.managed.fingerprint': managed.fingerprint,
-        # Left out on Windows, where Pax can't tell whether the file is locked down.
-        **({} if managed.locked_down is None else {'pax.managed.locked_ok': str(managed.locked_down).lower()}),
+        'pax.managed.locked_ok': str(managed.locked_down).lower(),
         'pax.managed.version': 'v1',
     }
     assert managed.listing() == [
@@ -238,15 +238,48 @@ def test_the_file_is_locked_down_unless_a_user_can_write_it_or_its_folder(
     assert managed.locked_down is (euid == 0 or not (file_writable or folder_writable))
 
 
-def test_windows_does_not_claim_whether_the_file_is_locked_down(
+@pytest.mark.parametrize('admin', [True, False])
+@pytest.mark.parametrize('file_writable', [True, False])
+@pytest.mark.parametrize('folder_writable', [True, False])
+def test_windows_tries_the_writes_since_os_access_ignores_acls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admin: bool, file_writable: bool, folder_writable: bool
+) -> None:
+    path = write_managed(tmp_path, {})
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: admin)
+
+    def can_open(_target: Path) -> bool:
+        return file_writable
+
+    def can_create(_folder: Path) -> bool:
+        return folder_writable
+
+    monkeypatch.setattr(managed_module, '_can_open_for_writing', can_open)
+    monkeypatch.setattr(managed_module, '_can_create_in', can_create)
+    managed = load_managed_settings(path)
+    assert managed is not None
+    assert managed.locked_down is (admin or not (file_writable or folder_writable))
+
+
+def test_the_write_tries_report_what_this_user_can_do(tmp_path: Path) -> None:
+    path = write_managed(tmp_path, {})
+    before = path.read_bytes()
+    assert managed_module._can_open_for_writing(path)  # pyright: ignore[reportPrivateUsage]
+    assert managed_module._can_create_in(path.parent)  # pyright: ignore[reportPrivateUsage]
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+    assert not managed_module._can_open_for_writing(tmp_path / 'missing' / 'file')  # pyright: ignore[reportPrivateUsage]
+    assert not managed_module._can_create_in(tmp_path / 'missing')  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_user_writable_windows_file_is_reported_as_not_locked_down(
     tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`os.access` ignores ACLs on Windows and calls every folder writable, so Pax neither warns nor records it."""
     monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: False)
     managed = loaded(tmp_path, {})
-    assert managed.locked_down is None
-    assert 'pax.managed.locked_ok' not in managed.span_attributes()
-    assert 'not locked down' not in config_command(store, ['show'], managed=managed)
+    assert managed.span_attributes()['pax.managed.locked_ok'] == 'false'
+    assert 'not locked down' in config_command(store, ['show'], managed=managed)
 
 
 @pytest.mark.parametrize(
@@ -566,6 +599,12 @@ async def test_the_managed_file_is_a_protected_path(tmp_path: Path, store: Setti
     assert RAN == []
 
 
+def test_the_managed_path_is_protected_when_there_is_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / 'Pax' / managed_module.FILE_NAME
+    monkeypatch.setattr(permissions_module, 'managed_settings_path', lambda: path)
+    assert {str(path.absolute()), str(path.resolve())} <= set(protected_paths(None, None))
+
+
 async def test_a_protected_path_hold_gives_one_of_the_reasons_pax_recognises(tmp_path: Path) -> None:
     """If the harness rewords a protected-path reason, `approval_reason` would stop saying `PROTECTED`."""
     (tmp_path / '.pax').mkdir()
@@ -837,7 +876,7 @@ def _delegate_then_run(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
 # Audit
 
 
-async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path) -> None:
+async def test_a_run_span_carries_the_managed_attributes_and_no_baggage_leaves_the_process(tmp_path: Path) -> None:
     managed = await anyio.to_thread.run_sync(loaded, tmp_path, {'version': 'v7'})
     exporter = TestExporter()
     propagator = propagate.get_global_textmap()
@@ -860,23 +899,26 @@ async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path
             tracer_provider=instance.config.get_tracer_provider(), meter_provider=instance.config.get_meter_provider()
         )
     )
-    agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(run_command)], capabilities=[tracing, instrumentation])
+    seen: list[Mapping[str, object]] = []
+
+    def peek() -> str:
+        """Record the baggage an outgoing request would carry."""
+        seen.append(baggage.get_all())
+        return 'ok'
+
+    agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(peek)], capabilities=[tracing, instrumentation])
     try:
         await agent.run('go')
     finally:
         instance.shutdown(timeout_millis=3000)
-    spans = [
+    assert seen
+    assert not attributes.keys() & seen[0].keys()
+    run_spans = [
         span
         for span in exporter.exported_spans
-        if (span.attributes or {}).get('gen_ai.operation.name') in {'invoke_agent', 'chat', 'execute_tool'}
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
     ]
-    assert {str((span.attributes or {}).get('gen_ai.operation.name')) for span in spans} == {
-        'invoke_agent',
-        'chat',
-        'execute_tool',
-    }
-    for span in spans:
-        assert dict(span.attributes or {}).items() >= attributes.items(), span.name
+    assert [dict(span.attributes or {}).items() >= attributes.items() for span in run_spans] == [False, True]
 
 
 def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(

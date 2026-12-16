@@ -25,6 +25,7 @@ import functools
 import hashlib
 import os
 import sys
+import tempfile
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -110,11 +111,8 @@ class LoadedManaged:
     settings: ManagedSettings
     fingerprint: str
     """`sha256:` and the hex digest of the file's bytes."""
-    locked_down: bool | None
-    """False when the current user, who is not root, can write the file or its folder: it applies, but anyone can change it.
-
-    `None` on Windows, where `os.access` ignores ACLs, so it can't tell.
-    """
+    locked_down: bool
+    """False when the current user, who is not root or an elevated administrator, can write the file or its folder: it applies, but anyone can change it."""
     managed_rules: list['PermissionRule[Any]'] = field(default_factory=list['PermissionRule[Any]'])
     """`requirements.permission_rules`, compiled."""
     defaults: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
@@ -155,9 +153,11 @@ class LoadedManaged:
 
     def span_attributes(self) -> dict[str, str]:
         """What every span of a run records, so an admin can see the file applied on this machine."""
-        attributes = {'pax.managed.source': f'file:{self.path}', 'pax.managed.fingerprint': self.fingerprint}
-        if self.locked_down is not None:
-            attributes['pax.managed.locked_ok'] = str(self.locked_down).lower()
+        attributes = {
+            'pax.managed.source': f'file:{self.path}',
+            'pax.managed.fingerprint': self.fingerprint,
+            'pax.managed.locked_ok': str(self.locked_down).lower(),
+        }
         if self.settings.version is not None:
             attributes['pax.managed.version'] = self.settings.version
         return attributes
@@ -182,13 +182,36 @@ def _json(value: JsonValue) -> str:
     return setting_json(value)
 
 
-def _locked_down(path: Path) -> bool | None:
-    """Whether only root can change `path` and its folder; `None` on Windows, where `os.access` ignores ACLs."""
+def _locked_down(path: Path) -> bool:
+    """Whether only root, or on Windows an elevated administrator, can change `path` and its folder."""
     if sys.platform == 'win32':
-        return None
+        return _is_windows_admin() or not (_can_open_for_writing(path) or _can_create_in(path.parent))
     if os.geteuid() == 0:
         return True
     return not (os.access(path, os.W_OK) or os.access(path.parent, os.W_OK))
+
+
+def _is_windows_admin() -> bool:  # pragma: no cover -- Windows only
+    import ctypes
+
+    return bool(getattr(ctypes, 'windll').shell32.IsUserAnAdmin())
+
+
+def _can_open_for_writing(path: Path) -> bool:
+    """Try it, as `os.access` ignores ACLs on Windows: opening for append writes nothing."""
+    try:
+        with path.open('ab'):
+            return True
+    except OSError:
+        return False
+
+
+def _can_create_in(folder: Path) -> bool:
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            return True
+    except OSError:
+        return False
 
 
 def load_managed_settings(path: Path | None = None) -> LoadedManaged | None:
