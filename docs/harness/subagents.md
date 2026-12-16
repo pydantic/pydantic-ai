@@ -71,7 +71,7 @@ A delegate's name, used by the parent model and in the prompt listing, is the ag
 - **The workspace is inherited**, unless `workspace_resolver` selects another directory. Parent read-only restrictions still apply.
 - **Usage is shared by default.** Each sub-agent run gets the parent's `usage`, so token usage aggregates and a parent `usage_limits` applies across the whole agent tree. Set `forward_usage=False` to give each sub-agent run its own accounting.
 - **The parent's tools are not passed on.** A sub-agent runs with its own tools. To delegate to an agent with all of the parent's tools and capabilities, use `include_self=True` (see below).
-- **Capabilities can be shared.** `shared_capabilities` apply to every sub-agent run, for example a common guardrail, memory, or planning capability, without rebuilding each `Agent`.
+- **Capabilities can be shared.** `shared_capabilities` apply to every sub-agent run, for example a common guardrail, memory, or planning capability, without rebuilding each `Agent`. The managed layer of the parent run's [`Permissions`](permissions.md#limits-from-outside-the-run), its `max_mode` and `managed_rules`, reaches every sub-agent run without being shared, durable ones included. While it applies, a delegation to a remote sub-agent is refused, since it can't be held to it.
 - **Sub-agent events can be streamed.** An `event_stream_handler` is forwarded to each sub-agent run, so its model-streaming and tool events reach the caller. The handler receives the sub-agent's own `RunContext`.
 
 `inherit_tools=True` is deprecated and emits a `HarnessDeprecationWarning`. It adds the parent agent's own tools (from `tools=` or `toolsets=`, minus the delegate tool) to each sub-agent run, but not the tools from the parent's capabilities. Instead, bind the tools an explicit sub-agent needs to its `Agent`, use `include_self=True`, or give disk-loaded agents tools with a `tool_resolver`.
@@ -502,6 +502,8 @@ orchestrator = Agent(
 )
 ```
 
+A remote sub-agent runs its own agent on its worker, so the parent run's `Permissions` can't hold it. While that `Permissions` sets `max_mode` or `managed_rules`, a delegation to a remote sub-agent raises `UserError` instead of running without them.
+
 - **A transport is a set of mailboxes.** Implement `send`, `receive`, and optionally `release` over a WebSocket, a Redis list, or anything else that moves bytes, with `serialize_message` and `deserialize_message` at the boundary. Every message is one of the `SubAgentMessageEvent`s above. `InMemoryTransport` serves a worker in the same process.
 - **The transport is the trust boundary.** Anyone who can send to it can run the served agents, with their tools and `deps`, and read what they return. Put authentication, authorization, and network binding in your transport. A worker's output and errors reach the delegating model like a local delegate's: as tool results in the foreground, as framed reports in the background.
 - **A transport reports a lost worker.** A worker that stops sends `TaskFailedEvent` for its running tasks. If one dies without doing so, the delegating run waits for its report until the run is cancelled, unless `receive` raises when the worker is gone. The protocol has no heartbeats.
@@ -652,7 +654,7 @@ On DBOS, use `DBOSDurability()` and `SetToolMetadata(tools=['delegate_task'], db
 
 - Every delegate must be durable on the parent's engine: the tool body runs as workflow code.
 - On Temporal, register each delegate with the worker too, for example with an [`AgentPlugin`][pydantic_ai.durable_exec.temporal.AgentPlugin].
-- `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`, `dynamic_agents`, `task_control`, and a delegate's `max_calls` rely on parent-run state the child workflow doesn't receive, so a delegation with any of them raises a `UserError`.
+- `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`, `dynamic_agents`, `task_control`, and a delegate's `max_calls` rely on parent-run state the child workflow doesn't receive, so a delegation with any of them raises a `UserError`. The `max_mode` and `managed_rules` of the run's `Permissions` are carried into the child workflow with the call, so the delegate and its own delegates are held to them.
 - With `forward_usage=True`, the default, the delegate's usage is added to the parent run's usage when the child workflow returns ([Temporal](../durable_execution/temporal.md#usage-and-usage-limits), [DBOS](../durable_execution/dbos.md#usage-and-usage-limits)). Inside the child, limits see the usage as of its start.
 - The delegation depth isn't carried into the child workflow, so if a delegate's own `SubAgents` also opts in, `max_depth` counts again from each child workflow and no longer bounds the tree.
 
