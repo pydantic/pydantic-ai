@@ -1246,7 +1246,7 @@ _EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'bedrock_guardrail_config',
         'bedrock_inference_profile',
         'bedrock_request_metadata',
-        'claude_agent_extra_env',
+        'claude_agent_config_dir',
         'extra_headers',
         'google_interactions_safety_settings',
         'google_labels',
@@ -1712,9 +1712,11 @@ class TestCompaction:
 
     @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
     async def test_summary_inherits_claude_agent_config_directory(self, tmp_path: Path):
-        env = {'CLAUDE_CONFIG_DIR': str(tmp_path)}
-        settings = ClaudeAgentModelSettings(claude_agent_extra_env=env, claude_agent_inherit_mcp_servers=True)
-        assert await _run_summary_settings(settings) == [ClaudeAgentModelSettings(claude_agent_extra_env=env), settings]
+        settings = ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path, claude_agent_inherit_mcp_servers=True)
+        assert await _run_summary_settings(settings) == [
+            ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path),
+            settings,
+        ]
 
     @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
     async def test_summary_inherits_bedrock_allowlisted_settings(self):

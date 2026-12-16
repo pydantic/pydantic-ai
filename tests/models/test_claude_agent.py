@@ -749,11 +749,13 @@ async def test_config_directory_scopes_process_and_discovery(tmp_path: Path):
     agent = Agent(model)
     history: list[ModelMessage] = []
     fake.mcp_servers = ['reports']
-    paths = [str(tmp_path / 'one'), str(tmp_path / 'twø')]
+    # A `str` and a `Path`, the second one not ASCII.
+    directories: list[str | Path] = [str(tmp_path / 'one'), tmp_path / 'twø']
+    paths = [str(directory) for directory in directories]
     async with agent:
-        for path in paths:
+        for directory in directories:
             settings = ClaudeAgentModelSettings(
-                claude_agent_extra_env={'CLAUDE_CONFIG_DIR': path},
+                claude_agent_config_dir=directory,
                 claude_agent_keep_transcripts=True,
                 claude_agent_inherit_mcp_servers=True,
             )
@@ -764,11 +766,11 @@ async def test_config_directory_scopes_process_and_discovery(tmp_path: Path):
     assert all(s.options.resume is None for s in fake.sessions)
 
 
-@pytest.mark.parametrize('env', [{'PATH': 'invalid'}, {'CLAUDE_CONFIG_DIR': 'relative'}])
-async def test_reject_untrusted_environment(env: dict[str, str]):
+@pytest.mark.parametrize('config_dir', ['relative', Path('relative'), '', '/nul\x00byte'])
+async def test_reject_relative_config_directory(config_dir: str | Path):
     model, fake = claude_agent()
-    with pytest.raises(UserError, match='CLAUDE_CONFIG_DIR'):
-        await Agent(model).run('Hi', model_settings=ClaudeAgentModelSettings(claude_agent_extra_env=env))
+    with pytest.raises(UserError, match='`claude_agent_config_dir` must be an absolute path'):
+        await Agent(model).run('Hi', model_settings=ClaudeAgentModelSettings(claude_agent_config_dir=config_dir))
     assert not fake.sessions
 
 

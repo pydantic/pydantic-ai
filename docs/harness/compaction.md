@@ -544,7 +544,7 @@ With `model=None`, the summary request inherits allowlisted data-handling settin
 
 - **Storage and retention:** `openai_store`, `openai_prompt_cache_retention`, `xai_store_messages`, `openrouter_provider`
 - **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`, `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
-- **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`, `bedrock_inference_profile`, `claude_agent_extra_env` (Claude Code configuration directory only), `google_safety_settings`, `google_model_armor_config`, `google_interactions_safety_settings`
+- **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`, `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`, `google_model_armor_config`, `google_interactions_safety_settings`
 - **Request headers:** `extra_headers`
 
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and server-side conversation settings are not inherited, and a summarizer with its own `model` inherits nothing.

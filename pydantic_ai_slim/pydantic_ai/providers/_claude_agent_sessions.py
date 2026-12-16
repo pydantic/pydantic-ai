@@ -326,6 +326,7 @@ class _MessagesRequest(BaseModel):
     inherit_mcp_servers: bool | list[str] = False
     """`claude_agent_inherit_mcp_servers`, from its header: the user's own MCP servers Claude Code may bring."""
     config_dir: str | None = None
+    """`claude_agent_config_dir`, from its header."""
     keep_transcripts: bool = False
     """`claude_agent_keep_transcripts`, from its header."""
     betas: tuple[str, ...] = ()

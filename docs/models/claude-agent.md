@@ -80,7 +80,7 @@ Under [durable execution](../durable_execution/overview.md), an agent run holds 
 
 ## Choosing a configuration directory
 
-Claude Code uses its usual configuration directory by default. To select a different one for a request, pass `ClaudeAgentModelSettings(claude_agent_extra_env={'CLAUDE_CONFIG_DIR': '/absolute/trusted/path'})`. [`claude_agent_extra_env`][pydantic_ai.models.claude_agent.ClaudeAgentModelSettings.claude_agent_extra_env] accepts only this key.
+Claude Code uses its usual configuration directory by default. To select a different one for a request, set [`claude_agent_config_dir`][pydantic_ai.models.claude_agent.ClaudeAgentModelSettings.claude_agent_config_dir] to its absolute path, as a `str` or a `Path`: `ClaudeAgentModelSettings(claude_agent_config_dir='/absolute/trusted/path')`. Claude Code receives it as `CLAUDE_CONFIG_DIR`.
 
 Choose the directory in trusted application code, not from user input. Untrusted users must not be able to change the directory, configuration files, or symlink targets, including those read during MCP discovery. If you enable MCP inheritance, Claude Code discovers servers using the selected configuration.
 

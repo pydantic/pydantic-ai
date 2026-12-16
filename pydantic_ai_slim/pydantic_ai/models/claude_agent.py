@@ -78,11 +78,13 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
 
     # ALL FIELDS MUST BE `claude_agent_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
 
-    claude_agent_extra_env: dict[str, str]
-    """Set `CLAUDE_CONFIG_DIR` to an absolute directory trusted by the application.
+    claude_agent_config_dir: str | Path
+    """The Claude Code configuration directory to use instead of the usual one, as an absolute path.
 
-    No other environment overrides are accepted. Changing directories starts a separate Claude Code session
-    but does not isolate user data. Claude Code receives any history the application supplies to the new session.
+    Claude Code receives it as `CLAUDE_CONFIG_DIR`. Choose it in trusted application code: Claude Code trusts the
+    directory's contents and the targets of its symlinks, including the MCP servers it discovers there. Changing
+    directories starts a separate Claude Code session but does not isolate user data. Claude Code receives any
+    history the application supplies to the new session.
     """
 
     claude_agent_inherit_mcp_servers: bool | list[str]
@@ -317,10 +319,11 @@ class ClaudeAgentModel(AnthropicModel):
         if conversation_id := next((m.conversation_id for m in reversed(messages) if m.conversation_id), None):
             prepared.extra_headers = {**prepared.extra_headers, CONVERSATION_HEADER: conversation_id}
         claude_agent_settings = cast(ClaudeAgentModelSettings, model_settings)
-        if env := claude_agent_settings.get('claude_agent_extra_env'):
-            directory = env.get('CLAUDE_CONFIG_DIR')
-            if len(env) != 1 or directory is None or '\x00' in directory or not Path(directory).is_absolute():
-                raise UserError('claude_agent_extra_env accepts only CLAUDE_CONFIG_DIR with an absolute path.')
+        if (config_dir := claude_agent_settings.get('claude_agent_config_dir')) is not None:
+            directory = str(config_dir)
+            if '\x00' in directory or not Path(directory).is_absolute():
+                raise UserError(f'`claude_agent_config_dir` must be an absolute path, not {directory!r}.')
+            # JSON keeps a non-ASCII path within the ASCII a header value can hold.
             prepared.extra_headers = {**prepared.extra_headers, CONFIG_DIR_HEADER: json.dumps(directory)}
         if inherit := claude_agent_settings.get('claude_agent_inherit_mcp_servers'):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
