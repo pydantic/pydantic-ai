@@ -1489,6 +1489,13 @@ verbatim near the top of the surviving history. `is_pinned` recognizes `PinnedPa
 with `ToolResultSource` or `ModelSource`, which renders on the user channel as `<pinned>` data
 behind a note in the application's voice naming its author rather than attributing it to the user.
 
+The strategies also keep the latest part of each key of a
+[capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) kind that declares
+[`keep_latest`](https://pydantic.dev/docs/ai/capabilities/custom/#surviving-compaction), such as a `Memory`
+snapshot, and `is_pinned` recognizes such parts. They pick the latest part by the same rule Pydantic AI uses to add it
+again after any other compaction, so the two never keep different ones. A `Memory` snapshot stored by a release before
+its kind declared `keep_latest` has no such policy, and the strategies still keep the latest one of its scope.
+
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing
 the latest plan, the next request records the plan from its store. Pinning is for durable task state
 and scratchpads that live *in* the history.

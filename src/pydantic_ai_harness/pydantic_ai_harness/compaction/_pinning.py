@@ -15,8 +15,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
+from pydantic_ai._capability_loads import surviving_parts
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
@@ -74,12 +76,13 @@ def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedP
 
 
 def is_pinned(part: object) -> bool:
-    """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a `Memory` snapshot.
+    """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a capability part that survives compaction.
 
-    A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
-    Its kind also declares `keep_latest`, so core adds the latest one again after any other compaction that drops it.
+    That's a part whose kind declares `keep_latest`, such as a `Memory` snapshot: the harness strategies keep the latest
+    one of each key as they keep a pin, where core would add it again after any other compaction that drops it. A
+    `Memory` snapshot an earlier release stored has no such policy, and is still kept.
     """
-    if isinstance(part, PinnedPart | MemorySnapshotPart):
+    if isinstance(part, PinnedPart | MemorySnapshotPart) or _keeps_latest(part):
         return True
     return (
         isinstance(part, UserPromptPart)
@@ -95,15 +98,17 @@ def is_pinned(part: object) -> bool:
 def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
     """Return every pinned part found across *messages*, in order.
 
-    Of the `Memory` snapshots, only the latest of each scope and capability since the latest compaction, the one
-    `Memory` reads its memory from: it supersedes the earlier ones, an empty one included, and one before a
-    compaction is no longer seen by the model.
+    Of the capability parts that survive compaction, only the latest of each key since the latest compaction, the one
+    core would add again: it supersedes the earlier ones, and one before a compaction is no longer seen by the model.
+    A `Memory` snapshot an earlier release stored, without that policy, is kept while no later snapshot of its scope
+    and capability follows it in that window.
     """
     parts = [
         part for message in messages if isinstance(message, ModelRequest) for part in message.parts if is_pinned(part)
     ]
+    latest = {id(part) for part in surviving_parts(messages)}
     window = {id(part) for message in post_compaction_window(messages) for part in message.parts}
-    latest = {
+    latest_stored = {
         (part.scope_hash, part.memory_id): part
         for part in parts
         if isinstance(part, MemorySnapshotPart) and id(part) in window
@@ -111,8 +116,18 @@ def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
     return [
         part
         for part in parts
-        if not isinstance(part, MemorySnapshotPart) or latest.get((part.scope_hash, part.memory_id)) is part
+        if (
+            id(part) in latest
+            if _keeps_latest(part)
+            else not isinstance(part, MemorySnapshotPart)
+            or latest_stored.get((part.scope_hash, part.memory_id)) is part
+        )
     ]
+
+
+def _keeps_latest(part: object) -> bool:
+    """Whether *part* is a capability part whose stored `survival` keeps the latest part of its key across compaction."""
+    return isinstance(part, CapabilityPart) and part.survival is not None and part.survival.keep_latest is not None
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:

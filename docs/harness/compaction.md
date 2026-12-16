@@ -912,6 +912,8 @@ scratchpad = pin('Port 8421 is taken; use 8422.', source='model')
 
 A pinned part is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. `is_pinned` recognizes `PinnedPart` as well as `UserPromptPart` pins carrying the model-invisible `TextContent.metadata` marker. A pin with the default `source='user'` returns a `UserPromptPart` in the user's voice. Pass `source='tool'` or `source='model'` for content the user didn't write: `pin` returns a `PinnedPart` (`DataCapabilityPart`) with `ToolResultSource` or `ModelSource`, which renders on the user channel as `<pinned>` data behind a note in the application's voice naming its author rather than attributing it to the user.
 
+The strategies also keep the latest part of each key of a [capability part](../capabilities/custom.md#capability-parts) kind that declares [`keep_latest`](../capabilities/custom.md#surviving-compaction), such as a [`Memory`](memory.md) snapshot, and `is_pinned` recognizes such parts. They pick the latest part by the same rule Pydantic AI uses to add it again after any other compaction, so the two never keep different ones. A `Memory` snapshot stored by a release before its kind declared `keep_latest` has no such policy, and the strategies still keep the latest one of its scope.
+
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing the latest plan, the next request records the plan from its store. Pinning is for durable task state and scratchpads that live *in* the history.
 
 ## On-demand capabilities across compaction

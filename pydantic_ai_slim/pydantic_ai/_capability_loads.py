@@ -234,7 +234,7 @@ def keep_loaded_state(
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
 
 
-def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     """The latest part per key of each capability part kind with a `keep_latest` policy, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
@@ -273,7 +273,7 @@ def keep_surviving_parts(
         for part in message.parts
         if isinstance(part, CapabilityPart)
     }
-    dropped = [part for part in _surviving_parts(original) if part.record_id not in kept]
+    dropped = [part for part in surviving_parts(original) if part.record_id not in kept]
     if not dropped:
         return compacted
     index = _insert_index(compacted, kept_from)
