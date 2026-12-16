@@ -5567,6 +5567,34 @@ async def test_stream_output_fenced_partial_arrives_before_closing_fence():
     )
 
 
+async def test_stream_output_fenced_partial_union_prompted_output():
+    """A union under `PromptedOutput` validates its fenced `result` envelope partially too."""
+
+    class City(BaseModel):
+        city: str
+
+    class Country(BaseModel):
+        country: str
+
+    partial_received = anyio.Event()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '```json\n{"result": {"kind": "City", "data": {"city": "Mexico'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await partial_received.wait()
+        yield ' City"}}}\n```'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=PromptedOutput([City, Country]))
+
+    async with agent.run_stream('') as result:
+        outputs: list[City | Country] = []
+        async for output in result.stream_output(debounce_by=None):
+            outputs.append(output)
+            partial_received.set()
+
+    assert outputs == snapshot([City(city='Mexico'), City(city='Mexico City'), City(city='Mexico City')])
+
+
 async def test_run_truncated_fenced_output_is_validated_unstripped():
     """Only streaming partial validation strips an open fence; a finished truncated response is validated as is."""
 
