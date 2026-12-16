@@ -4296,6 +4296,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         conversation_id: str | None = None,
+        workspace: Literal['new'] | None = None,
     ) -> Workspace | None:
         """The workspace a run with these arguments would work in, chosen without a run; `None` when it has none.
 
@@ -4327,10 +4328,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # As a run resolves it before choosing, so a capability keyed on the conversation picks the same workspace.
             conversation_id=_agent_graph.resolve_conversation_id(conversation_id, history),
         )
-        workspace, explicit, offered_ref = self._run_workspace_request(None, _history_workspace_ref(history))
+        requested, explicit, offered_ref = self._run_workspace_request(workspace, _history_workspace_ref(history))
         selected, _ = _select_pre_run_workspace(
             ctx,
-            workspace=workspace,
+            workspace=requested,
             explicit=explicit,
             offered_ref=offered_ref,
             base_capability=base_capability,

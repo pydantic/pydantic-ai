@@ -140,3 +140,14 @@ async def test_inside_a_durable_workflow_it_refuses() -> None:
     # Inside a durable unit, calls go straight to the workspace, so it can be chosen there.
     with durable_unit_scope():
         assert await select_workspace_outside_run(agent) is not None
+
+
+async def test_a_run_that_asks_for_a_new_workspace_is_offered_no_ref_from_the_history() -> None:
+    """`workspace='new'`, as a run passes it, keeps the history's ref from the capabilities."""
+    capability = WorkspaceCapability(FakeWorkspace('capability', ref=_REF))
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[capability])
+
+    workspace = await select_workspace_outside_run(agent, message_history=_history(_REF), workspace='new')
+
+    assert workspace is not None and workspace.backend is capability.backend
+    assert capability.refs == [None]

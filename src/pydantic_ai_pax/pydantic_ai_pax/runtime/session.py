@@ -2427,6 +2427,8 @@ class Session(Generic[DepsT, OutputT]):
                 model=model,
                 # As its runs pass it, so a fork or a fresh conversation picks the workspace its next run will.
                 conversation_id=self.summary.id,
+                # A configured capability supplies the workspace here, so Pax adds no `LocalWorkspace` of its own.
+                workspace=self._run_workspace(self.messages, added_local=False),
             )
         if workspace is None:
             raise UserError(
@@ -2549,18 +2551,23 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
-        workspace: Literal['new'] | None = None
-        roots: set[str] | None = None
-        if await self._add_local_workspace(capabilities):
-            roots = {self.workspace}
-        elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
-            roots = local_workspace_roots(self.configured_capabilities)
-        if roots is not None and _stale_local_workspace(previous, roots):
-            # A conversation resumed from another directory: work in this session's.
-            workspace = 'new'
+        workspace = self._run_workspace(previous, added_local=await self._add_local_workspace(capabilities))
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
+
+    def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
+        """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
+
+        `added_local` is whether Pax added its own `LocalWorkspace` to the run, rooted at this session's folder.
+        """
+        roots: set[str] | None = None
+        if added_local:
+            roots = {self.workspace}
+        elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
+            roots = local_workspace_roots(self.configured_capabilities)
+        # A conversation resumed from another directory: work in this session's.
+        return 'new' if roots is not None and _stale_local_workspace(previous, roots) else None
 
     async def _save_running_turn(
         self, *, run_id: str, text: str | None, previous: Sequence[ModelMessage], submitted: Sequence[ModelMessage]

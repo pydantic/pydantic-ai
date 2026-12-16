@@ -55,6 +55,7 @@ from pydantic_ai_pax.runtime.session import (
     ConversationWorkspace,
     LocalWrapper,
     ShellLineWorkspace,
+    local_workspace_provider,
     runs_unwrapped,
     shell_line_workspace,
     wrapped_shell_line_workspace,
@@ -511,6 +512,35 @@ async def test_a_shell_line_runs_where_the_agents_workspace_is(
     assert not (folder / 'ran').exists()
     # A fresh conversation's history names none, so the line gets the ID its runs are given, not a random one.
     assert remote.conversation_ids == [shell.session.summary.id]
+
+
+class OwnRefOnly(Remote):
+    """Declines a reference that isn't its own, as `SSHWorkspace` does."""
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        if ref is not None and ref != self.backend.ref:
+            return None
+        return super().get_workspace(ctx, ref=ref)
+
+
+async def test_a_shell_line_in_a_conversation_resumed_from_another_folder_runs_where_its_next_run_does(
+    folder: Path, tmp_path: Path
+) -> None:
+    """The history last worked in another local folder, so the next run asks for a fresh workspace and gets the
+    agent's: a line doesn't offer that folder's reference to the agent's workspace either."""
+    remote = OwnRefOnly()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[remote])
+    shell, _ = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    elsewhere = WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path / 'elsewhere'))
+    shell.session.replace_messages(
+        [ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[TextPart('done')], workspace_ref=elsewhere)]
+    )
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert remote.backend.commands == ['touch ran']
 
 
 class RemoteWorkspaceBackend(FakeWorkspace):
