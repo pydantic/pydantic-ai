@@ -21,6 +21,7 @@ One module holds the format, so a change to it touches one place. The file holds
 `defaults` and `locked` name settings by their `/set` keys, such as `run.request_limit`.
 """
 
+import contextlib
 import functools
 import hashlib
 import os
@@ -208,13 +209,15 @@ def _can_open_for_writing(path: Path) -> bool:
 
 
 def _can_create_in(folder: Path) -> bool:
-    """Create and remove one named file, not a `tempfile` one: on Windows, `tempfile` retries a denied create for days."""
+    """Create and remove one named file, not a `tempfile` one: on Windows, `tempfile` on Python 3.11 and 3.12 retries a denied create up to `os.TMP_MAX` times."""
     probe = folder / f'.pax-write-check-{uuid.uuid4().hex}'
     try:
         os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except OSError:
         return False
-    probe.unlink(missing_ok=True)
+    # The create already showed the folder is writable; a delete that fails changes nothing.
+    with contextlib.suppress(OSError):
+        probe.unlink()
     return True
 
 
