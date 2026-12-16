@@ -77,9 +77,10 @@ async def test_a_plan_limit_after_claude_codes_own_tool_call():
     )
     fake.external_results['guide'] = 'Docs are living documents.'
 
-    with pytest.raises(ModelRateLimitError, match="You've hit your limit") as exc_info:
+    with pytest.raises(ModelHTTPError, match="You've hit your limit") as exc_info:
         await Agent(model).run('What does the guide cover?', model_settings={**ALL, 'max_retries': 2})
 
+    assert isinstance(exc_info.value, ModelRateLimitError)
     assert exc_info.value.status_code == 429
     assert len(fake.sessions) == 1
 
