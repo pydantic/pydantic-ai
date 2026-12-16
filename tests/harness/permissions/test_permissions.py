@@ -11,7 +11,7 @@ from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -972,7 +972,7 @@ class TestPermissionRules:
             PermissionRule('allow', tools=['refund'], args={'amount': '5*'}),
             PermissionRule('deny', tools=['refund'], args={'note': 'x*'}),
             PermissionRule('deny', tools=['refund'], args={'currency': 'x*'}),
-            PermissionRule('deny', tools=['refund'], args={'ref': 'x*'}),
+            PermissionRule('deny', tools=['raw'], args={'ref': 'x*'}),
             PermissionRule('deny', tools=['tag'], args={'label': 'x*'}),
             PermissionRule('deny', tools=['raw'], args={'value': 'x*'}),
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
@@ -987,7 +987,6 @@ class TestPermissionRules:
             reason: str,
             note: str | None = None,
             currency: Literal['usd', 'eur'] = 'usd',
-            ref: Any = None,
         ) -> str:
             raise NotImplementedError
 
@@ -1001,7 +1000,9 @@ class TestPermissionRules:
                 _SHELL_TOOL,
                 Tool(refund),
                 Tool(tag),
-                Tool.from_schema(tag, 'raw', None, {'type': 'object', 'properties': {'value': True}}),
+                Tool.from_schema(
+                    tag, 'raw', None, {'type': 'object', 'properties': {'value': True, 'ref': {'$ref': '#/$defs/Ref'}}}
+                ),
             ],
             capabilities=[Permissions(rules=[rule])],
         )
