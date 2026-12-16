@@ -348,6 +348,21 @@ async def test_combined_toolset_nested_entries():
     assert child.active_entries == 0
 
 
+async def test_combined_toolset_closes_inner_entry_first():
+    outer_child = TrackingToolset()
+    inner_child = TrackingToolset()
+    children: list[TrackingToolset] = [outer_child]
+    combined = CombinedToolset(children)
+
+    async with combined:
+        # An inner-only child lets us observe which entry closes first.
+        children.append(inner_child)
+        async with combined:
+            assert (outer_child.active_entries, inner_child.active_entries) == (2, 1)
+        assert (outer_child.active_entries, inner_child.active_entries) == (1, 0)
+    assert outer_child.active_entries == 0
+
+
 async def test_combined_toolset_partial_entry_rollback():
     class FailingOnReentryToolset(TrackingToolset):
         async def __aenter__(self) -> Self:
