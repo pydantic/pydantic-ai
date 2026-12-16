@@ -64,7 +64,10 @@ def test_authority_wraps_the_runs_workspace(name: str) -> None:
 @pytest.mark.parametrize('name', CAPABILITIES)
 def test_path_authority_is_deprecated_and_merged_into_authority(name: str) -> None:
     capability_type = _capability(name)
-    with pytest.warns(PydanticAIDeprecationWarning, match=rf'`{name}\(path_authority=\.\.\.\)` is deprecated'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=rf'`{name}\(path_authority=\.\.\.\)` is deprecated and will be removed in v3; pass one `authority` mapping',
+    ):
         capability = capability_type.from_spec(
             **CAPABILITIES[name], authority='none', path_authority={'/work/own': 'operator'}
         )

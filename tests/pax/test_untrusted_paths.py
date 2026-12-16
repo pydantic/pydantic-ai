@@ -141,7 +141,7 @@ def _agent_shell(
 
 @pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
 async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_path: Path, pax_agent: bool) -> None:
-    """An agent's `LocalWorkspace` at the folder lowers the same paths; a `path_authority` entry it sets wins."""
+    """An agent's `LocalWorkspace` at the folder lowers the same paths; an `authority` path entry it sets wins."""
     folder, store = _folder(tmp_path, trusted=True)
     probe = AuthorityProbe()
     shell = _agent_shell(folder, store, LocalWorkspace[None](folder, authority={'vendor/x': 'user'}), plugins=(probe,))

@@ -388,7 +388,11 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
 async def test_the_capability_and_a_run_workspace_state_one_durable_policy(tmp_path: Path) -> None:
     backend = LocalWorkspaceBackend(tmp_path)
     run_level = AuthorityWorkspace(Workspace(backend), authority={'.': 'user', 'vendor': 'none'})
-    with pytest.warns(PydanticAIDeprecationWarning):
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`LocalWorkspace\(path_authority=\.\.\.\)` is deprecated and will be removed in v3; '
+        r'pass one `authority` mapping',
+    ):
         deprecated = LocalWorkspace(tmp_path, authority='user', path_authority={'vendor': 'none'})
     for capability in (LocalWorkspace(tmp_path, authority={'.': 'user', 'vendor': 'none'}), deprecated):
         workspace = capability.get_workspace(_run_context(), ref=None)

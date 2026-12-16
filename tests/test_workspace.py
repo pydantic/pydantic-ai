@@ -1185,6 +1185,7 @@ def test_path_authority_is_part_of_the_durable_policy(authority_root: Path) -> N
 
 @posix_only
 async def test_a_file_in_the_authority_mapping_beats_its_directory(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
     root = authority_root
     ws = _authority_workspace(root, {'vendor': 'none', 'vendor/AGENTS.md': 'operator'})
 
@@ -1195,6 +1196,7 @@ async def test_a_file_in_the_authority_mapping_beats_its_directory(authority_roo
 
 @posix_only
 async def test_a_plain_level_is_the_working_directory_entry(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
     root = authority_root
     plain = _authority_workspace(root, 'user')
     mapped = _authority_workspace(root, {'.': 'user'})
@@ -1207,6 +1209,7 @@ async def test_a_plain_level_is_the_working_directory_entry(authority_root: Path
 
 @posix_only
 async def test_an_operator_directory_outside_the_working_directory(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
     root = authority_root
     authored = root.parent / 'authored'
     ws = _authority_workspace(root, {str(authored): 'operator'})
@@ -1218,6 +1221,7 @@ async def test_an_operator_directory_outside_the_working_directory(authority_roo
 
 @posix_only
 async def test_stacked_authority_mappings_take_the_lowest_level(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
     root = authority_root
     outside = root.parent / 'outside'
     inner = _authority_workspace(root, {'.': 'none', 'trusted': 'operator'})
@@ -1233,9 +1237,12 @@ async def test_stacked_authority_mappings_take_the_lowest_level(authority_root: 
 
 @posix_only
 async def test_path_authority_is_deprecated_and_merged_into_the_mapping(authority_root: Path) -> None:
+    """Not a VCR test: the deprecation and the merge happen in the constructor, before any provider exchange."""
     root = authority_root
     with pytest.warns(
-        PydanticAIDeprecationWarning, match=r'`AuthorityWorkspace\(path_authority=\.\.\.\)` is deprecated'
+        PydanticAIDeprecationWarning,
+        match=r'`AuthorityWorkspace\(path_authority=\.\.\.\)` is deprecated and will be removed in v3; '
+        r'pass one `authority` mapping',
     ):
         deprecated = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(root)), authority='none', path_authority={'trusted': 'operator'}

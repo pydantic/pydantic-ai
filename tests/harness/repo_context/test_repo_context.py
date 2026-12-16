@@ -2156,7 +2156,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert parts == [(ContextFilePart, 'R' * 40), (ContextFilePart, 'nested rules')]
 
     async def test_an_operator_workspace_can_lower_its_own_file(self, tmp_path: Path) -> None:
-        # The docs case: an `'operator'` workspace whose `path_authority` lowers the working directory's own file.
+        # The docs case: an `'operator'` workspace whose `authority` mapping lowers the working directory's own file.
         working_dir = self._repo(tmp_path)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),

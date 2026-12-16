@@ -112,7 +112,7 @@ def test_authority_wraps_the_runs_workspace(
     fake_modal: FakeModal, authority: Authority, path_authority: dict[str, Authority]
 ) -> None:
     # Modal's own `__init__` takes both fields, and `get_workspace` builds no sandbox, so this needs no run.
-    # A `path_authority` alone, with the default `'operator'`, still wraps.
+    # Path entries alone, with `'.'` at the default `'operator'`, still wrap.
     sandbox = ModalSandbox[object](image='python:3.13-slim', authority={'.': authority, **path_authority})
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     workspace = sandbox.get_workspace(ctx, ref=None)
