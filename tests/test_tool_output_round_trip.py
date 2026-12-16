@@ -299,8 +299,10 @@ def test_a_file_under_a_key_a_position_cant_name_loads_as_data(key: Any):
     dumped = ModelMessagesTypeAdapter.dump_python(messages)
 
     assert dumped[0]['parts'][0]['file_positions'] == []
+    stored_file = dumped[0]['parts'][0]['content'][key]
+    assert stored_file == TypeAdapter(ImageUrl).dump_python(file)
     loaded = ModelMessagesTypeAdapter.validate_python(dumped)
-    assert message_part(loaded, ToolReturnPart).content == {key: dumped[0]['parts'][0]['content'][key]}
+    assert message_part(loaded, ToolReturnPart).content == {key: stored_file}
 
 
 # History saved before positions existed
