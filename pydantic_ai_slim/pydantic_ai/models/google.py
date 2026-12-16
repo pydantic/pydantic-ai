@@ -116,6 +116,7 @@ try:
         FileDataDict,
         FileSearchDict,
         FinishReason as GoogleFinishReason,
+        FunctionCall,
         FunctionCallDict,
         FunctionCallingConfigDict,
         FunctionCallingConfigMode,
@@ -1971,16 +1972,7 @@ class GeminiStreamedResponse(StreamedResponse):
         elif part.function_call and (computer_call := _map_computer_call(part, self._computer, self.provider_name)):
             yield self._parts_manager.handle_part(vendor_part_id=uuid4(), part=computer_call)
         elif part.function_call:
-            if part.function_call.name is None:
-                raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
-            yield from self._parts_manager.handle_tool_call_delta_events(
-                vendor_part_id=uuid4(),
-                tool_name=part.function_call.name,
-                args=part.function_call.args,
-                tool_call_id=part.function_call.id,
-                provider_name=self.provider_name if provider_details else None,
-                provider_details=provider_details,
-            )
+            yield from self._map_function_call(part, part.function_call, provider_details)
         elif part.inline_data is not None:
             yield from self._map_inline_data(part.inline_data, part.thought, provider_details)
         elif part.tool_call:
@@ -2000,6 +1992,20 @@ class GeminiStreamedResponse(StreamedResponse):
             pass
         else:
             raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+
+    def _map_function_call(
+        self, part: Part, function_call: FunctionCall, provider_details: dict[str, Any] | None
+    ) -> Iterator[ModelResponseStreamEvent]:
+        if function_call.name is None:
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+        yield from self._parts_manager.handle_tool_call_delta_events(
+            vendor_part_id=uuid4(),
+            tool_name=function_call.name,
+            args=function_call.args,
+            tool_call_id=function_call.id,
+            provider_name=self.provider_name if provider_details else None,
+            provider_details=provider_details,
+        )
 
     def _track_text_run(self, part: Part) -> None:
         # A new request's first text starts a new part, like any text after a non-text part.
