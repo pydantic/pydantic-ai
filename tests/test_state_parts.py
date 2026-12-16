@@ -888,8 +888,7 @@ async def test_what_get_state_enqueues_under_a_lowered_wrapper_is_held_to_the_wr
     @dataclass
     class Enqueuing(AbstractCapability[Any]):
         def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            if ctx.run_step <= 1:
-                ctx.enqueue(StatePart(key='note', content='user-controlled text', source=OperatorSource()))
+            ctx.enqueue(StatePart(key='note', content='user-controlled text', source=OperatorSource()))
             return None
 
     @dataclass
@@ -932,6 +931,14 @@ def test_a_stated_value_holding_binary_content_is_refused():
     for value in (image, {'image': image}, [{'images': (image,)}], Upload(file=image), Attachment(files=[image])):
         with pytest.raises(UserError, match=r"The state 'doc' holds a `BinaryContent`"):
             capability_statements({'doc': value}, authority='user', capability_id='docs', on_change='append')
+
+    # A list the value holds twice is looked through once, and the value is stated with both.
+    shared = ['a', 'b']
+    [statement] = capability_statements(
+        {'doc': {'x': shared, 'y': shared}}, authority='user', capability_id='docs', on_change='append'
+    )
+    assert isinstance(statement.content, StructuredContent)
+    assert statement.content.value == {'x': ['a', 'b'], 'y': ['a', 'b']}
 
 
 async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authority():
@@ -1051,6 +1058,51 @@ async def test_custom_state_change_from_manual_history_survives_reload():
     zero = await agent.run('Empty', deps=Deps(stock(0)), message_history=history)
     assert records(zero.all_messages())[-1].statement_type == 'baseline'
     assert InventoryPart(key='stock', source=UserSource(), content='', withdrawn=True).statement_type == 'withdrawal'
+
+
+async def test_a_statement_loaded_before_its_kind_was_imported_is_followed_by_the_full_value():
+    """A kind's `render_change` reads its own class, so it isn't given a statement loaded as an unknown part.
+
+    That's what a statement of the kind loads as with a validator built before the kind's class was defined. The
+    change stored from it can't be checked, so the value it changed to is sent in full.
+    """
+
+    def stock(quantity: int) -> InventoryPart:
+        return InventoryPart(
+            key='stock',
+            source=UserSource(),
+            content=StructuredContent(value=quantity, format=lambda n: 'stock ' * 100 + f':{n}'),
+        )
+
+    @dataclass
+    class Inventory(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any]:
+            return {'stock': ctx.deps.state}
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=INLINE),
+        deps_type=Deps,
+        capabilities=[Inventory(id='warehouse')],
+    )
+    first = await agent.run(
+        'Update',
+        deps=Deps(stock(3)),
+        message_history=[ModelRequest(parts=[stock(2)]), ModelResponse(parts=[TextPart('ok')])],
+    )
+    assert [part.change for part in records(first.all_messages())] == [None, 'quantity: 2 -> 3']
+
+    dumped = ModelMessagesTypeAdapter.dump_python(first.all_messages(), mode='json')
+    dumped[0]['parts'][0]['kind'] = 'elsewhere.inventory'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.inventory'"):
+        history = ModelMessagesTypeAdapter.validate_python(dumped)
+    request = history[0]
+    assert isinstance(request, ModelRequest)
+    [unknown] = request.parts
+    assert isinstance(unknown, UnknownCapabilityPart)
+    request.parts = [replace(unknown, kind='shop.inventory')]
+
+    assert getattr(records(project_state(first.all_messages()))[-1], 'form') == 'custom'
+    assert getattr(records(project_state(history))[-1], 'form') == 'full'
 
 
 async def test_operator_change_renderer_cannot_introduce_framework_frames():
@@ -1779,6 +1831,43 @@ async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_wi
     # The restatement from the unredacted history goes on the history the compaction commits, not on what's sent.
     assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[0])
     assert [part.text for part in records(result.all_messages())] == ['the secret is 0']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_that_keeps_the_request_as_it_is():
+    """The request being sent is the history's own, and the model is restated the value as the hook left it."""
+    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+
+    @dataclass
+    class RedactEarlierAndCompact(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            *earlier, tail = request_context.messages
+            request_context.messages = [*_redacted(earlier, 'redact'), tail]
+            ctx.request_compaction()
+            return request_context
+
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+            part = CompactionPart(content='Summary.')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *request.messages[-3:]], part=part, handler='summary'
+            )
+
+    received = Received()
+    agent = state_agent(received, RedactEarlierAndCompact(), key='doc')
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart('One'), StatePart(key='doc', content='the secret is 0', source=UserSource())]
+        ),
+        ModelResponse(parts=[TextPart('Ok.')]),
+        ModelRequest(parts=[UserPromptPart('Two')]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    await agent.run('Three', deps=Deps('the secret is 0'), message_history=history)
+
+    assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[0])
+    assert received.texts(0)[-1] == '<state key="doc">[redacted]</state>'
 
 
 @pytest.mark.parametrize('withdrawn_before', [False, True])
