@@ -140,7 +140,11 @@ _STATE_REFUSAL = (
 
 
 async def test_restore_refuses_capability_state():
-    """A unit outside the run's process can't reach the state the container holds, so reading it explains why."""
+    """A unit outside the run's process can't reach the state the container holds, so reading it explains why.
+
+    A unit test: the restored context and its capability state never reach a provider, so no recorded exchange shows
+    them.
+    """
     payloads: list[dict[str, Any]] = []
     counted = _Counted()
     agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
@@ -163,7 +167,11 @@ async def test_restore_refuses_capability_state():
 
 
 async def test_guarded_run_context_refuses_capability_state():
-    """The units of an in-process engine get the run's own context, guarded, so the state is refused there too."""
+    """The units of an in-process engine get the run's own context, guarded, so the state is refused there too.
+
+    A unit test: the guarded context and its capability state never reach a provider, so no recorded exchange shows
+    them.
+    """
     guarded: list[RunContext[None]] = []
     counted = _Counted()
     agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
@@ -182,7 +190,11 @@ async def test_guarded_run_context_refuses_capability_state():
 
 
 async def test_restore_carries_copy_state_into_the_unit_and_records_its_change():
-    """A unit outside the run's process works on a copy of the `tool_access='copy'` state serialized at dispatch."""
+    """A unit outside the run's process works on a copy of the `tool_access='copy'` state serialized at dispatch.
+
+    A unit test: the serialized context and the recorded state change never reach a provider, so no recorded exchange
+    shows them.
+    """
     payloads: list[dict[str, Any]] = []
     counted = _Counted()
     agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))

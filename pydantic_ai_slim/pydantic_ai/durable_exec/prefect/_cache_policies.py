@@ -196,7 +196,8 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
         # A tool reads `tool_access='copy'` capability state from a copy of these values, and its recorded result
-        # carries its change against them, so a task that started from other values must not replay it. Projected
+        # carries its change against them, so a task that started from other values must not replay it. The values list
+        # each set's items sorted, so a retry on a worker that iterates a set in another order still hits. Projected
         # only when there are any, so other keys are unchanged.
         **(
             {'_capability_state': capability_state}

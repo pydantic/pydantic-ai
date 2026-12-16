@@ -77,7 +77,11 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
                 raise UserError(f'`ToolBudgets.{name}` must be at least 1, got {limit}.')
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolBudgets[AgentDepsT]:
-        """Return a fresh instance; the counts themselves are per-run capability state."""
+        """Return a fresh instance, so each registration of one instance counts on its own.
+
+        The counts are per-run capability state, which is kept per instance: without a copy for each registration,
+        two registrations of one instance would share their counts.
+        """
         return replace(self)
 
     async def wrap_tool_execute(

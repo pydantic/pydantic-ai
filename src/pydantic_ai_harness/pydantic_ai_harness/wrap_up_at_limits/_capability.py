@@ -168,7 +168,11 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
-        """Return a fresh capability; the measurements themselves are per-run capability state."""
+        """Return a fresh capability, so each registration of one instance measures on its own.
+
+        The measurements are per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their measurements.
+        """
         return replace(self)
 
     async def after_model_request(
