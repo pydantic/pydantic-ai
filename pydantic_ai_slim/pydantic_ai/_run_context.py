@@ -1344,9 +1344,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         It records provenance, not proof: don't authorize on it.
 
         It's `None` in code the application calls directly, outside any capability's hook or tool. Inside a durable
-        engine's unit, whose context doesn't carry the run's capabilities, reading it raises a `UserError`, like the
-        other attributes such a context doesn't carry, rather than reading `None` for a tool whose capability it can't
-        name.
+        unit that rebuilds the run context outside the run, such as a Temporal activity, reading it raises a
+        `UserError`. A unit that uses the run's own context, such as a DBOS step, reads it as outside durable execution.
         """
         return self._calling_capability_id()
 

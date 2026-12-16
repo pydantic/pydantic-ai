@@ -1216,6 +1216,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     },
+    "RunContext.attributed_capability_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.attributed_capability_id"
+      ]
+    },
     "RunContext.available_tool_names": {
       "engines": [
         "durable_exec"
