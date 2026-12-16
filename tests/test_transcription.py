@@ -385,6 +385,14 @@ def test_infer_transcription_model_rejects_provider_without_transcription_suppor
     provider_factory.assert_not_called()
 
 
+def test_infer_transcription_model_rejects_mismatched_provider_from_factory():
+    """Not a VCR test: exercises `infer_transcription_model` provider-type validation without HTTP I/O."""
+    from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+
+    with pytest.raises(UserError, match='DeepgramProvider'):
+        infer_transcription_model('deepgram:nova-3', provider_factory=lambda _: ElevenLabsProvider(api_key='k'))
+
+
 @requires_openai
 @pytest.mark.parametrize('provider_name', ['openai', 'azure', 'litellm', 'openrouter'])
 def test_infer_transcription_model_openai_compatible_providers(provider_name: str):

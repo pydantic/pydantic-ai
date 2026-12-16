@@ -31,8 +31,9 @@ class TranscriptionModelProfile(TypedDict, total=False):
     """Whether the provider can fetch `AudioUrl` / `VideoUrl` inputs directly server-side. Default: `False`.
 
     When `True`, adapters pass `audio.url` directly to the provider when `audio.force_download` is `False`
-    and download locally via `_download_item` only when `audio.force_download` is `True` or `'allow-local'`.
-    When `False`, adapters always download URL inputs locally within Pydantic AI's download budget.
+    and download locally within Pydantic AI's per-request download budget when `audio.force_download` is `True`
+    or `'allow-local'`. When `False`, adapters always download URL inputs locally within Pydantic AI's download
+    budget.
     """
 
     supports_diarization: bool

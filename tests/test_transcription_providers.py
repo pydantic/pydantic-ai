@@ -512,7 +512,10 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
 
     # 5. Errors & validation
     with pytest.raises(UserError, match='ElevenLabsProvider'):
-        ElevenLabsTranscriptionModel('scribe_v2', provider=DeepgramProvider(api_key='k'))
+        ElevenLabsTranscriptionModel(
+            'scribe_v2',
+            provider=DeepgramProvider(api_key='k'),  # pyright: ignore[reportArgumentType]
+        )
     for reserved_key in ('model_id', 'file', 'cloud_storage_url'):
         with pytest.raises(UserError, match=reserved_key):
             await model.transcribe(AUDIO, settings={'extra_body': {reserved_key: 'hijacked'}})
@@ -863,7 +866,10 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
 
     # 5. Errors & validation
     with pytest.raises(UserError, match='DeepgramProvider'):
-        DeepgramTranscriptionModel('nova-3', provider=ElevenLabsProvider(api_key='k'))
+        DeepgramTranscriptionModel(
+            'nova-3',
+            provider=ElevenLabsProvider(api_key='k'),  # pyright: ignore[reportArgumentType]
+        )
 
     dg_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
         (lambda req: httpx2.Response(401, json={'err_msg': 'bad key'}), ModelAuthenticationError),
@@ -1019,7 +1025,10 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
 
     # 4. Validation & HTTP/JSON/transport errors
     with pytest.raises(UserError, match='CohereProvider'):
-        CohereTranscriptionModel('cohere-transcribe-2.0', provider=DeepgramProvider(api_key='k'))
+        CohereTranscriptionModel(
+            'cohere-transcribe-2.0',
+            provider=DeepgramProvider(api_key='k'),  # pyright: ignore[reportArgumentType]
+        )
     with pytest.raises(UserError, match='Cohere transcription supports'):
         await model.transcribe(BinaryContent(data=b'aac', media_type='audio/aac'))
     with pytest.raises(UserError, match='Cannot override `file`'):

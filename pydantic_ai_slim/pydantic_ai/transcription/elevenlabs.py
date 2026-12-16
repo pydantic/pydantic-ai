@@ -9,7 +9,7 @@ from typing_extensions import TypedDict
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import AudioUrl, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
-from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
 from pydantic_ai.usage import RequestUsage
 
@@ -137,7 +137,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         self,
         model_name: ElevenLabsTranscriptionModelName,
         *,
-        provider: Literal['elevenlabs'] | Provider[Any] = 'elevenlabs',
+        provider: Literal['elevenlabs'] | ElevenLabsProvider = 'elevenlabs',
         settings: TranscriptionSettings | None = None,
         profile: TranscriptionModelProfileSpec | None = None,
     ):

@@ -2,7 +2,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, get_args
+from typing import Any, ClassVar, Literal, TypeVar, get_args
 
 from typing_extensions import TypeAliasType
 
@@ -78,6 +78,15 @@ KnownTranscriptionModelName = TypeAliasType(
 OpenAITranscriptionCompatibleProvider = OpenAIChatCompatibleProvider | OpenAIResponsesCompatibleProvider
 
 
+_ProviderT = TypeVar('_ProviderT', bound=Provider[Any])
+
+
+def _require_provider(resolved: Provider[Any], expected: type[_ProviderT], model_cls: str, prefix: str) -> _ProviderT:
+    if not isinstance(resolved, expected):
+        raise UserError(f'`{model_cls}` requires a `{expected.__name__}` or `provider={prefix!r}`.')
+    return resolved
+
+
 def infer_transcription_model(
     model: TranscriptionModel | KnownTranscriptionModelName | str,
     *,
@@ -105,17 +114,29 @@ def infer_transcription_model(
 
         return GroqTranscriptionModel(model_name, provider=provider_factory(provider_name))
     if model_kind == 'elevenlabs':
+        from ..providers.elevenlabs import ElevenLabsProvider
         from .elevenlabs import ElevenLabsTranscriptionModel
 
-        return ElevenLabsTranscriptionModel(model_name, provider=provider_factory(provider_name))
+        provider = _require_provider(
+            provider_factory(provider_name), ElevenLabsProvider, 'ElevenLabsTranscriptionModel', 'elevenlabs'
+        )
+        return ElevenLabsTranscriptionModel(model_name, provider=provider)
     if model_kind == 'deepgram':
+        from ..providers.deepgram import DeepgramProvider
         from .deepgram import DeepgramTranscriptionModel
 
-        return DeepgramTranscriptionModel(model_name, provider=provider_factory(provider_name))
+        provider = _require_provider(
+            provider_factory(provider_name), DeepgramProvider, 'DeepgramTranscriptionModel', 'deepgram'
+        )
+        return DeepgramTranscriptionModel(model_name, provider=provider)
     if model_kind == 'cohere':
+        from ..providers.cohere import CohereProvider
         from .cohere import CohereTranscriptionModel
 
-        return CohereTranscriptionModel(model_name, provider=provider_factory(provider_name))
+        provider = _require_provider(
+            provider_factory(provider_name), CohereProvider, 'CohereTranscriptionModel', 'cohere'
+        )
+        return CohereTranscriptionModel(model_name, provider=provider)
 
     # `openai-chat` / `openai-responses` aren't listed: there's no chat-vs-responses split for the
     # transcriptions API, and `normalize_gateway_provider` returns `gateway/openai` as `openai`.

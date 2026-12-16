@@ -9,7 +9,7 @@ from typing_extensions import TypedDict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
-from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.providers import infer_provider
 from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
@@ -111,7 +111,7 @@ class CohereTranscriptionModel(TranscriptionModel):
         self,
         model_name: CohereTranscriptionModelName,
         *,
-        provider: Literal['cohere'] | Provider[Any] = 'cohere',
+        provider: Literal['cohere'] | CohereProvider = 'cohere',
         settings: TranscriptionSettings | None = None,
         profile: TranscriptionModelProfileSpec | None = None,
     ):
