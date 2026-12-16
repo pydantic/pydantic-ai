@@ -1,4 +1,4 @@
-"""Repro: hooks of a `CodeMode` nested tool call reading `tool_access='refuse'` state under `PrefectDurability`."""
+"""Hooks of a `CodeMode` nested tool call reading `tool_access='refuse'` state under `PrefectDurability`."""
 
 from __future__ import annotations
 
@@ -27,6 +27,11 @@ pytestmark = [
 
 @pytest.mark.parametrize('capability', list(CAPABILITIES))
 async def test_nested_tool_call_hooks_read_state(prefect_test_server: None, tmp_path: Path, capability: str) -> None:
+    """The hooks of the tool calls a `run_code` call makes read the run's capability state inside a Prefect flow.
+
+    Each capability keeps `tool_access='refuse'` state, which a durable unit can't reach, so the hooks must run in
+    the run's own code. Not a VCR test: `FunctionModel` scripts the one `run_code` call, so no model request is made.
+    """
     agent = Agent(
         FunctionModel(code_mode_model),
         name=f'code_mode_state_prefect_{capability}',
@@ -40,6 +45,5 @@ async def test_nested_tool_call_hooks_read_state(prefect_test_server: None, tmp_
 
     additions.clear()
     with temporary_settings({PREFECT_LOCAL_STORAGE_PATH: tmp_path}):
-        output = await run()
-    print(f'{capability}: {output!r}')
+        await run()
     assert additions == EXPECTED_ADDITIONS[capability]

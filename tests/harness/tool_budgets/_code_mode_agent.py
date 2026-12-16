@@ -1,4 +1,4 @@
-"""A `CodeMode` agent whose one `run_code` call makes a nested tool call, shared by the durable-engine repros."""
+"""A `CodeMode` agent whose one `run_code` call makes a nested tool call, shared by the durable-engine tests."""
 
 from __future__ import annotations
 
