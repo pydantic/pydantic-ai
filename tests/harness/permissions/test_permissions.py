@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import glob
 import importlib
@@ -10,7 +9,7 @@ import ntpath
 import re
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -45,7 +44,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -156,6 +154,20 @@ def _agent(
             *handler,
         ],
     )
+
+
+class _ToolUnitDurability(SerializedContextDurability):
+    """Runs function tool calls in units of their own too, as Temporal does."""
+
+    engine_spec = replace(SerializedContextDurability.engine_spec, wrapped_toolset_kinds=frozenset({'function'}))
+
+
+class _AgentlessUnitDurability(SerializedContextDurability):
+    """Rebuilds a unit's context without its agent, as the deprecated `TemporalAgent` with a custom
+    `temporalize_toolset_func` does."""
+
+    def _durable_run_context(self, ctx: RunContext[object]) -> RunContext[object]:
+        return replace(super()._durable_run_context(ctx), agent=None)
 
 
 class TestPermissions:
@@ -3233,19 +3245,20 @@ class TestInheritedBySubAgents:
         def check() -> str:
             return 'ran'
 
-        durability = RecordingDurability(name='non_delegating')
+        observed: list[str] = []
+        durability = _ToolUnitDurability(name='non_delegating')
         agent = Agent[object, str](
-            call_then_echo('check', {}, 'c1', 'done'),
+            call_then_echo('check', {}, 'c1', 'done', observed),
             deps_type=object,
             tools=[Tool(check)],
             capabilities=[Permissions[object](managed_rules=[PermissionRule('deny', tools=never)]), durability],
         )
         assert (await agent.run('go')).output == 'done'
-        contexts: list[RunContext[object]] = [
-            v for _, key in durability.calls for v in key if isinstance(v, RunContext)
-        ]
-        assert contexts
-        assert all('_permission_layers' not in DurableRunContext.serialize_run_context(ctx) for ctx in contexts)
+        assert observed == ['ran']
+        [tool_unit] = [key for name, key in durability.calls if 'check' in name]
+        contexts: list[RunContext[object]] = [value for value in tool_unit if isinstance(value, RunContext)]
+        [ctx] = contexts
+        assert '_permission_layers' not in DurableRunContext.serialize_run_context(ctx)
 
     @staticmethod
     async def _durable_delegation(
@@ -3300,27 +3313,20 @@ class TestInheritedBySubAgents:
         assert ("'tools': ['x']" in str(key[1])) is managed
         assert ('managed_layer' in repr(durability.calls)) is managed
 
-    def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
+    async def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
         """The deprecated `TemporalAgent` path rebuilds a unit with no agent, so the layer can't be checked: fail closed."""
-        layer: list[dict[str, object]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]
-        live = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), tool_name='delegate_task')
-        ctx = DurableRunContext[None](None, **DurableRunContext.serialize_run_context(live), _permission_layers=layer)
-        toolset = SubAgentToolset[None](
-            agents={'child': SubAgent(Agent[None, str](TestModel(), deps_type=type(None)))},
-            forward_usage=True,
-            inherit_tools=False,
-            shared_capabilities=[],
-            event_stream_handler=None,
-            tool_name='delegate_task',
-            tool_retries=1,
-            contain_errors=False,
-            call_counts={},
+        child = Agent[object, str](TestModel(), deps_type=object)
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                _AgentlessUnitDurability(name='agentless_parent', isolated=True),
+                Permissions[object](managed_rules=[PermissionRule('deny', tools=['x'])]),
+            ],
         )
-        tool = asyncio.run(toolset.get_tools(RunContext[None](deps=None, model=TestModel(), usage=RunUsage())))[
-            'delegate_task'
-        ]
         with pytest.raises(UserError, match='deprecated `TemporalAgent` with a custom `temporalize_toolset_func`'):
-            asyncio.run(toolset.call_tool('delegate_task', {'agent_name': 'child', 'task': 'go'}, ctx, tool))
+            await parent.run('go')
 
     async def test_a_single_tool_name_is_carried_as_a_list(self) -> None:
         """Its `reason` is carried too."""
