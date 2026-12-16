@@ -548,7 +548,8 @@ def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserConte
         for part in message.parts:
             if isinstance(part, UserPromptPart):
                 content.extend([part.content] if isinstance(part.content, str) else part.content)
-            elif isinstance(part, SystemPromptPart):
+            else:
+                assert isinstance(part, SystemPromptPart)
                 content.append(frame(SYSTEM_TAG, part.content))
     return content
 
