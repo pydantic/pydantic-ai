@@ -12,7 +12,7 @@ from tests.harness.code_mode.grpc_relay import MontyRelay, serve_monty_relay
 @pytest.fixture(autouse=True)
 def _reset_duration_ignored_warnings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Let each test see the once-per-process `max_duration_seconds` warning."""
-    monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.warned_duration_ignored', set())
+    monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.warned_duration_ignored', set[str]())
     yield
 
 

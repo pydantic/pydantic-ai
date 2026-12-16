@@ -523,16 +523,6 @@ def _is_object_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
-def test_temporal_agent_engine_matches_the_temporal_spec() -> None:
-    """The engine `CodeMode` names under the deprecated `TemporalAgent` is the one Temporal's spec declares."""
-    from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
-    from pydantic_ai_harness.code_mode._toolset import (
-        _TEMPORAL_AGENT_ENGINE,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    assert _TEMPORAL_AGENT_ENGINE == (TEMPORAL_ENGINE_SPEC.engine_name, TEMPORAL_ENGINE_SPEC.durable_container_noun)
-
-
 def test_turn_values_keep_what_temporal_json_cannot() -> None:
     """Deep nesting, huge integers and shared values come back as they went in, as one short string.
 
@@ -1822,7 +1812,16 @@ class LegacyLimitedWorkflow:
 
 
 async def test_ignored_time_limit_warns_under_temporal_agent(client: Client, workflow_id: str) -> None:
-    """The deprecated `TemporalAgent` attaches no durability capability, yet its workflow drops the limit and says so."""
+    """The deprecated `TemporalAgent` attaches no durability capability, yet its workflow drops the limit and says so.
+
+    The warning names the engine and what it calls its code as Temporal's spec declares them, as under
+    `TemporalDurability`.
+    """
+    spec = TemporalDurability.engine_spec
+    message = (
+        f'`max_duration_seconds` is ignored under {re.escape(spec.engine_name)}: '
+        f'Code Mode runs in {re.escape(spec.durable_container_noun)} code there'
+    )
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -1830,7 +1829,7 @@ async def test_ignored_time_limit_warns_under_temporal_agent(client: Client, wor
         activities=legacy_limited_agent.temporal_activities,
         workflow_runner=_workflow_runner(),
     ):
-        with pytest.warns(UserWarning, match='`max_duration_seconds` is ignored under Temporal'):
+        with pytest.warns(UserWarning, match=message):
             await client.execute_workflow(
                 LegacyLimitedWorkflow.run,
                 id=workflow_id,
