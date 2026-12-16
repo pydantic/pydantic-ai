@@ -37,17 +37,24 @@ _READING = (
 _REPO_FILES = "Instruction files ({names}) for the project, if any, are already in your context; don't search for them."
 """Only when the bundled `RepoContext` autoloads instruction files."""
 
-_REPO_FILES_LOADED = (
-    'Instruction files ({names}) for the project that were loaded as instructions are already in your context; '
-    "don't search for them."
-)
-"""The same sentence for a run where per-path authority withholds an instruction file, or sends it as data."""
-
 _NESTED_REPO_FILES = (
     "A subdirectory's instruction files are added to your context "
     'the first time you read, list, write or edit something in it.'
 )
 """Only when that `RepoContext` inlines nested files (`nested_traversal` and `nested_inject='contents'`)."""
+
+_REPO_FILES_NOT_LOADED = (
+    "At this workspace's authority, {files} aren't loaded as instructions, "
+    "so they aren't in your context as instructions, whatever the guidance above says."
+)
+"""Appended below `'operator'` workspace authority, where `RepoContext` withholds the files or sends them as data."""
+
+_REPO_FILES_SOME_LOADED = (
+    'Per-path authority in this workspace can keep {files} from being loaded as instructions; '
+    'only those that were loaded are in your context as instructions.'
+)
+"""Appended at `'operator'` authority when a `path_authority` zone is lower, which may withhold a file or send it as
+data."""
 
 _DELEGATION = (
     "Don't spawn sub-agents with `{tool_name}` unless the user or AGENTS.md asks, "
@@ -201,22 +208,38 @@ def model_specific_instructions(
     ]
 
 
-def repo_context_sentences(repo_context: RepoContext[AgentDepsT] | None, *, withheld: bool = False) -> list[str]:
+def repo_context_sentences(repo_context: RepoContext[AgentDepsT] | None) -> list[str]:
     """What the model is told about the instruction files `repo_context` loads.
 
     The sentence for the files already in context, when it autoloads them, and the one for a subdirectory's files,
     when it inlines them on first touch. `Coder` adds these for the `RepoContext` it bundles; a host that loads
     instruction files through its own `RepoContext` calls this for the same text. Static, so it stays in the
-    cached prompt prefix. With `withheld`, the sentence names only the files that were loaded as instructions, for a
-    run where per-path authority keeps one from being loaded that way.
+    cached prompt prefix.
     """
     if repo_context is None:
         return []
-    files = _REPO_FILES_LOADED if withheld else _REPO_FILES
     return [
-        *([files.format(names=', '.join(repo_context.filenames))] if repo_context.autoload_instructions else []),
+        *([_REPO_FILES.format(names=', '.join(repo_context.filenames))] if repo_context.autoload_instructions else []),
         *([_NESTED_REPO_FILES] if repo_context.nested_traversal and repo_context.nested_inject == 'contents' else []),
     ]
+
+
+def repo_context_notes(repo_context: RepoContext[AgentDepsT] | None) -> tuple[str, str] | None:
+    """What qualifies `repo_context_sentences` for a run whose workspace authority keeps instruction files out.
+
+    The note for a run below `'operator'` authority, and the one for an `'operator'` run with a `path_authority`
+    zone below it. `None` when there are no sentences to qualify. The sentences stay in the cached prefix as they
+    are, and `Coder` appends the note that applies, so a change of authority between runs adds to the history
+    instead of rewriting the instructions.
+    """
+    if repo_context is None or not (sentences := repo_context_sentences(repo_context)):
+        return None
+    names = ', '.join(repo_context.filenames)
+    autoloaded = repo_context.autoload_instructions
+    files = f'instruction files ({names})' if autoloaded else f"a subdirectory's instruction files ({names})"
+    if autoloaded and len(sentences) > 1:
+        files += ", including a subdirectory's,"
+    return _REPO_FILES_NOT_LOADED.format(files=files), _REPO_FILES_SOME_LOADED.format(files=files)
 
 
 def coder_instructions(
@@ -224,7 +247,6 @@ def coder_instructions(
     autonomy: Autonomy,
     extra: str | None = None,
     repo_context: RepoContext[AgentDepsT] | None = None,
-    withheld: bool = False,
 ) -> tuple[str, str]:
     """The top-level guidance and the delegate guidance.
 
@@ -236,7 +258,7 @@ def coder_instructions(
     is_max = autonomy == 'max'
     parent_checks = _checks(measure=autonomy in ('high', 'max'), cleanup=is_max, misread_max=is_max)
     delegate_checks = _checks(measure=True, cleanup=is_max, misread_max=is_max)
-    context = repo_context_sentences(repo_context, withheld=withheld)
+    context = repo_context_sentences(repo_context)
     suffix = '\n' + extra if extra else ''
     return (
         _compose(_AUTONOMY[autonomy], context=context, checks=parent_checks, suffix=suffix),

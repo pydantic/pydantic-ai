@@ -23,7 +23,7 @@ from pydantic_ai_harness.coder._instructions import (
     Autonomy,
     coder_instructions,
     model_specific_instructions,
-    repo_context_sentences,
+    repo_context_notes,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
 from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
@@ -158,23 +158,22 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
 
     guidance: str
     delegated_guidance: str
-    bare_guidance: tuple[str, str] | None = None
-    """The same two texts without the instruction-file sentences, for a run below `'operator'` workspace authority.
-
-    There `RepoContext` withholds the files or sends them as data, so the sentences saying they're already in context
-    would be untrue. `None` when the texts carry no such sentence.
-    """
     model_specific: tuple[Callable[[RunContext[AgentDepsT]], InstructionPart], ...] = ()
     """The blocks from `model_specific_instructions`, resolved against the model handling each request.
 
     When there are any, they can differ between models, so running on a `FallbackModel` gets a warning.
     """
-    withheld_guidance: tuple[str, str] | None = None
-    """The same two texts with the instruction-file sentence naming only the files that were loaded as instructions.
+    instruction_file_notes: tuple[str, str] | None = None
+    """The notes from `repo_context_notes`, or `None` when the texts say nothing about instruction files.
 
-    For an `'operator'` run whose workspace sets a `path_authority` zone below `'operator'`, which may withhold a
-    configured file or send it as data. `None` when the texts carry no such sentence.
+    The texts keep their instruction-file sentences at every authority, so the cached prefix doesn't depend on the
+    workspace. The note that applies to a run goes in a block of its own,
+    `capability:coder_instructions:instruction_files`, with `on_change='append'`: it's empty when every instruction
+    file can be loaded, and a change of authority between runs of a conversation, such as Pax's `/trust`, appends the
+    new note, or its withdrawal, to the history instead of rewriting the instructions.
     """
+    instruction_file_note: str = ''
+    """The note from `repo_context_notes` that applies to this run, set by `for_run`."""
     delegate: bool = False
 
     def __post_init__(self) -> None:
@@ -183,6 +182,15 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return [
             self.delegated_guidance if self.delegate else self.guidance,
+            *(
+                [
+                    InstructionPart(
+                        self.instruction_file_note, dynamic=True, name='instruction_files', on_change='append'
+                    )
+                ]
+                if self.instruction_file_notes is not None
+                else []
+            ),
             *self.model_specific,
         ]
 
@@ -190,25 +198,26 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         if self.model_specific and isinstance(ctx.model, FallbackModel):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
-        pair = (
-            self.bare_guidance
-            if self.bare_guidance is not None and ctx.workspace.authority != 'operator'
-            else self.withheld_guidance
-            if self.withheld_guidance is not None and self._withholds(ctx.workspace)
-            else None
-        )
+        note = ''
+        if self.instruction_file_notes is not None:
+            not_loaded, some_loaded = self.instruction_file_notes
+            if ctx.workspace.authority != 'operator':
+                note = not_loaded
+            elif self._withholds(ctx.workspace):
+                note = some_loaded
         delegate = delegation_depth() > 1
-        if pair is None and not delegate:
+        if not note and not delegate:
             return self
-        guidance, delegated_guidance = pair or (self.guidance, self.delegated_guidance)
-        return replace(self, guidance=guidance, delegated_guidance=delegated_guidance, delegate=delegate)
+        return replace(self, instruction_file_note=note, delegate=delegate)
 
     def _withholds(self, workspace: Workspace) -> bool:
         """Whether the workspace is configured with a `path_authority` zone below `'operator'`.
 
         Decided from configuration alone: no file is looked up and no workspace method is called, since `for_run`
         runs before the run is authorized and a call could provision a sandbox. Such a zone may or may not cover an
-        instruction file, so the sentence names only the files loaded as instructions, which is true either way.
+        instruction file, so the note only says the files may be kept out, which is true either way. The
+        configured zones are read from the workspace's private layers: the public `lowest_authority_under` is async
+        and resolves paths in the workspace, which is the call this avoids.
         """
         return any(
             level != 'operator'
@@ -295,23 +304,6 @@ def _delegation(
     if not sub_agents:
         return None
     return SubAgents[AgentDepsT](include_self=True, agent_folders=agent_folders, task_control=task_control)
-
-
-def _guidance(
-    autonomy: Autonomy, extra: str | None, repo_context: RepoContext[AgentDepsT] | None
-) -> tuple[tuple[str, str], tuple[str, str] | None, tuple[str, str] | None]:
-    """The guidance texts for `repo_context`, without its instruction-file sentences, and with the sentence qualified.
-
-    The last two are `None` when `repo_context` has no such sentence (the qualified one, when it doesn't autoload).
-    """
-    guidance = coder_instructions(autonomy=autonomy, extra=extra, repo_context=repo_context)
-    bare = coder_instructions(autonomy=autonomy, extra=extra) if repo_context_sentences(repo_context) else None
-    qualified = (
-        coder_instructions(autonomy=autonomy, extra=extra, repo_context=repo_context, withheld=True)
-        if repo_context is not None and repo_context.autoload_instructions
-        else None
-    )
-    return guidance, bare, qualified
 
 
 @dataclass(init=False)
@@ -435,8 +427,10 @@ class Coder(CombinedCapability[AgentDepsT]):
             if repo_context
             else None
         )
-        (guidance, delegated_guidance), bare_guidance, withheld_guidance = _guidance(
-            autonomy, instructions, bundled_repo_context
+        guidance, delegated_guidance = coder_instructions(
+            autonomy=autonomy,
+            extra=instructions,
+            repo_context=bundled_repo_context,
         )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
             RequireWorkspace[AgentDepsT]('Coder')
@@ -445,13 +439,12 @@ class Coder(CombinedCapability[AgentDepsT]):
             _CoderGuidance[AgentDepsT](
                 guidance,
                 delegated_guidance,
-                bare_guidance,
                 tuple(
                     model_specific_instructions(
                         autonomy=autonomy, delegate_tool=delegation.tool_name if delegation is not None else None
                     )
                 ),
-                withheld_guidance=withheld_guidance,
+                repo_context_notes(bundled_repo_context),
             ),
             _file_system(unrestricted=unrestricted_filesystem, max_image_side=max_image_side),
             Shell[AgentDepsT](
