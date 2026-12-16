@@ -799,8 +799,8 @@ _(This example is complete, it can be run "as is")_
     reconstructs the items its record names, which it identifies by their saved form: such an item edited in
     the stored JSON directly no longer matches its record, and loads as a mapping.
 
-    If a tool returned both an uploaded file and a mapping that serialized identically, the digest alone
-    can't tell which was the file. Both can load as files. Loading and saving the history again cannot
+    If a tool returned both a file (an uploaded file or a URL-based item) and a mapping that serialized
+    identically, the digest alone can't tell which was the file. Both can load as files. Loading and saving the history again cannot
     recover the distinction. To preserve it, rebuild that result from the original typed data and save
     it with `file_positions`. Without the original typed data, the distinction is lost.
 
