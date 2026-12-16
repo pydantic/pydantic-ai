@@ -382,11 +382,12 @@ call starts. Its result and any error arrive at the `await`, which is a second p
 each sequential call uses two entries from `max_suspensions`.
 
 A call the code doesn't `await` still runs (in `'sequential'` mode, only if it's a `sequential=True`
-tool's call or the code later awaits another call), but the code only gets an unresolved future for it. Once the code finishes, Code Mode stops any
-such call still running, and the `run_code` output lists the calls whose results never reached the
-code, with what each returned, or that it was stopped and may already have applied its change, so the
-model doesn't repeat them. A call left unawaited before the code awaits another call isn't listed,
-because that `await` settles it too.
+tool's call, or once the code calls a `sequential=True` tool or awaits another call), but the code only
+gets an unresolved future for it. Once the code finishes, Code Mode stops any such call still running,
+and the `run_code` output lists the calls whose results never reached the code, with what each
+returned, or that it was stopped and may already have applied its change, so the model doesn't repeat
+them. A call left unawaited before the code awaits another call isn't listed, because that `await`
+settles it too.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook
 such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a

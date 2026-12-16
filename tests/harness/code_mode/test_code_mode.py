@@ -1709,6 +1709,45 @@ Calling it again repeats whatever it already did. Use `await` to get a result.\
         assert executed == []
         assert result.return_value == snapshot({'output': '<coroutine external_future(0)>\n', 'result': 'done'})
 
+    async def test_unawaited_call_runs_and_is_listed_once_a_sequential_tool_is_called(self) -> None:
+        """In `'sequential'` mode, calling a `sequential=True` tool first runs the calls started before it."""
+        executed: list[str] = []
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            executed.append(f'record {value}')
+            return f'recorded {value}'
+
+        def mark() -> str:
+            """Mark a point."""
+            executed.append('mark')
+            return 'marked'
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(mark, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+
+        with ToolManager.parallel_execution_mode('sequential'):
+            tools = await wrapper.get_tools(ctx)
+            result = await wrapper.call_tool(
+                'run_code', {'code': 'a = record(value=1)\nc = mark()\n"done"'}, ctx, tools['run_code']
+            )
+
+        assert executed == ['record 1', 'mark']
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+2 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- mark({}) returned 'marked'
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': 'done',
+            }
+        )
+
     async def test_issue_17207_unawaited_calls_returned_from_a_function_are_listed(self) -> None:
         """The issue's snippet: both calls are listed, whether or not each finished before the code did."""
         responses = iter(
