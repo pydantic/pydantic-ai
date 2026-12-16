@@ -457,20 +457,35 @@ def _keys_hooks_edited(shown: Sequence[ModelMessage], processed: Sequence[ModelM
     kept_parts = {id(part) for message in processed if isinstance(message, ModelRequest) for part in message.parts}
     kept = _statements_by_record(processed)
     given = _statements_by_record(shown)
+    kept_requests = {id(m) for m in processed} | {
+        _request_identity(m) for m in processed if isinstance(m, ModelRequest) and m.timestamp is not None
+    }
     # A statement the hooks added themselves, such as a redacted stand-in for the value.
     edited = {state_key(part) for record_id, part in kept.items() if record_id not in given}
     for message in shown:
         if isinstance(message, ModelRequest):
-            edited.update(_keys_edited_in(message, kept_parts, kept))
+            request_kept = id(message) in kept_requests or (
+                message.timestamp is not None and _request_identity(message) in kept_requests
+            )
+            edited.update(_keys_edited_in(message, kept_parts, kept, request_kept=request_kept))
     return edited
 
 
-def _keys_edited_in(message: ModelRequest, kept_parts: Collection[int], kept: Collection[str]) -> set[StateKey]:
+def _request_identity(message: ModelRequest) -> tuple[Any, ...]:
+    """What a request keeps when a hook rewrites its parts, such as with `dataclasses.replace`, to tell it was kept."""
+    return (message.timestamp, message.run_id, message.conversation_id)
+
+
+def _keys_edited_in(
+    message: ModelRequest, kept_parts: Collection[int], kept: Collection[str], *, request_kept: bool = False
+) -> set[StateKey]:
     """The keys of `message`'s statements the hooks replaced with a copy, or took out of it while keeping the request.
 
     `kept_parts` are the ids of the parts the hooks kept, and `kept` the `record_id`s of the statements they kept.
     """
-    request_kept = any(id(part) in kept_parts for part in message.parts if not isinstance(part, StatePart))
+    request_kept = request_kept or any(
+        id(part) in kept_parts for part in message.parts if not isinstance(part, StatePart)
+    )
     return {
         state_key(part)
         for part in message.parts

@@ -7725,6 +7725,47 @@ async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_reque
     assert b'synthetic-secret' not in sent[-1]
 
 
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+@pytest.mark.parametrize('order', ['redactor_first', 'redactor_last'])
+@pytest.mark.parametrize('remove', [True, False], ids=['remove', 'redact'])
+async def test_main_model_request_never_gets_a_redacted_state_value_back(
+    strategy: Literal['sliding_window', 'summarizing'], order: Literal['redactor_first', 'redactor_last'], remove: bool
+):
+    """A hook that rewrites a request and removes its statement redacts it, whichever order the hooks run in."""
+    sent: list[bytes] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(ModelMessagesTypeAdapter.dump_json(messages))
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    value = 'public'
+    state = ContextState(key='doc', value=lambda ctx: value, authority='user')
+    model = FunctionModel(respond)
+    seed = Agent(model, capabilities=[state])
+    first = await seed.run('First turn')
+    value = 'synthetic-secret'
+    second = await seed.run('Middle-marker ' + 'padding ' * 256, message_history=first.all_messages())
+
+    compactor = (
+        SlidingWindowCompaction(keep_messages=2)
+        if strategy == 'sliding_window'
+        else SummarizingCompaction(
+            model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='Summary.')])),
+            keep_messages=2,
+        )
+    )
+    redactor = _RedactDocument(remove=remove)
+    compaction: list[AbstractCapability[None]] = [CompactPastMessages(4), compactor]
+    capabilities = [state, redactor, *compaction] if order == 'redactor_first' else [state, *compaction, redactor]
+    result = await Agent(model, capabilities=capabilities).run('Final-marker', message_history=second.all_messages())
+
+    assert b'synthetic-secret' not in sent[-1]
+    assert (b'[redacted]' in sent[-1]) == (not remove)
+    # Persisted history keeps the raw value: the redaction is request-only.
+    latest = StatePart.current(result.all_messages(), 'doc')
+    assert latest is not None and latest.text == 'synthetic-secret'
+
+
 @pytest.mark.parametrize('edit', ['control', 'redact', 'remove'])
 async def test_summarizer_input_respects_request_only_state_redaction(edit: Literal['control', 'redact', 'remove']):
     summary_inputs: list[bytes] = []
