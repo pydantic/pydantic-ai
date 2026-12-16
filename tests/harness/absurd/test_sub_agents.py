@@ -95,3 +95,53 @@ async def test_delegation_to_self_alongside_other_agents(absurd: AsyncAbsurd) ->
     async with reenter_running_task(absurd, ctx.task_id):
         assert (await agent.run('go')).output == 'lead got: from the worker, from the child'
     assert calls == []
+
+
+async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task recorded before the refusal patch keeps refusing inside the delegate's unit; a new one refuses in the run.
+
+    Before the patch nothing asked the replay patch, so no marker was recorded and the over-budget call ran a unit that
+    returned the refusal. Answering `False` without recording a marker records the same task.
+    """
+    calls: list[str] = []
+    agent = Agent(
+        delegate_each(('worker', 'worker'), calls),
+        name='lead',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(worker(calls), max_calls=1)], agent_folders=None),
+            AbsurdDurability[None](),
+        ],
+    )
+    unit = 'lead__function_toolset__sub_agents.call_tool:delegate_task'
+    old_path = ['lead__model.request', unit, 'lead__model.request#2', f'{unit}#2', 'lead__model.request#3']
+
+    async def before_the_patch(ctx: object, patch_id: str) -> bool:
+        return False
+
+    with monkeypatch.context() as before:
+        before.setattr('pydantic_ai_harness.sub_agents._capability.replay_patched', before_the_patch)
+        async with running_task_context(absurd, 'old', max_attempts=3) as old:
+            output = (await agent.run('go')).output
+    assert 'exhausted for this run' in output
+    assert list(await checkpoints(absurd, old.task_id)) == old_path
+    assert calls == ['lead', 'worker', 'lead', 'lead']
+
+    calls.clear()
+    async with reenter_running_task(absurd, old.task_id):
+        assert (await agent.run('go')).output == output
+    assert calls == []
+    assert list(await checkpoints(absurd, old.task_id)) == old_path
+
+    async with running_task_context(absurd, 'new') as new:
+        assert (await agent.run('go')).output == output
+    stored = await checkpoints(absurd, new.task_id)
+    assert stored['pydantic_ai:patch:pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'] is True
+    assert [name for name in stored if not name.startswith('pydantic_ai:patch:')] == [
+        'lead__model.request',
+        unit,
+        'lead__model.request#2',
+        'lead__model.request#3',
+    ]
