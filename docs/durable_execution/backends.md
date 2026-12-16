@@ -313,16 +313,21 @@ waits in process, and [`resolve_external_event`][pydantic_ai.external_events.res
 ends the wait. In a durable run, an in-process wait would not be recorded: a replay would ask again,
 could get a different answer than the one the run already acted on and diverge from the recorded
 history, and a restart would lose the wait. So in the durable context,
-`BaseDurabilityCapability.wrap_run` installs a waiter that refuses with a `UserError`, unless your
-engine installed its own first. Overriding `wrap_run`, call `super().wrap_run(ctx, handler=handler)`
-rather than `handler()` to keep that guard.
+`BaseDurabilityCapability.wrap_run` installs the waiter your capability's
+[`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter]
+returns, and one that refuses with a `UserError` when it returns `None`, as it does by default.
+Overriding `wrap_run`, call `super().wrap_run(ctx, handler=handler)` rather than `handler()` to keep
+both.
 
 To implement it, subclass [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter] and
-install an instance for each durable agent run with
-[`external_event_scope`][pydantic_ai.external_events.external_event_scope] in your capability's
-`wrap_run` when it is in the durable context, around the call to `super().wrap_run(...)`. Both are re-exported from
-`pydantic_ai.durable_exec` with [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError],
-and live in `pydantic_ai.external_events`. The `wait` method receives a stable `name`, an async
+return an instance from `external_event_waiter()`. It's only called in the durable context, and may be
+called more than once per run, so build the waiter without side effects:
+[`ctx.durability.waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events]
+also calls it, to tell capabilities whether a run can wait. `ExternalEventWaiter` is re-exported from
+`pydantic_ai.durable_exec` with [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError]
+and [`external_event_scope`][pydantic_ai.external_events.external_event_scope], which installs a waiter
+around any code, as the example below does, and all three live in `pydantic_ai.external_events`. The
+`wait` method receives a stable `name`, an async
 `ask` callback, and an optional `timeout`, and must journal three things so a replay returns the
 recorded payload without side effects:
 
@@ -367,7 +372,7 @@ async def main():
 1. A real engine creates a resume token through its API and records it.
 2. Run inside a durable unit the engine records, so a replay does not ask again and reuses an answer `ask` gave.
 3. A real engine suspends the run here until the token is resolved, then returns the recorded payload.
-4. An engine enters the scope for each durable agent run, such as in its capability's `wrap_run`.
+4. An engine returns its waiter from `external_event_waiter()` instead, and `BaseDurabilityCapability.wrap_run` enters this scope for each durable agent run.
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
@@ -383,6 +388,25 @@ encodes the workflow ID and an event key, calls `ask` in a local activity, or, w
 [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends. The
 [DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
 does the same with steps and a DBOS message.
+
+An engine that installs its waiter itself with `external_event_scope` around
+`super().wrap_run(...)` still waits through it, but
+`ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
+`external_event_waiter()` instead.
+
+The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+suspend the run, so a stream consumer sees a
+[`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
+lasts. Other waiters, including the DBOS, Prefect, AWS Lambda, Absurd and pgtask ones, can't yet
+([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
+
+AWS Lambda, Absurd and pgtask park a run by ending it, which cancels any task the run still has
+running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
+is `False` on them. It reads a private spec field set on those three engines, so it's `True` for an
+engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
+the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
+[`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is
+read from `control_flow_error_types` instead, the errors an engine suspends the container with.
 
 Code inside a durable unit, such as a tool, can't wait: the wait has to be recorded in the run
 itself. `wait_for_external_event` rejects a call made inside
@@ -427,6 +451,14 @@ the container's process: the process has to stay up for the wait, and a recovere
 so in the engine's documentation. An engine whose container runs on an event loop of its own may not
 need an override: [Azure Durable Task](../harness/azure-durable-task.md)'s orchestration loop turns
 every `asyncio` timer, plain sleeps included, into a durable timer.
+
+## Concurrent work
+
+If your engine identifies each recorded unit by the order units start in, rather than by a name the caller gives it, set [`steps_identified_by_start_order`][pydantic_ai.durable_exec.DurabilityEngineSpec.steps_identified_by_start_order] on its spec. On such an engine, work running alongside other work, such as concurrent tool calls, can start its units in another order on recovery and read another unit's recorded result; the [conformance suite](#checking-an-engine) fails an engine that does this without declaring it. Give such work its own identity by overriding [`dispatch_concurrent_unit`][pydantic_ai.durable_exec.BaseDurabilityCapability.dispatch_concurrent_unit] and [`can_scope_concurrent_units`][pydantic_ai.durable_exec.BaseDurabilityCapability.can_scope_concurrent_units]. A feature finds the run's durability with [`from_run_context`][pydantic_ai.durable_exec.BaseDurabilityCapability.from_run_context], names each unit with [`next_concurrent_unit_key`][pydantic_ai.durable_exec.BaseDurabilityCapability.next_concurrent_unit_key], and calls `dispatch_concurrent_unit(ctx, key)` from the run's own code, in dispatch order, before the work starts. It then runs the work with the [`UnitRunner`][pydantic_ai.durable_exec.UnitRunner] that returns, or as usual when it returns `None`, as the base does. Scope the units the runner's body records under `key`, for example by prefixing their names, or run it in a durable container of its own.
+
+To also give a response's concurrent tool calls units of their own, override [`isolates_tool_calls`][pydantic_ai.durable_exec.BaseDurabilityCapability.isolates_tool_calls] to return true in a durable context. The capability then dispatches those calls from its `before_node_run` and runs them from its `wrap_tool_execute`, so an engine that overrides either calls `super()`. Output tools and `durable=False` tools, which aren't dispatched as units, run one at a time, as do the calls a tool makes itself, such as `CodeMode`'s. An engine that can't scope units leaves all of this alone: features run work one at a time on it.
+
+A capability says what it needs from durable execution in its [`durable_traits()`][pydantic_ai.capabilities.AbstractCapability.durable_traits]. Read the traits when your durability capability binds to the agent, walking its capabilities with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply]: a container declares only its own. One whose [`runs_concurrent_work`][pydantic_ai.capabilities.DurableTraits.runs_concurrent_work] is true dispatches work as above, so register anything its units need then, as `DBOSDurability` registers its unit workflow only for agents that have one.
 
 ## Waiting a provider's `Retry-After`
 
@@ -545,7 +577,9 @@ class TestMyEngine(DurableEngineSuite):
   process. A case you add whose stand-ins make requests of their own overrides `count_requests` to count them too,
   which keeps the suite's own counts.
 - Override `expected_units` and `model_request_unit` to pin the names your engine records, which a run recorded by
-  an earlier release recovers by.
+  an earlier release recovers by. A unit counts as a model request when it's named `model_request_unit`'s name, or
+  that name followed by a `:`, so an engine that names its request units after the model, such as
+  `Model Request: <model>`, returns the part before the `:`.
 
 [`HarnessDurableEngineSuite`][pydantic_ai_harness.conformance.HarnessDurableEngineSuite],
 from `pydantic_ai_harness.conformance`, is the same suite with the [Pydantic AI Harness](../harness/index.md)

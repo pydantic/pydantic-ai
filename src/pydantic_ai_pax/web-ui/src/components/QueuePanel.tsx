@@ -3,6 +3,7 @@ import { ApiError, SessionContext } from '../api'
 import { STEER_KEY } from '../platform'
 import type { QueuedItem } from '../protocol'
 import { BoltIcon, CloseIcon, PencilIcon } from './icons'
+import { errorMessage } from '../format'
 
 const LABELS = { prompt: 'Follow-up', command: 'Command', shell: 'Shell' } as const
 
@@ -29,7 +30,7 @@ export function QueuePanel({ queue, running, onError }: Props) {
     if (editingId !== undefined) area.current?.focus()
   }, [editingId])
 
-  const report = (error: unknown) => onError(error instanceof Error ? error.message : String(error))
+  const report = (error: unknown) => onError(errorMessage(error))
 
   const save = async () => {
     if (!editing) return

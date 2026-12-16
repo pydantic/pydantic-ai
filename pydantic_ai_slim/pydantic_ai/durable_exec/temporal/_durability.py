@@ -24,6 +24,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
     CHILD_WORKFLOW_USAGE_PATCH,
+    MODEL_FALLBACK_STREAMED_JUDGING_PATCH,
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
@@ -48,7 +49,6 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     UserError,
 )
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import AgentStreamEvent, ModelResponse, ModelResponseRejectedEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, infer_model
 from pydantic_ai.output import OutputDataT
@@ -688,6 +688,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 
+    async def _model_fallback_judges_streamed_responses(self) -> bool:
+        return workflow.patched(MODEL_FALLBACK_STREAMED_JUDGING_PATCH)
+
     def _rolls_up_child_workflow_usage(self) -> bool:
         return workflow.patched(CHILD_WORKFLOW_USAGE_PATCH)
 
@@ -732,7 +735,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Disable threads inside Temporal workflows, keep replayed work out of telemetry, and wait for external events durably."""
+        """Disable threads inside Temporal workflows and keep replayed work out of telemetry."""
         if not self.in_durable_context:
             return await handler()
         if (
@@ -746,14 +749,15 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 'model request activity leaves retrying model errors to it. Add it to the agent instead of the run.'
             )
 
-        waiter = self._external_event_waiter
-        assert waiter is not None
-        with (
-            disable_threads(),
-            replay_scope(is_replaying=_replaying_history),
-            external_event_scope(waiter),
-        ):
+        with disable_threads(), replay_scope(is_replaying=_replaying_history):
             return await super().wrap_run(ctx, handler=handler)
+
+    def external_event_waiter(self) -> TemporalExternalEventWaiter:
+        """Wait for external events durably, with a signal the workflow waits for with `workflow.wait_condition`."""
+        waiter = self._external_event_waiter
+        # Built when the capability is bound to its agent, which a workflow running the agent guarantees.
+        assert waiter is not None
+        return waiter
 
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """Pair with the terminal-event publisher when a topic is set; it wraps outside the base's companions."""
@@ -978,7 +982,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _cancel_suspended_response_without_run_context(
         self, model_id: str | None, response: ModelResponse
     ) -> None:
-        model = self._models_by_id.get(model_id or 'default')
+        model = self._registered_models.get(model_id or 'default')
         owned = model is None
         if owned:
             assert model_id is not None

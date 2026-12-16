@@ -234,6 +234,17 @@ semver = "2026-11-26T10:00:00Z"
 # TODO(dsfaccini): Remove after 2026-12-10 00:00 UTC, then run `uv lock` and
 # `uv lock --script .github/scripts/pydantic-ai-runner`.
 google-genai = "2026-12-03T00:00:00Z"
+# termflow-md 1.1.0, Pax's floor (grapheme-aware `ScreenBuffer`), was released on 2026-12-15, inside the 7-day window above.
+# TODO(mpfaffenberger): Remove after 2026-12-22 20:00 UTC, then run `uv lock`.
+termflow-md = "2026-12-16T00:00:00Z"
+# pytest-xdist 3.9.0, the dev group's floor, was released on 2026-12-11, inside the 7-day window above.
+# TODO(dsfaccini): Remove after 2026-12-18 UTC, then run `uv lock`.
+pytest-xdist = "2026-12-12T00:00:00Z"
+# openai 3.67.0, the `openai` extras' floor, was released on 2026-12-11, inside the 7-day window above. This cutoff
+# admits it and 3.68.0 and leaves out 3.69.0.
+# TODO(dsfaccini): Remove after 2026-12-19 05:00 UTC, then run `uv lock` and
+# `uv lock --script .github/scripts/pydantic-ai-runner`.
+openai = "2026-12-12T12:00:00Z"
 
 [dependency-groups]
 dev = [
@@ -251,13 +262,15 @@ dev = [
     "tavily-python>=0.5.0",
     "markdownify>=1.2",
     "inline-snapshot>=0.32.5",
-    "pytest>=9.0.3",
+    # 9.2.0 collects each directory once: https://github.com/pytest-dev/pytest/issues/14635
+    "pytest>=9.2.0",
     "pytest-codspeed>=4.1.1",
     "pytest-examples>=0.0.18",
     "pytest-mock>=3.14.0",
     "pytest-pretty>=1.3.0",
     "boto3-stubs[bedrock-agentcore,bedrock-runtime]>=1.42.63",
-    "pytest-xdist>=3.6.1",
+    # 3.9.0 groups tests with `pytest.mark.xdist_group` again on pytest 9.2: https://github.com/pytest-dev/pytest-xdist/pull/1388
+    "pytest-xdist>=3.9.0",
     "pytest-split>=0.11.0",
     # Needed for PyCharm users
     "pip>=26.1",
@@ -320,7 +333,7 @@ lint = [
     "pyright>=1.1.414",
     "ruff>=0.14.14",
 ]
-clai2-browser = [
+pax-browser = [
     "playwright>=1.45",
 ]
 # The real span exporter behind the gh-aw engine's `PAI_OTEL_EXPORT_PATH`, which
