@@ -200,6 +200,9 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 
+LAMBDA_COMPACTED_SIZE_STEP = 'pydantic_ai:patch:pydantic_ai:compacted_size'
+"""The same marker as AWS Lambda records it, as a step."""
+
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
     """The DBOS steps of `calls` workspace calls, the run's `ensure` included."""
@@ -617,6 +620,11 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: get_spend',
                 *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
+            aws_lambda=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool:get_spend',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
             requests=('spend.accrue',) * 2,
         ),
     ),
@@ -774,6 +782,11 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: computer_use.display_size',
                 'Capability: computer_use.call',
             ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
             requests=('display.act',),
         ),
     ),
@@ -861,6 +874,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             temporal=('toolset__sub_agents__call_tool',),
             prefect=('Call Tool: delegate_task',),
+            aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
             requests=('sub_agents.helper',),
         ),
     ),
@@ -919,7 +933,7 @@ CASES: dict[str, CapabilityCase] = {
         # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
         # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
         # `test_foreground_under_agrees_with_the_tables` checks it against them.
-        foreground_under=('dbos',),
+        foreground_under=('dbos', 'aws_lambda'),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
@@ -1029,7 +1043,8 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 4,
             ),
             aws_lambda=(
-                *('capability__workspace.call',) * 7,
+                'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1115,7 +1130,11 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=replace(ECHO_STEPS, dbos=(COMPACTED_SIZE_STEP,)),
+        durable_steps=replace(
+            ECHO_STEPS,
+            dbos=(COMPACTED_SIZE_STEP,),
+            aws_lambda=(*ECHO_STEPS.aws_lambda, LAMBDA_COMPACTED_SIZE_STEP),
+        ),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -1131,6 +1150,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 'function_toolset__file_system.call_tool:read_file',
+                LAMBDA_COMPACTED_SIZE_STEP,
             ),
         ),
     ),
@@ -1260,7 +1280,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 7,
             ),
             aws_lambda=(
-                *('capability__workspace.call',) * 10,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 7,
             ),
@@ -1414,6 +1434,10 @@ CASES: dict[str, CapabilityCase] = {
             prefect=(
                 'Call Tool: ask_user_question',
                 'external_event.ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            aws_lambda=(
+                'function_toolset__ask_user.call_tool:ask_user_question',
                 'external_event.ask_user_question.ask',
             ),
             requests=('ask_user.answer',),
@@ -1975,6 +1999,10 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
+            aws_lambda=(
+                'function_toolset__firecrawl_search.call_tool:web_search',
+                'function_toolset__firecrawl_search.call_tool:get_page',
+            ),
             requests=('firecrawl.search', 'firecrawl.scrape'),
         ),
     ),

@@ -23,13 +23,6 @@ RECOVERY = Recovery()
 checkpoint."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BackgroundTools': Support(
-        'broken',
-        'the engine runs tool calls sequentially, so `BackgroundTools` runs the call in the foreground (and warns), '
-        "and no follow-up request delivers its result, which the suite can't count yet",
-        match=r'the run recorded 2 `model\.request` units',
-        issue=15912,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",

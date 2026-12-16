@@ -752,9 +752,12 @@ CASES: dict[str, CapabilityCase] = {
         # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
-        # Prefect names a model request's task after its model, so the fallback model's request is a unit of its own.
+        # Prefect and AWS Lambda name a model request's unit after its model, so the fallback model's request is a
+        # unit of its own.
         durable_steps=DurableSteps(
-            temporal=ECHO_STEPS.temporal, prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect)
+            temporal=ECHO_STEPS.temporal,
+            prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
+            aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
         ),
     ),
     'RetryOnModelErrors': CapabilityCase(
