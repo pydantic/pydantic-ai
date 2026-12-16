@@ -112,6 +112,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -122,11 +123,13 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     server_history_agent,
     tool_return_identities,
     try_import,
@@ -15393,6 +15396,143 @@ async def test_server_message_history_follow_up(client_sends: str):
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
 
 
+async def test_client_held_history_drops_provider_part_state():
+    """A client's history reaches the model without native tool parts, part provider ids or unlisted `provider_details`.
+
+    The client's copy round-trips them all through `providerMetadata`, so the model would otherwise be sent the
+    native call's container and the items the provider stored, on the client's say-so.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    ui_history = VercelAIAdapter.dump_messages(history_with_provider_part_state())
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[*ui_history, _AND_NOW]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+        ]
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: You are in Paris.',
+            'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_server_held_history_keeps_provider_part_state():
+    """With the history on the server, the model is sent the stored native tool parts and provider state as they are."""
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    stored = history_with_provider_part_state()
+    ui_history = VercelAIAdapter.dump_messages(stored)
+
+    await _server_history_turn(agent, SubmitMessage(id='chat', messages=[*ui_history, _AND_NOW]), stored)
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', 'rs_1', {'type': 'reasoning.text', 'container_id': 'cntr_1'}),
+            ('NativeToolCallPart', 'ci_1', {'container_id': 'cntr_1'}),
+            ('NativeToolReturnPart', None, {'container_id': 'cntr_1'}),
+            ('ToolCallPart', 'fc_1', {'extra_content': {'item': 'fc_1'}}),
+            ('TextPart', 'msg_1', {'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]}),
+        ]
+    )
+
+
+async def test_client_held_history_resumes_an_approval_for_a_tool_native_tool_search_found():
+    """An approval for a tool that native tool search revealed resumes from client-held history.
+
+    Sanitizing drops other native tool parts, but keeps a tool search's call and return, without their provider ids and
+    state, so the deferred-loading tool it found is still available when the approved call runs.
+    """
+    requests: list[list[ModelMessage]] = []
+    deleted: list[str] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'Done.'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True, defer_loading=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    ui_history = VercelAIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('delete a.txt')]),
+            ModelResponse(
+                parts=[
+                    NativeToolSearchCallPart(
+                        args={'queries': ['delete']},
+                        tool_call_id='ts_1',
+                        id='ts_1',
+                        provider_name='openai',
+                        provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                    ),
+                    NativeToolSearchReturnPart(
+                        content={'discovered_tools': [{'name': 'delete_file'}]},
+                        tool_call_id='ts_1',
+                        provider_name='openai',
+                        provider_details={'id': 'tso_1', 'execution': 'server', 'status': 'completed'},
+                    ),
+                    ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1'),
+                ],
+                provider_name='openai',
+            ),
+        ]
+    )
+    # The user approved the call, so the client sends it back answered.
+    assistant = ui_history[-1]
+    assistant.parts[-1] = DynamicToolApprovalRespondedPart(
+        tool_name='delete_file',
+        tool_call_id='del-1',
+        input={'path': 'a.txt'},
+        approval=ToolApprovalResponded(id='approval-1', approved=True),
+    )
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=ui_history), sdk_version=6)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert deleted == ['a.txt']
+    sanitized = adapter.sanitize_messages(adapter.messages, deferred_tool_results=adapter.deferred_tool_results)
+    assert message(sanitized, ModelResponse, index=1).parts == snapshot(
+        [
+            NativeToolSearchCallPart(args={'queries': ['delete']}, tool_call_id='ts_1', provider_name='openai'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'delete_file'}]},
+                tool_call_id='ts_1',
+                timestamp=IsDatetime(),
+                provider_name='openai',
+            ),
+            ToolCallPart(tool_name='delete_file', args={'path': 'a.txt'}, tool_call_id='del-1'),
+        ]
+    )
+    # A model that doesn't run tool search itself is sent the search as the local `search_tools` exchange.
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: delete a.txt',
+            'call ts_1',
+            "return ts_1: {'discovered_tools': [{'name': 'delete_file'}]}",
+            'call del-1',
+            'return del-1: Deleted a.txt',
+        ]
+    )
+
+
 @pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
 async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
     """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
@@ -15516,6 +15656,50 @@ async def test_server_message_history_regenerate_and_edit_replace_the_turn(trigg
 
     assert conversation_view(requests[-1]) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}']
     assert conversation_view(stored) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}', 'text: ok']
+
+
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one: the turn
+    is appended, and a regenerate of it is refused.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='get_location', tool_call_id='loc-1', input={}, output='Paris')
+        ],
+    )
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+    resubmitted = UIMessage(id='r1', role='user', parts=[TextUIPart(text='and now?')])
+
+    persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, _OK, resubmitted]), stored)
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+    request_count = len(requests)
+    regenerate = RegenerateMessage(trigger='regenerate-message', id='chat', messages=[where, _OK, resubmitted])
+    adapter = VercelAIAdapter(agent, regenerate, manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+    [error] = [event for event in events if isinstance(event, ErrorChunk)]
+    assert error.error_text.startswith("The message to regenerate ('r1') is not in the stored conversation")
+    assert len(requests) == request_count
 
 
 async def test_server_message_history_frontend_tool_output():

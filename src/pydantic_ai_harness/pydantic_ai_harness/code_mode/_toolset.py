@@ -19,6 +19,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
+from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
@@ -61,12 +62,14 @@ from pydantic_ai_harness._code_tools import (
     NestedCallOutcome,
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
     sanitize_tool_name,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
@@ -887,7 +890,9 @@ class RunCodeExecution:
     nested_returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
     # Nested `ToolReturn.content` never enters the sandbox; it reaches the model on the `run_code` return.
     # Each call reserves its slot when it starts, so concurrent calls keep call order, as core does.
-    user_content: dict[str, list[UserContent]] = field(default_factory=dict[str, list[UserContent]])
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
+        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
+    )
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
@@ -933,7 +938,7 @@ class RunCodeExecution:
             )
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
-        self.user_content[tool_call_id] = []
+        self.user_content[tool_call_id] = (None, [])
         return tool_call_id
 
     def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
@@ -966,7 +971,7 @@ class RunCodeExecution:
 
         return ToolReturn(
             return_value=return_value,
-            content=[item for items in self.user_content.values() for item in items] or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
             metadata={
                 'code_mode': True,
                 'tool_calls': self.nested_calls,
@@ -1132,6 +1137,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     # Keyword-only: `os_access`, `mount`, and `dynamic_catalog` shipped as positional parameters,
     # so inserting these into the positional sequence would silently rebind existing callers'
     # arguments (an `OSAccess` passed fourth would land in `max_tool_calls`).
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
+
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum nested tool calls dispatched by one `run_code` invocation.
 
@@ -1465,6 +1473,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
                 capability_id=self._capability_id(ctx),
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,
@@ -1531,6 +1540,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
         """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
         if self.tools == 'all' and tool_def.defer:
+            return False
+        if from_native_capability(ctx, tool_def, self.native_capabilities):
             return False
         return await matches_tool_selector(self.tools, ctx, tool_def)
 

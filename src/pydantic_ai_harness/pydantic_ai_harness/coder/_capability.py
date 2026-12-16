@@ -14,6 +14,7 @@ from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
@@ -29,6 +30,8 @@ from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
+from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills._loader import DiscoveryBudget
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
@@ -214,6 +217,23 @@ def _file_system(*, unrestricted: bool, max_image_side: int | None) -> FileSyste
     return file_system
 
 
+SKILL_FOLDERS: tuple[str, ...] = ('.agents/skills', '.claude/skills')
+"""The project folders `Coder` loads Agent Skills from, relative to the workspace's working directory.
+
+The first skill with a name wins, so `.agents` precedes `.claude`.
+"""
+
+
+_BUNDLED_SKILLS_BUDGET = DiscoveryBudget(
+    skill_directories=100, total_bytes=8 * 1024 * 1024, skill_bytes=1024 * 1024, frontmatter_bytes=64 * 1024
+)
+"""What `Coder`'s bundled `Skills` reads from a workspace in one load."""
+
+
+def _workspace_skills() -> Skills[AgentDepsT]:
+    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, budget=_BUNDLED_SKILLS_BUDGET)  # pyright: ignore[reportPrivateUsage]
+
+
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])
 
 
@@ -276,6 +296,16 @@ class Coder(CombinedCapability[AgentDepsT]):
             own, so the instruction files are not loaded twice. Pass a
             `RepoContext` to use it in place of the bundled
             `RepoContext(walk_up='repo_root')`; e.g. `RepoContext(walk_up=None)` loads only the working directory's instruction files.
+        skills: Include `Skills` over the workspace's project folders, `.agents/skills` then `.claude/skills`
+            in its working directory, so the agent offers the Agent Skills the project ships. A missing
+            folder is skipped, and when two folders define the same skill name the earlier one wins.
+            Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
+            is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
+            as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
+            a `Skills` naming them by absolute path (`~` is not expanded), e.g. `str(Path.home() / '.agents/skills')`
+            for a local workspace, to use it in place of the bundled one, or `False` to leave skills out.
+            An explicit `Skills` with the same capability ID, on the agent or the run, takes precedence over
+            automatic discovery.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
@@ -324,6 +354,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
         repo_context: bool | RepoContext[AgentDepsT] = True,
+        skills: bool | Skills[AgentDepsT] = True,
         sub_agents: bool | SubAgents[AgentDepsT] = True,
         agent_folders: str | Sequence[str | Path] | None = None,
         task_control: TaskControl | None = None,
@@ -380,6 +411,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         ]
         if bundled_repo_context is not None:
             capabilities.append(bundled_repo_context)
+        capabilities.extend(_bundled(skills, _workspace_skills))
         tool_names = {*FILE_TOOL_NAMES, 'shell'}
         if delegation is not None:
             capabilities.append(delegation)
@@ -413,3 +445,50 @@ class Coder(CombinedCapability[AgentDepsT]):
         if strict is not None:
             capabilities.append(_SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset(tool_names)))
         super().__init__(capabilities)
+
+    # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
+    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A configured
+    # part passed here from Python still loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # A subclass loads through the default `from_spec`.
+    @classmethod
+    def from_spec(
+        cls,
+        *args: Any,
+        working_dir: str | None = None,
+        instructions: str | None = None,
+        autonomy: Autonomy = 'high',
+        unrestricted_filesystem: bool = False,
+        repo_context: bool = True,
+        skills: bool = True,
+        sub_agents: bool = True,
+        agent_folders: str | Sequence[str] | None = None,
+        caching: bool = True,
+        strict: bool | None = False,
+        max_image_side: int | None = MAX_IMAGE_SIDE,
+        detect_loops: bool = True,
+        wrap_up_at_limits: bool = True,
+        **kwargs: Any,
+    ) -> Coder[Any]:
+        """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
+        return cls(
+            *args,
+            working_dir=working_dir,
+            instructions=instructions,
+            autonomy=autonomy,
+            unrestricted_filesystem=unrestricted_filesystem,
+            repo_context=repo_context,
+            skills=skills,
+            sub_agents=sub_agents,
+            agent_folders=agent_folders,
+            caching=caching,
+            strict=strict,
+            max_image_side=max_image_side,
+            detect_loops=detect_loops,
+            wrap_up_at_limits=wrap_up_at_limits,
+            **kwargs,
+        )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, Coder)

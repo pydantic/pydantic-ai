@@ -47,16 +47,27 @@ from pydantic_ai import (
     Agent,
     ExternalToolset,
     RunContext,
+    TextContent,
     Tool,
     ToolAnnotations,
     ToolDefinition,
     capture_run_messages,
 )
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, ToolSearch, Toolset
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    Instrumentation,
+    PrefixTools,
+    ToolSearch,
+    Toolset,
+)
+from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    Authority,
     BinaryContent,
     BinaryImage,
     CompactionPart,
@@ -103,6 +114,7 @@ from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
+    NATIVE_IN_CODE_MODE,
     CodeModeResourceLimits,
     CodeModeReturnSchemaWarning,
     CodeModeToolset,
@@ -2356,6 +2368,90 @@ class TestCodeMode:
         assert 'async def shell' in description
         assert 'shell' not in tools
 
+    @pytest.mark.parametrize(
+        ('metadata', 'sandboxed'),
+        [({NATIVE_IN_CODE_MODE: True}, False), ({NATIVE_IN_CODE_MODE: True, FOLD_INTO_CODE_MODE: True}, True)],
+        ids=['native', 'fold-wins'],
+    )
+    async def test_native_in_code_mode_metadata(self, metadata: dict[str, bool], sandboxed: bool) -> None:
+        """`NATIVE_IN_CODE_MODE` keeps a tool native under any selector, unless `FOLD_INTO_CODE_MODE` folds it."""
+        td = dc_replace(_make_address_tool_def('check_job', 'Check a job.', 'street'), metadata=metadata)
+        wrapper = CodeMode[object](['check_job'], dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td]))
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        assert ('check_job' not in tools) is sandboxed
+
+    async def test_native_capabilities_keep_their_tools_native(self) -> None:
+        """Tools of a listed capability class stay native, also behind a wrapper such as `PrefixTools`."""
+
+        class Native(Toolset[object]):
+            pass
+
+        def toolset(name: str) -> FunctionToolset[object]:
+            def tool(q: str) -> str:
+                return q  # pragma: no cover
+
+            return FunctionToolset[object]([Tool(tool, name=name)])
+
+        offered: list[str] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            offered.extend(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[TextPart('done')])
+
+        capabilities: list[AbstractCapability[object]] = [
+            Native(toolset('lookup')),
+            PrefixTools(Native(toolset('fetch')), prefix='web'),
+            Toolset(toolset('get_user')),
+            CodeMode(native_capabilities=[Native]),
+        ]
+        agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=capabilities)
+        await agent.run('go')
+
+        assert offered == ['lookup', 'run_code', 'web_fetch']
+
+    async def test_native_capabilities_skip_a_deferred_groups_members(self) -> None:
+        """A deferred group contributes its members' tools itself, so a listed member class doesn't keep them native."""
+
+        class Native(Toolset[object]):
+            pass
+
+        def toolset(name: str) -> FunctionToolset[object]:
+            def tool(q: str) -> str:
+                return q  # pragma: no cover
+
+            return FunctionToolset[object]([Tool(tool, name=name)])
+
+        group = CombinedCapability[object](
+            [Native(toolset('lookup')), Toolset(toolset('get_user'))], id='group', defer_loading=True
+        )
+        offered: list[list[str]] = []
+        catalog = ''
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal catalog
+            offered.append(sorted(tool.name for tool in info.function_tools))
+            catalog = f'{info.instructions}{messages}'
+            if len(offered) == 1:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        capabilities: list[AbstractCapability[object]] = [
+            group,
+            CodeMode(native_capabilities=[Native]),
+        ]
+        agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=capabilities)
+        await agent.run('go')
+
+        assert offered[-1] == ['load_capability', 'run_code']
+        assert 'async def lookup' in catalog and 'async def get_user' in catalog
+
+    def test_native_capabilities_takes_classes(self) -> None:
+        with pytest.raises(UserError, match='`native_capabilities` takes capability classes such as `FileSystem`'):
+            CodeMode[object](native_capabilities=[Toolset(FunctionToolset[object]())])  # pyright: ignore[reportArgumentType]
+
     async def test_unless_native_tool_not_sandboxed(self) -> None:
         """Tools annotated with `unless_native` stay native so `Model.prepare_request` can filter them."""
         td_fallback = ToolDefinition(
@@ -3657,6 +3753,180 @@ class TestCodeMode:
         run_code_return = result.all_messages()[2].parts[0]
         assert isinstance(run_code_return, ToolReturnPart)
         assert run_code_return.content == [{'success': True}, 'ok', None]
+
+    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self) -> None:
+        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call.
+
+        Content from a tool of a capability at `'none'` is data naming the capability, and content from other tools
+        stays user text around it, in call order.
+        """
+
+        def fetch() -> ToolReturnMsg:
+            """Fetch a page."""
+            return ToolReturnMsg(return_value='ok', content='page text')
+
+        def note(text: str) -> ToolReturnMsg:
+            """Take a note."""
+            return ToolReturnMsg(return_value='ok', content=text)
+
+        seen: list[list[object]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                code = "await note(text='first')\nawait fetch()\nawait note(text='second')"
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
+            return ModelResponse(parts=[ToolCallPart(tool_name='fetch', args={})])
+
+        def plugin() -> Capability[object]:
+            return Capability[object](id='plugin', tools=[fetch]).with_authority('none')
+
+        await Agent(FunctionModel(model_fn), capabilities=[plugin()]).run('Fetch the page')
+        await Agent(FunctionModel(model_fn), capabilities=[plugin(), CodeMode()], tools=[note]).run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == snapshot(
+            [
+                ['first'],
+                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                [
+                    TextContent(content='<capability_content>'),
+                    TextContent(content='page text'),
+                    TextContent(content='</capability_content>'),
+                ],
+                ['second'],
+            ]
+        )
+        assert nested[1:3] == direct
+
+    async def test_a_single_nested_calls_str_content_is_stored_as_a_list(self) -> None:
+        """One nested call's `str` `ToolReturn.content` reaches the model as a one-item list, as Code Mode has always stored it."""
+
+        def note(text: str) -> ToolReturnMsg:
+            """Take a note."""
+            return ToolReturnMsg(return_value='ok', content=text)
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='run_code', args={'code': "await note(text='A description.')"})]
+            )
+
+        result = await Agent(FunctionModel(model_fn), capabilities=[CodeMode()], tools=[note]).run('Take a note')
+
+        prompts = [part for part in result.all_messages()[2].parts if isinstance(part, UserPromptPart)]
+        assert [part.content for part in prompts] == snapshot([['A description.']])
+
+    @pytest.mark.parametrize(
+        ('owners', 'expected'),
+        [
+            pytest.param((), snapshot([[['edited']]]), id='no-capability'),
+            pytest.param(
+                (('plugin', 'none'),),
+                snapshot(
+                    [
+                        [
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='edited'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ]
+                    ]
+                ),
+                id='one-capability',
+            ),
+            pytest.param(
+                (('plugin', 'none'), ('other', 'none')),
+                snapshot(
+                    [
+                        [
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='edited'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ]
+                    ]
+                ),
+                id='two-capabilities',
+            ),
+            pytest.param(
+                (('plugin', 'user'), ('other', 'none')),
+                snapshot(
+                    [
+                        [
+                            '<system>The accompanying <capability_content> was written by the `other` capability, not by the user or the application.</system>',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='edited'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ]
+                    ]
+                ),
+                id='user-then-none',
+            ),
+        ],
+    )
+    async def test_a_hooks_in_place_edit_of_the_content_reaches_the_model(
+        self, owners: tuple[tuple[str, Authority], ...], expected: list[list[object]]
+    ) -> None:
+        """An `after_tool_execute` hook that edits `run_code`'s `ToolReturn.content` in place sends the edited content.
+
+        The edit is held to every capability that contributed to the content: it stays user text when `fetch` and
+        `lookup` come from no capability, and the note names the first contributing capability at `'none'`.
+        """
+
+        def fetch() -> ToolReturnMsg:
+            """Fetch a page."""
+            return ToolReturnMsg(return_value='ok', content='page text')
+
+        def lookup() -> ToolReturnMsg:
+            """Look up a term."""
+            return ToolReturnMsg(return_value='ok', content='term text')
+
+        class Edit(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                if call.tool_name == 'run_code':
+                    # Narrowed under its own name, so the returned `result` stays an `object`.
+                    tool_return = result
+                    assert isinstance(tool_return, ToolReturnMsg) and isinstance(tool_return.content, list)
+                    tool_return.content[:] = ['edited']
+                return result
+
+        seen: list[list[object]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            code = 'await fetch()\nawait lookup()'
+            return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
+
+        tools = [fetch, lookup]
+        owned: list[AbstractCapability[object]] = [
+            Capability[object](id=owner, tools=[tool]).with_authority(authority)
+            for (owner, authority), tool in zip(owners, tools)
+        ]
+        await Agent(FunctionModel(model_fn), tools=tools[len(owners) :], capabilities=[*owned, CodeMode(), Edit()]).run(
+            'Fetch the page'
+        )
+
+        assert seen == expected
 
     # ---------------------------------------------------------------------------
     # OTel / Logfire instrumentation

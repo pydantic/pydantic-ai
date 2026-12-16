@@ -25,8 +25,8 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn, capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
+from pydantic_ai import Agent, RunContext, TextContent, Tool, ToolAnnotations, ToolReturn, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, ToolSearch, Toolset
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryImage,
@@ -42,7 +42,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDen
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
-from pydantic_ai_harness import WorkLog
+from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -60,7 +60,7 @@ with try_import() as imports_successful:
     from jupyter_client.client import KernelClient
     from jupyter_client.manager import AsyncKernelManager, KernelManager
 
-    from pydantic_ai_harness import IPythonCodeMode
+    from pydantic_ai_harness import IPythonCodeMode, ToolBridge
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeModeToolset, IPythonKernel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
@@ -184,6 +184,18 @@ async def _run(
 
 
 class TestIPythonCodeMode:
+    async def test_run_code_takes_the_strictest_visibility_of_its_tools(self, kernel: IPythonKernel) -> None:
+        def secret() -> str:
+            return 'secret'
+
+        tools = [Tool(secret, ui_visibility='private')]
+        agent = Agent(_scripted('secret()'), capabilities=[IPythonCodeMode(kernel=kernel)], tools=tools)
+        messages = (await agent.run('Run the code')).all_messages()
+        [returned] = [
+            p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code'
+        ]
+        assert (returned.content, returned.ui_visibility) == ('secret', 'private')
+
     async def test_results_follow_the_code_mode_return_shapes(self, kernel: IPythonKernel) -> None:
         assert await _run(
             IPythonCodeMode(kernel=kernel),
@@ -554,6 +566,45 @@ def book(*, trip: Trip, travellers: int) -> str:
         assert sorted(tool.name for tool in seen[0].function_tools) == ['outside', 'run_code']
         assert 'def inside()' in (seen[0].function_tools[-1].description or '')
 
+    async def test_native_in_code_mode_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def kept_native() -> str:
+            return 'native'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[Tool(inside), Tool(kept_native, metadata={NATIVE_IN_CODE_MODE: True})],
+        )
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['kept_native', 'run_code']
+
+    async def test_native_capabilities_keep_their_tools_native(self, kernel: IPythonKernel) -> None:
+        class Native(Toolset[object]):
+            pass
+
+        def lookup() -> str:
+            return 'native'  # pragma: no cover
+
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        capabilities: list[AbstractCapability[object]] = [
+            Native(FunctionToolset[object]([Tool(lookup)])),
+            IPythonCodeMode(kernel=kernel, native_capabilities=[Native]),
+        ]
+        agent: Agent[None, str] = Agent(_scripted(seen=seen), capabilities=capabilities, tools=[Tool(inside)])
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['lookup', 'run_code']
+
+    def test_native_capabilities_takes_classes(self) -> None:
+        with pytest.raises(UserError, match='`native_capabilities` takes capability classes'):
+            IPythonCodeMode[None](native_capabilities=[Toolset(FunctionToolset[None]())])  # pyright: ignore[reportArgumentType]
+
     async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
         def inside() -> str:
             return 'inside'  # pragma: no cover
@@ -629,6 +680,79 @@ def book(*, trip: Trip, travellers: int) -> str:
             if isinstance(part, UserPromptPart) and part.content != 'Run the code'
         ]
         assert prompts == [['Note: first', 'Note: second']]
+
+    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
+        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call."""
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'fetch()'})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[plugin(), IPythonCodeMode(kernel=kernel)]
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == direct
+        assert nested == snapshot(
+            [
+                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                [
+                    TextContent(content='<capability_content>'),
+                    TextContent(content='page text'),
+                    TextContent(content='</capability_content>'),
+                ],
+            ]
+        )
+
+    async def test_a_bridged_tools_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
+        """Content from a bridged tool the code calls reaches the model framed as it would be on a direct call."""
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                code = "tool_call(name='fetch', args_json='{}')"
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[plugin(), ToolBridge(), IPythonCodeMode(kernel=kernel)],
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert nested == direct
 
     async def test_tool_calls_count_toward_usage_limits(self, kernel: IPythonKernel) -> None:
         def ping() -> str:
