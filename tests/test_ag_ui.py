@@ -4041,8 +4041,8 @@ async def test_dump_load_confirmed_computer_call_goes_back_as_a_plain_call(
     )
 
 
-_PROVIDER_DATA_KEYS = frozenset({'thought_signature', 'phase', 'extra_content', 'namespace'})
-"""The request keys a model fills from a part's `provider_details`: Gemini's signatures, OpenAI's `phase`, `extra_content` and `namespace`."""
+_PROVIDER_DATA_KEYS = frozenset({'thought_signature', 'phase', 'extra_content'})
+"""The request keys a model fills from a part's `provider_details`: Gemini's signatures, OpenAI's `phase` and `extra_content`."""
 
 
 def _without_provider_data(value: JsonValue) -> JsonValue:
