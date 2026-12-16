@@ -4467,6 +4467,7 @@ class TestCompactionSpan:
         # reporting integers.
         assert len(spans) == 1
         attrs = spans[0]['attributes']
+        assert attrs['pydantic_ai.capability.namespace'] == 'compaction'
         assert attrs['gen_ai.conversation.compacted'] is True
         assert attrs['pydantic_ai.compaction.strategy'] == 'sliding_window'
         assert (attrs['pydantic_ai.compaction.handler'], attrs['pydantic_ai.compaction.reason']) == (
