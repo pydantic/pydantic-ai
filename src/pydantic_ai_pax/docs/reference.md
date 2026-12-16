@@ -100,6 +100,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
+| `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -682,6 +683,11 @@ queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
 `/cd DIR`, `/trust yes`, `/project approve`, `/workspace ...`,
 `/auto-compact VALUE`, and `/NAME login|logout`).
 
+`/plugins remove NAME` on a built-in, on a plugin added as a module (loaded or not), or on a loaded Git or
+project plugin also signs out of its services and forgets which `/keys` entries it uses (the keys stay). A
+drop-in file is only disabled, so it keeps them. `/plugins disable NAME` keeps both, so turning it on again
+needs no new sign-in.
+
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
 Commands, status segments, and model providers change at once. The running turn
@@ -802,7 +808,9 @@ listed as the project plugin `project_hooks` and is off until
 the table, or to a file inside the project that a command runs, such as
 `["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
 turns it off until you enable it again (Pax checks such a file each time it
-starts the command), and removing the table stops
+starts the command; a command that sets `"pin": true` runs its program or
+script from a copy of the bytes checked, see
+[lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings)), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user
@@ -989,6 +997,10 @@ The currently configured model is kept in the list when upgrading.
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
 
+Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
+provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
+press Enter again to select.
+
 If `NAME` is neither saved nor the configured decision model, `/model settings NAME`
 asks **Create model** or **Cancel**. Creating it saves it to your model list and
 opens its settings without changing the active model. **Cancel** or Esc leaves the
@@ -1015,7 +1027,7 @@ filtered to providers Pydantic AI can run, plus core's own model list, plus
 whatever you have set now. Cloudflare suggestions use a representative verified set of native
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
-prices, and any settings you have saved for that model. Type to filter. Enter
+prices, and any settings you have saved for that model. Enter
 saves it in your model list and makes it the model for the next prompt. `Tab` opens that model's settings:
 the model-aware request and thinking controls described below. They are
 saved per model and passed to every run with that model. Unsupported settings
@@ -2978,7 +2990,7 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, and `pax sessions send`, which can start a turn in another session; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -3704,6 +3716,13 @@ A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
 
+`pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
+delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
+database (`--database`, before or after `prune`, picks another). Every saved conversation stays resumable: it keeps conversation
+heads, runs with no recorded end, and the run an interrupted or failed session recovers from. Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps. Outside
+`full`, the agent asks before running it from its shell. The file shrinks only after `VACUUM`; see
+[Storage and recovery limits](#storage-and-recovery-limits).
+
 ### Saved sessions and `/resume`
 
 The project pane groups existing Git worktrees and their subdirectories under
@@ -3727,6 +3746,14 @@ Pax saves accepted prompts before the first model request and saves the retained
 history after successful, failed, and cancelled turns. `/compact` commits its
 replacement immediately, even if you exit before another prompt. `/new` switches
 to a fresh session ID; it does not delete the previous session.
+
+Once a tool call's arguments or a reply pass 1,048,576 characters, each long string in
+them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
+joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
+each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
+server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
+rejects any longer string, so one left in the history would fail every later turn of the
+session.
 
 ```bash
 pax --resume                 # browse saved sessions
@@ -4043,11 +4070,14 @@ undo later file writes or commands. There is no automatic tool replay,
 side-effect deduplication, workspace rollback, or restoration of arbitrary
 plugin state.
 
-Deletion removes the conversation and associated run records in the same SQLite
+Deletion removes the conversation and its run records, delegated tasks' included, in the same SQLite
 transaction. Shared content-addressed media is retained; deletion is not secure
 erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
-latest settled recovery point when needed. There is no whole-session TTL or media
-garbage collection.
+latest settled recovery point when needed. Nothing is deleted by age on its own:
+`pax sessions prune --older-than DAYS` deletes the checkpoints, events and tool effects of runs that
+finished more than DAYS ago, delegated ones included, and keeps every saved conversation resumable.
+Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps.
+There is no media garbage collection.
 
 Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
 it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
@@ -4290,6 +4320,9 @@ Additional keys: **Tab** switches between the file list and diff pane, **Up**/**
 `/` (or **Ctrl+F**) searches the focused pane with **Ctrl+S**/**Ctrl+R** for next/previous match,
 **Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
 and **Ctrl+G** (or `r`) refreshes the diffs in place.
+
+The note and search inputs edit like the prompt (see [Word deletion](#word-deletion) and
+[Undo and redo](#undo-and-redo)), except that **Up**/**Down** and **Ctrl+R** stay the browser's.
 
 ### Sandboxes: `/workspace`
 
@@ -4835,7 +4868,7 @@ budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and show
 budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
 memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
 `month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
-task is not charged to the budget of the prompt that started it; see
+task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
 `web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
@@ -5433,7 +5466,8 @@ failed tool result instead, pass harness
 
 `pax acp` serves Pax to an [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
-over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
+over stdin and stdout. It negotiates ACP v1 or ACP v2 on the same endpoint (`AgentProtocolRouter`),
+matching the version the client requests. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
 install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
 
 ```json

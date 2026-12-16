@@ -486,7 +486,7 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 
 | `reason` | Left out |
 |---|---|
-| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name |
+| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name, or past [`Coder`](../coder/)'s bundled-discovery limits (or the rest of a library past them) |
 | `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'`, or one below `'operator'` authority named like a skill at `'operator'` |
 | `'not_a_directory'` | A library path that is a file, unless `missing_directories='error'` |
 | `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |

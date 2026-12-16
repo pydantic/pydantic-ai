@@ -31,6 +31,7 @@ from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills._loader import DiscoveryBudget
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
@@ -223,12 +224,14 @@ The first skill with a name wins, so `.agents` precedes `.claude`.
 """
 
 
-_MAX_BUNDLED_SKILL_BYTES = 1024 * 1024
-"""Maximum size in bytes of an auto-discovered `SKILL.md` read by `Coder`'s bundled `Skills`."""
+_BUNDLED_SKILLS_BUDGET = DiscoveryBudget(
+    skill_directories=100, total_bytes=8 * 1024 * 1024, skill_bytes=1024 * 1024, frontmatter_bytes=64 * 1024
+)
+"""What `Coder`'s bundled `Skills` reads from a workspace in one load."""
 
 
 def _workspace_skills() -> Skills[AgentDepsT]:
-    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, max_skill_bytes=_MAX_BUNDLED_SKILL_BYTES)  # pyright: ignore[reportPrivateUsage]
+    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, budget=_BUNDLED_SKILLS_BUDGET)  # pyright: ignore[reportPrivateUsage]
 
 
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])

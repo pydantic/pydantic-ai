@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 import unicodedata
 from collections.abc import Collection, Hashable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias
 
@@ -188,7 +189,8 @@ SkipReason: TypeAlias = Literal[
 ]
 """Why `Skills` left a path out of the catalog.
 
-- `'invalid'`: a `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name.
+- `'invalid'`: a `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name, or one
+  past `Coder`'s bundled-discovery limits, or the rest of a library past them.
 - `'duplicate_name'`: a `SKILL.md` named like a valid skill found earlier, with `duplicate_names='keep_first'`, or
   one below `'operator'` authority named like a skill at `'operator'`.
 - `'not_a_directory'`: a library path that is a file, unless `missing_directories='error'`.
@@ -198,6 +200,38 @@ SkipReason: TypeAlias = Literal[
   `missing_directories='error'`.
 - `'flagged'`: a skill whose description, `when_to_use` or body the `Skills(scanner=...)` artifact scan flagged.
 """
+
+
+@dataclass(frozen=True, kw_only=True)
+class DiscoveryBudget:
+    """Limits on what one bundled-discovery load reads, so a large workspace cannot slow every run."""
+
+    skill_directories: int
+    """Most skill directories looked at in all; the rest of each library is skipped."""
+
+    total_bytes: int
+    """Most `SKILL.md` bytes read in all, rejected files included; the rest are skipped."""
+
+    skill_bytes: int
+    """Largest `SKILL.md` read; a larger one is skipped as `'invalid'`."""
+
+    frontmatter_bytes: int
+    """Largest frontmatter parsed; a larger one is skipped as `'invalid'`."""
+
+
+@dataclass
+class _BudgetUse:
+    budget: DiscoveryBudget
+    read_bytes: int = 0
+    digests: dict[str, bytes] = field(default_factory=dict[str, bytes])
+    """SHA-256 of each `SKILL.md` read within the limits, by path, to compare a duplicate name without rereading."""
+
+    def check(self, skill_file: str, size: int, *, counted: bool = False) -> None:
+        """Raise if `skill_file`, of `size` bytes, is over a limit; `counted` once its bytes are in `read_bytes`."""
+        if size > self.budget.skill_bytes:
+            raise ValueError(f'{skill_file} is {size:,} bytes, over the {self.budget.skill_bytes:,}-byte limit.')
+        if self.read_bytes + (0 if counted else size) > self.budget.total_bytes:
+            raise ValueError(f'reading it would pass the {self.budget.total_bytes:,}-byte limit on all skills.')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -357,15 +391,23 @@ async def _discover_skills(
     libraries: Sequence[tuple[str, Sequence[FileEntry]]],
     *,
     confined_root: str | None = None,
-) -> tuple[list[tuple[str, str, int | None]], list[tuple[str, SkippedSkill]]]:
-    """Each skill package's name, `SKILL.md`, and byte size, plus each skipped skill with its directory name."""
+    max_directories: int | None = None,
+) -> tuple[list[tuple[str, str, int | None]], list[tuple[str, SkippedSkill]], list[SkippedSkill]]:
+    """Each skill's name, `SKILL.md` and size; each skipped skill with its name; each library cut at the limit."""
     discovered: list[tuple[str, str, int | None]] = []
     skipped: list[tuple[str, SkippedSkill]] = []
+    truncated: list[SkippedSkill] = []
+    looked_at = 0
     for library, children in libraries:
         # Sorted by name so the catalog, and so the instructions, are the same for every run over the same files.
         for child in sorted(children, key=lambda entry: entry.name):
             if not child.is_dir:
                 continue
+            if max_directories is not None and looked_at >= max_directories:
+                message = f'Skipping the rest of {library}: bundled discovery looks at {max_directories:,} skill directories at most.'
+                truncated.append(SkippedSkill(path=library, reason='invalid', message=message))
+                break
+            looked_at += 1
             directory = posixpath.join(library, child.name)
             skill_file = posixpath.join(directory, 'SKILL.md')
             size, skip, found = await _inspect_skill_file(workspace, directory, skill_file, confined_root)
@@ -373,7 +415,7 @@ async def _discover_skills(
                 skipped.append((normalize_skill_name(child.name), skip))
             elif found:
                 discovered.append((normalize_skill_name(child.name), skill_file, size))
-    return discovered, skipped
+    return discovered, skipped, truncated
 
 
 async def _libraries(
@@ -387,6 +429,7 @@ async def _libraries(
     libraries: list[tuple[str, Sequence[FileEntry]]] = []
     skipped: list[SkippedSkill] = []
     seen: set[str] = set()
+    real_paths: set[str] = set()
     confined_root: str | None = None
     for configured in directories:
         library = await workspace.resolve(workspace_path(Path(configured)))
@@ -402,6 +445,12 @@ async def _libraries(
             confined_root=confined_root,
         )
         if children is not None:
+            if confine_to_working_dir:
+                # A library symlinked to an earlier one is read once, so bundled discovery's budget isn't spent twice.
+                real = await workspace.realpath(library)
+                if real in real_paths:
+                    continue
+                real_paths.add(real)
             libraries.append((library, children))
         elif skip is not None:
             skipped.append(skip)
@@ -557,9 +606,13 @@ def _validate_name(name: str, source: str) -> str:
     return normalized
 
 
-def parse_skill(text: str, skill_file: str) -> SkillDefinition:
+def parse_skill(text: str, skill_file: str, *, max_frontmatter_bytes: int | None = None) -> SkillDefinition:
     """Parse one `SKILL.md`, read from `skill_file`, into a validated definition."""
     frontmatter_text, body = _extract_frontmatter(text, skill_file)
+    if max_frontmatter_bytes is not None and (size := len(frontmatter_text.encode())) > max_frontmatter_bytes:
+        raise ValueError(
+            f'{skill_file} has {size:,} bytes of frontmatter, over the {max_frontmatter_bytes:,}-byte limit.'
+        )
     frontmatter = _parse_frontmatter(frontmatter_text, skill_file)
 
     directory_name = posixpath.basename(posixpath.dirname(skill_file))
@@ -602,7 +655,7 @@ async def load_skill_libraries(
     duplicate_names: DuplicateNames,
     unknown_names: UnknownNames,
     confine_to_working_dir: bool = False,
-    max_skill_bytes: int | None = None,
+    budget: DiscoveryBudget | None = None,
     operator_wins: bool = True,
 ) -> tuple[list[SkillDefinition], list[SkippedSkill]]:
     """Discover immediate child skill packages under configured directories in `workspace`.
@@ -615,7 +668,13 @@ async def load_skill_libraries(
     libraries, skipped, confined_root = await _libraries(
         workspace, directories, missing_directories, confine_to_working_dir=confine_to_working_dir
     )
-    discovered, skipped_discovered = await _discover_skills(workspace, libraries, confined_root=confined_root)
+    discovered, skipped_discovered, truncated = await _discover_skills(
+        workspace,
+        libraries,
+        confined_root=confined_root,
+        max_directories=None if budget is None else budget.skill_directories,
+    )
+    skipped.extend(truncated)
     # A skipped skill directory still names a skill, so selecting it reports it as skipped, not unknown.
     available_names = frozenset(name for name, _, _ in discovered).union(name for name, _ in skipped_discovered)
     selected_names = _selected_names(
@@ -629,16 +688,21 @@ async def load_skill_libraries(
     skipped.extend(entry for name, entry in skipped_discovered if name in selected_names)
 
     by_name: dict[str, SkillDefinition] = {}
+    use = None if budget is None else _BudgetUse(budget)
     for name, skill_file, size in discovered:
         if name not in selected_names:
             continue
-        skill = await _read_or_skip(workspace, skill_file, size=size, max_skill_bytes=max_skill_bytes)
+        skill = await _read_or_skip(workspace, skill_file, size=size, use=use)
         if isinstance(skill, SkippedSkill):
             skipped.append(skill)
             continue
         if (previous := by_name.get(skill.name)) is None:
             by_name[skill.name] = skill
-        elif not await same_skill((workspace, previous.path), (workspace, skill_file)):
+        elif not (
+            use.digests[previous.path] == use.digests[skill_file]
+            if use is not None
+            else await same_skill((workspace, previous.path), (workspace, skill_file))
+        ):
             replaces, left_out = await settle_name_clash(
                 skill.name,
                 (workspace, previous.path),
@@ -670,14 +734,14 @@ def _selected_names(
 
 
 async def _read_or_skip(
-    workspace: Workspace, skill_file: str, *, size: int | None = None, max_skill_bytes: int | None = None
+    workspace: Workspace, skill_file: str, *, size: int | None = None, use: _BudgetUse | None = None
 ) -> SkillDefinition | SkippedSkill:
     """The skill at `skill_file`, or the entry that leaves it out because it is invalid or cannot be read.
 
     A model-editable skill should not make unrelated valid skills unusable.
     """
     try:
-        return await _read_skill(workspace, skill_file, size=size, max_skill_bytes=max_skill_bytes)
+        return await _read_skill(workspace, skill_file, size=size, use=use)
     except ValueError as error:
         return SkippedSkill(path=skill_file, reason='invalid', message=f'Skipping {skill_file}: {error}')
     except PermissionError:
@@ -685,15 +749,21 @@ async def _read_or_skip(
 
 
 async def _read_skill(
-    workspace: Workspace, skill_file: str, *, size: int | None = None, max_skill_bytes: int | None = None
+    workspace: Workspace, skill_file: str, *, size: int | None = None, use: _BudgetUse | None = None
 ) -> SkillDefinition:
-    if max_skill_bytes is not None and size is not None and size > max_skill_bytes:
-        raise ValueError(f'{skill_file} is {size:,} bytes, over the {max_skill_bytes:,}-byte limit.')
+    if use is not None:
+        use.check(skill_file, 1 if size is None else size)  # A sizeless file reads as at least one byte.
+    data = await workspace.read_bytes(skill_file)
+    if use is not None:
+        # A backend may report no size, or the file may have grown since `stat`: a rejected read still counts.
+        use.read_bytes += len(data)
+        use.check(skill_file, len(data), counted=True)
+        use.digests[skill_file] = hashlib.sha256(data).digest()
     try:
-        text = await workspace.read_text(skill_file)
+        text = data.decode()
     except UnicodeDecodeError as error:
         raise ValueError(f'{skill_file} is not valid UTF-8: {error}') from error
-    return parse_skill(text, skill_file)
+    return parse_skill(text, skill_file, max_frontmatter_bytes=None if use is None else use.budget.frontmatter_bytes)
 
 
 def _validate_selection(
