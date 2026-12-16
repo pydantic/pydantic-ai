@@ -129,7 +129,7 @@ workspace as well fails at its start. A capability you write follows the
 | [Modal Sandbox](harness/modal-sandbox.md) | A Modal cloud sandbox | Yes | A Modal account |
 | [E2B Sandbox](harness/e2b-sandbox.md) | An E2B cloud sandbox | Yes | An E2B account |
 | [Daytona Sandbox](harness/daytona-sandbox.md) | A Daytona cloud sandbox | Yes | A Daytona account |
-| [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
+| [Render Sandboxes](harness/render-sandboxes.md) | A Render sandbox | Yes | A Render workspace |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
 | [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
@@ -396,6 +396,11 @@ A run uses the first of these that applies:
 - A [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], for the agent's capability to attach to.
 - A live workspace, such as `result.workspace` or `ctx.workspace`, or a
   [backend](workspace-custom.md#writing-a-backend), used as is.
+
+The run chooses its workspace before its first model request. Inside
+[`agent.iter()`][pydantic_ai.agent.Agent.iter], [`agent_run.workspace`][pydantic_ai.agent.AgentRun.workspace]
+is that workspace from the start, the one tools use through `ctx.workspace`, so you can show it in a UI or
+work in it while the run goes on. Choosing it creates nothing: the environment is created on its first use.
 
 To move to a new directory or provider without breaking old conversations, list both capabilities. They are
 asked in order, and only the one that recognizes a reference attaches to it. New conversations use the

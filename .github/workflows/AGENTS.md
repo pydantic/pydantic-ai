@@ -88,9 +88,10 @@ job with `main`'s script. Expect the script change's first real run to be on `ma
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
 before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
-restores no cache on such an event. `setup-douwebot-tools` restores its cache only
-when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
-`enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
+restores no cache on such an event. `setup-douwebot-tools` caches nothing. A job that caches its tools
+restores them with its own `actions/cache/restore` step, only when `github.ref` is `refs/heads/main`, and
+passes `cache-hit` to the action; a job on a pull request event installs the pinned tools every run.
+Give `setup-uv` `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
@@ -145,6 +146,59 @@ therefore cannot earn the trusted-actor bypass for the opening. A failed sweep l
 to read the same events again, at most 3 hours back. When no sweep succeeds for longer than that,
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
+
+# `actions.lock` pins every action a workflow runs
+
+`.github/workflows/actions.lock` is the workflow lockfile that `gh actions-lock` writes. It lists the
+action refs each workflow uses, and the remote actions that its `$/` local actions use. The refs that a remote
+action itself uses sit under `dependencies`. GitHub checks an onboarded workflow against `actions.lock`
+at job start, and `actions-lockfile.yml` runs `gh actions-lock --verify` on a pull request or merge group
+that changes `.github/`. That job is not a required check.
+
+Not to be confused with `.github/aw/actions-lock.json`, gh-aw's own pin store, a separate file that
+`gh aw compile` writes.
+
+- Write it with `gh actions-lock --no-narrow`, and no flag for local actions. Without `--no-narrow` the
+  tool rewrites each SHA pin to a tag, and the next `gh aw compile` restores the SHAs.
+- Change an action or its pin in any workflow, or add or remove a workflow, and run
+  `gh actions-lock --no-narrow` in the same change. A new workflow ships its lockfile entry.
+- Recompile gh-aw with `gh aw compile --action-mode action --action-tag v1.3.1 --actions-lock`: that one
+  step refreshes the lockfile too.
+- Keep the SHA pins in the workflow files. The lockfile adds to them.
+- `gh actions-lock` runs only through `gh` with the extension at `v0.5.1`, the version
+  `actions-lockfile.yml` installs.
+- A local action called with `./` runs shell steps only: see [`./` or `$/` for a local action](#-or--for-a-local-action).
+- A Dependabot bump of an action pin changes the workflow files and not `actions.lock`, and `actions lockfile` is not
+  a required check. Before merging one, a maintainer runs `gh actions-lock --no-narrow` on its branch and pushes the
+  lockfile. Nobody has observed Dependabot updating `actions.lock` here. On the first bump after this file
+  merges, check whether the PR carries the lockfile change, and drop this bullet when it does.
+
+# `./` or `$/` for a local action
+
+The workflow lockfile tool follows `$/` into a local action and locks the remote actions it uses, but cannot
+follow `./`. A `./` action therefore runs shell steps only: a remote `uses:` inside it stays outside the lockfile.
+
+`$/` resolves to the commit of the running workflow, which is the pull request's merge commit on a
+pull request event. `workflow_dispatch` runs any ref. So choose by the job's privilege, as
+[Privileged pull request workflows run only on same-repository branches](#privileged-pull-request-workflows-run-only-on-same-repository-branches)
+defines it:
+
+- **A job with a read-only token and no secret** calls `$/.github/actions/<name>`. It already runs the
+  pull request's copy. `ci.yml`, `pax-web.yml`, `pax-web-bundle.yml` and `live-service-images-daily.yml`
+  call `setup-uv` and `build-pax-web-ui` this way.
+- **A privileged job** checks out the default branch and calls `./.github/actions/<name>` for a
+  shell-only action (any job may call one with `./`): `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
+  When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
+  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
+  to a shell-only action or an `if: false` step that restates one.
+
+A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
+(`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started
+on, which only a user with write access can pick; `test_write_permission_caches.py` allows it.
+
+Nothing tests that a job with a read-only token and no secret calls `$/`.
+
+zizmor's `self-repository` audit, which asks for `$/` everywhere, is off in `.github/zizmor.yml`.
 
 # Scripts' Python dependencies install from a hash-locked file
 
@@ -901,8 +955,11 @@ such source with a comment naming that set. Every other workflow gets an unrestr
 - **After editing a workflow `*.md` source, recompile and commit the regenerated `*.lock.yml` in the same change** — a `*.md` edit without its recompiled lock is incomplete, and source and lock drift apart:
 
   ```
-  gh aw compile --action-mode action --action-tag v1.3.1
+  gh aw compile --action-mode action --action-tag v1.3.1 --actions-lock
   ```
+
+  `--actions-lock` also runs `gh actions-lock --no-narrow`, so the compile refreshes
+  [`actions.lock`](#actionslock-pins-every-action-a-workflow-runs).
 
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.
@@ -929,7 +986,7 @@ The agent job runs every setup step before a step that checks out a PR:
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
 `.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
-The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
+The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`, after restoring its cache with their own `actions/cache/restore` step.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
 - The detector sends the prompt gh-aw renders to `GH_AW_PROMPT`. It checks the agent's outputs, never the PR under review.

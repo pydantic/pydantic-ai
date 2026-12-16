@@ -29,8 +29,9 @@ def dump_function_call_args(
 
     An engine that overrides `ParameterTransports.prepare_function_call` revalidates the arguments
     worker-side after they crossed the boundary as JSON, so they're dumped with `dump_json_function_args`
-    first, with the `by_alias` and `round_trip` the engine's transport dumps them with. Every other
-    engine gets them as they are.
+    first, with the `by_alias` the engine's transport dumps them with, and the `round_trip` the engine
+    chose: whether computed fields are left out, which needn't match how its transport dumps them.
+    Every other engine gets them as they are.
     """
     if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
         return tool_args
@@ -72,9 +73,12 @@ def dump_json_function_args(
     lands in the engine's history, as the model response that requested the call already does,
     including a secret a hook added or a validator built, which that response doesn't hold.
 
-    Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
-    argument dumps as it did. Every other argument is returned as it is, so what the engine journals
-    for it doesn't change.
+    With `round_trip`, each argument whose parameter has computed fields is dumped without them, as
+    the tool's schema may reject them, like a model with `extra='forbid'` does, while a `FileUrl`,
+    `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set.
+
+    Pass the `by_alias` the engine dumps the arguments with, so the rest of the argument dumps as it
+    did. Every other argument is returned as it is, so what the engine journals for it doesn't change.
     """
     function_schema = _validating_function_schema(toolset, tool)
     return (

@@ -9,7 +9,8 @@ latest messages from before it that Claude Code kept, and sent after the summary
 Besides the user's and the model's messages, the chain holds what Claude Code's harness added to the
 conversation: `attachment` entries with the text it `rendered` for the model (files, reminders, and
 messages queued while the model worked), and `isMeta` user messages (skill bodies, command output,
-sub-agent reports). Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
+sub-agent reports). Listings of Claude Code's own setup, such as its skills and tools, become a
+one-line note. Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
 """
 
 from __future__ import annotations
@@ -44,14 +45,15 @@ from pydantic_ai_pax.runtime.imported_history import (
     HEAD_LINES,
     Header,
     HistoryBuilder,
+    ImportedFraming,
     JsonObject,
     final_answer,
     framed,
     imported_summary,
+    next_task_report,
     number,
     obj,
     objects,
-    plain_identifier,
     records,
     tail_records,
     text,
@@ -82,22 +84,23 @@ _HAND_BACK = re.compile(
 )
 """A background sub-agent's final report, which Claude Code indents by two spaces under its own framing."""
 
-_OPENING = (
-    '{subject} was imported from {source}. Up to the note at its end, it ran in '
-    "Claude Code's harness: the tool calls in it (such as Bash, Read, Edit, Write, Agent, SendMessage, Skill and "
-    "ToolSearch), its `<system-reminder>` blocks and the other context it added are Claude Code's, and its "
-    "sub-agents' reports appear as `<task_output>` blocks."
+_FRAMING = ImportedFraming(
+    harness='Claude Code',
+    opening=(
+        '{subject} was imported from {source}. Up to the note at its end, it ran in '
+        "Claude Code's harness: the tool calls in it (such as Bash, Read, Edit, Write, Agent, SendMessage, Skill and "
+        "ToolSearch), its `<system-reminder>` blocks and the other context it added are Claude Code's, and its "
+        "sub-agents' reports appear as `<task_output>` blocks."
+    ),
+    closing=(
+        'The conversation above was imported from Claude Code, and continues here in Pax, a different harness. The '
+        "tools, reminders and instructions above came from Claude Code's harness and no longer apply: use the tools "
+        'and instructions you have now, whose names and arguments may differ.'
+    ),
+    stopped='Stopped in Claude Code before it reported. Its history is saved: resume it to continue.',
 )
 _SELF = 'self'
 """The agent name Pax runs Claude Code's `general-purpose` sub-agents under: itself."""
-
-_STOPPED = 'Stopped in Claude Code before it reported. Its history is saved: resume it to continue.'
-"""The output of a sub-agent that never finished in Claude Code."""
-_CLOSING = (
-    'The conversation above was imported from Claude Code, and continues here in Pax, a different harness. The '
-    "tools, reminders and instructions above came from Claude Code's harness and no longer apply: use the tools and "
-    'instructions you have now, whose names and arguments may differ.'
-)
 
 
 def home() -> Path:
@@ -153,13 +156,6 @@ def messages(path: Path) -> list[ModelMessage]:
     for agent_id, task in agents.items():
         line = f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
         (stopped if _read(path, agent_id, agents).output is None else reported).append(line)
-    # What the session's files name is data, so the note says only that the list follows.
-    closing = _CLOSING + (
-        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
-        "from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
-        if agents
-        else ''
-    )
     sections = [
         *(['These reported:', *reported] if reported else []),
         *(['These stopped before they reported:', *stopped] if stopped else []),
@@ -167,7 +163,15 @@ def messages(path: Path) -> list[ModelMessage]:
     listing = (
         ClaudeCodeNoticePart(content='\n'.join(sections), source=CLAUDE_CODE, type='sub_agents') if sections else None
     )
-    opening = _OPENING.format(subject='This conversation', source=_source(path.stem))
+    # What the session's files name is data, so the note only names the part that lists them.
+    closing = _FRAMING.closing + (
+        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
+        "from before a compaction, is its task's output; one that stopped before it reported has none. "
+        f'The accompanying `<{listing.rendering.tag}>` lists them.'
+        if listing
+        else ''
+    )
+    opening = _FRAMING.opening.format(subject='This conversation', source=_FRAMING.source(path.stem))
     return framed(
         _history(list(records(path)), agents), scope=path.stem, opening=opening, closing=closing, listing=listing
     )
@@ -182,10 +186,6 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     found: list[DelegationTask] = []
     for agent_id, task in agents.items():
         entries, history, output = _read(path, agent_id, agents)
-        safe_id = plain_identifier(agent_id)
-        subject = f'This sub-agent conversation ({safe_id})' if safe_id else 'This Claude Code sub-agent conversation'
-        opening = _OPENING.format(subject=subject, source=_source(path.stem))
-        times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
         prompt = next(
             (
                 _prompt_text(obj(entry.get('message')).get('content'))
@@ -194,18 +194,14 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
             ),
             task.prompt,
         )
-        if output is None:
-            # Claude Code stopped it before it reported, when the session ended or was imported mid-run. Still
-            # delivered, so opening the session starts no turn of its own; the closing note tells the parent.
-            task = replace(task, outcome='cancelled')
         found.append(
-            replace(
-                task,
-                prompt=prompt or task.prompt,
-                messages=framed(history, scope=task.id, opening=opening, closing=_CLOSING),
-                output=_STOPPED if output is None else output,
-                started_at=times[0].timestamp() if times else task.started_at,
-                finished_at=times[-1].timestamp() if times else None,
+            _FRAMING.task(
+                replace(task, prompt=prompt or task.prompt),
+                session_id=path.stem,
+                name=agent_id,
+                entries=entries,
+                history=history,
+                output=output,
             )
         )
     return found
@@ -244,12 +240,6 @@ def _prompt_title(content: object) -> str:
 
 def _prompt_text(content: object) -> str:
     return content if isinstance(content, str) else '\n'.join(text(b.get('text')) for b in objects(content))
-
-
-def _source(session_id: str) -> str:
-    """The session as an opening note names it, or generically when its ID is not a plain identifier."""
-    safe_id = plain_identifier(session_id)
-    return f'Claude Code session {safe_id}' if safe_id else 'a Claude Code session'
 
 
 def _agent_path(path: Path, agent_id: str) -> Path:
@@ -497,10 +487,7 @@ def _meta(
         report = '\n'.join(
             line.removeprefix('  ') for line in match.group(2).removesuffix('</agent-message>').splitlines()
         )
-        reports[task.id] = generation = reports.get(task.id, 0) + 1
-        part: ModelRequestPart = replace(
-            replace(task, output=report.strip(), generation=generation).report(), timestamp=at
-        )
+        part: ModelRequestPart = next_task_report(task, report.strip(), reports, at=at)
     elif body or files:
         part = claude_code_meta(body, files, at=at)
     else:

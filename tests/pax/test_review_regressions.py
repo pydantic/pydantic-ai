@@ -56,7 +56,7 @@ async def test_cancelled_plugin_start_rolls_back(tmp_path: Path) -> None:
         )
     )
     with pytest.raises(asyncio.CancelledError):
-        await harness.loader.load('cancelled')
+        await harness.loader.load('cancelled', reason='enabled')
     assert harness.loader.entries()[0].loaded is None
     assert 'cancelled' not in await harness.commands.execute_async('/help')
 

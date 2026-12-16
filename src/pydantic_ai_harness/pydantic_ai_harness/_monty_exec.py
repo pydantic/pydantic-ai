@@ -203,6 +203,13 @@ def _is_positive_seconds(value: object) -> TypeIs[float]:
     return (type(value) is int or isinstance(value, float)) and 0 < value < 2.0**64
 
 
+def _required_count(key: str, value: object) -> int:
+    """`value` as a limit Monty can't disable, so `None` is rejected rather than passed through."""
+    if not _is_positive_u64(value):
+        raise UserError(f'`{key}` must be an integer of at least 1 and below 2**64')
+    return value
+
+
 def resolve_limits(
     limits: Mapping[str, object] | Literal['unlimited'] | None,
     *,
@@ -224,11 +231,9 @@ def resolve_limits(
     merged = {**defaults, **overrides}
     resolved: ResourceLimits = {}
     # An explicit `None` for memory or duration keeps reaching Monty, which reads it as no limit.
-    if 'max_suspensions' in merged:
-        max_suspensions = merged['max_suspensions']
-        if not _is_positive_u64(max_suspensions):
-            raise UserError('`max_suspensions` must be an integer of at least 1 and below 2**64')
-        resolved['max_suspensions'] = max_suspensions
+    for key in ('max_suspensions', 'max_recursion_depth'):
+        if key in merged:
+            resolved[key] = _required_count(key, merged[key])
     if 'max_duration_seconds' in merged:
         max_duration_seconds = merged['max_duration_seconds']
         if not (max_duration_seconds is None or _is_positive_seconds(max_duration_seconds)):

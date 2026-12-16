@@ -35,7 +35,7 @@ from typing import Annotated, Any, Generic, Literal
 from pydantic import Strict, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -905,7 +905,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 if call.unsafe_epoch != self._unsafe_epoch:
                     continue
                 # Consume exceptional launches before adoption raises, so a retry can run cold.
-                if call.outcome is not None and call.outcome.usage_limit_exceeded is not None:
+                if call.outcome is not None and isinstance(call.outcome.run_ending_error, UsageLimitExceeded):
                     continue
                 queue.remove(call)
                 return call

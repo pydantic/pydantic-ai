@@ -63,7 +63,7 @@ from pydantic_ai_pax.runtime.plugin_loading import (
     _Served,  # pyright: ignore[reportPrivateUsage]
     is_plain,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.conftest import no_leaked_tasks
 
@@ -1254,7 +1254,7 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(store, builtin_plugins=[p for p in STOCK_PLUGINS if p.id == 'plugin_loading']),
+        process=PaxProcess.open(store, builtin_plugins=[p for p in STOCK_PLUGINS if p.id == 'plugin_loading']),
         signals=False,
     )
     await shell.loader.load_all()

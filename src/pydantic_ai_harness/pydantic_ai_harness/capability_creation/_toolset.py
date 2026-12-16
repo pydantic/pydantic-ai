@@ -10,6 +10,7 @@ import anyio.to_thread
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._code_tools import NATIVE_IN_CODE_MODE
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore, rejected_module_file
 
@@ -51,7 +52,12 @@ class CapabilityCreationToolset(FunctionToolset[AgentDepsT]):
         self.add_function(
             self.author_capability,
             name='author_capability',
-            metadata={'code_arg_name': 'code', 'code_arg_language': 'python', AUTHORING_TOOL_METADATA_KEY: True},
+            metadata={
+                'code_arg_name': 'code',
+                'code_arg_language': 'python',
+                AUTHORING_TOOL_METADATA_KEY: True,
+                NATIVE_IN_CODE_MODE: True,
+            },
         )
         self.add_function(
             self.list_authored_capabilities,

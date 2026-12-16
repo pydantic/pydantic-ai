@@ -134,7 +134,7 @@ the fallback runs.
 ### Per-tool overrides and filtering
 
 `per_tool` replaces the global band list for named tools (file reads to `head`, logs to
-`tail`); `tool_filter` (a `ToolSelector`) scopes which tools the capability touches at all.
+`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all. `tool_filter` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent
@@ -151,7 +151,7 @@ agent = Agent(
                 'read_file': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.head))],
                 'run_shell': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.tail))],
             },
-            tool_filter=['read_file', 'run_shell', 'search'],
+            tools=['read_file', 'run_shell', 'search'],
         )
     ],
 )

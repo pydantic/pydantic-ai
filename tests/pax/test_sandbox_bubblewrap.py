@@ -24,7 +24,14 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    InstructionDeltaPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
@@ -95,7 +102,7 @@ def load(folder: Path, settings: Mapping[str, JsonValue] | None = None) -> Loade
         console=Console(file=io.StringIO()),
         settings=dict(settings or {}),
         conversation=Transcript(),
-        workspace=lambda: folder,
+        directory=lambda: folder,
         setting={PERMISSIONS_SETTING: 'auto'}.__getitem__,
     )
     return load_plugin(SandboxPlugin, host)
@@ -149,6 +156,28 @@ async def test_commands_run_in_bubblewrap_around_the_folder(folder: Path, bwrap_
     assert args[args.index('--chdir') + 1] == str(folder)
     [request] = [message for message in result.new_messages() if isinstance(message, ModelRequest)]
     assert BUBBLEWRAP_INSTRUCTIONS in (request.instructions or '')
+
+
+async def test_toggling_bubblewrap_mid_conversation_appends_its_instructions(
+    folder: Path, bwrap_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The instructions the conversation started with stay put; the bubblewrap sentence is appended, then withdrawn."""
+    loaded = load(folder)
+    session, _ = session_over(loaded, folder)
+    first = await session.prompt('go')
+    plugin = plugin_of(loaded)
+    monkeypatch.setattr(plugin, 'bubblewrap', lambda: True)
+    second = await session.prompt('again')
+    monkeypatch.setattr(plugin, 'bubblewrap', lambda: False)
+    third = await session.prompt('once more')
+
+    results = (first, second, third)
+    requests = [m for result in results for m in result.new_messages() if isinstance(m, ModelRequest)]
+    assert requests[0].instructions == requests[1].instructions == requests[2].instructions
+    deltas = [
+        [part.content for part in request.parts if isinstance(part, InstructionDeltaPart)] for request in requests[1:]
+    ]
+    assert deltas == [[BUBBLEWRAP_INSTRUCTIONS], [None]]
 
 
 async def test_a_capability_function_beside_it_keeps_the_folder_wrapped(folder: Path, bwrap_log: Path) -> None:
@@ -212,7 +241,7 @@ async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
     """Bubblewrap leaves the agent's own wrapper as it is, grouped or not, rather than wrap its workspace again."""
     probe = Probe()
     own = LocalWorkspace[None](folder)
-    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, network=False)
+    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, allow_internet_access=False)
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[sandboxed])
     loaded = load(folder, {'bubblewrap': True})
     session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
@@ -358,13 +387,13 @@ async def test_shell_lines_run_in_bubblewrap(
     assert f'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n{folder}\nDone (' in text
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
-    assert saved_prompts(shell) == [
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ pwd -P',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ touch made',
-    ]
+    assert saved_prompts(shell) == [], 'no unframed preamble'
     outputs = saved_shell_outputs(shell)
+    assert [part.command for part in outputs] == [
+        'pwd -P',
+        'echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
+        'touch made',
+    ]
     assert all(part.source.authority == 'none' for part in outputs)
     assert [part.content for part in outputs] == [
         f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
@@ -618,7 +647,7 @@ def test_what_this_machine_lacks(
 
 
 def sandbox_loader(store: SettingsStore, commands: Commands, folder: Path) -> PluginLoader[None]:
-    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     return PluginLoader[None](
         store=store,
         console=Console(file=io.StringIO()),
@@ -729,7 +758,7 @@ async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, mon
 async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     plugins = sandbox_loader(store, Commands(), folder)
-    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     try:
         await plugins.load_all()
         for saved, expected in (
@@ -747,7 +776,7 @@ async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, 
 async def test_a_build_without_the_feature_uses_the_default(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     store.save_plugin(
-        next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox').model_copy(
+        next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace').model_copy(
             update={'settings': {'bubblewrap': True}}
         ),
         requires={'bubblewrap': frozenset({'sandbox-bubblewrap'})},

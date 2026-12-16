@@ -151,7 +151,7 @@ agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[container, Co
 
 The mount is writable, so the agent's edits land in your project while the rest of your files stay out of reach. With no network, the image needs your test dependencies already installed: build one from your project instead of using `python:3.13-slim` as is.
 
-Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), [boxd](harness/boxd-sandbox.md), [Render](harness/render-sandbox.md), [Kubernetes](harness/kubernetes-sandbox.md), or [OpenSandbox](harness/opensandbox-sandbox.md). For isolation without leaving your machine, local micro-VMs such as [smol](harness/smol-sandbox.md) and [BoxLite](harness/boxlite-sandbox.md) work the same way:
+Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), [boxd](harness/boxd-sandbox.md), [Render](harness/render-sandboxes.md), [Kubernetes](harness/kubernetes-sandbox.md), or [OpenSandbox](harness/opensandbox-sandbox.md). For isolation without leaving your machine, local micro-VMs such as [smol](harness/smol-sandbox.md) and [BoxLite](harness/boxlite-sandbox.md) work the same way:
 
 <!-- test="skip": needs Modal credentials and network access -->
 ```python {test="skip"}

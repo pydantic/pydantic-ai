@@ -14,10 +14,12 @@ from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any, Literal, TypeAlias
 
+import anyio
 from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
-from pydantic_ai._framing import neutralize_tags
+from pydantic_ai import AgentRunResult
+from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequestPart,
@@ -34,7 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -44,7 +46,7 @@ SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str,
 
 # The `<` of every opening or closing `tool_call` or `conversation` tag, the two blocks this prompt is
 # built from. Pydantic AI's own framing tags (`<system>` and the rest) are neutralized by
-# `pydantic_ai._framing.neutralize_tags`, which doesn't know these two. Backslashes before the slash count,
+# `pydantic_ai.framing.neutralize_tags`, which doesn't know these two. Backslashes before the slash count,
 # since the arguments are JSON, where `\/` is a standard escape for `/`. For the same reason a tag name
 # followed by `"` or `\` counts as cut off: in JSON that is the end of the string or the start of an
 # escape such as `\n`, either of which a reader may take as the tag's end.
@@ -142,7 +144,7 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
                 text = user_prompt_text(part)
                 if text:
                     lines.append(_render_entry(f'user: {text}'))
-            elif (line := _part_line(part)) is not None:
+            elif (line := _transcript_line(part)) is not None:
                 lines.append(_render_entry(line))
     return '\n'.join(lines)
 
@@ -180,6 +182,14 @@ def _part_line(part: ModelRequestPart | ModelResponsePart) -> str | None:
     if isinstance(part, SpeechPart) and part.transcript:
         return f'{part.speaker}: {part.transcript}'
     return None
+
+
+def _transcript_line(part: ModelRequestPart | ModelResponsePart) -> str | None:
+    """`_part_line`, with a delegating agent's message labeled as its own."""
+    if is_parent_message(part):
+        # Labeled as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+        return f'delegating agent: {part.content}' if part.content else None
+    return _part_line(part)
 
 
 def claim_request(ctx: RunContext[Any]) -> None:
@@ -233,15 +243,34 @@ def judge_span(
     return ctx.tracer.start_as_current_span(name, attributes=attributes)
 
 
+async def run_within(
+    timeout: float | None, run: Callable[[], Awaitable[AgentRunResult[JudgeAnswer]]]
+) -> tuple[JudgeAnswer | None, float | None]:
+    """Run a judge request under `timeout` seconds and return its answer and confidence.
+
+    An expired deadline is returned as `(None, None)`, not raised: inside a durable operation an exception is a
+    failed attempt that the engine may retry, each retry with a fresh deadline, where a returned value is
+    recorded once and reused on replay. Only this deadline is absorbed, so any other `TimeoutError`, such as
+    the model request's own, still raises.
+    """
+    result: AgentRunResult[JudgeAnswer] | None = None
+    with anyio.move_on_after(timeout):
+        result = await run()
+    if result is None:
+        return None, None
+    return result.output, reported_confidence(result.response.provider_details)
+
+
 async def ask_claimed(
     ctx: RunContext[Any],
     span: Span,
     prefix: str,
-    ask: Callable[[], Awaitable[tuple[JudgeAnswer, float | None]]],
+    ask: Callable[[], Awaitable[tuple[JudgeAnswer | None, float | None]]],
 ) -> tuple[JudgeAnswer | None, float | None]:
     """Await `ask` under a `claim_request` claim and record its outcome on `span`.
 
-    Returns the answer and confidence, or `(None, None)` when the claim or the model failed.
+    Returns the answer and confidence, or `(None, None)` when the claim or the model failed or the judgement's
+    deadline passed. `ask` reports a passed deadline as an answer of `None`.
     """
     try:
         claim_request(ctx)
@@ -255,5 +284,9 @@ async def ask_claimed(
             span.set_attribute(f'{prefix}.error.type', type(error).__name__)
         return None, None
     if span.is_recording():
-        span.set_attribute(f'{prefix}.model_result', answer)
+        if answer is None:
+            span.set_attribute(f'{prefix}.model_result', 'error')
+            span.set_attribute(f'{prefix}.error.type', TimeoutError.__name__)
+        else:
+            span.set_attribute(f'{prefix}.model_result', answer)
     return answer, confidence

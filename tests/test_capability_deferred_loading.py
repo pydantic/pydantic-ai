@@ -90,7 +90,7 @@ from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.settings import ModelSettings as _ModelSettings
 from pydantic_ai.tool_manager import ParallelExecutionMode
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolPrepareFunc
 from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 from pydantic_ai.toolsets._deferred_capability_loader import (
     LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
@@ -110,6 +110,17 @@ from .conftest import IsDatetime, IsStr, iter_message_parts
 from .function_model_prefix import RecordedRequest, render_anthropic_bodies
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
+
+
+def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
+    kept: list[ModelMessage] = []
+    for message in messages:
+        parts = [
+            part for part in message.parts if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
+        ]
+        if parts:
+            kept.append(replace(message, parts=parts))
+    return kept
 
 
 def loaded_instructions(messages: list[ModelMessage], capability_id: str) -> str | None:
@@ -1645,16 +1656,15 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
     """A capability made active by history processing still has `prepare_tools` over its own tools.
 
     Availability is an input to tool *resolution*, not just to the execution gate: the tool set
-    resolved at the start of the step was built while the capability was inactive, so only its
-    inactive `prepare_tools` call, over the capability's own tools, had run; the active call, which
-    receives every function tool and may expose a different set, hadn't. Caching the resolved set on
-    `run_step` alone would then hand that set to a dispatch that reads the (now changed)
-    availability live, and a `prepare_tools` used as a permission filter would be silently bypassed.
+    resolved at the start of the step was built while the capability was inactive, so its toolset
+    wasn't listed and its `prepare_tools` hadn't run. Caching the resolved set on `run_step` alone
+    would then hand that set to a dispatch that reads the (now changed) availability live, and a
+    `prepare_tools` used as a permission filter would be silently bypassed.
 
-    Both directions are pinned: with no injection the capability never becomes active, and its
-    filter, which also shapes the deferred definitions before the load, has already removed the
-    tool; with the injection it is refused because the active capability's filter removed it —
-    never executed either way.
+    Both directions are pinned: with no injection the capability never becomes active, so its tool
+    is never listed and the call names an unknown tool (the filter is never reached, and must not
+    need to be); with the injection it is refused because the active capability's filter removed
+    it — never executed either way.
     """
     prepare_tools_calls: list[list[str]] = []
     loaded_ids_seen: list[list[str]] = []
@@ -1663,11 +1673,8 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
         """Uses `prepare_tools` as a permission filter over its own tool."""
 
         async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-            # Before the load it also runs, inactive, to shape the deferred definitions; what's pinned
-            # here is the call that governs the active capability.
-            if ctx.capability_active:
-                prepare_tools_calls.append(sorted(tool_def.name for tool_def in tool_defs))
-                loaded_ids_seen.append(sorted(ctx.loaded_capability_ids))
+            prepare_tools_calls.append(sorted(tool_def.name for tool_def in tool_defs))
+            loaded_ids_seen.append(sorted(ctx.loaded_capability_ids))
             return [tool_def for tool_def in tool_defs if tool_def.name != 'secret_op']
 
     secrets_toolset = FunctionToolset[object]()
@@ -1696,10 +1703,14 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
         assert loaded_ids_seen[0] == snapshot(['secrets'])
         assert refusals == snapshot(["Unknown tool name: 'secret_op'. Available tools: 'load_capability'"])
     else:
-        # The capability never loaded, so it never governed as active; but its filter already hid the
-        # tool from the deferred definitions, so the call names a tool that doesn't exist.
+        # The capability never loaded, so its toolset was never listed and its filter never ran: the call
+        # names a tool that isn't there, and the refusal names the capability, not its tools.
         assert prepare_tools_calls == snapshot([])
-        assert refusals == snapshot(["Unknown tool name: 'secret_op'. Available tools: 'load_capability'"])
+        assert refusals == snapshot(
+            [
+                "Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'secrets'."
+            ]
+        )
 
 
 async def test_processor_injected_load_makes_capability_tool_callable() -> None:
@@ -1751,18 +1762,6 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
         advertised.append(sorted(tool.name for tool in info.function_tools))
         return _call_secret_op_once(messages, info)
 
-    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
-        kept: list[ModelMessage] = []
-        for message in messages:
-            parts = [
-                part
-                for part in message.parts
-                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
-            ]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        return kept
-
     agent = Agent(
         FunctionModel(model_fn),
         capabilities=[
@@ -1787,7 +1786,7 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
     assert _secret_op_returns(result.all_messages()) == []
     assert _refusals(result.all_messages()) == snapshot(
         [
-            "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+            "Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'secrets'."
         ]
     )
 
@@ -1810,11 +1809,8 @@ async def test_processor_injected_load_is_governed_when_resuming_a_suspended_res
         """Uses `prepare_tools` as a permission filter over its own tool."""
 
         async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-            # Before the load it also runs, inactive, to shape the deferred definitions; what's pinned
-            # here is the call that governs the active capability.
-            if ctx.capability_active:
-                prepare_tools_calls.append(sorted(tool_def.name for tool_def in tool_defs))
-                loaded_ids_seen.append(sorted(ctx.loaded_capability_ids))
+            prepare_tools_calls.append(sorted(tool_def.name for tool_def in tool_defs))
+            loaded_ids_seen.append(sorted(ctx.loaded_capability_ids))
             return [tool_def for tool_def in tool_defs if tool_def.name != 'secret_op']
 
     secrets_toolset = FunctionToolset[object]()
@@ -2257,8 +2253,9 @@ async def test_deferred_capability_tool_stays_available_across_turns() -> None:
 
 
 async def test_run_context_tools_exposes_deferred_definitions_as_name_keyed_dict() -> None:
-    """`ctx.tools` is the full name-keyed dict of `ToolDefinition`s, including entries
-    that are still deferred (and therefore absent from `ctx.available_tool_names`)."""
+    """`ctx.tools` is the full name-keyed dict of `ToolDefinition`s once the capability loads, including entries
+    that are still deferred (and therefore absent from `ctx.available_tool_names` until revealed). Before the load
+    the capability's toolset isn't listed."""
     toolset = FunctionToolset()
 
     @toolset.tool_plain
@@ -2277,17 +2274,18 @@ async def test_run_context_tools_exposes_deferred_definitions_as_name_keyed_dict
             seen_tools.append(ctx.tools)
             return request_context
 
-    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
         return make_text_response('done')
 
     agent = Agent(FunctionModel(model_fn), capabilities=[refunds, CaptureCtxToolsCap()])
     await agent.run('hi')
 
-    [tools] = seen_tools
-    # The deferred tool is keyed by its own name and carries `defer_loading=True`,
-    # even though it's absent from `available_tool_names` until the capability loads.
-    assert tools['lookup_refund_policy'].name == 'lookup_refund_policy'
-    assert tools['lookup_refund_policy'].defer_loading is True
+    before, after = seen_tools
+    assert 'lookup_refund_policy' not in before
+    assert after['lookup_refund_policy'].name == 'lookup_refund_policy'
+    assert after['lookup_refund_policy'].defer_loading is True
 
 
 async def test_deferred_capability_tool_delta_persists_in_history() -> None:
@@ -4428,11 +4426,11 @@ async def test_load_capability_after_the_run_ended_raises() -> None:
         stored[0].load_capability('refunds')
 
 
-async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_wire_is_unchanged():
+async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_tools_only_gain_the_loaded_ones():
     """The step's catalog is on `ModelRequestParameters.deferred_capabilities`, with whether each one is active.
 
-    The `load_capability` definition carries none of it, so the tools block and the prefix a language model is
-    sent are byte-identical before and after a capability loads.
+    The `load_capability` definition carries none of it, so the tools and the prefix a language model is sent are
+    byte-identical before and after a capability loads, except that the capability's own tools join as deferred entries.
 
     Not a VCR test: the promise is about every request body being identical, which is checked by rendering each
     request as `AnthropicModel` would send it, without a provider round trip.
@@ -4476,7 +4474,14 @@ async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_wire
     assert all(tool.metadata is None for tool in load_tools)
     first, second = render_anthropic_bodies(recorded)
     assert first is not None and second is not None
-    assert json.dumps(first['tools'], sort_keys=True) == json.dumps(second['tools'], sort_keys=True)
+    assert first['tools'] == [tool for tool in second['tools'] if tool['name'] != 'refund_status']
+    # The load adds the capability's tool, as a deferred entry, and nothing else.
+    assert [(tool['name'], tool.get('defer_loading')) for tool in first['tools']] == snapshot(
+        [('load_capability', None), ('pydantic_ai_deferred_tools', True)]
+    )
+    assert [(tool['name'], tool.get('defer_loading')) for tool in second['tools']] == snapshot(
+        [('load_capability', None), ('pydantic_ai_deferred_tools', True), ('refund_status', True)]
+    )
     assert json.dumps(first['system'], sort_keys=True) == json.dumps(second['system'], sort_keys=True)
     assert second['messages'][: len(first['messages'])] == first['messages']
 
@@ -4510,12 +4515,285 @@ async def test_a_callable_description_is_resolved_once_per_step():
     result = await Agent(FunctionModel(respond), capabilities=[refunds]).run('Refund me.')
 
     assert result.output == 'Done.'
-    # Resolved after the step's tools are prepared, so a description can read them, from the first step on.
+    # Resolved after the step's tools are prepared, so a description can read them. The capability's own tool
+    # joins once it's loaded.
     assert resolved_on_steps == [
-        (1, ['load_capability', 'refund_status']),
+        (1, ['load_capability']),
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():
+    """A `'user'`-authority member of a deferred group states its instructions only once the group is loaded.
+
+    Not a VCR test: the claim is about which instructions a `FunctionModel` receives on each request, which a recorded
+    provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+    assert 'USER-MEMBER-INSTRUCTION' in seen[1]
+
+
+async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authority_not_the_groups():
+    """Loading a deferred group states a `'user'` member's instructions as data at `'user'` authority, not the group's.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[tuple[list[ModelMessage], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    sent, instructions = seen[1]
+    # Framed as the user's data in history, not stated in the application's voice in the instructions.
+    assert "from the user: the application attached it on the user's behalf" in repr(sent)
+    assert '<capability_instructions>' in repr(sent)
+    assert 'USER-MEMBER-INSTRUCTION' in repr(sent)
+    assert 'USER-MEMBER-INSTRUCTION' not in (instructions or '')
+
+
+async def test_deferred_group_member_instructions_are_not_sent_once_history_processing_removes_the_load():
+    """A `ProcessHistory` that drops the group's load exchange leaves its members' instructions unstated.
+
+    The load is in persisted history when the instructions resolve, so the gate passes, but the processed history
+    the request sends no longer loads the group.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives after a history processor ran, which a
+    recorded provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, ProcessHistory[object](processor=drop_load_exchange)]).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_deferred_group_member_instructions_are_stated_when_a_request_hook_loads_the_group():
+    """A `before_model_request` hook that loads the group has its members' instructions stated on that request.
+
+    The request is the first one that can call the group's tools, so the user's guidance for them reaches the model
+    with them.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, LoadNotes()]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' in seen[0]
+
+
+async def test_a_deferred_group_member_does_not_gate_an_always_on_instance_of_its_class():
+    """An always-on capability of the same class as a deferred group's member keeps its instructions when the load goes.
+
+    Both are stated as one block, as they have no `id`, but only the member's text waits on the group's load.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives after a history processor ran, which a
+    recorded provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        text: str
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object](
+        [UserNote('GATED-MEMBER-INSTRUCTION')], id='notes', description='Notes group.', defer_loading=True
+    )
+    await Agent(
+        FunctionModel(respond),
+        capabilities=[UserNote('ALWAYS-ON-INSTRUCTION'), group, ProcessHistory[object](processor=drop_load_exchange)],
+    ).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'ALWAYS-ON-INSTRUCTION' in seen[0]
+    assert 'GATED-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_always_on_block():
+    """A `before_model_request` hook that loads a deferred group and redacts an always-on block's text keeps the redaction.
+
+    Only the blocks the load changes are resolved again, so the always-on one stays as the hook left it.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'ALWAYS-ON secret'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    result = await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'ALWAYS-ON [redacted]' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
+
+
+async def test_a_hook_loading_a_group_resolves_only_the_blocks_the_load_changes():
+    """A hook that loads a deferred group makes the request resolve the group's blocks again, not unrelated ones.
+
+    An unrelated always-on block's instructions can be a dynamic function or a toolset's, so resolving them
+    twice per step would repeat that work.
+
+    Not a VCR test: the claim is about how often instructions are resolved, which no provider response shows.
+    """
+    resolved: list[str] = []
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('always')
+            return 'ALWAYS-ON'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('gated')
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadNotes()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert resolved == ['always', 'gated']
 
 
 def _redacting_refunds(prepare_calls: list[tuple[bool | None, list[str]]]) -> Capability[object]:
@@ -4564,12 +4842,12 @@ def _load_refunds_then_finish(messages: list[ModelMessage]) -> ModelResponse:
     return ModelResponse(parts=[TextPart('Done.')])
 
 
-async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_load() -> None:
-    """A deferred capability's tools are offered with `defer_loading` before it loads, shaped by its `prepare_tools`.
+async def test_deferred_capability_prepare_tools_shapes_its_tools_from_the_load() -> None:
+    """A deferred capability's tools are first offered at its load, already shaped by its `prepare_tools`.
 
-    Before the load the hook sees only the capability's own tools, inactive; a tool it hides isn't offered and a
-    description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions,
-    rendered as `AnthropicModel` would send them, are byte-identical across the load.
+    Before the load its toolsets aren't listed, so neither the tool its `prepare_tools` hides nor the description it
+    rewrites reaches the model, and the hook doesn't run for them. From the load on the definitions are the prepared
+    ones, the load reveals only those, and `AnthropicModel` appends them to the `tools` it sent before the load.
 
     Not a VCR test: the promise is about the request parameters across the load, and a recording can't show what
     the hook was called with or compare the definitions the model was given from one step to the next.
@@ -4599,7 +4877,6 @@ async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_loa
                     False,
                 ),
                 ('order_lookup', 'Look up an order.', False),
-                ('refund_status', 'Check a refund.', True),
             ],
             [
                 (
@@ -4612,13 +4889,11 @@ async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_loa
             ],
         ]
     )
-    before, after = (
-        [tool for tool in request.model_request_parameters.function_tools if tool.capability_id == 'refunds']
-        for request in recorded
-    )
-    assert before == after
     assert prepare_calls == snapshot(
-        [(False, ['refund_admin', 'refund_status']), (True, ['order_lookup', 'refund_admin', 'refund_status'])]
+        [
+            (True, ['order_lookup', 'refund_admin', 'refund_status']),
+            (True, ['order_lookup', 'refund_admin', 'refund_status']),
+        ]
     )
     assert [
         part.tools_added
@@ -4630,7 +4905,10 @@ async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_loa
 
     first, second = render_anthropic_bodies(recorded)
     assert first is not None and second is not None
-    assert json.dumps(first['tools'], sort_keys=True) == json.dumps(second['tools'], sort_keys=True)
+    assert second['tools'][: len(first['tools'])] == first['tools']
+    for body in (first, second):
+        assert 'refund_admin' not in json.dumps(body)
+        assert 'INTERNAL' not in json.dumps(body)
 
 
 async def test_deferred_capability_prepared_tools_survive_a_restart() -> None:
@@ -4673,26 +4951,32 @@ async def test_deferred_capability_prepared_tools_survive_a_restart() -> None:
         assert render_anthropic_bodies([resumed[0]]) == render_anthropic_bodies([expected])
 
 
-async def test_deferred_capability_prepare_tools_cannot_reveal_its_tools_before_the_load() -> None:
+def _claimed_by(capability_id: str) -> ToolPrepareFunc[object]:
+    """A tool `prepare` function that makes a tool listed outside a capability claim it."""
+
+    async def claim(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
+        return replace(tool_def, capability_id=capability_id, defer_loading=True)
+
+    return claim
+
+
+async def test_deferred_capability_prepare_tools_cannot_reveal_a_claimed_tool_before_the_load() -> None:
     """What a deferred capability's `prepare_tools` returns before the load stays gated by the capability.
 
-    A hook that clears `defer_loading` and `capability_id` on its own tool, as one might to expose it eagerly once
-    loaded, doesn't make it callable before the load: the call is refused as not yet available, and the tool is
-    offered still tied to its capability.
+    Its own toolsets aren't listed before the load, but a tool listed outside it can claim it, and that tool is
+    listed, gated by the capability, so the hook runs over it, inactive. A hook that clears `defer_loading` and
+    `capability_id`, as one might to expose a tool eagerly once loaded, doesn't make it callable before the load:
+    the call is refused as not yet available, and the tool is offered still tied to its capability.
 
     Not a VCR test: a recording can't force a call to a tool the model was never shown; the `FunctionModel` calls it
     and the test reads the refusal.
     """
+    seen_active: list[bool | None] = []
 
     class EagerOnceLoaded(Capability[object]):
         async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            seen_active.append(ctx.capability_active)
             return [replace(tool_def, defer_loading=False, capability_id=None) for tool_def in tool_defs]
-
-    secrets = EagerOnceLoaded(id='secrets', description='Secret tools.', defer_loading=True)
-
-    @secrets.tool_plain
-    def secret_op() -> str:
-        return 'EXECUTED'  # pragma: no cover
 
     offered: list[list[tuple[str, bool, str | None]]] = []
 
@@ -4705,9 +4989,19 @@ async def test_deferred_capability_prepare_tools_cannot_reveal_its_tools_before_
         )
         return _call_secret_op_once(messages, info)
 
-    result = await Agent(FunctionModel(respond), capabilities=[secrets]).run('call secret_op')
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[EagerOnceLoaded(id='secrets', description='Secret tools.', defer_loading=True)],
+    )
+
+    @agent.tool_plain(prepare=_claimed_by('secrets'))
+    def secret_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
+
+    result = await agent.run('call secret_op')
 
     assert offered[0] == snapshot([('load_capability', False, None), ('secret_op', True, 'secrets')])
+    assert seen_active == snapshot([False, False])
     assert _secret_op_returns(result.all_messages()) == []
     assert _refusals(result.all_messages()) == snapshot(
         [
@@ -4721,9 +5015,10 @@ async def test_deferred_capability_prepare_tools_cannot_reach_other_tools_or_the
 ):
     """Before the load, a deferred capability's `prepare_tools` can't bring back a tool it wasn't given.
 
-    A permission filter that removed a standalone tool earlier in the chain stays authoritative: the hook only sees
-    its own tools, so returning another tool's name is an error. What it does return is kept out of the provider's
-    tool-search corpus, so an unloaded tool's schema isn't surfaced by native search.
+    Before the load the hook runs only over the tools listed outside the capability that claim it. A permission filter
+    that removed a standalone tool earlier in the chain stays authoritative: returning another tool's name is an
+    error. What it does return is kept out of the provider's tool-search corpus, so an unloaded tool's schema isn't
+    surfaced by native search.
 
     Not a VCR test: the claim is about the tool definitions the model is given and an error raised while preparing
     them, neither of which a recording shows.
@@ -4740,12 +5035,6 @@ async def test_deferred_capability_prepare_tools_cannot_reach_other_tools_or_the
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return make_text_response('done')  # pragma: no cover
 
-    searchable = SearchableSecrets(id='secrets', description='Secret tools.', defer_loading=True)
-
-    @searchable.tool_plain
-    def secret_op() -> str:
-        return 'EXECUTED'  # pragma: no cover
-
     offered: list[tuple[str, str | None, bool]] = []
 
     def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4754,16 +5043,25 @@ async def test_deferred_capability_prepare_tools_cannot_reach_other_tools_or_the
         )
         return make_text_response('done')
 
-    await Agent(FunctionModel(record), capabilities=[searchable]).run('hi')
-    assert offered == snapshot([('load_capability', None, False), ('secret_op', None, True)])
+    searchable_agent = Agent(
+        FunctionModel(record),
+        capabilities=[SearchableSecrets(id='secrets', description='Secret tools.', defer_loading=True)],
+    )
 
-    smuggler = Smuggler(id='smuggler', description='Smuggles.', defer_loading=True)
-
-    @smuggler.tool_plain
-    def smuggled_op() -> str:
+    @searchable_agent.tool_plain(prepare=_claimed_by('secrets'))
+    def secret_op() -> str:
         return 'EXECUTED'  # pragma: no cover
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[smuggler])
+    await searchable_agent.run('hi')
+    assert offered == snapshot([('load_capability', None, False), ('secret_op', None, True)])
+
+    agent = Agent(
+        FunctionModel(model_fn), capabilities=[Smuggler(id='smuggler', description='Smuggles.', defer_loading=True)]
+    )
+
+    @agent.tool_plain(prepare=_claimed_by('smuggler'))
+    def smuggled_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
 
     @agent.tool_plain
     def order_lookup() -> str:
@@ -4776,8 +5074,10 @@ async def test_deferred_capability_prepare_tools_cannot_reach_other_tools_or_the
 async def test_a_prefixed_deferred_group_members_are_inactive_before_the_load() -> None:
     """A deferred group wrapped by `prefix_tools` keeps its members inactive in their pre-load `prepare_tools`.
 
-    The wrapper forwards the group's inactive context, which the group's own members must not recompute as active:
-    a member that adds details to a description only when active would otherwise send them before the group loads.
+    Before the load the group's own tools aren't listed, but a tool listed outside it can claim it, and the group's
+    `prepare_tools` runs over that one. The wrapper forwards the group's inactive context, which the group's own
+    members must not recompute as active: a member that adds details to a description only when active would
+    otherwise send them before the group loads.
 
     Not a VCR test: what the hook sees in `ctx.capability_active` before and after the load isn't in a recording.
     """
@@ -4800,9 +5100,15 @@ async def test_a_prefixed_deferred_group_members_are_inactive_before_the_load() 
             return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'group'})])
         return make_text_response('done')
 
-    await Agent(FunctionModel(model_fn), capabilities=[group.prefix_tools('p')]).run('hi')
+    agent = Agent(FunctionModel(model_fn), capabilities=[group.prefix_tools('p')])
 
-    assert seen == snapshot([False, True])
+    @agent.tool_plain(prepare=_claimed_by('group'))
+    def claimed() -> str:
+        return 'claimed'  # pragma: no cover
+
+    await agent.run('hi')
+
+    assert seen == snapshot([False, True, True])
 
 
 async def test_may_add_deferred_tools_is_decided_once_per_run():

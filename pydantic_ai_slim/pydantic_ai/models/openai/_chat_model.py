@@ -52,7 +52,13 @@ from ..._utils import (
     number_to_datetime,
 )
 from ..._warnings import alias_deprecated_hooks
-from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
+from ...exceptions import (
+    ModelEmptyResponseError,
+    ModelInvalidResponseError,
+    ModelRequestRejectedError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ...messages import (
     AudioUrl,
     BinaryContent,
@@ -418,8 +424,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         """
         _profile = super().profile
         if (provider := self.provider) is not None and is_azure(provider.client, provider.name):
-            user = self._profile
-            if user is None or (not callable(user) and 'openai_chat_supports_document_input' not in user):
+            if not self._user_profile_sets('openai_chat_supports_document_input'):
                 _profile = merge_profile(_profile, OpenAIModelProfile(openai_chat_supports_document_input=False))
         if not _profile.get('openai_chat_supports_document_input', True):
             # Without a `file` content part, a text document is still inlined into the prompt as text,
@@ -429,6 +434,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 _profile,
                 ModelProfile(supported_document_media_types=document_media_types & TEXT_DOCUMENT_MEDIA_TYPES),
             )
+        if not _profile.get('openai_chat_supports_multiple_system_messages', True) and not self._user_profile_sets(
+            'supports_inline_system_prompts'
+        ):
+            # Chat templates like Qwen's accept a `system` message only at index 0, so a mid-conversation one is
+            # rejected too: https://github.com/pydantic/pydantic-ai/issues/9246
+            _profile = merge_profile(_profile, ModelProfile(supports_inline_system_prompts=False))
         if not self._supports_web_search(_profile):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
@@ -439,6 +450,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             # generation tool, which OpenAI's Chat Completions doesn't offer.
             _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
         return cast(OpenAIModelProfile, _profile)
+
+    def _user_profile_sets(self, key: str) -> bool:
+        """Whether the `profile=` passed in sets `key`; a callable one counts as setting everything."""
+        user = self._profile
+        return user is not None and (callable(user) or key in user)
 
     def _supports_web_search(self, profile: ModelProfile) -> bool:
         """Whether the model sends `WebSearchTool`, given its resolved profile.
@@ -1573,7 +1589,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 type='file',
             )
         elif item.is_video:
-            raise NotImplementedError('VideoUrl is not supported in OpenAI Chat Completions user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', 'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+            )
         else:  # pragma: no cover
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
@@ -1635,7 +1653,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     async def _map_video_url_item(self, item: VideoUrl) -> ChatCompletionContentPartParam:
         """Map a VideoUrl to a chat completion content part."""
-        raise NotImplementedError('VideoUrl is not supported in OpenAI Chat Completions user prompts')
+        raise _FeatureUnsupportedNotImplementedError(
+            self.model_name, 'video_input', 'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+        )
 
     async def _map_content_item(
         self,

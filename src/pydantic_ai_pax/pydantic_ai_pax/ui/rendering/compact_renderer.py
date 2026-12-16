@@ -216,7 +216,7 @@ class CompactStreamRenderer(StreamRenderer):
         """Move an open provisional text part to the console's new output without losing its buffered text."""
         index, thinking, buffer = self._index, self._thinking, self._buffer
         continuation = markdown.continuation()
-        self._buffer = ''
+        self._carry_buffer()
         await self._drain()
         self._index, self._thinking = index, thinking
         if buffer and self._provisional_texts and (tail := self._provisional_texts[-1].text).endswith(buffer):

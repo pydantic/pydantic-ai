@@ -1,15 +1,14 @@
 from __future__ import annotations as _annotations
 
-import os
 import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TypeAlias, overload
 
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
@@ -28,7 +27,7 @@ from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
-from .._json_schema_keywords import Subschema, iter_subschemas
+from .._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas
 from .._utils import is_str_dict
 from ..exceptions import UserError
 
@@ -182,6 +181,8 @@ def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> Anth
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
     """Provider for Anthropic API."""
 
+    credential_env_vars = ('ANTHROPIC_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'anthropic'
@@ -308,7 +309,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             assert api_key is None, 'Cannot provide both `anthropic_client` and `api_key`'
             self._client = anthropic_client
         else:
-            api_key = api_key or os.getenv('ANTHROPIC_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise missing_api_key_error(
                     'Set the `ANTHROPIC_API_KEY` environment variable or pass it via `AnthropicProvider(api_key=...)`'
@@ -325,6 +326,75 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
         assert isinstance(http_client, httpx2.AsyncClient)
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage]
+
+
+def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name_map: bool = False) -> set[str]:
+    """The schema keywords whose information `after` lost from `before`.
+
+    Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
+    1.15.0 and 2.21.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its
+    siblings, 2.x drops a `type` beside a primitive `enum` or `const`, and unsupported keywords fold into the
+    description. Compare against that file when an SDK bump changes them.
+
+    `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
+    `properties`.
+    """
+    if isinstance(before, dict):
+        return {keyword} if not isinstance(after, dict) else _removed_dict_keywords(before, after, keyword, name_map)
+    if isinstance(before, list):
+        return {keyword} if not isinstance(after, list) else _removed_list_keywords(before, after, keyword)
+    return set() if before == after else {keyword}
+
+
+_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'description', 'examples', 'discriminator'})
+"""Keywords whose loss isn't a lost constraint.
+
+`default`, `deprecated`, `description`, `examples` and `discriminator` annotate a schema without restricting what
+validates against it. The SDK drops the `description` beside a `$ref`.
+"""
+
+
+def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: dict[str, JsonValue]) -> bool:
+    """Whether the SDK's removal of `key` from the schema `before`, which became `after`, loses no constraint."""
+    return (
+        key in _NON_CONSTRAINT_KEYWORDS
+        # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
+        # about a `dict` field's own.
+        or (key == 'additionalProperties' and before.get('type') == 'object')
+        # From SDK 2.x, `type` beside a primitive `enum` or `const` is dropped: the literals already restrict it.
+        or (key == 'type' and ('enum' in after or 'const' in after))
+    )
+
+
+def _removed_dict_keywords(
+    before: dict[str, JsonValue], after: dict[str, JsonValue], keyword: str, name_map: bool
+) -> set[str]:
+    removed: set[str] = set()
+    for key, value in before.items():
+        # In a map of names to schemas, these are a property or definition name, and its schema still counts.
+        if not name_map and _is_unconstraining_keyword(key, before, after):
+            continue
+        child_keyword = keyword if name_map else key
+        # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.
+        remapped = key == 'oneOf' and 'anyOf' not in before and 'anyOf' in after and not name_map
+        after_key = 'anyOf' if remapped else key
+        if after_key in after:
+            child_name_map = not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
+            removed |= _removed_keywords(value, after[after_key], child_keyword, name_map=child_name_map)
+        else:
+            removed.add(child_keyword)
+    return removed
+
+
+def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyword: str) -> set[str]:
+    if len(before) > len(after):
+        return {keyword}
+    removed: set[str] = set()
+    # `transform_schema()` keeps list order, so each item is compared with the one at its own position. A client can
+    # submit a list of any length, so the comparison stays linear.
+    for before_item, after_item in zip(before, after):
+        removed |= _removed_keywords(before_item, after_item, keyword)
+    return removed
 
 
 @dataclass(init=False)
@@ -355,6 +425,9 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes title and $schema fields
     """
 
+    _lost_keywords: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
+    """The schema keywords whose information `transform_schema()` removed in the last `strict=True` walk, sorted."""
+
     def walk(self) -> JsonSchema:
         schema = super().walk()
 
@@ -369,7 +442,9 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if self.strict is True:
             from anthropic import transform_schema
 
-            return transform_schema(schema)
+            transformed_schema = transform_schema(schema)
+            self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
+            return transformed_schema
         else:
             return schema
 
@@ -461,7 +536,9 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
                     trial.walk()
                 finally:
                     _COUNTING_STRICT_SCHEMAS.reset(token)
-                return final.walk()
+                transformed = final.walk()
+                self._lost_keywords = final._lost_keywords
+                return transformed
 
         return super().walk()
 

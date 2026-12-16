@@ -934,31 +934,36 @@ async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oi
     await git_diff.try_git(root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, isolated=True)
 
 
-async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
-    """Delete `conversation_id`'s saved review checkpoint ref, skipping Git when no ref exists."""
+async def delete_checkpoint(folder: Path, conversation_id: str) -> None:
+    """Delete `conversation_id`'s review checkpoint ref from `folder`'s repository, skipping Git when no ref exists.
+
+    `folder` is a checkout or its repository's `.git` directory.
+    """
     ref_name = checkpoint_ref(conversation_id)
-    if not await to_thread.run_sync(_may_have_checkpoint_ref, workspace, ref_name):
-        return
-    root = await _try_repo_root(workspace)
-    if root is None:
-        return
-    await git_diff.try_git(root, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
+    if await to_thread.run_sync(_may_have_checkpoint_ref, folder, ref_name):
+        await git_diff.try_git(folder, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
 
 
 def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
     """Fast filesystem pre-check so deleting conversations without `/diffs` checkpoints spawns no Git process."""
     if not workspace.is_dir():
         return False
+    if (workspace / 'HEAD').is_file() and (workspace / 'refs').is_dir():
+        return _has_ref(workspace, ref_name)
     for folder in (workspace, *workspace.parents):
         dot_git = folder / '.git'
         if dot_git.is_dir():
-            if (dot_git / ref_name).exists() or (dot_git / 'reftable').is_dir():
-                return True
-            packed = dot_git / 'packed-refs'
-            return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
+            return _has_ref(dot_git, ref_name)
         if dot_git.is_file():
             return True
     return False
+
+
+def _has_ref(git_dir: Path, ref_name: str) -> bool:
+    if (git_dir / ref_name).exists() or (git_dir / 'reftable').is_dir():
+        return True
+    packed = git_dir / 'packed-refs'
+    return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
 
 
 async def _try_repo_root(workspace: Path) -> Path | None:
