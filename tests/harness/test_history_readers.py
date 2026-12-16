@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-# Keep both scans on one worker so they share the parsed source trees.
+# Keep both checks on one worker so they share a single scan.
 pytestmark = pytest.mark.xdist_group(name='history-readers')
 
 ROOT = Path(__file__).parents[2]
@@ -92,28 +92,19 @@ ROLE_LINES: dict[str, str] = {
 
 
 @pytest.fixture(scope='module')
-def modules() -> list[tuple[str, ast.Module]]:
-    """Every module in `SOURCES`, parsed once for both tests."""
-    return [
-        (f'{source.name}/{path.relative_to(source).as_posix()}', ast.parse(path.read_text()))
-        for source in SOURCES
-        for path in sorted(source.rglob('*.py'))
-    ]
-
-
-def _functions(modules: list[tuple[str, ast.Module]]) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
-    return [
-        (relative, node)
-        for relative, tree in modules
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    ]
-
-
-def _names(node: ast.AST) -> set[str]:
-    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | {
-        n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)
-    }
+def history_scan() -> tuple[set[str], set[str]]:
+    """Scan one module at a time. Keep only the locations, not the syntax trees."""
+    readers: set[str] = set()
+    role_lines: set[str] = set()
+    for source in SOURCES:
+        for path in sorted(source.rglob('*.py')):
+            relative = f'{source.name}/{path.relative_to(source).as_posix()}'
+            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _reads_history_as_text(node):
+                    readers.add(f'{relative}:{node.name}')
+                elif isinstance(node, ast.JoinedStr) and (prefix := _role_prefix(node)):
+                    role_lines.add(f'{relative}:{prefix}')
+    return readers, role_lines
 
 
 def _reads_history_as_text(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -123,11 +114,26 @@ def _reads_history_as_text(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     arguments = [a.annotation for a in (*node.args.args, *node.args.kwonlyargs) if a.annotation is not None]
     if not any(_HISTORY_ANNOTATION.search(ast.unparse(a)) for a in arguments):
         return False
-    return bool(_names(node) & _PART_NAMES)
+    return any(
+        (isinstance(n, ast.Name) and n.id in _PART_NAMES) or (isinstance(n, ast.Attribute) and n.attr in _PART_NAMES)
+        for n in ast.walk(node)
+    )
 
 
-def test_every_reader_that_turns_a_history_into_text_is_listed(modules: list[tuple[str, ast.Module]]) -> None:
-    found = {f'{path}:{node.name}' for path, node in _functions(modules) if _reads_history_as_text(node)}
+def _role_prefix(node: ast.JoinedStr) -> str | None:
+    if (
+        node.values
+        and isinstance(first := node.values[0], ast.Constant)
+        and isinstance(first.value, str)
+        and _ROLE_LINE.match(first.value)
+        and any(isinstance(v, ast.FormattedValue) for v in node.values)
+    ):
+        return first.value
+    return None
+
+
+def test_every_reader_that_turns_a_history_into_text_is_listed(history_scan: tuple[set[str], set[str]]) -> None:
+    found, _ = history_scan
 
     assert sorted(found - READERS.keys()) == [], (
         'A function turns messages into text. If it hands the text to a model, render the history with '
@@ -137,19 +143,8 @@ def test_every_reader_that_turns_a_history_into_text_is_listed(modules: list[tup
     assert all(reason.strip() for reason in READERS.values()), 'Say why each listed reader is not one.'
 
 
-def test_no_unlisted_code_writes_a_role_line(modules: list[tuple[str, ast.Module]]) -> None:
-    found: set[str] = set()
-    for relative, tree in modules:
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.JoinedStr)
-                and node.values
-                and isinstance(first := node.values[0], ast.Constant)
-                and isinstance(first.value, str)
-                and _ROLE_LINE.match(first.value)
-                and any(isinstance(v, ast.FormattedValue) for v in node.values)
-            ):
-                found.add(f'{relative}:{first.value}')
+def test_no_unlisted_code_writes_a_role_line(history_scan: tuple[set[str], set[str]]) -> None:
+    _, found = history_scan
 
     assert sorted(found - ROLE_LINES.keys()) == [], (
         'A role-prefixed line (`user: ...`) lets a line in a tool result pass for the user. Use '
