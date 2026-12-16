@@ -499,10 +499,8 @@ def _schema_validator(
 ) -> SchemaValidator:
     """A validator for `function`'s arguments `schema`, which installed pydantic plugins observe.
 
-    For `tool_args`, the validator runs inside `_validate_tool_args`.
+    For `tool_args`, it is a `_ToolArgsValidator`.
     """
-    if tool_args:
-        schema = core_schema.no_info_wrap_validator_function(_validate_tool_args, schema)
     # noinspection PyUnresolvedReferences
     validator = create_schema_validator(
         schema,
@@ -513,21 +511,35 @@ def _schema_validator(
         core_config,
         plugin_settings,
     )
-    # PluggableSchemaValidator is api compatible with SchemaValidator
-    return cast(SchemaValidator, validator)
+    # PluggableSchemaValidator and `_ToolArgsValidator` are api compatible with SchemaValidator
+    return cast(SchemaValidator, _ToolArgsValidator(validator) if tool_args else validator)
 
 
-def _validate_tool_args(value: Any, handler: core_schema.ValidatorFunctionWrapHandler) -> Any:
-    """Validate a function tool's arguments with `_validating_tool_args` set, so each `FileUrl` in them is reset.
+@dataclass(frozen=True)
+class _ToolArgsValidator:
+    """A function tool's arguments validator, which validates with `_validating_tool_args` set.
 
-    A `ContextVar` rather than a schema of our own around each `FileUrl`: a model or dataclass in the arguments
-    validates with the validator its class already built, which no change to this schema reaches.
+    So each `FileUrl` in the arguments, which the model chose, has its `force_download` reset. A `ContextVar` set
+    around the call rather than a schema of our own: a model or dataclass in the arguments validates with the
+    validator its class already built, which no change to the arguments schema reaches, and a wrap validator around
+    the arguments would read JSON arguments with Python's rules, which strict fields reject.
     """
-    token = _validating_tool_args.set(True)
-    try:
-        return handler(value)
-    finally:
-        _validating_tool_args.reset(token)
+
+    validator: SchemaValidator
+
+    def validate_python(self, input: Any, **kwargs: Any) -> Any:
+        token = _validating_tool_args.set(True)
+        try:
+            return self.validator.validate_python(input, **kwargs)
+        finally:
+            _validating_tool_args.reset(token)
+
+    def validate_json(self, input: str | bytes | bytearray, **kwargs: Any) -> Any:
+        token = _validating_tool_args.set(True)
+        try:
+            return self.validator.validate_json(input, **kwargs)
+        finally:
+            _validating_tool_args.reset(token)
 
 
 def _by_name_revalidator(

@@ -1731,27 +1731,62 @@ def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloa
     `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
     """
     file = {'url': 'https://example.com/image.png', 'force_download': force_download}
-    args = {'image': file, 'album': {'images': [file]}}
+    calls = {
+        'show': {'image': file, 'album': {'images': [file]}},
+        'show_album': {'images': [file]},
+    }
 
-    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('show', json.dumps(args) if args_as_json else args)])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(name, json.dumps(args) if args_as_json else args, tool_call_id=name)
+                    for name, args in calls.items()
+                ]
+            )
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(call_tool))
-    received: list[ImageUrl] = []
+    agent = Agent(FunctionModel(call_tools))
+    received: dict[str, list[ImageUrl]] = {}
 
     @agent.tool_plain
     def show(image: ImageUrl, album: _ImageAlbum) -> str:
-        received.extend([image, *album.images, ImageUrl('https://example.com/own.png', force_download=force_download)])
+        own = ImageUrl('https://example.com/own.png', force_download=force_download)
+        received['show'] = [image, *album.images, own]
+        return 'shown'
+
+    @agent.tool_plain
+    def show_album(album: _ImageAlbum) -> str:
+        received['show_album'] = album.images
         return 'shown'
 
     agent.run_sync('Hello')
-    assert received == [
-        ImageUrl('https://example.com/image.png'),
-        ImageUrl('https://example.com/image.png'),
-        ImageUrl('https://example.com/own.png', force_download=force_download),
-    ]
+    assert received == {
+        'show': [
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/own.png', force_download=force_download),
+        ],
+        'show_album': [ImageUrl('https://example.com/image.png')],
+    }
+
+
+def test_tool_args_file_url_force_download_is_reset_on_revalidation():
+    """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
+
+    A unit test, as no engine sends arguments the first validation didn't produce.
+    """
+
+    def show(image: Annotated[ImageUrl, Field(alias='picture')], caption: str) -> str:
+        return 'shown'  # pragma: no cover
+
+    function_schema = Tool(show).function_schema
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+    assert function_schema.revalidator is not None
+    assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
+        'image': ImageUrl('https://example.com/image.png'),
+        'caption': 'A',
+    }
 
 
 def test_schema_generator():
