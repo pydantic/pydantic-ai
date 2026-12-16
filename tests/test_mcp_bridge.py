@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    Authority,
     CapabilityInstructionSource,
     CapabilitySource,
     InstructionDeltaPart,
@@ -771,16 +772,18 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
     assert list(entry) == ['name', 'input_schema']
 
 
-async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
-    """The provider would fetch the server's definitions itself, so its native tool isn't offered; the bridge is.
+@pytest.mark.parametrize('authority', ['user', 'none'])
+async def test_a_lowered_server_gets_no_native_mcp_tool_and_its_catalog_is_at_its_authority(authority: Authority):
+    """The provider would fetch the server's definitions itself, so its native tool isn't offered; the gate tool is.
 
+    Any authority below `'operator'` keeps the server's text out of tool definitions, and the catalog is stated at it.
     A `FunctionModel` run: no provider takes a native MCP tool from it, so the capability's own native tool list shows
     what a provider would be offered.
     """
     capability = MCP(local=docs_server(), native=MCPServerTool(id='docs', url='https://docs.example.com/mcp'))
     [native] = capability.get_native_tools()
     assert isinstance(native, MCPServerTool) and native.id == 'docs'
-    lowered = capability.with_authority('none')
+    lowered = capability.with_authority(authority)
     assert lowered.get_native_tools() == []
     received = Received()
 
@@ -788,8 +791,15 @@ async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
         received.tools.append(info.function_tools)
         return ModelResponse(parts=[TextPart('Done.')])
 
-    await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[lowered]).run('Hi')
+    result = await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[lowered]).run('Hi')
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']]
+    assert statements(result.all_messages()) == [
+        InstructionDeltaPart(
+            id=DOCS_ID,
+            content=f'Always search the docs first.\n\n{ADD_CATALOG}',
+            source=CapabilitySource('docs', authority=authority),
+        )
+    ]
 
 
 async def test_no_part_of_a_server_url_reaches_the_gate_tool():
