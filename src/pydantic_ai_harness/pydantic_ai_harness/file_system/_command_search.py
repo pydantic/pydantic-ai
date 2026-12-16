@@ -17,6 +17,12 @@ _T = TypeVar('_T')
 _STATUS = '__harness_posix_status='
 _UNREADABLE = '__harness_posix_unreadable='
 """Prefix of the NUL-terminated stderr record naming a file `grep` could not read."""
+_GIT = 'git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit'
+"""Git with the settings that run a program named in the repository's config turned off.
+
+The workspace can write a repository's config, and a bare repository at the search root is only found
+without `.git` in its path, so it is not used unless named with `GIT_DIR`.
+"""
 
 
 def validate_posix_pattern(pattern: str) -> None:
@@ -59,10 +65,11 @@ async def run_posix_search(
     enumeration = (
         'if [ -f .ignore ]; then extra=--exclude-from=.ignore; else extra=; fi; '
         'if command -v git >/dev/null 2>&1; then '
-        'if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then '
-        'git ls-files -co --exclude-standard $extra -z -- ' + pathspec + '; else tmp=$(mktemp -d) || exit 2; '
-        'git init --bare -q "$tmp" || exit 2; '
-        'GIT_DIR="$tmp" GIT_WORK_TREE="$PWD" git ls-files -o --exclude-standard '
+        # Older git ignores safe.bareRepository, and prints `false` (exit 0) in a bare repository.
+        f'if [ "$({_GIT} rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then '
+        f'{_GIT} ls-files -co --exclude-standard $extra -z -- ' + pathspec + '; else tmp=$(mktemp -d) || exit 2; '
+        f'{_GIT} init --bare -q "$tmp" || exit 2; '
+        f'GIT_DIR="$tmp" GIT_WORK_TREE="$PWD" {_GIT} ls-files -o --exclude-standard '
         '-z $extra -- ' + pathspec + '; status=$?; rm -rf -- "$tmp"; [ "$status" -eq 0 ]; fi; '
         'else find '
         + shlex.quote(target)
