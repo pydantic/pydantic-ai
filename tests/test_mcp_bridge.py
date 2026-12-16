@@ -1080,6 +1080,7 @@ async def test_code_mode_sandboxes_the_bridge_as_it_would_a_native_tool(denied: 
     responses = [run_code_call('await call_mcp_46b42b42_tool(tool_name="add", args_json=\'{"a": 1, "b": 2}\')')]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
         received.tools.append(info.function_tools)
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
@@ -1100,7 +1101,8 @@ async def test_code_mode_sandboxes_the_bridge_as_it_would_a_native_tool(denied: 
     result = await agent.run('hi')
 
     assert [tool.name for tool in received.tools[0]] == ['run_code']
-    assert 'call_mcp_46b42b42_tool' in (received.tools[0][0].description or '')
+    assert 'async def call_mcp_46b42b42_tool(' in (received.instructions[0] or '')
+    assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
     assert [part.tool_name for part in tool_returns(result.all_messages())] == ['run_code']
     # The server's tool ran through the hooks, as a sandboxed native call does, unless the metadata rule denied it.
