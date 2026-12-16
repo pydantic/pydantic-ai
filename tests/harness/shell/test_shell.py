@@ -373,20 +373,25 @@ class TestCommandValidation:
         with pytest.raises(PermissionError, match="'>>' is not allowed"):
             ts._check_command('echo hello >> file.txt')  # pyright: ignore[reportPrivateUsage]
 
-    async def test_unparsable_command_is_refused_with_a_command_filter(self, shell_dir: Path) -> None:
-        cases: list[tuple[list[str], list[str]]] = [(['ls'], []), ([], ['rm'])]
-        for allowed_commands, denied_commands in cases:
-            ts = ShellToolset(
-                allowed_commands=allowed_commands,
-                denied_commands=denied_commands,
-                denied_operators=[],
-                default_timeout=10.0,
-                max_output_chars=50_000,
-                persist_cwd=False,
-                allow_interactive=False,
-            )
-            with pytest.raises(PermissionError, match='could not be parsed'):
-                ts._check_command("ls #'")  # pyright: ignore[reportPrivateUsage]
+    @pytest.mark.parametrize(
+        ('allowed_commands', 'denied_commands'),
+        [(['ls'], []), ([], ['rm'])],
+        ids=['allowlist', 'denylist'],
+    )
+    async def test_unparsable_command_is_refused_with_a_command_filter(
+        self, shell_dir: Path, allowed_commands: list[str], denied_commands: list[str]
+    ) -> None:
+        ts = ShellToolset(
+            allowed_commands=allowed_commands,
+            denied_commands=denied_commands,
+            denied_operators=[],
+            default_timeout=10.0,
+            max_output_chars=50_000,
+            persist_cwd=False,
+            allow_interactive=False,
+        )
+        with pytest.raises(PermissionError, match='could not be parsed'):
+            ts._check_command("ls #'")  # pyright: ignore[reportPrivateUsage]
 
     async def test_unparsable_command_passes_without_a_command_filter(self, shell_dir: Path) -> None:
         ts = ShellToolset(
