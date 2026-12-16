@@ -126,16 +126,19 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         if self._gate is not None:
             if not self._is_active(ctx):
-                from .._deferred_capabilities import context_code_unloaded_capability_ids
-
                 # Reconstruct the last offered definitions without activating an unloaded capability.
-                if resolve_capability_id(ctx, self.capability) not in context_code_unloaded_capability_ids(ctx):
+                if not self._was_unloaded(ctx):
                     return {}
                 if self._gate.toolset is None and not self._lists_without_entering():
                     return {}
                 return await self.list_tools(ctx)
             await self._activate(ctx)
         return await self.list_tools(ctx)
+
+    def _was_unloaded(self, ctx: RunContext[AgentDepsT]) -> bool:
+        from .._deferred_capabilities import context_code_unloaded_capability_ids
+
+        return resolve_capability_id(ctx, self.capability) in context_code_unloaded_capability_ids(ctx)
 
     async def _unloaded_tool_kinds(self, ctx: RunContext[AgentDepsT]) -> list[str]:
         """The kinds of the tools this deferred capability will offer once loaded, if they're known without entering.
@@ -144,24 +147,24 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         isn't offered meanwhile. They aren't tools: nothing is listed, revealed or callable before the load.
         An MCP server or dynamic toolset can't list without being entered, so it contributes none.
         """
-        if self._gate is None or self._is_active(ctx) or not self._lists_without_entering():
+        # After a code unload, get_tools already supplies the kinds alongside the frozen definitions.
+        if self._gate is None or self._is_active(ctx) or self._was_unloaded(ctx) or not self._lists_without_entering():
             return []
         tools = await self.list_tools(ctx)
         return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
 
     def _lists_without_entering(self) -> bool:
         """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
-        needs_entering = False
 
-        def visit(toolset: AbstractToolset[AgentDepsT]) -> None:
-            nonlocal needs_entering
-            if not isinstance(toolset, WrapperToolset | CombinedToolset) and (
-                type(toolset).__aenter__ is not AbstractToolset.__aenter__
-            ):
-                needs_entering = True
+        # apply() skips the containers themselves, which may have their own entry requirements.
+        def can_list(toolset: AbstractToolset[AgentDepsT]) -> bool:
+            if isinstance(toolset, WrapperToolset):
+                return type(toolset).__aenter__ is WrapperToolset.__aenter__ and can_list(toolset.wrapped)
+            if isinstance(toolset, CombinedToolset):
+                return type(toolset).__aenter__ is CombinedToolset.__aenter__ and all(map(can_list, toolset.toolsets))
+            return type(toolset).__aenter__ is AbstractToolset.__aenter__
 
-        self.wrapped.apply(visit)
-        return not needs_entering
+        return can_list(self.wrapped)
 
     async def activate_and_list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Enter the toolset if the capability hasn't been active yet, and list its tools: what a load does first.

@@ -9,7 +9,7 @@ from __future__ import annotations
 import pickle
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import Any, Self, TypeVar
 
 import pydantic_core
 import pytest
@@ -64,7 +64,7 @@ from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
-from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
+from pydantic_ai.toolsets import ExternalToolset, FunctionToolset, ToolsetTool, WrapperToolset
 
 from .capability_models import make_text_response
 from .conftest import IsDatetime
@@ -268,6 +268,83 @@ async def test_unloaded_capability_stays_unloaded_when_the_conversation_resumes(
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': True}
     assert _tool_returns(second.new_messages()) == {'refund_status': _REFUSED}
     assert len(_records(second.all_messages())) == 1
+
+
+async def _cold_history(close: str) -> list[ModelMessage]:
+    agent = Script(['load_capability', close]).agent()
+    _with_unloading_tool(agent)
+    result = await agent.run('Was I refunded?')
+    return ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
+
+
+async def test_cold_revocation_prepares_the_frozen_tool_once() -> None:
+    history = await _cold_history('close_for_good')
+    prepares = 0
+
+    async def prepare(ctx: RunContext[object], definition: ToolDefinition) -> ToolDefinition:
+        nonlocal prepares
+        prepares += 1
+        assert prepares == 1
+        return definition
+
+    tools = FunctionToolset[object]()
+
+    @tools.tool_plain(prepare=prepare)
+    def refund_status(order_id: str) -> str:
+        raise AssertionError('revoked tool executed')
+
+    refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[tools], defer_loading=True)
+    script = Script([])
+    await Agent(FunctionModel(script), capabilities=[refunds]).run('Again?', message_history=history)
+    assert prepares == 1
+    assert script.tools == [['load_capability', 'refund_status']]
+    assert script.definitions[0][-1].parameters_json_schema == _REFUND_STATUS.parameters_json_schema
+    assert script.catalogs == [[]]
+
+
+@pytest.mark.parametrize('reloadable', [False, True])
+@pytest.mark.parametrize('wrapper', [False, True])
+async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: bool) -> None:
+    history = await _cold_history('close_case' if reloadable else 'close_for_good')
+    events: list[str] = []
+
+    class NeedsEntry(WrapperToolset[object]):
+        async def __aenter__(self) -> Self:
+            events.append('enter')
+            return await super().__aenter__()
+
+        async def get_tools(self, ctx: RunContext[object]) -> dict[str, ToolsetTool[object]]:
+            events.append('list')
+            return await super().get_tools(ctx)
+
+    class LeafNeedsEntry(FunctionToolset[object]):
+        async def __aenter__(self) -> Self:
+            events.append('enter')
+            return await super().__aenter__()
+
+    tools = FunctionToolset[object]() if wrapper else LeafNeedsEntry()
+
+    @tools.tool_plain
+    def refund_status(order_id: str) -> str:
+        events.append('execute')
+        return f'{order_id}: refunded'
+
+    refunds = Capability[object](
+        id='refunds',
+        description='Refund tools.',
+        toolsets=[WrapperToolset(NeedsEntry(tools)) if wrapper else tools],
+        defer_loading=True,
+    )
+    script = Script(['load_capability', 'refund_status'], skip=3)
+    await Agent(FunctionModel(script), capabilities=[refunds]).run('Again?', message_history=history)
+    assert 'refund_status' not in script.tools[0]
+    if reloadable:
+        assert events[0] == 'enter'
+        assert events.count('enter') == events.count('execute') == 1
+        if wrapper:
+            assert 'list' in events
+    else:
+        assert events == []
 
 
 async def test_model_can_load_a_reloadable_capability_the_application_unloaded() -> None:
