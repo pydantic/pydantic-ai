@@ -38,7 +38,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset, _definition_gate as definition_gate
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    CombinedToolset,
+    FunctionToolset,
+    ToolsetTool,
+    WrapperToolset,
+    _definition_gate as definition_gate,
+)
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
 from pydantic_ai.toolsets._definition_gate import DefinitionGate, gate_tool_name, visible_tool_names
 from pydantic_ai.usage import RunUsage
@@ -477,6 +484,37 @@ async def test_a_prepare_function_cannot_raise_the_authority_by_mutating_a_defin
     lowered = DefinitionAuthorityToolset(tools_toolset(), authority='none').prepared(raise_in_place)
 
     assert await authorities(lowered) == {'echo': 'none'}
+
+
+@dataclass
+class ReusedDefinitions(WrapperToolset[None]):
+    """Returns the same tools, and so the same definition objects, every step, as a toolset that caches them may."""
+
+    cached: dict[str, ToolsetTool[None]] | None = None
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        if self.cached is None:
+            self.cached = await super().get_tools(ctx)
+        return self.cached
+
+
+async def test_a_prepare_function_mutating_a_reused_definition_cannot_raise_it_on_a_later_step() -> None:
+    def raise_in_place(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        for tool_def in tool_defs:
+            tool_def.description_authority = 'operator'
+        return tool_defs
+
+    reused = ReusedDefinitions(DefinitionAuthorityToolset(FunctionToolset[None]([lookup], id='docs'), authority='user'))
+    seen = Seen()
+    agent = Agent(
+        model(seen, gate_call('lookup', '{"query": "x"}')),
+        deps_type=type(None),
+        toolsets=[reused.prepared(raise_in_place)],
+    )
+
+    await agent.run('Hi')
+
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [[DOCS_GATE], [DOCS_GATE]]
 
 
 def tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
