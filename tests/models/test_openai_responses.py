@@ -396,7 +396,7 @@ async def test_openai_responses_unsupported_output_item_warns(
         ModelRequest.user_text_prompt('Use deepwiki to say what the pydantic/pydantic-ai repo is about.')
     ]
 
-    with pytest.warns(UserWarning, match=r'Handling of this item type is not yet implemented.*McpApprovalRequest'):
+    with pytest.warns(UserWarning, match=r'Handling of this item type is not yet implemented.*mcp_approval_request'):
         if stream:
             async with direct_model_request_stream(model, messages, model_settings=settings) as streamed:
                 async for _ in streamed:
