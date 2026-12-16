@@ -11,7 +11,7 @@ import sys
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -64,7 +64,10 @@ write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` 
 
 
 class RunAlreadyRegistered(ValueError):
-    """A file store already holds a record for this run ID."""
+    """A store already holds a record for this run ID."""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(f'run_id {run_id!r} is already in the store')
 
 
 def _atomic_write_text(path: Path, text: str) -> os.stat_result:
@@ -223,6 +226,21 @@ class StepStore(Protocol):
     ) -> ToolEffectRecord | None: ...  # pragma: no cover
 
     async def list_unresolved_tool_effects(self, *, run_id: str) -> list[ToolEffectRecord]: ...  # pragma: no cover
+
+
+async def register_run(store: StepStore, record: RunRecord) -> None:
+    """Register a run and normalize SQLite run ID conflicts for StepPersistence."""
+    try:
+        await store.register_run(record)
+    except sqlite3.IntegrityError as exc:
+        # A trigger can report the same SQLite error code for a different primary key.
+        if (
+            isinstance(store, SqliteStepStore)
+            and getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+            and str(exc) == 'UNIQUE constraint failed: runs.run_id'
+        ):
+            raise RunAlreadyRegistered(record.run_id) from exc
+        raise
 
 
 class InMemoryStepStore:
@@ -798,10 +816,11 @@ class FileStepStore:
         (run_dir / 'snapshots').mkdir(exist_ok=True)
         path = run_dir / 'run.json'
         # Keep the lock file in place so waiting registrars and new openers lock the same file.
-        with (run_dir / '.register.lock').open('a+b') as lock:
+        with (run_dir / '.register.lock').open('a+b') as lock, ExitStack() as cleanup:
             if sys.platform == 'win32':
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                cleanup.callback(msvcrt.locking, lock.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             try:
@@ -809,7 +828,7 @@ class FileStepStore:
             except FileNotFoundError:
                 _atomic_write_text(path, json.dumps(_run_to_dict(record)))
             else:
-                raise RunAlreadyRegistered(f'run_id {record.run_id!r} is already in the store')
+                raise RunAlreadyRegistered(record.run_id)
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)

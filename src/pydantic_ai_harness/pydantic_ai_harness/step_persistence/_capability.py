@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import sqlite3
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
@@ -40,6 +39,7 @@ from pydantic_ai_harness.step_persistence._store import (
     RunAlreadyRegistered,
     SqliteStepStore,
     StepStore,
+    register_run,
 )
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
@@ -385,7 +385,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         existing = await self.store.get_run(run_id=run_id)
         if existing is None:
             try:
-                await self.store.register_run(
+                await register_run(
+                    self.store,
                     RunRecord(
                         run_id=run_id,
                         conversation_id=conversation_id,
@@ -393,15 +394,9 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
                         agent_name=agent_name,
                         metadata=metadata,
                         registration_id=registration_id,
-                    )
+                    ),
                 )
-            except (RunAlreadyRegistered, sqlite3.IntegrityError) as exc:
-                if isinstance(exc, sqlite3.IntegrityError) and (
-                    not isinstance(self.store, SqliteStepStore)
-                    or getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
-                    or str(exc) != 'UNIQUE constraint failed: runs.run_id'
-                ):
-                    raise
+            except RunAlreadyRegistered:
                 # The record was published after the initial read. A durable retry can own it.
                 existing = await self.store.get_run(run_id=run_id)
             else:

@@ -112,13 +112,22 @@ class TestSqliteStepStoreProtocol:
     async def test_register_run_preserves_other_integrity_errors(self, tmp_path: Path) -> None:
         database = tmp_path / 'runs.db'
         store = SqliteStepStore(database=database)
-        await store.register_run(RunRecord(run_id='r1', conversation_id='c1'))
+        assert await store.list_runs() == []
         with closing(sqlite3.connect(database)) as conn:
-            conn.execute('CREATE UNIQUE INDEX unique_conversation ON runs(conversation_id)')
+            conn.executescript(
+                """
+                CREATE TABLE run_audit (audit_id TEXT PRIMARY KEY);
+                INSERT INTO run_audit VALUES ('existing');
+                CREATE TRIGGER record_run AFTER INSERT ON runs
+                BEGIN
+                    INSERT INTO run_audit VALUES ('existing');
+                END;
+                """
+            )
 
-        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r2')])
-        with pytest.raises(sqlite3.IntegrityError, match=r'runs\.conversation_id'):
-            await agent.run('duplicate conversation', conversation_id='c1')
+        agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
+        with pytest.raises(sqlite3.IntegrityError, match=r'run_audit\.audit_id'):
+            await agent.run('register a run')
 
     async def test_list_runs_chronological(self, tmp_path: Path) -> None:
 
