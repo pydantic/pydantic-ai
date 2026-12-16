@@ -998,9 +998,11 @@ def _traced_calling_ctx() -> tuple[RunContext[Any] | None, bool]:
         return None, ctx.trace_include_content
     if isinstance(tracer, NoOpTracer):
         return None, True
-    if ctx._capability is None and ctx._calling_capability_id() is None:  # pyright: ignore[reportPrivateUsage]
-        # A toolset used directly, not through `PlaywrightBrowser`, whose tools are attributed to it.
-        ctx = ctx._attributed_to(_STANDALONE_BROWSER)  # pyright: ignore[reportPrivateUsage]
+    try:
+        # A toolset used directly, not through `PlaywrightBrowser`, records for a stand-in in the same namespace.
+        ctx = ctx.attributed_to(_STANDALONE_BROWSER)
+    except UserError:
+        pass  # The call already belongs to `PlaywrightBrowser`, which records it.
     return ctx, ctx.trace_include_content
 
 
