@@ -965,7 +965,11 @@ async def test_only_dynamic_tool_call_payloads_carry_the_discovered_fingerprint(
 
 
 async def test_capability_operation_payload_from_2_82_decodes_without_the_history_processed_flag() -> None:
-    """A 2.82.0 payload carries a `_history_processed` flag beside the run context codec's keys, which it ignores."""
+    """A 2.82.0 payload carries a `_history_processed` flag beside the run context codec's keys, which it ignores.
+
+    Not a VCR test: the claim is about decoding a payload, which only a 2.82.0 worker or a hand-built one carries, and
+    no provider request is involved.
+    """
     from pydantic_ai.capabilities import durable_operation
     from pydantic_ai.durable_exec import CapabilityOperationParams
 

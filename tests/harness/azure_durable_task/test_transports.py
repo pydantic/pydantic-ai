@@ -848,7 +848,11 @@ async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_finge
 
 
 async def test_capability_operation_activity_input_from_2_82_decodes_without_the_history_processed_flag() -> None:
-    """An activity input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context."""
+    """An activity input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context.
+
+    Not a VCR test: the claim is about decoding an activity input, which only a 2.82.0 worker or a hand-built one
+    carries, and no provider request is involved.
+    """
     from pydantic_ai.durable_exec import CapabilityOperationParams
 
     class BeforeModelRequest(AbstractCapability[object]):

@@ -1787,7 +1787,11 @@ async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerpri
 
 
 async def test_capability_operation_task_input_from_2_82_decodes_without_the_history_processed_flag(app: App):
-    """A task input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context."""
+    """A task input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context.
+
+    Not a VCR test: the claim is about decoding a task input, which only a 2.82.0 worker or a hand-built one carries,
+    and no provider request is involved.
+    """
     from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
 
     class BeforeModelRequest(AbstractCapability[Any]):

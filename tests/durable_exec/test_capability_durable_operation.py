@@ -2887,6 +2887,9 @@ async def test_temporal_container_before_model_request_activity_does_not_process
     than processing them in a unit that can't write to the run's history. The deprecated `history_processed` has no
     effect, and the `_history_processed` key a 2.82.0 workflow carried in the serialized run context never reaches the
     run context.
+
+    Not a VCR test: the claim is about the activity's payload and the messages it sends back, a 2.82.0 payload can
+    only be built by hand, and `TestModel` serves the request, so no provider response is involved.
     """
     model = TestModel()
     agent = Agent(
