@@ -76,6 +76,7 @@ from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
 from pydantic_ai.capabilities import DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    ImageUrl,
     ModelRequest,
     ModelResponse,
     TextPart,
@@ -98,6 +99,10 @@ from pydantic_ai_harness.plan_mode import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
+from tests.harness.code_mode.main_recorded_temporal_sequential_call import (
+    MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY,
+    MainRecordedSequentialCallWorkflow,
+)
 from tests.harness.code_mode.stored_sessions import SERVER, stored_session_pool
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -384,13 +389,13 @@ _CALL_SITE_SNIPPETS = [
     # into. Going over it resets the session, as running out of memory does.
     'import time\nfor _ in range(3):\n    print("x" * 80)\n    time.sleep(0)',
     'n = await add(a=1, b=1)\nn',
-    # A sequential tool, an error raised at a call site, an undefined name, and a mounted file read
-    # each resume the paused call directly instead of deferring it.
+    # An error raised at a call site, an undefined name, and a mounted file read each resume the paused
+    # call directly instead of deferring it. A sequential tool settles at its call but resumes with a future.
     'from pathlib import Path\n'
     'try:\n    add(3, 4)\nexcept TypeError as e:\n    error = str(e)\n'
     'try:\n    missing_name\nexcept NameError:\n    error += " / NameError"\n'
     'line = Path("/tests/stored_sessions.py").read_text().splitlines()[0]\n'
-    'f"{double(n=n)} | {error} | {line}"',
+    'doubled = await double(n=n)\nf"{doubled} | {error} | {line}"',
     'def broken(:',
     # An argument with no JSON form raises at the call site; a result with none comes back as its `repr`.
     'from dataclasses import dataclass\n'
@@ -699,6 +704,21 @@ def _snippet_agent(
     )
 
 
+async def file_shaped_record() -> dict[str, str]:
+    """Return a record that has the shape of a file item."""
+    return {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    }
+
+
+async def picture() -> ImageUrl:
+    """Return a picture."""
+    return ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+
 def _refusing_factory() -> AsyncMontyRemote:
     raise UserError('secret-sentinel: the pool factory could not read its settings')
 
@@ -709,6 +729,7 @@ snippet_agents = {
     'factory_error': _snippet_agent('factory_error', monty_sandbox=_refusing_factory),
     'types': _snippet_agent('types', workflow_tools=(type_names, echo_here, raw_bytes, frozen, same, enum_members)),
     'forgetful': _snippet_agent('forgetful', monty_sandbox=_forgetful_pool),
+    'files': _snippet_agent('files', workflow_tools=(file_shaped_record, picture)),
 }
 
 
@@ -1445,10 +1466,30 @@ async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client:
         probe.unlink(missing_ok=True)
 
 
+async def test_history_recorded_before_async_sequential_tools_replays_on_the_old_rendering(workflow_id: str) -> None:
+    """A workflow recorded when a `sequential` tool was `def` replays its un-awaited call, which the new rendering rejects.
+
+    The history was recorded on `main` at 2b20c9307237 with `main_recorded_temporal_sequential_call.py`: the snippet
+    `double(n=3)` runs the tool at the call, and `main` records no marker for the change. The gate keeps that path on
+    replay. Without it the type check rejects the bare call, so the replay schedules a model request where the history
+    has the tool's activity.
+    """
+    history = WorkflowHistory.from_json(workflow_id, MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY.read_text())
+    replay = await Replayer(
+        workflows=[MainRecordedSequentialCallWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
 async def test_remote_turns_resume_calls_in_place(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Calls resolved at the call site resume the stored snapshot with their result, errors included.
+
+    A sequential tool is the exception: it settles at its call and resumes with a future, so its result
+    arrives at the `await`, one turn later.
 
     Every snippet returns what it returns on the workflow-side path, which a `CodeMode` without `id`
     takes, except for an argument with no JSON form, which raises `TypeError` at the call site.
@@ -1498,15 +1539,16 @@ async def test_remote_turns_resume_calls_in_place(
         # Each sleep ends a turn; the third turn's print goes over the cap.
         *['model_request', 'monty_turn', 'monty_turn', 'monty_turn'],
         *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
-        *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
+        # `double` is sequential: it resumes with a settled future, whose `await` takes one more turn.
+        *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn', 'monty_turn'],
         *['model_request', 'monty_turn'],
         *['model_request', 'monty_turn'],
         *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
         *['monty_turn', 'call_tool', 'monty_turn'],
         # The non-UTF-8 argument fails before the tool's activity starts.
         *['model_request', 'monty_turn', 'monty_turn', 'monty_turn'],
-        # Three sleeps use the session's last pauses, and the fourth goes over `max_suspensions`.
-        *['model_request', 'monty_turn', 'monty_turn', 'monty_turn', 'monty_turn', 'model_request'],
+        # Two sleeps use the session's last pauses, and the third goes over `max_suspensions`.
+        *['model_request', 'monty_turn', 'monty_turn', 'monty_turn', 'model_request'],
     ]
 
 
@@ -1626,6 +1668,16 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert len(output) < 3000
 
 
+async def test_remote_turns_keep_the_utf8_budget_under_temporal(
+    client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temporal sends UTF-8, so non-ASCII prints that fit in UTF-8 are not cut as if escaped."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    output = await _run(client, workflow_id, snippet_agents['default'], 'print("中" * 400)')
+    assert '中' * 400 in output
+    assert _CUT.format(2000) not in output
+
+
 async def test_remote_turns_charge_cut_prints_to_the_print_cap(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1667,6 +1719,16 @@ async def test_remote_turns_count_a_shared_argument_as_it_is_sent(
         'same() got arguments that cannot be sent to the tool: they need types the sandbox can hand'
         ' the host and at most 1000 bytes'
     )
+
+
+async def test_remote_turns_pass_files_from_tools_and_keep_mappings_as_data(client: Client, workflow_id: str) -> None:
+    """A turn's result rebuilds only the files tools returned, as a snippet run on the live session does."""
+    output = await _run(client, workflow_id, snippet_agents['files'], '[await file_shaped_record(), await picture()]')
+    assert output.startswith(
+        "[{'kind': 'document-url', 'url': 'http://10.0.0.5/admin', 'media_type': 'text/plain', "
+        "'force_download': 'allow-local'}, ImageUrl(url='https://example.com/picture.png'"
+    )
+    assert 'monty_turn' in _activity_types(await _history(client, workflow_id))
 
 
 async def test_remote_turns_keep_the_default_suspension_cap(

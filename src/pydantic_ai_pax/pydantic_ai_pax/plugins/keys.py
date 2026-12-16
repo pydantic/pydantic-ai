@@ -25,12 +25,14 @@ from pydantic_ai_pax.config.api_keys import (
     save_key_connection,
     validate_plugin_slot_name,
 )
-from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_codex_credentials
+from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
+
+__all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
 
 ResultT = TypeVar('ResultT')
 
@@ -70,7 +72,7 @@ class KeySlot:
 
     def load(self) -> KeyReference | None:
         """The saved `/keys` reference, or `None` when none has been chosen. Blocking."""
-        raw = load_codex_credentials(account=self.storage_account)
+        raw = load_credentials(account=self.storage_account)
         if raw is None:
             return None
         try:

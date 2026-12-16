@@ -19,7 +19,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    WindowsWorkspaceBackend,
+    Workspace,
+)
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest
 from pydantic_ai_pax import open_stock_agent
@@ -30,6 +36,7 @@ from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
 from pydantic_ai_pax.runtime.tasks import review_workspace
+from tests.pax.pretend_windows import pretend_windows
 
 
 async def test_review_uses_stock_model_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,7 +126,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         settings=Settings(),
         store=store,
         apply_setting=lambda key, value: None,
-        settings_model=lambda name: settings_model(store, name),
+        settings_model=lambda name: settings_model(store.chains(), name),
     )
     settings: dict[str, JsonValue] = {
         'repo_context': False,
@@ -208,6 +215,21 @@ async def test_review_rejects_missing_parent_workspace_and_keeps_read_only(tmp_p
     assert await (
         await review_workspace(ctx, DelegationWorkspaceRequest(agent_name='Review', directory='.'))
     ).working_dir() == str(tmp_path)
+
+
+async def test_review_keeps_a_windows_parents_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    picked = tmp_path / 'picked'
+    picked.mkdir()
+    pretend_windows(monkeypatch)
+    ctx = RunContext(
+        deps=object(),
+        model=TestModel(),
+        usage=RunUsage(),
+        workspace=ReadOnlyWorkspace(Workspace(WindowsWorkspaceBackend(tmp_path))),
+    )
+    review = await review_workspace(ctx, DelegationWorkspaceRequest(agent_name='Review', directory=str(picked)))
+    assert isinstance(review.backend, WindowsWorkspaceBackend)
+    assert await review.working_dir() == str(picked)
 
 
 @pytest.mark.parametrize('read_only', [False, True])

@@ -58,7 +58,7 @@ class NotionSettings(BaseModel):
         default='oauth',
         description='`oauth` (the default) uses only the browser sign-in; `key` uses only the chosen key.',
     )
-    read_only: bool = Field(default=False, description='Keep only the tools the server marks as read-only.')
+    read_only: bool = Field(default=True, description='Keep only the tools the server marks as read-only.')
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
 
     @field_validator('auth', mode='before')
@@ -107,6 +107,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
                 {**sign_in_subcommands(SIGN_IN), 'logout': self._logout, 'status': self._status},
                 default='status',
                 usage='Usage: /notion [login | logout | status] (settings and the key: /plugins configure notion)',
+                during_turn=True,
             ),
         )
 
@@ -180,8 +181,8 @@ _ROWS = (
         label='Tools',
         description='Read-only keeps only the tools the Notion server marks as read-only, so the agent cannot '
         'change pages.',
-        default='false',
-        choices=('false', 'true'),
+        default='true',
+        choices=('true', 'false'),
         choice_labels={'true': 'read-only', 'false': 'read and write'},
         allow_custom=False,
     ),

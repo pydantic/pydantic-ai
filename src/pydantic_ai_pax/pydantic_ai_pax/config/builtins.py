@@ -3,6 +3,7 @@
 from pydantic_ai_pax.config import PluginSettings
 
 DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
+    PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(
         id='coder',
         factory='pydantic_ai_pax.builtin_plugins.coder',
@@ -14,12 +15,15 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
         },
     ),
     PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
-    PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser'),
+    PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser', enabled=False),
     PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),
-    PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
+    PluginSettings(id='current_time', factory='pydantic_ai_pax.builtin_plugins.current_time'),
+    PluginSettings(id='label_cross_model_history', factory='pydantic_ai_pax.builtin_plugins.label_cross_model_history'),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
+    PluginSettings(id='memory', factory='pydantic_ai_pax.builtin_plugins.memory', enabled=False),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
+    PluginSettings(id='plugin_loading', factory='pydantic_ai_pax.builtin_plugins.plugin_loading'),
     PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=False),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
     PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),
@@ -40,6 +44,9 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='posthog', factory='pydantic_ai_pax.builtin_plugins.posthog', enabled=False),
     PluginSettings(id='grain', factory='pydantic_ai_pax.builtin_plugins.grain', enabled=False),
     PluginSettings(id='linear', factory='pydantic_ai_pax.builtin_plugins.linear', enabled=False),
+    PluginSettings(id='web_search', factory='pydantic_ai_pax.builtin_plugins.web_search', enabled=False),
+    PluginSettings(id='browser', factory='pydantic_ai_pax.builtin_plugins.browser', enabled=False),
+    PluginSettings(id='macroscope', factory='pydantic_ai_pax.builtin_plugins.macroscope', enabled=False),
     PluginSettings(id='herdr', factory='pydantic_ai_pax.builtin_plugins.herdr'),
     PluginSettings(id='aoe', factory='pydantic_ai_pax.builtin_plugins.aoe', enabled=False),
     PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=False),
@@ -52,7 +59,9 @@ Most are integrated with the shell; other harness capabilities are added on purp
 module unless Pax ships them as curated built-ins.
 
 `coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
-`compaction` runs alongside `coder`, whose `ClearToolResults` only empties old tool results; see `plugins.compatibility`.
+`compaction` runs alongside `coder` and is listed first: the first compaction handler to answer a request wins, and `coder`'s
+`ClearToolResults` answers whenever it has old tool results to clear, so in a tool loop the `compaction` chain (native compaction, then the summarizer) would almost
+never run after it; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
 

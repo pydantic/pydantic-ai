@@ -17,6 +17,7 @@ from anyio import to_thread
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai_pax.commands import Command, SubcommandHandler
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.plugins.process_plugins import handled_session
@@ -138,7 +139,8 @@ async def sign_in_now(method: SignInMethod, dialogs: Dialogs | None = None) -> s
     try:
         finished = await wait_for_sign_in(method, dialogs)
     except Exception as exc:  # noqa: BLE001 -- every sign-in fails its own way; each leaves the service signed out.
-        return f'Could not sign in to {method.service}: {str(exc).rstrip(".")}. Run {method.setup} to try again.'
+        reason = redact_echoed_header_value(str(exc)).rstrip('.')
+        return f'Could not sign in to {method.service}: {reason}. Run {method.setup} to try again.'
     if not finished:
         return f'{method.service} sign-in cancelled. Run {method.setup} to try again.'
     return f'Signed in to {method.service}.'
@@ -194,6 +196,7 @@ def sign_in_command(name: str, method: SignInMethod) -> Command:
         f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
         sign_in_subcommands(method),
         default='status',
+        during_turn=True,
     )
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Self, overload
 
 from pydantic import SecretStr
@@ -82,14 +82,17 @@ _OPENAI_COMPATIBLE_VENDOR_PROFILES: dict[str, ModelProfileFunc] = {
 """Vendors whose profile here differs from the shared family map, on top of it."""
 
 
-def _vendor_prefixed_model_profile(model_name: str) -> ModelProfile:
+def _vendor_prefixed_model_profile(
+    model_name: str, *, overrides: Mapping[str, ModelProfileFunc] = _OPENAI_COMPATIBLE_VENDOR_PROFILES
+) -> ModelProfile:
     """The profile for a model on an OpenAI-compatible service without a provider of its own.
 
     A `vendor/model` name gets that vendor's family profile, and any other name the profile OpenAI-compatible
     endpoints share, without the flags only OpenAI's own API supports. Either way, with the JSON schema
-    transformer `OpenAIChatModel` uses.
+    transformer `OpenAIChatModel` uses. `overrides` are the vendor names whose profile differs from the shared
+    family map, by default the ones OpenAI-compatible endpoints share.
     """
-    profile = vendor_family_model_profile(model_name, overrides=_OPENAI_COMPATIBLE_VENDOR_PROFILES)
+    profile = vendor_family_model_profile(model_name, overrides=overrides)
     if profile is None:
         profile = openai_model_profile(model_name)
     return merge_profile(

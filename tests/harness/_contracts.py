@@ -31,13 +31,18 @@ def contract_cases(contract: Contract, *, runs_calls: bool = False) -> list[Para
     also marked `subprocess`; a test that only builds the case launches none.
     """
     return [
-        pytest.param(name, marks=_marks(case, runs_calls=runs_calls))
+        pytest.param(name, marks=case_marks(case, runs_calls=runs_calls))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and contract.applies(name, case)
     ]
 
 
-def _marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
+def case_marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
+    """The marks a param that builds `case`'s calls needs, and, with `runs_calls`, one that also runs them.
+
+    Calls that rewrite history are marked `moves_cache_prefix`. Run calls that launch a Python interpreter are marked
+    `subprocess`, conditionally, as a route or engine that refuses them may do so before the process starts.
+    """
     if case.calls is None:
         return []
     marks: list[pytest.MarkDecorator] = []

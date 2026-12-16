@@ -1,4 +1,4 @@
-"""`/sandbox modal`: the GitHub token is written into the sandbox, where anything run there can read it.
+"""`/workspace modal`: the GitHub token is written into the sandbox, where anything run there can read it.
 
 Modal's network has no proxy that could sign requests, so `give_github_login` writes the token into the
 sandbox's home, and it goes when the sandbox does. A Modal sandbox lives at most 24 hours, and cannot be

@@ -110,12 +110,13 @@ async def test_durable_delegate_runs_as_a_child_workflow(dbos: DBOS) -> None:
     steps = await dbos.list_workflow_steps_async(workflow_id)
     child_name = 'dbos_delegator__function_toolset__sub_agents.call_tool__child_workflow'
     assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai:child_workflow_usage',
         'dbos_delegator__model.request',
         child_name,
         'DBOS.getResult',
         'dbos_delegator__model.request',
     ]
-    child_id = steps[1]['child_workflow_id']
+    child_id = steps[2]['child_workflow_id']
     assert child_id is not None
     child_steps = await dbos.list_workflow_steps_async(child_id)
     assert [step['function_name'] for step in child_steps] == ['dbos_worker__model.request']
