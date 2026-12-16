@@ -21,12 +21,15 @@ from typing_extensions import TypedDict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.config import (
+    PERMISSION_MODES,
+    PERMISSIONS_SETTING,
     SETTING_FIELDS,
     PluginSettings,
     Settings,
     parse_setting_text,
     resolve_settings,
 )
+from pydantic_ai_pax.config.managed import LoadedManaged
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.ui import telemetry
@@ -95,6 +98,7 @@ class CommandOptions(TypedDict, total=False):
     available: Callable[[], bool]
     during_turn: bool
     args_during_turn: bool
+    ahead: bool
     during_turn_subcommands: tuple[str, ...]
     live: bool
     overridable: bool
@@ -376,10 +380,22 @@ class Commands(Completer):
         )
 
 
-def config_command(store: SettingsStore, args: list[str]) -> str:
-    """Share settings commands between the terminal and CLI."""
+def refuse_locked(managed: LoadedManaged | None, args: list[str]) -> None:
+    """Refuse a `config set` or `config reset` of a key the managed settings file locks."""
+    if managed is not None and len(args) >= 2 and args[0] in ('set', 'reset'):
+        managed.refuse(args[1])
+        if args[0] == 'set' and len(args) == 3 and args[1] == PERMISSIONS_SETTING and args[2] in PERMISSION_MODES:
+            managed.refuse_mode(args[2])
+
+
+def config_command(store: SettingsStore, args: list[str], *, managed: LoadedManaged | None = None) -> str:
+    """Share settings commands between the terminal and CLI.
+
+    With `managed`, `show` lists what it sets first, and a locked key cannot be set or reset.
+    """
     if args == ['show'] or not args:
-        return store.load().model_dump_json(indent=2)
+        return with_managed_listing(managed, store.load().model_dump_json(indent=2))
+    refuse_locked(managed, args)
     if len(args) == 2 and args[0] == 'get':
         field = SETTING_FIELDS.get(args[1])
         if field is None:
@@ -392,6 +408,18 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
     return 'Saved. Applies when you restart Pax or run /reload.'
+
+
+def with_managed_listing(managed: LoadedManaged | None, shown: str) -> str:
+    """`shown` settings, after what the managed settings file sets and whether it is locked down."""
+    if managed is None:
+        return shown
+    notes = (
+        []
+        if managed.locked_down is not False
+        else [f'{managed.path} can be changed by this user, so it is not locked down.']
+    )
+    return '\n'.join([*managed.listing(), *notes, '', shown])
 
 
 def refuse_widening(store: SettingsStore, args: list[str]) -> None:

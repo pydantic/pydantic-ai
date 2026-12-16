@@ -15,7 +15,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.models import KnownModelName, Model, ModelSelectionContext, parse_model_id
-from pydantic_ai.providers import gateway, infer_provider_class
+from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability, AgentModel
@@ -47,6 +47,8 @@ def _provider_credentials(provider: str) -> tuple[tuple[str, ...] | None, Callab
     except ImportError:
         return None, _unusable
     if provider.startswith('gateway/'):
+        from pydantic_ai.providers import gateway
+
         return gateway.API_KEY_ENV_VARS, gateway.api_key_from_env
     if provider_class is None:
         return (), _unusable

@@ -45,6 +45,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 compiles, with the flags the package compiles them with."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
+    '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
     'artifact_scanning/_scanner.py::ArtifactScanner.__post_init__': (
         'a `DEFAULT_ARTIFACT_PATTERNS` entry',
         "the user's `extra_patterns`",

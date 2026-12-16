@@ -54,6 +54,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
     DelegationTasks,
+    ParentMessagePart,
     SavedTaskProblem,
     SavedTasks,
     SubAgent,
@@ -69,6 +70,7 @@ from tests.harness.step_persistence._histories import (
     record_less_json,
     tool_files_history,
 )
+from tests.harness.sub_agents._sent import sent_texts
 from tests.realtime_connections import InferredConnection
 
 WAIT = 10
@@ -162,7 +164,8 @@ async def test_resumed_task_keeps_partial_output_of_its_own_run_only(tmp_path: P
     @child.tool_plain
     async def hang() -> str:
         await asyncio.sleep(WAIT)
-        return 'late'  # pragma: no cover - cancelled by the timeout
+        # Cancelled by the timeout.
+        return 'late'  # pragma: no cover
 
     capability = SubAgents(agents=[SubAgent(child, timeout=0.1, keep_partial_output=True)], agent_folders=None)
     owner = DelegationTasks(directory=tmp_path)
@@ -659,14 +662,14 @@ async def test_steer_reaches_a_running_child_only() -> None:
                 release.set()
                 await running
             assert record.output == 'steered answer'
-            steered = [
-                part.content
-                for message in seen[1]
-                if isinstance(message, ModelRequest)
+            assert sent_texts(seen[1]) == ['inspect', 'focus on the tests']
+            # The application's steering is the user's own words; the task is the delegating agent's.
+            assert [type(part) for message in record.messages[:1] for part in message.parts] == [ParentMessagePart]
+            assert any(
+                isinstance(part, UserPromptPart) and part.content == 'focus on the tests'
+                for message in record.messages
                 for part in message.parts
-                if isinstance(part, UserPromptPart)
-            ]
-            assert steered == ['inspect', 'focus on the tests']
+            )
             assert 'focus on the tests' in str(record.messages)
             assert not owner.steer(record.id, 'too late'), 'a finished child offers resume instead'
             with pytest.raises(KeyError):
@@ -1452,9 +1455,7 @@ async def test_resume_closes_out_tool_calls_interrupted_by_process_exit(tmp_path
     assert [(part.tool_call_id, part.outcome, part.content) for part in returns] == [
         ('slow', 'interrupted', INTERRUPTED_TOOL_RETURN_CONTENT)
     ]
-    last = seen[-1]
-    assert isinstance(last, ModelRequest)
-    assert [part.content for part in last.parts if isinstance(part, UserPromptPart)] == ['inspect']
+    assert sent_texts(seen[-1:]) == ['inspect']
 
 
 async def test_failed_parent_drains_descendants() -> None:
@@ -1831,7 +1832,8 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
         async def save(self, record: DelegationTask) -> None:
             if self.closing:
                 saved.append(record.id)
-                if record.conversation_id == 'old':  # pragma: no cover -- only a drain that re-saves history gets here.
+                # Only a drain that re-saves history gets here.
+                if record.conversation_id == 'old':  # pragma: no cover
                     await anyio.sleep_forever()
                 if len(saved) == 48:
                     all_saving.set()
@@ -1911,6 +1913,106 @@ async def test_child_cost_budget_counts_from_the_spend_at_launch() -> None:
             assert record.outcome == 'ok'
 
 
+async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch() -> None:
+    # The parent's `tool_calls_limit` reserves its in-flight `delegate_task` call against the shared usage;
+    # that call is the parent's, so it doesn't eat into the child's own budget of two calls.
+    owner = DelegationTasks()
+    child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
+
+    @child.tool_plain
+    def first() -> str:
+        return 'one'
+
+    @child.tool_plain
+    def second() -> str:
+        return 'two'
+
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=3))
+            (record,) = owner.records.values()
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 3
+
+
+async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
+    # The child's first call asks for a retry, so its budget of one call is still free for the retry.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if attempts < 2:
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{attempts}')}
+        else:
+            yield 'worked'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    tries: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:
+        tries.append(None)
+        if len(tries) == 1:
+            raise ModelRetry('try again')
+        return 'done'
+
+    owner = DelegationTasks()
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
+            (record,) = owner.records.values()
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 2
+
+
+async def test_child_tool_call_budget_refuses_a_batch_over_it_before_any_call_runs() -> None:
+    # The child's budget is an absolute ceiling, so core's whole-batch check enforces it.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {i: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{i}') for i in range(3)}
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    ran: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:  # pragma: no cover
+        ran.append(None)
+        return 'done'
+
+    owner = DelegationTasks()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run(
+                'go', conversation_id='root', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=10)
+            )
+            (record,) = owner.records.values()
+            assert record.outcome == 'budget'
+    assert ran == []
+
+
 @pytest.mark.parametrize('contain_errors', [False, True])
 async def test_child_drops_inherited_token_counting_its_model_cannot_do(tmp_path: Path, contain_errors: bool) -> None:
     # The fallback runs ahead of containment, so the child completes instead of becoming a contained crash.
@@ -1930,13 +2032,13 @@ async def test_child_drops_inherited_token_counting_its_model_cannot_do(tmp_path
             assert usage.requests == 3
             (record,) = owner.records.values()
             assert record.outcome == 'ok'
-            prompts = [
+            tasks = [
                 part
                 for message in await saved_history(owner, record.id)
                 for part in message.parts
-                if isinstance(part, UserPromptPart)
+                if isinstance(part, ParentMessagePart)
             ]
-            assert len(prompts) == 1
+            assert len(tasks) == 1
 
 
 async def test_child_counts_inherited_tokens_before_its_request_when_its_model_can() -> None:

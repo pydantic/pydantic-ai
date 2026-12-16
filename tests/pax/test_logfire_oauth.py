@@ -2,20 +2,26 @@
 
 import json
 import re
+import sqlite3
+import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.parse import parse_qs
 
+import anyio
 import httpx
 import httpx2
 import keyring
 import pytest
+from anyio import to_thread
 from keyring.errors import KeyringError
 from pydantic import JsonValue
 
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai_pax import logfire_oauth
-from pydantic_ai_pax.config.credential_store import save_credentials
+from pydantic_ai_pax.config.credential_store import credential_lock, save_credentials
 from pydantic_ai_pax.logfire_oauth import (
     DeviceAuth,
     LogfireSignIn,
@@ -27,6 +33,7 @@ from pydantic_ai_pax.logfire_oauth import (
     status,
 )
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 ORIGIN = 'https://logfire.test'
 RESOURCE = f'{ORIGIN}/mcp'
@@ -150,6 +157,23 @@ def stored(*, expires_in: float = 3600, refresh: str | None = 'refresh-1', writa
 
 def remember(tokens: Tokens) -> None:
     save_credentials(value=json.dumps({RESOURCE: tokens.model_dump(mode='json')}), account=logfire_oauth.ACCOUNT)
+
+
+def lock_attempts(monkeypatch: pytest.MonkeyPatch, count: int) -> threading.Event:
+    """Set once `count` connections have tried a credential lock; each is a separate lock holder, like a process."""
+    original = sqlite3.connect
+    attempts: list[Path] = []
+    reached = threading.Event()
+
+    def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+        connection = original(path, timeout=timeout)
+        attempts.append(path)
+        if len(attempts) >= count:
+            reached.set()
+        return connection
+
+    monkeypatch.setattr(sqlite3, 'connect', connect)
+    return reached
 
 
 async def no_wait(seconds: float) -> None:
@@ -464,6 +488,28 @@ class TestDeviceAuth:
             await self.mcp(logfire)
         assert opened == []
 
+    async def test_a_stalled_refresh_gives_up_before_waiters_do(
+        self, monkeypatch: pytest.MonkeyPatch, opened: list[str]
+    ) -> None:
+        """A token endpoint that never answers frees the cross-process lock and asks for a sign-in.
+
+        Not a VCR test: a cassette cannot stall; the limit is zero, so no clock time passes.
+        """
+        monkeypatch.setattr(logfire_oauth, '_REFRESH_LIMIT', 0)
+        remember(stored(expires_in=-10))
+        logfire = Logfire()
+
+        async def stall(request: httpx.Request) -> httpx.Response:
+            await anyio.sleep_forever()
+            raise AssertionError  # pragma: no cover
+
+        logfire.handle = stall  # pyright: ignore[reportAttributeAccessIssue]
+        with pytest.raises(SignInRequiredError):
+            await self.mcp(logfire)
+        assert opened == []
+        with credential_lock(account=logfire_oauth.ACCOUNT, busy='busy'):
+            pass
+
     async def test_a_read_only_sign_in_does_not_serve_write_access(self, opened: list[str]) -> None:
         remember(stored())
         logfire = Logfire()
@@ -471,23 +517,61 @@ class TestDeviceAuth:
             await self.mcp(logfire, read_only=False)
         assert (opened, logfire.forms) == ([], [])
 
-    async def test_logging_out_during_a_refresh_discards_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_logging_out_during_a_refresh_waits_and_then_signs_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A sign-out waits for a refresh to save, then removes it.
+
+        Not a VCR test: it orders a local credential lock against the in-process fake Logfire; a cassette replays no lock.
+        """
         remember(stored(expires_in=-10))
         logfire = Logfire()
         logfire.valid = {'access-2'}
         logfire.refreshes = [granted('access-2')]
         handle = logfire.handle
+        locking = lock_attempts(monkeypatch, 2)  # The refresh holds the first; signing out tries the second.
 
-        def log_out_first(request: httpx.Request) -> httpx.Response:
-            # The expired token is refreshed before anything else is sent.
-            assert b'grant_type=refresh_token' in request.content
-            assert forget()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+
+            async def log_out_meanwhile(request: httpx.Request) -> httpx.Response:
+                if b'grant_type=refresh_token' in request.content:
+                    logout = pool.submit(forget)
+                    logout.add_done_callback(lambda _: locking.set())  # Not waiting fails at once.
+                    assert await to_thread.run_sync(locking.wait, READINESS_WAIT_TIMEOUT)
+                    assert not logout.done(), 'signing out waits for the refresh to be saved'
+                return handle(request)
+
+            logfire.handle = log_out_meanwhile  # pyright: ignore[reportAttributeAccessIssue]
+            assert await self.mcp(logfire) == 200
+        assert load(RESOURCE) is None
+
+    async def test_concurrent_refreshes_spend_the_refresh_token_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Connections in two Pax processes refresh a rotating token once; the second reads the first's.
+
+        Not a VCR test: it races two connections on a local credential lock against the in-process fake Logfire.
+        """
+        remember(stored(expires_in=-10))
+        logfire = Logfire()
+        logfire.valid = {'access-2'}
+        logfire.refreshes = [granted('access-2', refresh='refresh-2'), pending('invalid_grant')]
+        handle = logfire.handle
+        both_locking = lock_attempts(monkeypatch, 2)
+        refreshing = threading.Event()
+
+        async def refresh_once_both_ask(request: httpx.Request) -> httpx.Response:
+            if b'grant_type=refresh_token' in request.content:
+                # A second refresh: the race this test catches.
+                if refreshing.is_set():  # pragma: no cover
+                    both_locking.set()
+                refreshing.set()
+                assert await to_thread.run_sync(both_locking.wait, READINESS_WAIT_TIMEOUT)
             return handle(request)
 
-        logfire.handle = log_out_first
-        with pytest.raises(SignInError, match='Signed out of Logfire while signing in'):
-            await self.mcp(logfire)
-        assert load(RESOURCE) is None
+        logfire.handle = refresh_once_both_ask  # pyright: ignore[reportAttributeAccessIssue]
+        async with anyio.create_task_group() as group:
+            group.start_soon(self.mcp, logfire)
+            group.start_soon(self.mcp, logfire)
+        assert [form['refresh_token'] for form in logfire.forms] == ['refresh-1']
+        tokens = load(RESOURCE)
+        assert tokens is not None and tokens.refresh_token == 'refresh-2'
 
     async def test_fastmcp_4_connections_accept_it(self) -> None:
         """FastMCP 4 connects with `httpx2`, which rejected a legacy `httpx.Auth` as an invalid `auth`."""
@@ -588,9 +672,19 @@ def test_an_unreadable_sign_in_does_not_discard_the_others() -> None:
     kept = load(RESOURCE)
     assert kept is not None and kept.access_token == 'access-1'
     assert load(other) is None
-    assert logfire_oauth._save(other, stored(), logfire_oauth._logouts) is None  # pyright: ignore[reportPrivateUsage]
+    assert logfire_oauth._save_sign_in(other, stored(), logfire_oauth._logouts) is None  # pyright: ignore[reportPrivateUsage]
     assert load(RESOURCE) is not None
     assert load(other) is not None
+
+
+def test_status_reads_while_another_process_updates() -> None:
+    """A run start or the settings menu reads the sign-in without waiting on another process's refresh.
+
+    Not a VCR test: it reads local credential state while a lock is held; no provider request is made.
+    """
+    remember(stored())
+    with credential_lock(account=logfire_oauth.ACCOUNT, busy='busy'):
+        assert status(resource=RESOURCE, read_only=True) == 'signed in'
 
 
 def test_status_forget_and_unreadable_storage(monkeypatch: pytest.MonkeyPatch) -> None:
