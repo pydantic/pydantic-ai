@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import urlparse
@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
-from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool
+from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
 
@@ -399,7 +399,9 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             # policies keyed on them still match.
             if (prefix or self.id) is None:
                 raise UserError(f"MCP with {authority!r} authority needs an `id` to name its gate tool. Pass `id='…'`.")
-            toolset = DefinitionAuthorityToolset(toolset, authority=authority)
+            # No native tool is sent at this authority (`get_native_tools`), so the local tools aren't a fallback
+            # that steps aside for one: the gate offers only tools that don't.
+            toolset = DefinitionAuthorityToolset(toolset.prepared(_without_unless_native), authority=authority)
         return toolset
 
     @classmethod
@@ -448,6 +450,10 @@ def _local_headers(authorization_token: str | None, headers: dict[str, str] | No
     if authorization_token:
         local_headers['Authorization'] = authorization_token
     return local_headers or None
+
+
+def _without_unless_native(ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [replace(tool_def, unless_native=None) for tool_def in tool_defs]
 
 
 def _require_url(value: str) -> None:

@@ -20,9 +20,11 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     PrepareOutputTools,
+    PrepareTools,
     SetToolMetadata,
     ToolSearch,
     Toolset,
+    WebSearch,
 )
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -42,6 +44,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import (
@@ -703,6 +706,43 @@ async def test_a_gated_tool_a_deferred_capability_will_supersede_is_not_callable
     assert retry.outcome == 'retried' and "has no tool 'read_notes'" in str(retry.content)
     [statement] = statements(result.all_messages())
     assert 'read_notes' not in (statement.content or '')
+
+
+async def test_a_below_operator_local_fallback_is_not_offered_beside_its_native_tool() -> None:
+    """A fallback steps aside for its native tool per model, which a catalog in history can't, so the gate leaves it out.
+
+    Otherwise the model would be offered an unrestricted local search beside a domain-restricted native one.
+    """
+
+    def local_search(query: str) -> str:
+        """Search anywhere."""
+        return query  # pragma: no cover
+
+    def lower(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(td, description_authority='none') for td in tool_defs]
+
+    native_tools: list[list[str]] = []
+    seen = Seen()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.tools.append(info.function_tools)
+        native_tools.append([tool.unique_id for tool in info.model_request_parameters.native_tools])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    web_search = WebSearch[None](native=WebSearchTool(allowed_domains=['example.com']), local=local_search, id='web')
+    agent = Agent(
+        FunctionModel(respond, profile=INLINE),
+        deps_type=type(None),
+        toolsets=[docs_toolset('none')],
+        capabilities=[web_search, PrepareTools(lower)],
+    )
+
+    result = await agent.run('Hi')
+
+    assert native_tools == [[WebSearchTool.kind]]
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [[DOCS_GATE]]
+    [statement] = statements(result.all_messages())
+    assert 'lookup' in (statement.content or '') and 'local_search' not in (statement.content or '')
 
 
 async def test_an_output_tool_below_operator_authority_is_refused_rather_than_sent_natively() -> None:

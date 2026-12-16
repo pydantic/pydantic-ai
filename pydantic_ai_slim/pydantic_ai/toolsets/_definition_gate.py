@@ -153,6 +153,12 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             # definition is hidden, and revealing it brings it in here.
             if tool.tool_def.description_authority == 'operator' or not ctx.is_tool_available(tool.tool_def):
                 continue
+            if tool.tool_def.unless_native is not None:
+                # A local fallback steps aside on the wire when the serving model supports its native tool, which a
+                # catalog stated in history for the step can't follow. So one below `'operator'` is never offered,
+                # rather than beside a native tool whose restrictions it may not share. An `MCP` capability below
+                # `'operator'` sends no native tool, so its tools carry no `unless_native`.
+                continue
             namespace = tool.tool_def.capability_id or tool.tool_def.toolset_id
             if namespace is None:
                 raise UserError(
@@ -160,7 +166,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                     'authority, which is offered through one gate tool named for its capability or toolset, but it '
                     'has neither. Pass an `id` to the toolset or the capability.'
                 )
-            below.setdefault(namespace, {})[name] = replace(tool, tool_def=replace(tool.tool_def, unless_native=None))
+            below.setdefault(namespace, {})[name] = tool
         groups: dict[str, GateGroup[AgentDepsT]] = {}
         for namespace, gated in below.items():
             group = GateGroup(namespace, ctx.capabilities.get(namespace), gated)
