@@ -177,6 +177,7 @@ def test_an_unknown_scope_is_refused(scope: str) -> None:
     'credentials', [KeySlot('bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
 )
 def test_credentials_that_are_not_key_slots_or_sign_ins_are_refused(credentials: object) -> None:
+    """Not a VCR test: plugin class validation only, with no model request."""
     with pytest.raises(TypeError, match=r'^Bad.credentials must be a tuple of `KeySlot`s and sign-ins'):
         type('Bad', (Plugin,), {'credentials': credentials})
 

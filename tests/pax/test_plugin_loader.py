@@ -3078,3 +3078,32 @@ async def test_removing_a_declaration_that_no_longer_imports_says_so(tmp_path: P
     assert 'Could not read' not in harness.output.getvalue(), 'another declaration that does not import is quiet'
     assert await harness.loader.command(['remove', 'gone']) == 'Removed gone.'
     assert 'Could not read the sign-ins gone keeps' in harness.output.getvalue()
+
+
+async def test_removing_unloaded_git_checkout_or_project_declaration_does_not_import_and_keeps_credentials(
+    tmp_path: Path,
+) -> None:
+    """Not a VCR test: unloaded Git/project plugin declarations and credential store, with no model request."""
+    checkout = tmp_path / 'git-plugin'
+    checkout.mkdir()
+    (checkout / 'git_mod.py').write_text('raise AssertionError("unloaded git checkout must not be imported")\n')
+    project_dir = tmp_path / 'project-plugin'
+    project_dir.mkdir()
+    (project_dir / 'proj_mod.py').write_text('raise AssertionError("unloaded project plugin must not be imported")\n')
+
+    proj_decl = PluginSettings(id='proj-plugin', factory='proj_mod:Plugin', enabled=False)
+    harness = Harness(tmp_path, project=(proj_decl,))
+    harness.store.save_plugin(
+        PluginSettings(id='git-plugin', factory='git_mod:Plugin', path=str(checkout), enabled=False)
+    )
+    await harness.loader.load_all()
+    save()
+
+    assert (await harness.loader.command(['remove', 'git-plugin'])).startswith('Disabled git-plugin. Delete ')
+    assert all(map(saved, ACCOUNTS)), 'removing an unloaded git checkout keeps its credentials'
+
+    assert (
+        await harness.loader.command(['remove', 'proj-plugin'])
+        == 'proj-plugin is declared by the project; restored its defaults. Use /plugins disable proj-plugin to turn it off.'
+    )
+    assert all(map(saved, ACCOUNTS)), 'removing an unloaded project declaration keeps its credentials'

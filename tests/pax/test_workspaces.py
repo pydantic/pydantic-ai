@@ -581,3 +581,31 @@ async def test_a_clone_whose_deletion_fails_does_not_block_the_next_workspace(
     monkeypatch.setattr(backend, 'remove_checkout', interrupted)
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert (await workspaces.create(kind='clones')).path.is_dir()
+
+
+async def test_detached_head_unpushed_commit_keeps_clone(directory: Path, repository: Path) -> None:
+    """Not a VCR test: local Git clones and detached HEAD commits, with no model request."""
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    workspace = await workspaces.create(kind='clones')
+    [clone] = clones(directory)
+
+    def make_detached_commit() -> bool:
+        worktrees._git('-C', str(clone), 'checkout', '--detach', 'HEAD')
+        (clone / 'detached.txt').write_text('local detached work\n')
+        worktrees._git('-C', str(clone), 'add', 'detached.txt')
+        worktrees._git(
+            '-C',
+            str(clone),
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.com',
+            'commit',
+            '-m',
+            'detached commit',
+        )
+        return holds_work(clone)
+
+    assert await anyio.to_thread.run_sync(make_detached_commit)
+    await workspaces.destroy(workspace.id)
+    assert clones(directory) == [clone], 'an unpushed commit reachable only from detached HEAD keeps the clone'
