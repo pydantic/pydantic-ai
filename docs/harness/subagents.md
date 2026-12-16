@@ -337,7 +337,7 @@ For the child run's model streaming, pass an `event_stream_handler`. See [capabi
 
 | Attribute | Value |
 | --- | --- |
-| `pydantic_ai.sub_agents.agent_name` | the delegate's name, for an agent the application configured: on `SubAgents`, or on a bound `DelegationTasks(agents=...)`. A created agent's name, which the model chose, is recorded only as content. |
+| `pydantic_ai.sub_agents.agent_name` | the delegate's name, for an agent the application configured: in code on `SubAgents`, from a definition folder at `'operator'` authority, or on a bound `DelegationTasks(agents=...)`. A created agent's name, which the model chose, and the name of a definition at `'user'` authority, which comes from the user's file, are recorded only as content. |
 | `pydantic_ai.sub_agents.outcome` | the `DelegationOutcome` (see [Failure handling](#failure-handling)): `ok`, `timeout`, `budget`, `failed`, `contained`, `cancelled` or `error`; or `max_calls` when the delegate's `max_calls` budget refused the call before the child ran. |
 | `pydantic_ai.sub_agents.model` | the model that answered the child's last request, as `<provider name>:<model name>` from its response, so under a `FallbackModel` the model that answered, not the fallback chain. Before any answer, the model it was configured to run on, as `<system>:<model name>` for a `Model` instance or the model string as given. Absent for `max_calls`, for a task whose durable unit ran outside the delegating run's context (such as a Temporal activity), and when there's no model to name. |
 
@@ -668,6 +668,7 @@ A definition file at `'user'` authority, such as one in the user's own workspace
 
 - Its name and description are listed in the parent's conversation as framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
 - Its body goes in the sub-agent's own conversation, framed the same way, rather than in the sub-agent's instructions. In a delegated run it follows the task, which arrives as the delegating agent's message; when the request holds a user prompt, it comes before that prompt.
+- Its name is only the name it's delegated by, not the `name` of the agent it builds, since tracing records an agent's `name` even without content. Telemetry records it only as content, like a created agent's.
 - Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any triggers a warning when a resolver is configured.
 
 A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text.

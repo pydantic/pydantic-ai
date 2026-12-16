@@ -402,7 +402,7 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
 
 
 @dataclass(frozen=True)
-class _UserSubAgent(SubAgent[AgentDepsT]):
+class UserSubAgent(SubAgent[AgentDepsT]):
     """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
 
 
@@ -1437,7 +1437,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
         # A user definition's name came from a file the user controls, so it is content like a created agent's.
         configured = {
-            *(name for name, sub_agent in self._agents.items() if not isinstance(sub_agent, _UserSubAgent)),
+            *(name for name, sub_agent in self._agents.items() if not isinstance(sub_agent, UserSubAgent)),
             *self._remote,
             *([SELF_AGENT_NAME] if self._include_self else []),
         }

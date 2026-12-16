@@ -63,8 +63,8 @@ from pydantic_ai_harness.sub_agents._toolset import (
     RecordedDelegation,
     SubAgent,
     SubAgentToolset,
+    UserSubAgent,
     WorkspaceResolver,
-    _UserSubAgent,  # pyright: ignore[reportPrivateUsage]
     at_max_depth,
 )
 
@@ -594,7 +594,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             toolsets=toolsets,
             capabilities=capabilities or None,
         )
-        return SubAgent(agent) if source is None else _UserSubAgent(agent, name=name)
+        return SubAgent(agent) if source is None else UserSubAgent(agent, name=name)
 
     def _disk_toolsets(
         self, name: str, tool_names: Sequence[str], *, user_level: bool
