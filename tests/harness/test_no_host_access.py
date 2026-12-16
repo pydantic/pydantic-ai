@@ -192,11 +192,27 @@ class TestNoHostAccess:
             ('os.rename', str(Path.cwd() / 'out.txt')),
         ]
 
-    async def test_a_capability_on_a_host_workspace_trips_the_fixture(self, host: _Tripwire) -> None:
-        # The same run as the tests below, on a workspace that is the host: its reads happen in worker threads.
-        await _run(host, LocalWorkspaceBackend(Path.cwd()), FileSystem(), ('read_file', {'path': 'notes.txt'}))
+    @pytest.mark.parametrize(
+        ('capability', 'calls', 'trip'),
+        [
+            pytest.param(FileSystem(), [('read_file', {'path': 'notes.txt'})], ('open', 'notes.txt'), id='file_system'),
+            pytest.param(RepoContext(), [], ('open', 'AGENTS.md'), id='repo_context'),
+            pytest.param(Skills('skills'), [], ('os.scandir', 'skills'), id='skills'),
+        ],
+    )
+    async def test_a_capability_on_a_host_workspace_trips_the_fixture(
+        self,
+        host: _Tripwire,
+        capability: AbstractCapability[None],
+        calls: list[tuple[str, dict[str, object]]],
+        trip: tuple[str, str],
+    ) -> None:
+        # The runs below, on a workspace that is the host, so each check below can fail. Its reads happen in worker
+        # threads. `Shell` isn't run here, as that would start a real process: the direct audit test covers it.
+        await _run(host, LocalWorkspaceBackend(Path.cwd()), capability, *calls)
 
-        assert ('open', str(Path.cwd() / 'notes.txt')) in host.trips
+        event, path = trip
+        assert (event, str(Path.cwd() / path)) in host.trips
 
     async def test_file_system_reads_lists_and_writes_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('files', dict(_WORKSPACE_FILES))
@@ -221,8 +237,9 @@ class TestNoHostAccess:
     async def test_shell_runs_commands_in_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('commands', dict(_WORKSPACE_FILES))
 
-        await _run(host, workspace, Shell(), ('run_command', {'command': 'cat notes.txt'}))
+        seen = await _run(host, workspace, Shell(), ('run_command', {'command': 'cat notes.txt'}))
 
+        assert 'connected' in _tool_returns(seen[-1])[0]
         assert any('cat notes.txt' in str(command) for command in workspace.commands)
         assert host.trips == []
 
