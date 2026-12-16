@@ -81,10 +81,11 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
     claude_agent_config_dir: str | Path
     """The Claude Code configuration directory to use instead of the usual one, as an absolute path.
 
-    Claude Code receives it as `CLAUDE_CONFIG_DIR`. Choose it in trusted application code: Claude Code trusts the
-    directory's contents and the targets of its symlinks, including the MCP servers it discovers there. Changing
-    directories starts a separate Claude Code session but does not isolate user data. Claude Code receives any
-    history the application supplies to the new session.
+    Claude Code receives it as `CLAUDE_CONFIG_DIR`. It keeps the application's Claude Code state apart from your own,
+    signed in with your own login; it is not a way to switch between users' Claude accounts. Choose it in trusted
+    application code: Claude Code trusts the directory's contents and the targets of its symlinks, including the MCP
+    servers it discovers there. Changing directories starts a separate Claude Code session, which receives any
+    history the application supplies.
     """
 
     claude_agent_inherit_mcp_servers: bool | list[str]

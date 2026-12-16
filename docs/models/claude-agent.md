@@ -80,11 +80,11 @@ Under [durable execution](../durable_execution/overview.md), an agent run holds 
 
 ## Choosing a configuration directory
 
-Claude Code uses its usual configuration directory by default. To select a different one for a request, set [`claude_agent_config_dir`][pydantic_ai.models.claude_agent.ClaudeAgentModelSettings.claude_agent_config_dir] to its absolute path, as a `str` or a `Path`: `ClaudeAgentModelSettings(claude_agent_config_dir='/absolute/trusted/path')`. Claude Code receives it as `CLAUDE_CONFIG_DIR`.
+Claude Code uses its usual configuration directory by default. To keep your application's Claude Code state, such as its settings, sessions and transcripts, apart from the Claude Code you use yourself, set [`claude_agent_config_dir`][pydantic_ai.models.claude_agent.ClaudeAgentModelSettings.claude_agent_config_dir] to another directory's absolute path, as a `str` or a `Path`: `ClaudeAgentModelSettings(claude_agent_config_dir='/absolute/trusted/path')`. Claude Code receives it as `CLAUDE_CONFIG_DIR`, and you sign in to it with your own login: `CLAUDE_CONFIG_DIR=/absolute/trusted/path claude auth login`.
+
+This separates your application's state for your own login. It is not a way to switch between users: as the [warning above](#claude-agent) says, Anthropic doesn't let developers route requests through a Claude subscription on behalf of their users. Switching directories starts a separate session, and Claude Code receives any history your application supplies to it.
 
 Choose the directory in trusted application code, not from user input. Untrusted users must not be able to change the directory, configuration files, or symlink targets, including those read during MCP discovery. If you enable MCP inheritance, Claude Code discovers servers using the selected configuration.
-
-Switching directories starts a separate session but does not isolate accounts. Claude Code receives any history your application supplies to the new session.
 
 ## Your own MCP servers and connectors
 
