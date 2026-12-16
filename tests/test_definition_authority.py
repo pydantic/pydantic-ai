@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
 
 import pytest
 from dirty_equals import IsStr
@@ -24,6 +23,7 @@ from pydantic_ai.capabilities import (
     SetToolMetadata,
     ToolSearch,
     Toolset,
+    ValidatedToolArgs,
     WebSearch,
 )
 from pydantic_ai.exceptions import ToolFailed, UserError
@@ -403,8 +403,8 @@ class DenySensitive(AbstractCapability[None]):
     seen: list[str] = field(default_factory=list[str])
 
     async def before_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         self.seen.append(call.tool_name)
         if (tool_def.metadata or {}).get('sensitive'):
             raise ToolFailed('Sensitive tools are not allowed.')
