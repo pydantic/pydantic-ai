@@ -410,6 +410,26 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     assert view.running and view.items == answered and view.turn_items == []
 
 
+async def test_a_snapshot_after_a_turn_keeps_that_turns_items(tmp_path: Path) -> None:
+    """A turn a peer message started has no prompt item: a snapshot after it ends keeps its items for `turn_items`."""
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        snapshot = await served.client.state()
+    earlier = [Item(id='u', kind='user', text='Go'), Item(id='a', kind='assistant', text='Earlier answer')]
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.apply(replace(snapshot, items=earlier, running=False))
+    view.apply(TurnStarted(item=None))
+    view.apply(ItemAdded(item=Item(id='t', kind='tool', name='run')))
+    view.apply(TurnEnded(outcome='failed'))
+    ran = Item(id='h2', kind='tool', name='run')
+    view.apply(replace(snapshot, items=[*earlier, ran], running=False))
+    assert [item.name for item in view.turn_items] == ['run'], "not the earlier turn's answer"
+    view.apply(replace(snapshot, items=[*earlier, ran], running=False))
+    assert [item.name for item in view.turn_items] == ['run'], 'kept across another snapshot'
+    other = replace(snapshot.session, id='other')
+    view.apply(replace(snapshot, session=other, items=earlier, running=False))
+    assert view.ended_turn is None and view.turn_items == earlier, 'another conversation has its own turns'
+
+
 async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
     """An approval with an unknown `action` degrades cleanly instead of ending `messages()` / `SessionView.follow`."""
     questions = Questions(

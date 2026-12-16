@@ -1123,6 +1123,23 @@ async def test_shell_lines_are_not_forwarded(tmp_path: Path, repository: Path) -
         assert not marker.exists()
 
 
+async def test_a_session_that_takes_no_messages_says_how_to_fix_it(tmp_path: Path, repository: Path) -> None:
+    """With `sessions.accept_messages` off in a workspace's session, its prompts are refused with what to ask the user."""
+    async with parent(tmp_path) as made:
+        workspace = await created(made.tools, repository)
+        await made.tools.session_start(made.ctx, workspace, 'say hi')
+        await made.tools.session_wait(made.ctx, workspace, timeout=10)
+        [session] = made.sessions_in((await made.tools.workspaces().get(workspace)).path)
+        runtime = made.shell.process.live.runtime(session.session_id or '')
+        assert runtime is not None
+        runtime.context.settings = runtime.context.settings.model_copy(update={'session_accept_messages': False})
+        refused = await tools_module.reported(made.tools.session_send)(made.ctx, workspace, 'say hi again')
+        assert refused.startswith(f'Error: The session of workspace {workspace} takes no messages from you (')
+        assert refused.endswith('`/set sessions.accept_messages true`, or to prompt the session themselves.')
+        assert made.ctx.in_flight.live() == (), 'nothing to track'
+        assert orchestrator_messages(session.conversation.messages) == ['say hi']
+
+
 async def test_a_bug_in_a_tool_fails_the_turn() -> None:
     """A `KeyError` is a bug, not a problem for the model: it propagates rather than coming back as an error line."""
 

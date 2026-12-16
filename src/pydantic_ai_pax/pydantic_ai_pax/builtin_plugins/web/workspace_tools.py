@@ -404,7 +404,14 @@ class WorkspaceTools:
     def _send(self, ctx: RunContext[None], workspace: str, view: SessionView, text: str) -> None:
         """Deliver `text` as the orchestrator's message, which the session's model never reads as its user's."""
         live_id = self.links[workspace].live_id
-        delivered = self.service.live.get(live_id).send_message(text, sender=SENDER)
+        try:
+            delivered = self.service.live.get(live_id).send_message(text, sender=SENDER)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f'The session of workspace {workspace} takes no messages from you ({exc}), as with '
+                '`sessions.accept_messages` off. Ask the user to turn it on with `/set sessions.accept_messages true`, '
+                'or to prompt the session themselves.'
+            ) from exc
         view.sent_message(delivered)
         self._track(ctx, workspace, live_id, starting=delivered == 'started')
 

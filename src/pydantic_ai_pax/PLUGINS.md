@@ -2280,13 +2280,16 @@ A bare command that declares its menu (`host.command_menu`), such as `/set`, wou
 in a page, so `send` raises `ValueError` for it and nothing runs; send it with arguments instead.
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
-included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
+included), `turn_items` (the items since the last turn the view saw start; after a snapshot of the same
+conversation that follows that turn's end, still that turn's items, also as `ended_turn`), `running`, `queue` (the
 input the server holds for later), `questions`, `dialogs`, `notices` (command results, the latest 100), `last_turn` (how
 it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
 sent through the view is still queued, and the server's queue is empty, `'asking'` while a question
 or dialog waits (question requests whose IDs are in `ignoring=` do not count, though the view is not
 `'idle'` while one is open), `'timeout'`, or `'closed'` once the connection ended. `send`, `answer`,
-and `answer_dialog` go through the view so `wait` counts what they started or closed.
+and `answer_dialog` go through the view so `wait` counts what they started or closed. A program that
+delivers a message to the session itself, with `LiveSession.send_message`, passes what it returned to
+`sent_message(delivery)`, so `wait` counts a turn the message starts.
 
 ### `worktrees`: checkouts for sessions of their own
 
@@ -2411,7 +2414,9 @@ first, and under `full` it does not.
 `LiveSession.send_message` as a message from the peer `orchestrator`, as `pax sessions send` does,
 never as your typed input, and `session_answer` answers with `AskUserResponse.answering_agent` set,
 so the session's model reads both as the orchestrator's words, not yours, and never as your consent or
-approval. A session with `sessions.accept_messages` off takes none of its prompts. Its prompts don't
+approval. A prompt is at most 16 KiB of UTF-8, and a session holds at most 50 unread messages. A
+session with `sessions.accept_messages` off takes none of its prompts: the tool says so, and the
+orchestrator asks you to turn it on or prompt the session yourself. Its prompts don't
 title the session, and the session's page doesn't show them yet; its terminal does.
 `session_start` and `session_send` send prompts only: a `/command` or a `!` shell line would reach the
 session's model as the orchestrator's text, never run, so the tools refuse both before starting a
