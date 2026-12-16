@@ -1385,6 +1385,32 @@ async def test_closing_a_response_after_its_terminal_was_routed_frees_its_lane(
     assert [frame.get('stream_id') for frame in socket.sent] == [None, 'lane-1', None]
 
 
+@pytest.mark.parametrize(
+    'frame',
+    [
+        {
+            'type': 'content_part_buffer.created',
+            'buffer_id': 'buf',
+            'content': {'type': 'input_audio', 'format': {'type': 'audio/pcm', 'sample_rate': 24000}},
+            'expires_at': 1,
+        },
+        {'type': 'content_part_buffer.appended', 'buffer_id': 'buf', 'expires_at': 1},
+        {'type': 'content_part_buffer.deleted', 'buffer_id': 'buf'},
+    ],
+    ids=lambda frame: str(frame['type']),
+)
+async def test_content_part_buffer_events_are_unexpected(
+    allow_model_requests: None, sockets: SocketHarness, frame: Frame
+):
+    """Pydantic AI sends no buffer commands, so a buffer acknowledgement fails the request."""
+    sockets.pending[0].responses = deque([[frame]])
+    agent = Agent(websocket_model())
+
+    async with agent:
+        with pytest.raises(UnexpectedModelBehavior, match=rf"Unexpected Responses WebSocket event: '{frame['type']}'"):
+            await agent.run('first')
+
+
 @pytest.mark.parametrize('error', ['unattributed', 'connection_limit'])
 async def test_connection_scoped_error_fails_the_socket(allow_model_requests: None, sockets: SocketHarness, error: str):
     """An error no active lane owns, or the connection's lifetime limit, fails the socket, and the next run opens another."""
@@ -3790,6 +3816,24 @@ async def test_context_closed_on_another_loop_closes_socket_on_its_own_loop(
     await anyio.to_thread.run_sync(lambda: asyncio.run(stack.aclose()))
     assert closed_on == [owner_loop]
     assert socket.close_count == 1
+
+
+async def test_context_closed_on_another_loop_in_cancelled_scope_releases_provider(
+    allow_model_requests: None, sockets: SocketHarness
+):
+    """A cancelled scope that cuts closing a socket on its own loop doesn't skip the provider's release."""
+    model = websocket_model()
+    stack = AsyncExitStack()
+    await stack.enter_async_context(model)
+    await model.request(user_prompt('first'), None, ModelRequestParameters())
+
+    async def exit_in_cancelled_scope() -> None:
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await stack.aclose()
+
+    await anyio.to_thread.run_sync(lambda: asyncio.run(exit_in_cancelled_scope()))
+    assert model.client.is_closed()
 
 
 async def test_nested_direct_model_contexts_keep_the_socket_until_the_outer_exit(

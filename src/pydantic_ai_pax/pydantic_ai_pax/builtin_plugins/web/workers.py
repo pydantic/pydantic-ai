@@ -52,6 +52,10 @@ class _Live:
     steered: int = 0
 
 
+SENT_ROWS = 256
+"""Most task rows remembered as sent, the latest changed; a forgotten one is sent again when next reported."""
+
+
 class Workers:
     """The current conversation's delegated tasks, from `on_task_progress`.
 
@@ -74,7 +78,10 @@ class Workers:
         task = event.task
         entry = task_entry(task)
         if self._sent.get(task.id) != entry:
+            self._sent.pop(task.id, None)
             self._sent[task.id] = entry
+            while len(self._sent) > SENT_ROWS:
+                del self._sent[next(iter(self._sent))]
             self._publish(TaskChanged(task=entry))
         if task.status == 'finished':
             self._live.pop(task.id, None)

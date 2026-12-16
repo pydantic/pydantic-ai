@@ -14,6 +14,7 @@ from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
@@ -36,8 +37,8 @@ def theme_preview(name: str, *, width: int) -> str:
             for event in parser.parse_line(line):
                 renderer.render(event)
         palette = theme.current()
-        # Over another palette, the default's colours still need the terminal's own light background.
-        canvas = palette.bg if palette else theme.light_background()
+        # Over another palette, the default's colours still need the terminal's own background.
+        canvas = palette.bg if palette else (theme.reported_background() or theme.light_background())
         console.print(
             Syntax('return "ready"', 'python', theme=theme.syntax_theme(), background_color=canvas or 'default')
         )
@@ -49,8 +50,10 @@ def theme_preview(name: str, *, width: int) -> str:
         console.print('test | context: 2.4k | ready', style=theme.color(theme.MUTED))
         if palette is not None:
             background = Style(color=palette.fg, bgcolor=palette.bg)
+        elif canvas is not None:
+            background = Style(color='#000000' if theme.light_background() else '#FFFFFF', bgcolor=canvas)
         else:
-            background = Style(color='#000000', bgcolor=canvas) if canvas else Style()
+            background = Style()
     sample = Text.from_ansi(output.getvalue().rstrip('\n'))
     preview = Console(file=StringIO(), width=width, force_terminal=True, color_system='truecolor')
     with preview.capture() as capture:
@@ -70,7 +73,7 @@ def build_theme_picker(context: CommandContext) -> Menu:
         )
         .initial_index(names.index(context.settings.theme))
         .list_width(list_width)
-        .preview(lambda item: theme_preview(str(item.value), width=max(20, terminal_size()[0] - list_width - 4)))
+        .preview(lambda item: theme_preview(str(item.value), width=pane_width(terminal_size()[0], list_width)))
     )
     return slash_search(builder, footer='Enter apply - Esc close', key_source=menu_key)
 
