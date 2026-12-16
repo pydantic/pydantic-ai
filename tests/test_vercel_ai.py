@@ -23,7 +23,14 @@ from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    NativeTool,
+    ProcessHistory,
+    RaiseContentFilterError,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
 from pydantic_ai.durable_exec import JSON_CODEC
@@ -112,6 +119,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -3885,6 +3893,77 @@ async def test_run_stream_error_closes_open_text():
             '[DONE]',
         ]
     )
+
+
+@pytest.mark.parametrize(
+    'chunks, raised, expected_types',
+    [
+        ([''], False, ['start', 'start-step', 'text-start', 'text-end', 'finish-step', 'finish', '[DONE]']),
+        (
+            [{0: DeltaThinkingPart(content='I should refuse.')}],
+            False,
+            [
+                'start',
+                'start-step',
+                'reasoning-start',
+                'reasoning-delta',
+                'reasoning-end',
+                'finish-step',
+                'finish',
+                '[DONE]',
+            ],
+        ),
+        (
+            ['I cannot help with that.'],
+            True,
+            ['start', 'start-step', 'text-start', 'text-delta', 'text-end', 'finish-step', 'finish', '[DONE]'],
+        ),
+    ],
+    ids=['empty', 'thinking-only', 'text-with-raise-capability'],
+)
+async def test_run_stream_content_filter_error_finishes_with_content_filter(
+    chunks: list[str | dict[int, DeltaThinkingPart]], raised: bool, expected_types: list[str]
+):
+    """A `ContentFilterError` finishes as `content-filter` with no `error` chunk, whatever raised it.
+
+    The agent loop raises it for a refusal with no text, and `RaiseContentFilterError` for one with text.
+
+    Not a VCR test: no provider recording yields these refusals on demand, so each is synthesized with a
+    `FunctionModel` and a capability that marks the response `content_filter`.
+    """
+
+    @dataclass
+    class MarkContentFilter(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            return replace(response, finish_reason='content_filter')
+
+    async def refuse(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+        for chunk in chunks:
+            yield chunk
+
+    capabilities: list[AbstractCapability[None]] = [MarkContentFilter()]
+    if raised:
+        capabilities.insert(0, RaiseContentFilterError())
+    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=capabilities)
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(agent, request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    event_types = [e if isinstance(e, str) else e['type'] for e in events]
+    # No `error` chunk, and an open reasoning part closes before `finish`.
+    assert event_types == expected_types
+    finish = next(e for e in events if not isinstance(e, str) and e['type'] == 'finish')
+    assert finish['finishReason'] == 'content-filter'
 
 
 async def test_run_stream_error_closes_open_thinking():
@@ -15655,6 +15734,50 @@ async def test_server_message_history_regenerate_and_edit_replace_the_turn(trigg
 
     assert conversation_view(requests[-1]) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}']
     assert conversation_view(stored) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}', 'text: ok']
+
+
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one: the turn
+    is appended, and a regenerate of it is refused.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='get_location', tool_call_id='loc-1', input={}, output='Paris')
+        ],
+    )
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+    resubmitted = UIMessage(id='r1', role='user', parts=[TextUIPart(text='and now?')])
+
+    persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, _OK, resubmitted]), stored)
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+    request_count = len(requests)
+    regenerate = RegenerateMessage(trigger='regenerate-message', id='chat', messages=[where, _OK, resubmitted])
+    adapter = VercelAIAdapter(agent, regenerate, manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+    [error] = [event for event in events if isinstance(event, ErrorChunk)]
+    assert error.error_text.startswith("The message to regenerate ('r1') is not in the stored conversation")
+    assert len(requests) == request_count
 
 
 async def test_server_message_history_frontend_tool_output():

@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
@@ -59,7 +60,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
@@ -84,6 +85,13 @@ from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
+from pydantic_ai_harness.permissions._capability import (
+    CarriedLayer,
+    carried_layers,
+    carrying_managed_layer,
+    inherited_managed_permissions,
+    managed_layer_specs,
+)
 from pydantic_ai_harness.spend_limits._capability import delegated_spend_limits
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
@@ -415,15 +423,15 @@ class RecordDelegation(Protocol):
         level: int,
         managed: bool,
         /,
-        **overrides: TaskAuthority,
+        **overrides: TaskAuthority | list[CarriedLayer],
     ) -> Awaitable[RecordedDelegation]:
         """Record a delegation, rebuilding a created agent from its spec.
 
         `level` is the delegating run's level in its delegation tree, and `managed` whether the delegation is a task
         under an owner's usage rules.
 
-        A `task_authority` override is passed only when a listener changed the one the sub-agent has, so the unit's
-        input is unchanged otherwise.
+        An override is passed only when set: a `task_authority` a listener changed, or the delegating run's managed
+        layer, so the unit's input is unchanged otherwise.
         """
         ...
 
@@ -777,6 +785,18 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 metadata={'temporal': False},
             )
 
+    def _delegates_tool(self, tool_name: str) -> bool:
+        """Whether `tool_name`, this toolset's own name for a tool, is its delegate tool, whose units take the layer."""
+        return tool_name == self._tool_name
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        """Run a tool with the managed layer the call carried into its durable unit, if any, in effect."""
+        layers = permission_layers(ctx)
+        with carrying_managed_layer(None if layers is None else carried_layers(layers)):
+            return await super().call_tool(name, tool_args, ctx, tool)
+
     def _prepare_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
         """Offer a task-control or `create_agent` tool only where the delegate tool is offered."""
         return None if at_max_depth(self._max_depth) else tool_def
@@ -1055,8 +1075,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Temporal runs a restored context in workflow code, and DBOS a restored context at all, only in a child workflow.
         if not (isinstance(ctx, DurableRunContext) and ctx.in_durable_context and ctx.agent is not None):
             return
-        durability = BaseDurabilityCapability.from_agent(ctx.agent)
-        if durability is None or durability.engine_spec.engine_name not in ('Temporal', 'DBOS'):
+        if not _runs_child_workflows(ctx.agent):
             return
         if (
             self._include_self
@@ -1090,7 +1109,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
-        overrides: dict[str, TaskAuthority] = {} if task_authority is None else {'task_authority': task_authority}
+        overrides: dict[str, TaskAuthority | list[CarriedLayer]] = {}
+        if task_authority is not None:
+            overrides['task_authority'] = task_authority
+        if layer := managed_layer_specs(ctx):
+            overrides['managed_layer'] = layer
         recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, **overrides)
         cause = ModelRetry(recorded.output) if recorded.retry else None
         return _Ended(outcome=recorded.outcome, output=recorded.output, cause=cause)
@@ -1105,16 +1128,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         level: int,
         managed: bool = False,
         task_authority: TaskAuthority | None = None,
+        managed_layer: Sequence[CarriedLayer] = (),
     ) -> RecordedDelegation:
         """Run a delegation inside the durable unit that records it, rebuilding a created agent from its spec.
 
         A worker doesn't inherit the delegating run's context, so the run's `level`, for a task its owner's usage
-        rules, and the task's authority a listener set, are set again.
+        rules, the task's authority a listener set, and the run's managed layer, are set again.
         """
         sub_agent = self._agents[agent_name] if spec is None else self._build_created(spec)
         if task_authority is not None:
             sub_agent = replace(sub_agent, task_authority=task_authority)
-        with delegation_level(level):
+        with delegation_level(level), carrying_managed_layer(managed_layer):
             ended = await self._run_delegation(
                 ctx, agent_name, sub_agent, task=task, key=key, workspace=ctx.workspace, managed=managed, in_unit=True
             )
@@ -1200,8 +1224,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         sub_agent: SubAgent[AgentDepsT] | None = None
         key: str | None = None
         if remote is not None:
-            if model is not None:
-                raise ModelRetry(f"Sub-agent {agent_name!r} runs on its worker's model; omit `model`.")
+            _check_remote(ctx, agent_name, model)
             resumable, can_ask, task_authority = remote.resumable, remote.can_ask_questions, remote.task_authority
         else:
             sub_agent = self._resolve_agent(ctx, agent_name)
@@ -1805,8 +1828,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> list[AgentCapability[AgentDepsT]]:
         """The capabilities a child run gets.
 
-        The shared ones, the parent run's `DenyUnanswered` and `SpendLimits`, task control's, then `serving_model`
-        and the extras.
+        The shared ones, the parent run's `DenyUnanswered`, `SpendLimits` and the managed layer of its `Permissions`,
+        task control's, then `serving_model` and the extras.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
@@ -1814,6 +1837,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             *self._shared_capabilities,
             *([deny] if deny is not None else []),
             *delegated_spend_limits(ctx, sub_agent.agent),
+            *inherited_managed_permissions(ctx),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))
@@ -2247,6 +2271,24 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         cost_limit=cost,
         count_tokens_before_request=parent.count_tokens_before_request or child.count_tokens_before_request,
     )
+
+
+def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
+    """Whether `agent` is bound to an engine that runs a `SubAgents` delegation as a child workflow."""
+    durability = BaseDurabilityCapability.from_agent(agent)
+    return durability is not None and durability.engine_spec.engine_name in ('Temporal', 'DBOS')
+
+
+def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> None:
+    """Refuse a delegation to a remote sub-agent that can't honor this run: see `_delegate_controlled`."""
+    if inherited_managed_permissions(ctx):
+        # The worker runs its own agent in another process, where the parent can't hold it to the layer.
+        raise UserError(
+            f'Remote sub-agent {agent_name!r} would run without the `max_mode` and `managed_rules` of this '
+            "run's `Permissions`: its worker runs its own agent, which they can't reach."
+        )
+    if model is not None:
+        raise ModelRetry(f"Sub-agent {agent_name!r} runs on its worker's model; omit `model`.")
 
 
 async def _with_parent_authority(parent: Workspace, workspace: Workspace, directory: str) -> Workspace:
