@@ -6322,33 +6322,56 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
 
 
 def _reject_approval_over_wrapper_toolset(capability: AbstractCapability[Any]) -> None:
-    """Reject `defer_loading='require_approval'` on a capability that wraps the agent's toolset.
+    """Reject `defer_loading='require_approval'` where the approval can't gate what the capability adds.
 
     A wrapper toolset is installed when the run starts, before any load, so the tools it adds, such as Code Mode's
-    `run_code`, would be offered without the approval. This covers every capability in the tree that requires
-    approval, including one inside a wrapper that isn't deferred itself, which is not registered separately.
+    `run_code`, would be offered without the approval. A wrapper with its own `id` doesn't adopt the wrapped
+    capability's `defer_loading` and is registered in its place, so unless the wrapper requires approval itself, the
+    wrapped capability's tools and instructions would be offered without it. This covers every capability in the tree
+    that requires approval, including one inside a wrapper, which is not registered separately.
     """
+    registered = {id(leaf) for leaf in leaf_capabilities(capability)}
 
-    def check(approved: AbstractCapability[Any]) -> None:
-        def visit(leaf: AbstractCapability[Any]) -> None:
-            if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
-                raise exceptions.UserError(
-                    f"`defer_loading='require_approval'` on {approved.id!r} can't gate `{type(leaf).__name__}`: it "
-                    "wraps the agent's toolset from the start of the run, before any load, so the approval would "
-                    'not cover the tools it adds. Leave it out of the approval-gated capability.'
-                )
-            if isinstance(leaf, WrapperCapability):
-                leaf.wrapped.apply(visit)
-
-        approved.apply(visit)
-
-    def find(node: AbstractCapability[Any]) -> None:
+    def find(node: AbstractCapability[Any], stand_in: AbstractCapability[Any] | None) -> None:
+        # `stand_in` is the registered wrapper loaded in place of `node`, which isn't registered itself.
         if requires_load_approval(node):
-            check(node)
-        if isinstance(node, WrapperCapability):
-            node.wrapped.apply(find)
+            _reject_wrapper_toolset_under_approval(node)
+            _reject_approval_skipped_by_stand_in(node, stand_in)
+        if isinstance(node, WrapperCapability) and id(node.wrapped) not in registered:
+            find(node.wrapped, node if stand_in is None else stand_in)
 
-    capability.apply(find)
+    for leaf in leaf_capabilities(capability):
+        find(leaf, None)
+
+
+def _reject_wrapper_toolset_under_approval(approved: AbstractCapability[Any]) -> None:
+    """Reject a capability in `approved`'s tree that wraps the agent's toolset, which no load can gate."""
+
+    def visit(leaf: AbstractCapability[Any]) -> None:
+        if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
+            raise exceptions.UserError(
+                f"`defer_loading='require_approval'` on {approved.id!r} can't gate `{type(leaf).__name__}`: it "
+                "wraps the agent's toolset from the start of the run, before any load, so the approval would "
+                'not cover the tools it adds. Leave it out of the approval-gated capability.'
+            )
+        if isinstance(leaf, WrapperCapability):
+            leaf.wrapped.apply(visit)
+
+    approved.apply(visit)
+
+
+def _reject_approval_skipped_by_stand_in(
+    approved: AbstractCapability[Any], stand_in: AbstractCapability[Any] | None
+) -> None:
+    """Reject an approval-gated capability whose registered stand-in, a wrapper with its own `id`, loads without it."""
+    if stand_in is None or requires_load_approval(stand_in):
+        return
+    raise exceptions.UserError(
+        f"`defer_loading='require_approval'` on {approved.id!r} is inside `{type(stand_in).__name__}` "
+        f'{stand_in.id!r}, which is loaded in its place without the approval: a wrapper with its own `id` '
+        "doesn't take the `defer_loading` of the capability it wraps. Give the wrapper "
+        "`defer_loading='require_approval'`, or leave out its `id`."
+    )
 
 
 def _validate_defer_loading(cap: AbstractCapability[Any]) -> None:

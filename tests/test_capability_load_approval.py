@@ -406,6 +406,26 @@ def test_require_approval_is_rejected_under_a_wrapper_that_is_not_deferred() -> 
         Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
 
 
+@pytest.mark.parametrize('wrapper_defer_loading', [False, True])
+def test_require_approval_is_rejected_under_a_wrapper_loaded_without_approval(wrapper_defer_loading: bool) -> None:
+    """A wrapper with its own `id` is registered in place of the capability it wraps, so it would skip the approval.
+
+    It doesn't adopt the wrapped capability's `defer_loading`, and its tools and instructions are the wrapped
+    capability's, so they'd be offered from the first request, or once the wrapper is loaded, without approval. Not a
+    VCR test: the error is raised at construction, before any model request.
+    """
+    wrapper = PrefixTools[object](
+        wrapped=_browser(), prefix='x', id='p', description='Prefixed.', defer_loading=wrapper_defer_loading
+    )
+
+    with pytest.raises(
+        UserError,
+        match=r"`defer_loading='require_approval'` on 'browser' is inside `PrefixTools` 'p', which is loaded in its "
+        r'place without the approval',
+    ):
+        Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
+
+
 def test_misspelled_require_approval_is_rejected() -> None:
     """A misspelling like `'require-approval'`, with a dash, would leave the capability always on, so it's an error.
 
