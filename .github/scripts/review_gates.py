@@ -51,7 +51,9 @@ GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # Names the global cutoff apart from a package; no package name holds a space.
 GLOBAL_CUTOFF = 'global exclude-newer'
 COOLDOWN_PROJECT = 'pyproject.toml'
-COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml'})
+# uv installs from the lock when it is frozen, so the cutoffs it records in `[options]` apply without the other files.
+COOLDOWN_LOCK = 'uv.lock'
+COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
@@ -482,6 +484,20 @@ class _Pyproject(BaseModel):
     tool: _UvTool = Field(default_factory=_UvTool)
 
 
+class _LockOptions(BaseModel):
+    """The cutoffs a lockfile resolved with. A relative cutoff is `exclude-newer-span`; its `exclude-newer` is a dummy."""
+
+    exclude_newer: bool | datetime | date | str | None = Field(default=None, validation_alias='exclude-newer')
+    exclude_newer_span: str | None = Field(default=None, validation_alias='exclude-newer-span')
+    exclude_newer_package: dict[str, bool | datetime | date | str] = Field(
+        default_factory=dict[str, bool | datetime | date | str], validation_alias='exclude-newer-package'
+    )
+
+
+class _Lock(BaseModel):
+    options: _LockOptions = Field(default_factory=_LockOptions)
+
+
 Cutoff = bool | datetime | date | str
 _ISO_DURATION = re.compile(r'P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?')
 _FRIENDLY_DURATION = re.compile(r'(?:\s*\d+\s*[a-z]+)+\s*')
@@ -554,11 +570,18 @@ def _uv_config(path: str, text: str | None) -> _Uv:
         return _Uv()
     try:
         document = tomllib.loads(text)
-        return (
-            _Uv.model_validate(document)
-            if PurePosixPath(path).name == 'uv.toml'
-            else _Pyproject.model_validate(document).tool.uv
-        )
+        name = PurePosixPath(path).name
+        if name == 'uv.toml':
+            return _Uv.model_validate(document)
+        if name == COOLDOWN_LOCK:
+            options = _Lock.model_validate(document).options
+            return _Uv.model_validate(
+                {
+                    'exclude-newer': options.exclude_newer_span or options.exclude_newer,
+                    'exclude-newer-package': options.exclude_newer_package,
+                }
+            )
+        return _Pyproject.model_validate(document).tool.uv
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         raise _UnreadableCooldown(
             f'Cannot read the dependency cooldown keys of {path}: {type(error).__name__}.',
@@ -593,7 +616,12 @@ def _cooldown_text(github: ReviewGitHub, path: str, ref: str) -> str | None:
 
 
 def _cooldown_file(github: ReviewGitHub, directory: str, ref: str) -> tuple[str, str] | None:
-    """The file uv reads in `directory` at `ref`, as its path and text: `uv.toml` when it exists, else `pyproject.toml`."""
+    """The file uv reads in `directory` at `ref`, as its path and text: `uv.toml` when it exists, else `pyproject.toml`.
+
+    A lockfile is its own source: its path stands for `directory`.
+    """
+    if PurePosixPath(directory).name == COOLDOWN_LOCK:
+        return None if (text := _cooldown_text(github, directory, ref)) is None else (directory, text)
     for name in ('uv.toml', COOLDOWN_PROJECT):
         path = str(PurePosixPath(directory, name))
         if (text := _cooldown_text(github, path, ref)) is not None:
@@ -607,6 +635,11 @@ def _effective_cooldown(github: ReviewGitHub, directory: str, ref: str) -> _Uv |
     return None if found is None else _uv_config(*found)
 
 
+def _cooldown_source(path: str) -> str:
+    """What a changed cooldown file sets cutoffs for: its directory, or for a lockfile its own path."""
+    return path if PurePosixPath(path).name == COOLDOWN_LOCK else str(PurePosixPath(path).parent)
+
+
 def _widened_directories(
     github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile]
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -616,10 +649,10 @@ def _widened_directories(
     sources: dict[str, list[str]] = {}
     directories: set[str] = set()
     for file in files:
-        directory = str(PurePosixPath(file.filename).parent)
+        directory = _cooldown_source(file.filename)
         directories.add(directory)
         if file.status == 'renamed' and file.previous_filename:
-            source = str(PurePosixPath(file.previous_filename).parent)
+            source = _cooldown_source(file.previous_filename)
             directories.add(source)
             if (found := _cooldown_file(github, source, merge_base)) and found[0] == file.previous_filename:
                 sources.setdefault(directory, []).append(source)
@@ -716,7 +749,8 @@ def cooldown_exemption(github: ReviewGitHub, pull: ReviewPullRequest, reviews: l
         lambda login, actor: True,
     )
     exempted = ', '.join(
-        f'{directory}/: {", ".join(f"`{name}`" for name in names)}' for directory, names in sorted(widened.items())
+        f'{directory if PurePosixPath(directory).name == COOLDOWN_LOCK else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
+        for directory, names in sorted(widened.items())
     )
     if pushed is None:
         return Verdict(

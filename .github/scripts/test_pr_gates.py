@@ -3586,3 +3586,43 @@ def test_an_approval_that_predates_the_last_push_to_the_keys_does_not_count() ->
     pushes = [push(BRANCHED, HEAD, WRITER, datetime(2026, 10, 28, tzinfo=UTC)), push(NO_COMMIT, BRANCHED, WRITER)]
     github = cooldown_github(pyproject(), WIDENED, pushes=pushes, reviews=[review(user=MAINTAINER)])
     assert verdicts(github)['cooldown'].failures
+
+
+LOCKFILE = 'uv' + '.lock'
+
+
+def lockfile(span: str = 'P7D', packages: str = '', body: str = '') -> str:
+    """A lockfile whose `[options]` records the cutoffs it resolved with; `body` stands for its resolved packages."""
+    lines = ['version = 1', '[options]', 'exclude-newer = "0001-01-01T00:00:00Z"', f'exclude-newer-span = "{span}"']
+    if packages:
+        lines += ['[options.exclude-newer-package]', packages]
+    return '\n'.join(lines) + f'\n{body}'
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (lockfile(), lockfile(packages='termflow-md = "2026-12-09T00:00:00Z"'), True),
+        (lockfile(packages='a = "2026-12-02T00:00:00Z"'), lockfile(packages='a = "2026-12-09T00:00:00Z"'), True),
+        (lockfile(packages='a = "2026-12-02T00:00:00Z"'), lockfile(packages='a = false'), True),
+        (lockfile(span='P30D'), lockfile(), True),
+        (lockfile(), lockfile(), False),
+        (
+            lockfile(body='[[package]]\nname = "a"\nversion = "1"'),
+            lockfile(body='[[package]]\nname = "a"\nversion = "2"'),
+            False,
+        ),
+        (lockfile(packages='a = false'), lockfile(), False),
+        (lockfile(), lockfile(span='P30D'), False),
+    ],
+)
+def test_the_cooldown_gate_reads_the_options_a_lockfile_resolved_with(base: str, head: str, triggers: bool) -> None:
+    result = verdicts(cooldown_github(base, head, path=LOCKFILE, reviews=[]))['cooldown']
+    assert bool(result.failures) is triggers
+
+
+def test_a_lockfile_options_exemption_needs_approval_from_a_second_maintainer() -> None:
+    head = lockfile(packages='termflow-md = "2026-12-09T00:00:00Z"')
+    assert verdicts(cooldown_github(lockfile(), head, path=LOCKFILE))['cooldown'].summary == [
+        f'Adds or widens a cooldown exemption ({LOCKFILE}: `termflow-md`); approved by @maintainer.'
+    ]

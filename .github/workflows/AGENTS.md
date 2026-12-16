@@ -289,33 +289,35 @@ fails while the head's copy of that file differs from its content before that pu
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
-`Gate: dependency cooldown exemption approved` guards the cooldown that `[tool.uv] exclude-newer` sets: it holds every
-dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that window.
-An exemption lets a release that is hours old into the lock, and from there into a published package's floor. The gate
-parses the cutoffs uv applies in every directory with a changed `pyproject.toml` or `uv.toml`, at any depth, at the
-merge base and at the head, and never greps the diff. A directory with both files uses `uv.toml` and ignores `[tool.uv]`
-in `pyproject.toml`, so adding a `uv.toml` without the global cutoff lifts it. It triggers on a new
-`exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global `exclude-newer` moving
-later, to `false` or being removed. Removing or tightening an exemption does not trigger it. A cutoff the gate cannot
-order against the old one (a timestamp against a duration, or a value it cannot parse) counts as later. A changed file
-that does not parse, at the merge base or the head, fails this gate only, and the job. A directory that a file left or
-entered is judged against itself. A directory with no `uv.toml` or `pyproject.toml` at the merge base starts from the
-cutoffs of each directory a renamed file came from, when that file set them there (its `uv.toml`, or its
-`pyproject.toml` when the directory had no `uv.toml`). A file that is not UTF-8 reads as unreadable. Moving the file
-that sets the global cutoff away from a directory removes it there. A duration no timedelta can hold counts as later.
-When it triggers, it passes only when a `User` with `write` or `admin` permission has an `APPROVED` review on the
-current head (the review's `commit_id` is the head) that no later review of theirs requested changes on or dismissed.
-That approver reviewed after the newest push that changed a widened key (GitHub can move a review's `commit_id` to a
-later head, so the `commit_id` alone is not enough), and is neither the author nor any account that pushed a change to
-one of the widened keys that the head still carries. The pusher check is the walk of `Gate: .github changes by a
-maintainer` (`head_pushers`), run over each widened key, and it records every account, not only those without write
-access. A pushed commit whose file does not parse reads as a change to every widened key of that file, one per distinct
-text. The log must trace the branch back to its base, or the gate fails. Without a trigger the gate passes at once. The
-gate reads no `uv.lock` and no inline metadata of a script (`.github/scripts/pydantic-ai-runner`): the first is
-generated, and the second is under `.github/`, which `Gate: .github changes by a maintainer` guards. In a merge group it
-passes without reading anything, so the queue never waits on it. The `main` ruleset does not require this context yet. A
-repository admin adds it to the required checks, from the `pydantic-ai-review-gates` app, only once this gate is live on
-`main`: required earlier, every PR blocks on a status nothing posts.
+
+`Gate: dependency cooldown exemption approved` guards the cooldown that `[tool.uv] exclude-newer` sets. It holds every
+dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that
+window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
+
+- **Triggers.** The gate parses, never greps, the cutoffs uv applies in every directory with a changed `pyproject.toml`
+  or `uv.toml`, and the `[options]` table of every changed `uv.lock`, at the merge base and at the head. A frozen
+  install reads the lock alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the
+  other files. A directory with both files uses `uv.toml`, so adding a `uv.toml` without the global cutoff lifts it.
+  It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
+  cutoff moving later, to `false` or being removed. Removing or tightening an exemption does not trigger it. A cutoff
+  it cannot order against the old one counts as later. A changed file that does not parse fails this gate only, and
+  the job. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta`
+  holds) are in the docstrings and tests of `cooldown_exemption`.
+- **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
+  `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
+  requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
+  GitHub can move a review's `commit_id` to a later head. The approver is neither the author nor any account that
+  pushed a change to one of the widened keys that the head still carries: the walk of
+  `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened key and recording every account. The
+  log must trace the branch back to its base, or the gate fails.
+- **Limits.** In a merge group it passes without reading anything: it is judged on each head at admission only, so an
+  approval withdrawn after admission, by a later change request or a dismissal, is not read again there. A hand-edited
+  version pin that leaves `[options]` alone is not an exemption and is not read. The gate reads no inline metadata of
+  a script (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer` guards it.
+- **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
+  from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
+  a status nothing posts.
+
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
