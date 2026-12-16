@@ -25,9 +25,11 @@ from typing import (
     runtime_checkable,
 )
 
+from pydantic_ai._compaction_view import CompactionView
 from pydantic_ai._context_size import context_input_tokens, context_tokens
+from pydantic_ai._history_mirroring import HistoryMirroringMessages
 from pydantic_ai._instructions import instruction_window_start, is_loaded_block, window_boundary_index
-from pydantic_ai._state_parts import record_state
+from pydantic_ai._state_parts import record_state_after_compaction
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -582,45 +584,23 @@ def validate_token_trigger(
         raise ValueError('context_window must be positive.')
 
 
-def compaction_input(ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> list[ModelMessage]:
-    """Use only outgoing state, without committing unrelated request-only injections to history."""
-    outgoing = {
-        part.record_id: part
-        for message in request_context.messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, StatePart)
-    }
-    return [_with_outgoing_state(message, outgoing) for message in ctx.messages]
-
-
-def commit_compaction(ctx: RunContext[AgentDepsT], shown: list[ModelMessage], compacted: list[ModelMessage]) -> None:
-    """Keep request-only edits out of history, including when the edited request was dropped."""
-    originals = {id(view): original for view, original in zip(shown, ctx.messages) if view is not original}
-    if not originals:
-        ctx.messages[:] = compacted
-        return
-    committed = [originals.get(id(message), message) for message in compacted]
-    tail = committed[-1]
-    assert isinstance(tail, ModelRequest)
-    # Recording the original baseline must never mutate a request that's also sent.
-    committed[-1] = tail = replace(tail)
-    record_state(committed, ctx.messages, [tail], (), ())
+def commit_compaction(
+    ctx: RunContext[AgentDepsT], request: ModelRequestContext, view: CompactionView, compacted: list[ModelMessage]
+) -> None:
+    """Restore persistent originals only on the history side of the compacted request."""
+    kept_from = len(compacted)
+    for original, kept in zip(reversed(view.messages), reversed(compacted)):
+        if original is not kept:
+            break
+        kept_from -= 1
+    committed = view.committed(compacted, kept_from)
+    if compacted and isinstance(compacted[-1], ModelRequest):
+        record_state_after_compaction(view.history, view.messages, compacted, committed)
+        if isinstance(request.messages, HistoryMirroringMessages):
+            request.messages.mark_compacted(
+                part.record_id for part in compacted[-1].parts if isinstance(part, StatePart)
+            )
     ctx.messages[:] = committed
-
-
-def _with_outgoing_state(message: ModelMessage, outgoing: dict[str, StatePart]) -> ModelMessage:
-    if not isinstance(message, ModelRequest):
-        return message
-    if not any(isinstance(p, StatePart) and outgoing.get(p.record_id) is not p for p in message.parts):
-        return message
-    parts: list[ModelRequestPart] = []
-    for part in message.parts:
-        if not isinstance(part, StatePart):
-            parts.append(part)
-        elif part.record_id in outgoing:
-            parts.append(outgoing[part.record_id])
-    return replace(message, parts=parts)
 
 
 def context_for_request(

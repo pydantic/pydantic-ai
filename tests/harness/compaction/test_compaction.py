@@ -7012,6 +7012,11 @@ class _RedactDocument(AbstractCapability[None]):
                 continue
             parts: list[ModelRequestPart] = []
             for part in message.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    text = part.content.replace('Middle-marker', 'masked-middle').replace(
+                        'Final-marker', 'masked-final'
+                    )
+                    part = dataclasses.replace(part, content=text)
                 if isinstance(part, StatePart) and part.key == 'doc' and part.text == 'synthetic-secret':
                     if self.remove:
                         continue
@@ -7019,7 +7024,8 @@ class _RedactDocument(AbstractCapability[None]):
                 parts.append(part)
             messages[index] = dataclasses.replace(message, parts=parts)
         edited = ModelMessagesTypeAdapter.dump_json(messages)
-        assert b'Middle-marker' in edited
+        assert b'Middle-marker' not in edited and b'Final-marker' not in edited
+        assert b'masked-middle' in edited and b'masked-final' in edited
         assert (b'[redacted]' in edited) == (not self.remove)
         assert b'synthetic-secret' not in edited
         assert b'synthetic-secret' in ModelMessagesTypeAdapter.dump_json(ctx.messages)
@@ -7060,8 +7066,10 @@ async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_reque
     assert latest is not None and latest.text == 'synthetic-secret' and latest.statement_type == 'baseline'
 
     assert len(sent) == 3
-    assert b'Final-marker' in sent[-1]
-    assert b'Middle-marker' not in sent[-1]
+    assert b'Final-marker' in ModelMessagesTypeAdapter.dump_json(result.all_messages())
+    assert b'Final-marker' not in sent[-1] and b'masked-final' in sent[-1]
+    assert b'Middle-marker' not in sent[-1] and b'masked-middle' not in sent[-1]
+    assert sent[-1].rfind(b'[redacted]') > sent[-1].rfind(b'public')
     assert b'synthetic-secret' not in sent[-1]
 
 
@@ -7097,9 +7105,10 @@ async def test_summarizer_input_respects_request_only_state_redaction(edit: Lite
     await agent.run('Final-marker', message_history=history)
 
     assert summary_inputs, 'The summarizer was not called'
-    assert any(b'Middle-marker' in request for request in summary_inputs)
     if edit != 'control':
+        assert all(b'Middle-marker' not in request and b'Final-marker' not in request for request in summary_inputs)
+        assert any(b'masked-middle' in request for request in summary_inputs)
         assert all(b'synthetic-secret' not in request for request in summary_inputs)
         assert any(b'[redacted]' in request for request in summary_inputs) == (edit == 'redact')
     else:
-        assert any(b'synthetic-secret' in request for request in summary_inputs)
+        assert any(b'Middle-marker' in request and b'synthetic-secret' in request for request in summary_inputs)

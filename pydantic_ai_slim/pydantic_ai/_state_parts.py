@@ -418,6 +418,7 @@ class RequestState:
     """Track which outgoing statements may be repeated if a later hook trims their request."""
 
     def __init__(self, shown: Sequence[ModelMessage]):
+        self.compacted: set[str] = set()
         self.latest = StateFold.of(shown, window=False).parts
         self.shown = (
             [replace(m, parts=list(m.parts)) for m in shown if isinstance(m, ModelRequest)] if self.latest else []

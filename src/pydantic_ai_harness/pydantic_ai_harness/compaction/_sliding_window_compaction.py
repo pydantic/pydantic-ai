@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
+from pydantic_ai._compaction_view import CompactionView
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -24,7 +25,6 @@ from pydantic_ai_harness.compaction._receipts import (
 from pydantic_ai_harness.compaction._shared import (
     commit_compaction,
     compact_with_span,
-    compaction_input,
     context_for_request,
     estimate_token_count,
     exceeds,
@@ -256,7 +256,8 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         """Trim the message list if it exceeds the configured threshold."""
-        messages = compaction_input(ctx, request_context)
+        view = CompactionView.of(ctx.messages, request_context.messages)
+        messages = view.messages
         request_ctx = context_for_request(ctx, request_context)
         token_trigger = resolve_token_trigger(
             self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
@@ -276,7 +277,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,
         )
-        commit_compaction(ctx, messages, compacted)
+        commit_compaction(ctx, request_context, view, compacted)
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),

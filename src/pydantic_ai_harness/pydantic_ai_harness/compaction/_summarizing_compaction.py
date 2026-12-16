@@ -22,6 +22,7 @@ from pydantic_ai._capability_loads import (
     keep_loaded_state,
 )
 from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai._compaction_view import CompactionView
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
@@ -74,7 +75,6 @@ from pydantic_ai_harness.compaction._shared import (
     commit_compaction,
     compact_if_smaller,
     compact_with_span,
-    compaction_input,
     context_for_request,
     estimate_text_tokens,
     estimate_token_count,
@@ -1087,7 +1087,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         """Summarize older messages when the threshold is exceeded."""
-        messages = compaction_input(ctx, request_context)
+        view = CompactionView.of(ctx.messages, request_context.messages)
+        messages = view.messages
         request_ctx = context_for_request(ctx, request_context)
         token_trigger = resolve_token_trigger(
             self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
@@ -1107,7 +1108,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             compact=lambda: self._compact_if_smaller(messages, request_ctx),
             tokenizer=self.tokenizer,
         )
-        commit_compaction(ctx, messages, compacted)
+        commit_compaction(ctx, request_context, view, compacted)
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),
