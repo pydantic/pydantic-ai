@@ -3819,6 +3819,13 @@ INDEX = '\n[[tool.uv.index]]\nname = "override"\nurl = "https://pypi.org/simple"
         (pyproject(termflow__md='2026-12-16T00:00:00Z'), pyproject(termflow__md='2026-12-16'), True),
         (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='2026-12-16T00:00:00Z'), False),
         (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='9999-12-31'), True),
+        (pyproject(), pyproject() + '\n[tool.uv.pip]\nexclude-newer = false\n', True),
+        (pyproject(), pyproject() + '\n[tool.uv.pip.exclude-newer-package]\nxx = false\n', True),
+        (
+            pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"\n',
+            pyproject() + '\n[tool.uv.pip]\nexclude-newer = "30 days"\n',
+            False,
+        ),
         (
             pyproject() + INDEX + 'exclude-newer = "7 days"\n',
             pyproject() + INDEX + 'exclude-newer = false\nexclude-newer-package = {exclude-newer = "7 days"}\n',
@@ -3837,6 +3844,9 @@ INDEX = '\n[[tool.uv.index]]\nname = "override"\nurl = "https://pypi.org/simple"
         'timestamp-to-date',
         'date-to-timestamp',
         'date-overflow',
+        'pip-disabled',
+        'pip-package',
+        'pip-tightened',
         'index-package-named-like-the-index-cutoff',
         'timestamp-to-local-timestamp',
         'local-timestamp-to-timestamp',

@@ -510,12 +510,19 @@ class _Uv(_Cutoffs):
     """The `[tool.uv]` keys that set a dependency cooldown. A value is a timestamp, a duration or `false`."""
 
     index: list[_UvIndex] = Field(default_factory=list[_UvIndex])
+    pip: _Cutoffs = Field(default_factory=_Cutoffs)
 
     def cutoffs(self) -> dict[str, Cutoff]:
-        """Every cutoff set, by key: the global one, each package's, and each index's own and per-package ones."""
+        """Every cutoff set, by key: the global one, each package's, and those of the `pip` table and of each index."""
         found: dict[str, Cutoff] = {_package_name(name): cutoff for name, cutoff in self.exclude_newer_package.items()}
         if self.exclude_newer is not None:
             found[GLOBAL_CUTOFF] = self.exclude_newer
+        if self.pip.exclude_newer is not None:
+            found[f'pip {GLOBAL_CUTOFF}'] = self.pip.exclude_newer
+        found |= {
+            f'pip package {_package_name(package)}': cutoff
+            for package, cutoff in self.pip.exclude_newer_package.items()
+        }
         for entry in self.index:
             where = f'index {json.dumps(entry.name or entry.url)}'
             if entry.exclude_newer is not None:

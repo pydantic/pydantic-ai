@@ -294,17 +294,19 @@ gate fails. It applies at every size.
 dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that
 window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
 
-- **Triggers.** The gate parses, never greps, the cutoffs uv applies in every directory with a changed `pyproject.toml`
-  or `uv.toml`, and the `[options]` table of every changed `uv.lock`, at the merge base and at the head. A frozen
-  install reads the lock alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the
-  other files. A directory with both files uses `uv.toml`, so adding a `uv.toml` without the global cutoff lifts it.
-  It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
-  cutoff moving later, to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry (its own and its
-  `exclude-newer-package`) count the same way, since they replace the global cutoff for that index. Removing or
-  tightening an exemption does not trigger it. A cutoff it cannot order against the old one counts as later, and a
-  bare date counts as its latest possible instant, because uv reads it in the machine's time zone. A changed file
-  that does not parse fails this gate only, and the job. Edge cases (renames, moves between directories, non-UTF-8
-  text, durations no `timedelta` holds) are in the docstrings and tests of `cooldown_exemption`.
+- **Triggers.** The gate parses, never greps, the cutoffs uv applies in every directory with a changed
+  `pyproject.toml` or `uv.toml`, and the `[options]` table of every changed `uv.lock`, at the merge base and at the
+  head. A frozen install reads the lock alone, so a lock whose `[options]` grew an exemption lifts the cooldown
+  without touching the other files. A directory with both files uses `uv.toml`, so adding a `uv.toml` without the
+  global cutoff lifts it. It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to
+  `false`, and the global cutoff moving later, to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry
+  (its own and its `exclude-newer-package`) count the same way, since they replace the global cutoff for that index.
+  So do those of the `pip` table (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`), which override the global cutoff for
+  `uv pip` commands. Removing or tightening an exemption does not trigger it. A cutoff it cannot order against the old
+  one counts as later, and a bare date counts as its latest possible instant, because uv reads it in the machine's
+  time zone. A changed file that does not parse fails this gate only, and the job. Edge cases (renames, moves between
+  directories, non-UTF-8 text, durations no `timedelta` holds) are in the docstrings and tests of
+  `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
   requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
