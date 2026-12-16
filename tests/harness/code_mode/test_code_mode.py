@@ -1547,6 +1547,176 @@ class TestCodeMode:
         assert executed == [0, 1]
         assert result.return_value == [0, 1]
 
+    async def test_unawaited_calls_are_listed_with_their_outcomes(self) -> None:
+        """Calls the code never awaited still ran, so the result says how each one settled (#17207).
+
+        The code sees each one only as an unresolved future, so without the list the model can't tell they ran
+        and repeats their side effects. The sequential `mark` call is a barrier that settles the calls before it,
+        so which ones finished and which one was stopped is deterministic.
+        """
+        executed: list[str] = []
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            executed.append(f'record {value}')
+            return f'recorded {value}'
+
+        async def boom() -> str:
+            """Fail."""
+            raise ValueError('boom')
+
+        def mark() -> str:
+            """Mark a point."""
+            executed.append('mark')
+            return 'marked'
+
+        async def hang() -> str:
+            """Never return."""
+            executed.append('hang')
+            await anyio.Event().wait()
+            raise AssertionError('unreachable')
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(boom), Tool(mark, sequential=True), Tool(hang)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {'code': ('a = record(value=1)\nb = boom()\nc = mark()\nd = hang()\nprint(a)\n[b, c, d]')},
+            ctx,
+            tools['run_code'],
+        )
+
+        assert executed == ['record 1', 'mark', 'hang']
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+<coroutine external_future(0)>
+
+4 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- boom({}) failed: 'boom'
+- mark({}) returned 'marked'
+- hang({}) was stopped when the code finished, before it returned, and may already have applied its change: check its effect before calling it again
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': [
+                    '<coroutine external_future(1)>',
+                    '<coroutine external_future(2)>',
+                    '<coroutine external_future(3)>',
+                ],
+            }
+        )
+        assert len(result.metadata['tool_calls']) == 4
+
+    async def test_unawaited_call_that_never_started_is_not_listed(self) -> None:
+        """In `'sequential'` mode a call runs only when awaited, so one never awaited ran nothing to report."""
+        executed: list[int] = []
+
+        async def record(value: int) -> int:
+            """Record a value."""
+            executed.append(value)
+            return value
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(record))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+
+        with ToolManager.parallel_execution_mode('sequential'):
+            tools = await wrapper.get_tools(ctx)
+            result = await wrapper.call_tool(
+                'run_code', {'code': 'a = record(value=1)\nprint(a)\n"done"'}, ctx, tools['run_code']
+            )
+
+        assert executed == []
+        assert result.return_value == snapshot({'output': '<coroutine external_future(0)>\n', 'result': 'done'})
+
+    async def test_issue_17207_unawaited_calls_returned_from_a_function_are_listed(self) -> None:
+        """The issue's snippet: both calls are listed, whether or not each finished before the code did."""
+        responses = iter(
+            [
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'run_code',
+                            {
+                                'code': (
+                                    'async def main():\n'
+                                    '    a = record(value=1)\n'
+                                    '    b = record(value=2)\n'
+                                    '    return [a, b]\n'
+                                    '\n'
+                                    'await main()'
+                                )
+                            },
+                        )
+                    ]
+                ),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: next(responses)), capabilities=[CodeMode(tools=['record'])]
+        )
+
+        @agent.tool_plain
+        def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        result = await agent.run('record two values')
+        [returned] = [
+            part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+        ]
+        content: Any = returned.content
+        assert content['result'] == ['<coroutine external_future(0)>', '<coroutine external_future(1)>']
+        output = content['output']
+        assert output.startswith('2 nested tool calls were not awaited')
+        assert "- record({'value': 1}) " in output
+        assert "- record({'value': 2}) " in output
+
+    async def test_awaited_calls_add_nothing_to_the_result(self) -> None:
+        """A snippet that awaits every call gets the same result as before unawaited calls were listed."""
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        def mark() -> str:
+            """Mark a point."""
+            return 'marked'
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(mark, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {
+                'code': (
+                    'import asyncio\n'
+                    'a = record(value=1)\n'
+                    'both = await asyncio.gather(a, record(value=2))\n'
+                    'print(both)\n'
+                    '[*both, await mark()]'
+                )
+            },
+            ctx,
+            tools['run_code'],
+        )
+
+        assert result.return_value == snapshot(
+            {'output': "['recorded 1', 'recorded 2']\n", 'result': ['recorded 1', 'recorded 2', 'marked']}
+        )
+        silent = await wrapper.call_tool('run_code', {'code': 'await record(value=3)'}, ctx, tools['run_code'])
+        assert silent.return_value == 'recorded 3'
+
     async def test_new_options_do_not_shift_positional_arguments(self) -> None:
         """`CodeModeToolset` is public advanced API, so its positional order has to stay put.
 

@@ -721,6 +721,21 @@ class MontyExecutor:
     _pre_resolved: dict[int, ExternalSettledResult] = field(
         default_factory=dict[int, ExternalSettledResult], init=False
     )
+    # The coroutine each dispatched call started from, by Monty call id, until the sandbox receives its outcome.
+    _undelivered: dict[int, Coroutine[Any, Any, object]] = field(
+        default_factory=dict[int, Coroutine[Any, Any, object]], init=False
+    )
+
+    @property
+    def undelivered(self) -> list[Coroutine[Any, Any, object]]:
+        """The dispatched calls whose outcome the sandbox never received, in dispatch order.
+
+        Each is the coroutine `dispatch` or a module function call returned. After a clean `run`, these are calls
+        the code never awaited: `run` stopped each one still running, and the others had finished. A call left
+        unawaited before an `await` of another call is not among them: Monty asks for every pending future at
+        each `await`, so the sandbox received its outcome, whether or not the code used it.
+        """
+        return list(self._undelivered.values())
 
     async def run(self, feed_start: Callable[[], Awaitable[Snapshot]]) -> MontyComplete | TurnComplete:
         """Drive the REPL from `feed_start` (a bound `AsyncMontySession.feed_start` or `TurnFeed.start`) until it completes."""
@@ -846,6 +861,7 @@ class MontyExecutor:
         # exactly the payload `resume` expects.
         outcome = await _await_external(call, self.reraise)
         if inline:
+            del self._undelivered[snapshot.call_id]
             return await call_monty(self.portal, snapshot.resume, outcome)
         self._pre_resolved[snapshot.call_id] = outcome
         return await call_monty(self.portal, snapshot.resume, ExternalFuture(future=...))
@@ -921,6 +937,7 @@ class MontyExecutor:
         token = otel_context.attach(context)
         try:
             call = start()
+            self._undelivered[snapshot.call_id] = call
             # Tasks inherit the active context; bare coroutines need it restored when awaited.
             return PendingCall(asyncio.ensure_future(call) if parallel else call, context)
         finally:
@@ -951,6 +968,14 @@ class MontyExecutor:
                 del self._pending[cid]
                 results[cid] = _wrap_gathered(outcome, self.reraise)
 
+        return await self._deliver(snapshot, results)
+
+    async def _deliver(
+        self, snapshot: AsyncFutureSnapshot | TurnFutureSnapshot, results: dict[int, ExternalSettledResult]
+    ) -> Snapshot:
+        """Resume the sandbox with the outcomes of the deferred calls in `results`."""
+        for cid in results:
+            self._undelivered.pop(cid, None)
         return await call_monty(self.portal, snapshot.resume, results)
 
 
