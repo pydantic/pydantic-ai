@@ -195,7 +195,7 @@ class TestEagerCodeMode:
             for chunk in chunks[:-1]:
                 yield {1: DeltaToolCall(json_args=chunk)}
             # A hang guard, not a timing assertion: the first statement is closed by now and must start running.
-            await asyncio.wait_for(search_started.wait(), timeout=30)
+            await asyncio.wait_for(search_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             yield {1: DeltaToolCall(json_args=chunks[-1])}
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
