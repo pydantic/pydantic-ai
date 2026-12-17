@@ -962,8 +962,35 @@ class TestFileChangeRequests:
         assert workspace.reads == []
         assert (tmp_path / 'huge.bin').read_text() == 'x' * 11
 
-    async def test_target_grown_past_the_read_cap_while_announced_is_refused(
+    async def test_edit_past_the_read_cap_is_refused_unread(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
+        (tmp_path / 'huge.txt').write_text('x' * 11)
+        workspace = ReadRecordingWorkspace(tmp_path)
+        listener = Listener()
+
+        events = await _run_and_collect(
+            tmp_path,
+            'edit_file',
+            '{"path":"huge.txt","old_text":"x","new_text":"y"}',
+            listeners=[listener],
+            workspace=workspace,
+        )
+
+        assert listener.requests == []
+        assert 'too large for edit_file to edit' in _retry_reason(events)
+        assert workspace.reads == []
+
+    @pytest.mark.parametrize(
+        ('tool_name', 'json_args'),
+        [
+            ('write_file', '{"path":"target.txt","content":"new\\n"}'),
+            ('edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}'),
+        ],
+    )
+    async def test_target_grown_past_the_read_cap_while_announced_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str, json_args: str
     ) -> None:
         """A file that grew past the cap during the announcement has changed; the guard refuses it without reading it."""
         monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
@@ -973,13 +1000,13 @@ class TestFileChangeRequests:
 
         events = await _run_and_collect(
             tmp_path,
-            'write_file',
-            '{"path":"target.txt","content":"new\\n"}',
+            tool_name,
+            json_args,
             listeners=[MeddlingListener(act=lambda: target.write_text('x' * 11))],
             workspace=workspace,
         )
 
-        assert 'has changed and is now over 10 bytes' in _retry_reason(events)
+        assert 'is now over 10 bytes, too large to check it is unchanged' in _retry_reason(events)
         assert len(workspace.reads) == 1
         assert target.read_text() == 'x' * 11
 

@@ -301,9 +301,11 @@ lands, without parsing tool arguments:
   what it is without a listener for readable targets. For a target the
   workspace cannot read, an approved write has no content guard; passing
   `expected_hash` instead refuses the write before announcement.
-  A target over 64 MiB, the size `read_file` stops at, is not read to announce
-  or guard the write: it is announced and written like a target the workspace
-  cannot read, and an `expected_hash` for it is refused as a conflict.
+  A `write_file` target over 64 MiB, the size `read_file` stops at, is not read
+  to announce or guard the write when the workspace reports its size: it is
+  announced and written like a target the workspace cannot read, and an
+  `expected_hash` for it is refused as a conflict. `edit_file` refuses a file
+  over 64 MiB.
 - **Cancel or raise**: a listener that calls `cancel(reason)` stops the change
   before it touches the disk, and the model gets the reason as the tool result.
   A listener that raises instead aborts the run, as any raising event listener

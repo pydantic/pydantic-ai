@@ -621,6 +621,11 @@ _DIFF_SOURCE_BYTES = 4 * MAX_DIFF_SOURCE_CHARS
 """Bytes that can hold `MAX_DIFF_SOURCE_CHARS` of UTF-8; a longer file is past the bound whatever it holds."""
 
 
+def _too_large_to_guard(path: str) -> str:
+    """The conflict a change is refused with when its target is now too large to check against what it held."""
+    return f'Conflict: file {path!r} is now over {_MAX_READ_FILE_BYTES} bytes, too large to check it is unchanged.'
+
+
 def _hidden_found(scope: _Scope, walked: Sequence[FileEntry], resolved: str, parts: Sequence[str]) -> int:
     """The hidden entries of a walk below `resolved` that `parts` matches, or, with `**`, would descend into."""
     return sum(
@@ -1262,14 +1267,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
         A file that appeared where none was announced fails against `_ABSENT_HASH`;
         a file that vanished meanwhile is written as a create, as with no guard at all.
-        A file now past `_MAX_READ_FILE_BYTES` can't hold content that was hashed, so it fails unread.
+        A file past `_MAX_READ_FILE_BYTES` fails unread: it can't hold content a model was told the hash of.
         """
         try:
             raw = await self._read_guarded(scope, resolved)
         except FileNotFoundError:
             return
         if raw is None:
-            raise ValueError(f'Conflict: file {path!r} has changed and is now over {_MAX_READ_FILE_BYTES} bytes.')
+            raise ValueError(_too_large_to_guard(path))
         check_expected_hash(path, bytes_hash(raw), guard)
 
     async def _read_guarded(self, scope: _Scope, resolved: str) -> bytes | None:
@@ -1454,6 +1459,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             entry = await self._stat(scope, resolved)
             if entry is None or entry.is_dir:
                 raise FileNotFoundError(f'File not found: {path}')
+            if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
+                raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
             raw = await scope.workspace.read_bytes(resolved)
             if is_binary(raw):
                 raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
@@ -1493,9 +1500,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 # edit was computed from `text`, so the write checks that the file
                 # still holds it, and reports a file deleted in the meantime as missing.
                 try:
-                    now = await scope.workspace.read_bytes(resolved)
+                    now = await self._read_guarded(scope, resolved)
                 except FileNotFoundError as exc:
                     raise FileNotFoundError(f'File not found: {path}') from exc
+                if now is None:
+                    raise ValueError(_too_large_to_guard(path))
                 check_expected_hash(path, bytes_hash(now), current_hash)
             await scope.workspace.write_bytes(resolved, new_raw)
         new_hash = bytes_hash(new_raw)
