@@ -5,6 +5,9 @@ checks, so each site has to be reviewed rather than discovered by a reviewer mon
 that isn't. Other packages in the repository are outside it.
 
 It keys on where clients are built, so a `.get` on a client a caller injects through `http_client=` is outside it.
+
+The guard scans local source text with `ast` and makes no provider request, so its tests are unit tests rather than
+VCR tests.
 """
 
 from __future__ import annotations
