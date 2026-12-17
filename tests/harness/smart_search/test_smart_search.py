@@ -537,13 +537,16 @@ judged snippet counts as one request against the run's request limit.\
         assert searched == expected
 
     @pytest.mark.usefixtures('instrument_all_agents')
-    async def test_a_failed_search_records_only_its_error_type(self, capfire: CaptureLogfire, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_a_failed_search_records_its_message_only_with_content(
+        self, capfire: CaptureLogfire, tmp_path: Path, include_content: bool
+    ) -> None:
         """A failure's message can carry the arguments, so it stays off the span without content."""
         agent = Agent(
             calls_smart_search({'directory': '..'}),
             capabilities=[LocalWorkspace(tmp_path), SmartSearch(model=FakeJev('x'))],
         )
-        agent.instrument = InstrumentationSettings(include_content=False)
+        agent.instrument = InstrumentationSettings(include_content=include_content)
         await agent.run('find it')
         [span] = [
             s
@@ -552,7 +555,7 @@ judged snippet counts as one request against the run's request limit.\
         ]
         assert span.status.status_code is StatusCode.ERROR
         assert (span.attributes or {})['error.type'] == 'pydantic_ai.exceptions.ModelRetry'
-        assert 'outside the working directory' not in str(span.to_json())
+        assert ('outside the working directory' in str(span.to_json())) == include_content
 
     @pytest.mark.usefixtures('instrument_all_agents')
     @pytest.mark.parametrize('through_toolset_capability', [False, True])
