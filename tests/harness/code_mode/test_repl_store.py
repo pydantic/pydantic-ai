@@ -7,7 +7,6 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -508,7 +507,7 @@ def context(conversation_id: str | None) -> RunContext[None]:
 
 class TestFileReplStore:
     async def test_state_carries_over_to_the_next_run_and_process(self, tmp_path: Path) -> None:
-        agent = agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS)
+        agent = agent_with(FileReplStore[None](str(tmp_path)), FILE_SCRIPTS)
 
         await agent.run('set', conversation_id='c1')
         assert (await agent.run('get', conversation_id='c1')).output == '42'
@@ -546,15 +545,15 @@ class TestFileReplStore:
         agent = agent_with(store, FILE_SCRIPTS)
         await agent.run('set', conversation_id='c1')
 
-        await anyio.to_thread.run_sync(partial(store.copy, source='c1', target='c2'))
+        await store.copy(source='c1', target='c2')
         await agent.run('bump', conversation_id='c2')
         assert (await agent.run('get', conversation_id='c1')).output == '42'
         assert (await agent.run('get', conversation_id='c2')).output == '142'
 
-        await anyio.to_thread.run_sync(store.delete, 'c1')
+        await store.delete('c1')
         assert not (tmp_path / 'c1.bin').exists()
         # Copying from a conversation without a REPL clears what the target had.
-        await anyio.to_thread.run_sync(partial(store.copy, source='c1', target='c2'))
+        await store.copy(source='c1', target='c2')
         assert list(tmp_path.iterdir()) == []
 
     async def test_ids_that_cannot_name_a_file_are_not_kept(self, tmp_path: Path) -> None:
@@ -562,9 +561,9 @@ class TestFileReplStore:
         for conversation_id in ('../escape', 'C1', None):
             await store.save(context(conversation_id), b'state')
             assert await store.load(context(conversation_id)) is None
-        store.copy(source='c1', target='../escape')
-        store.copy(source='../escape', target='c1')
-        store.delete('../escape')
+        await store.copy(source='c1', target='../escape')
+        await store.copy(source='../escape', target='c1')
+        await store.delete('../escape')
 
         assert list(tmp_path.iterdir()) == []
 
@@ -585,8 +584,8 @@ class TestFileReplStore:
         with caplog.at_level(logging.WARNING):
             await blocked.save(context('c1'), b'state')
             assert await unreadable.load(context('c1')) is None
-            await anyio.to_thread.run_sync(unreadable.delete, 'c1')
-            await anyio.to_thread.run_sync(partial(store.copy, source='c1', target='c2'))
+            await unreadable.delete('c1')
+            await store.copy(source='c1', target='c2')
 
         assert 'Could not save the REPL state' in caplog.text
         assert 'Could not read the saved REPL state' in caplog.text
@@ -620,10 +619,38 @@ class TestFileReplStore:
         replace_file = os.replace
 
         def deleted_meanwhile(source: str, target: Path) -> None:
-            store.delete('c1')
+            anyio.from_thread.run(store.delete, 'c1')
             replace_file(source, target)
 
         monkeypatch.setattr(os, 'replace', deleted_meanwhile)
         await store.save(context('c1'), b'state')
 
         assert list(tmp_path.iterdir()) == []
+
+    async def test_a_symlinked_directory_is_refused(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Monty does not authenticate a state, so a directory someone could swap is neither read nor written."""
+        real = tmp_path / 'real'
+        real.mkdir()
+        (real / 'c1.bin').write_bytes(b'planted')
+        (tmp_path / 'linked').symlink_to(real)
+        linked = FileReplStore[None](tmp_path / 'linked')
+
+        with caplog.at_level(logging.WARNING):
+            assert await linked.load(context('c1')) is None
+            await linked.save(context('c2'), b'state')
+
+        assert caplog.text.count('is a symbolic link; refusing to use it') == 2
+        assert [path.name for path in real.iterdir()] == ['c1.bin']
+
+    async def test_a_shared_directory_is_made_owner_only(self, tmp_path: Path) -> None:
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        (shared / 'c1.bin').write_bytes(b'state')
+        store = FileReplStore[None](shared)
+
+        assert await store.load(context('c1')) == b'state'
+        assert shared.stat().st_mode & 0o777 == 0o700
+        shared.chmod(0o770)
+        await store.save(context('c1'), b'newer')
+        assert shared.stat().st_mode & 0o777 == 0o700

@@ -7,7 +7,6 @@ Claude Code and Codex sessions.
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
-from functools import partial
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -419,7 +418,7 @@ class Sessions(Generic[DepsT, OutputT]):
         source = SqliteWriteDiffs(database=self.store.database, conversation_id=saved.summary.id)
         await run_sync(source.copy_to, copy.id, messages)
         if self.session.repl_states is not None:
-            await run_sync(partial(self.session.repl_states.copy, source=saved.summary.id, target=copy.id))
+            await self.session.repl_states.copy(source=saved.summary.id, target=copy.id)
         return copy
 
     async def archive(self, conversation_id: str) -> ConversationSummary:
@@ -602,7 +601,7 @@ class Sessions(Generic[DepsT, OutputT]):
         if self.tasks is not None:
             await self.tasks.delete(source.id)
         if self.session.repl_states is not None:
-            await run_sync(self.session.repl_states.delete, source.id)
+            await self.session.repl_states.delete(source.id)
 
     async def _preview(self, conversation_id: str, *, imports: ImportCatalog) -> str:
         try:

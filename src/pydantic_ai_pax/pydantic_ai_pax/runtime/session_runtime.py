@@ -1582,9 +1582,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.model_defaults = self.context.model_defaults(child.model or _model_label(self.agent))
         child.on_setup_error = self.capability_failed
         if child.repl_states is not None:
-            await to_thread.run_sync(
-                partial(child.repl_states.copy, source=self.session.summary.id, target=child.summary.id)
-            )
+            await child.repl_states.copy(source=self.session.summary.id, target=child.summary.id)
         return child
 
     async def ask_in_composer(

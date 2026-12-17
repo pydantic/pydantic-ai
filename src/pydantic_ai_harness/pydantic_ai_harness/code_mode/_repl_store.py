@@ -20,6 +20,7 @@ from pydantic_monty import MontyError, ResourceLimits
 from pydantic_ai import RunContext
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._monty_exec import MontyRunState, call_monty
+from pydantic_ai_harness._private_dir import check_private_dir
 
 _logger = logging.getLogger(__name__)
 
@@ -92,8 +93,13 @@ class FileReplStore(Generic[AgentDepsT]):
     Use `copy` when you fork a conversation and `delete` when you delete one.
     """
 
-    directory: Path
-    """Where the states are kept, created on the first save. Only this application should be able to write to it."""
+    directory: str | Path
+    """Where the states are kept, created owner-only on the first save.
+
+    Monty does not authenticate a saved state, so the directory is the only check on who wrote it: one that
+    is a symbolic link or that another user owns is refused, with a warning, and the run starts fresh. One
+    that others can read or write is made owner-only.
+    """
     max_bytes: int = field(default=32 * 1024 * 1024, kw_only=True)
     """A larger state is not saved, and the conversation's previous one is removed, so a REPL holding a
     runaway value does not fill the disk. The default is 32 MiB."""
@@ -102,7 +108,7 @@ class FileReplStore(Generic[AgentDepsT]):
 
     def path(self, conversation_id: str) -> Path | None:
         """Where `conversation_id`'s REPL is kept, or `None` when its ID cannot name a file."""
-        return self.directory / f'{conversation_id}.bin' if _FILE_NAME_ID.fullmatch(conversation_id) else None
+        return Path(self.directory) / f'{conversation_id}.bin' if _FILE_NAME_ID.fullmatch(conversation_id) else None
 
     async def load(self, ctx: RunContext[AgentDepsT]) -> bytes | None:
         """The REPL saved for this conversation; a missing or unreadable file starts a fresh REPL."""
@@ -110,7 +116,7 @@ class FileReplStore(Generic[AgentDepsT]):
         if path is None:
             return None
         try:
-            return await run_sync(path.read_bytes, abandon_on_cancel=True)
+            return await run_sync(_read_private, path, abandon_on_cancel=True)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -135,35 +141,30 @@ class FileReplStore(Generic[AgentDepsT]):
         except OSError as exc:
             _logger.warning('Could not save the REPL state %s: %s', path, exc)
 
-    def copy(self, *, source: str, target: str) -> None:
+    async def copy(self, *, source: str, target: str) -> None:
         """Give conversation `target` the REPL `source` has now, for a fork.
 
         A hard link costs nothing and is a true copy, since every save replaces the file rather than
         writing into it. Where linking fails, such as on a file system without hard links, `target`
-        starts with a fresh REPL. This is blocking file I/O: call it from a worker thread in async code.
+        starts with a fresh REPL.
         """
         source_path, target_path = self.path(source), self.path(target)
         if source_path is None or target_path is None:
             return
         try:
-            # Cleared even when `source` has no REPL, so a file left under `target` cannot reach the fork.
-            target_path.unlink(missing_ok=True)
-            if source_path.exists():
-                os.link(source_path, target_path)
+            await run_sync(_link, source_path, target_path)
         except OSError as exc:
             _logger.warning('Could not copy the REPL state to %s: %s', target_path, exc)
 
-    def delete(self, conversation_id: str) -> None:
-        """Remove `conversation_id`'s REPL, including one a save still in flight would leave.
-
-        This is blocking file I/O: call it from a worker thread in async code.
-        """
+    async def delete(self, conversation_id: str) -> None:
+        """Remove `conversation_id`'s REPL, including one a save still in flight would leave."""
         path = self.path(conversation_id)
         if path is None:
             return
+        # Counted on the event loop before the unlink starts, so a write in flight sees it once it lands.
         self._deletions[conversation_id] = self._deletions.get(conversation_id, 0) + 1
         try:
-            path.unlink(missing_ok=True)
+            await run_sync(partial(path.unlink, missing_ok=True))
         except OSError as exc:
             _logger.warning('Could not delete the REPL state %s: %s', path, exc)
 
@@ -182,9 +183,23 @@ class FileReplStore(Generic[AgentDepsT]):
             path.unlink(missing_ok=True)
 
 
+def _read_private(path: Path) -> bytes:
+    """Read `path` once its directory passes `check_private_dir`; a missing directory raises `FileNotFoundError`."""
+    check_private_dir(path.parent, 'REPL state directory', 'read the REPL state from it')
+    return path.read_bytes()
+
+
+def _link(source: Path, target: Path) -> None:
+    # Cleared even when `source` has no REPL, so a file left under `target` cannot reach the fork.
+    target.unlink(missing_ok=True)
+    if source.exists():
+        os.link(source, target)
+
+
 def _write_atomically(path: Path, state: bytes) -> None:
     """Replace `path` atomically, so a reader or a hard-linked fork never sees a partial file."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    check_private_dir(path.parent, 'REPL state directory', 'save the REPL state there')
     # `mkstemp` creates the file owner-only: the state holds whatever the REPL did.
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
     try:

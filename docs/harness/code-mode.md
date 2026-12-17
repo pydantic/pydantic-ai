@@ -321,19 +321,18 @@ Each agent run starts a fresh REPL. To keep it across a conversation's runs, pas
 [`FileReplStore`][pydantic_ai_harness.code_mode.FileReplStore] keeps each conversation's state in its own file in the directory you give it, so it also survives a restart of the process:
 
 ```python
-from pathlib import Path
-
 from pydantic_ai import Agent
 from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.code_mode import FileReplStore
 
-repl_store = FileReplStore(Path('repl_states'))
+repl_store = FileReplStore('repl_states')
 agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(repl_store=repl_store)])
 ```
 
 - The file is named after the conversation ID, so only IDs made of lowercase letters, digits, `-` and `_` are kept, which includes the UUIDs Pydantic AI generates. A run under any other ID keeps its REPL to the run.
+- Monty does not authenticate a saved state, so the directory is refused, with a warning, when it is a symbolic link or another user owns it, and the run starts fresh. One that others can read or write is made owner-only.
 - Each save replaces the file atomically, readable only by its owner. A state over `max_bytes` (32 MiB by default) isn't saved, and the conversation's previous state is removed.
-- Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one. Both are blocking file I/O, so call them from a worker thread in async code.
+- Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one.
 - File errors are logged as warnings, not raised.
 
 To keep the state somewhere else, such as a database, pass any object with async `load` and `save` methods ([`CodeModeReplStore`][pydantic_ai_harness.code_mode.CodeModeReplStore]). This one keeps it in memory:

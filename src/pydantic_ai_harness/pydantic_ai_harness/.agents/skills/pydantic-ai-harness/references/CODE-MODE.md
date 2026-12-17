@@ -151,8 +151,9 @@ the model can avoid repeating their side effects.
 State does not carry over to the next agent run unless `repl_store` is set: an object with async
 `load(ctx) -> bytes | None` and `save(ctx, state: bytes | None)` methods
 (`pydantic_ai_harness.code_mode.CodeModeReplStore`), usually
-keyed by `ctx.conversation_id`. `FileReplStore(directory)` is the shipped one: a file per conversation
-ID (IDs that can't name a file aren't kept), atomic writes, a `max_bytes` cap (32 MiB), and blocking
+keyed by `ctx.conversation_id`. `FileReplStore(directory)` (a `str` or `Path`) is the shipped one: a file per conversation
+ID (IDs that can't name a file aren't kept), atomic writes, an owner-only directory (a symlinked or
+foreign-owned one is refused with a warning), a `max_bytes` cap (32 MiB), and async
 `copy(source=, target=)` and `delete(conversation_id)` for forks and deletes. A run that calls `run_code` restores the saved state before its first
 snippet and saves the REPL when it ends; `restart: true` replaces it (`save(ctx, None)` when nothing
 replaces it), and a state saved under other `resource_limits` or that Monty cannot load is dropped so

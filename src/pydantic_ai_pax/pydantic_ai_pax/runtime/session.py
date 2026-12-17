@@ -1731,7 +1731,7 @@ class Session(Generic[DepsT, OutputT]):
                 await self._ensure_unused(conversation_id)
                 if self.repl_states is not None:
                     # A REPL left by a session deleted outside Pax must not reach the new conversation.
-                    await to_thread.run_sync(self.repl_states.delete, conversation_id)
+                    await self.repl_states.delete(conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
                 if self._checkpoint.store is not None:
@@ -1817,7 +1817,7 @@ class Session(Generic[DepsT, OutputT]):
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
                 # Truncated forks start with a clean REPL; also clear any leftover file for an explicit ID.
-                await to_thread.run_sync(self.repl_states.delete, self.summary.id)
+                await self.repl_states.delete(self.summary.id)
             telemetry.record('conversation forked', messages=len(copied), truncated=truncated)
         finally:
             self._running = False
@@ -1831,7 +1831,7 @@ class Session(Generic[DepsT, OutputT]):
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""
         if self.repl_states is not None:
-            await to_thread.run_sync(partial(self.repl_states.copy, source=source, target=target))
+            await self.repl_states.copy(source=source, target=target)
 
     async def _ensure_unused(self, conversation_id: str) -> None:
         if self.conversations is None:

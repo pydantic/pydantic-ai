@@ -288,8 +288,8 @@ class TestReplStates:
         for unsafe_id in ('../escape', SESSION_ID.upper()):
             unsafe = ReplStates(directory=tmp_path, session_id=lambda unsafe_id=unsafe_id: unsafe_id)
             assert not unsafe.keeps(run_context(unsafe_id))
-            unsafe.copy(source=unsafe_id, target=SESSION_ID)
-            unsafe.delete(unsafe_id)
+            await unsafe.copy(source=unsafe_id, target=SESSION_ID)
+            await unsafe.delete(unsafe_id)
         assert list(tmp_path.iterdir()) == []
 
     async def test_a_new_conversation_never_inherits_a_stale_state(self, tmp_path: Path) -> None:
