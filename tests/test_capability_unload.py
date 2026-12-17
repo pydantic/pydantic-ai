@@ -419,6 +419,56 @@ async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: boo
         assert events == []
 
 
+@pytest.mark.parametrize('needs_entry', [False, True])
+async def test_unload_keeps_the_order_the_tools_were_offered_in(needs_entry: bool) -> None:
+    """An unload records a capability's tools in the order the model was offered them, not sorted by name.
+
+    So the tools array doesn't move after the unload, in the same run or a cold one, whether the record holds what
+    changed of the tools, checked against their hash, or, for a toolset that has to be entered, the definitions.
+    """
+
+    class LeafNeedsEntry(FunctionToolset[object]):
+        async def __aenter__(self) -> Self:
+            return await super().__aenter__()
+
+    def refunds() -> Capability[object]:
+        tools = LeafNeedsEntry() if needs_entry else FunctionToolset[object]()
+
+        @tools.tool_plain
+        def zeta_status() -> str:
+            raise AssertionError('unloaded tool executed')  # pragma: no cover
+
+        @tools.tool_plain
+        def alpha_refund() -> str:
+            raise AssertionError('unloaded tool executed')  # pragma: no cover
+
+        return Capability[object](id='refunds', description='Refund tools.', toolsets=[tools], defer_loading=True)
+
+    first_script = Script(['load_capability', 'close_for_good', 'zeta_status'])
+    first = Agent(FunctionModel(first_script), capabilities=[refunds()])
+    _with_unloading_tool(first)
+    first_result = await first.run('Was I refunded?')
+    offered = ['load_capability', 'close_case', 'close_for_good', 'open_case', 'zeta_status', 'alpha_refund']
+    assert first_script.tools[1:] == [offered] * 3
+    history = ModelMessagesTypeAdapter.validate_json(first_result.all_messages_json())
+
+    script = Script(['alpha_refund'], skip=4)
+    agent = Agent(FunctionModel(script), capabilities=[refunds()])
+    _with_unloading_tool(agent)
+    result = await agent.run('Again?', message_history=history)
+
+    # The tools array is the one the model was last given, byte for byte.
+    assert pydantic_core.to_json(script.definitions[0]) == pydantic_core.to_json(first_script.definitions[-1])
+    assert _tool_returns(first_result.new_messages())['zeta_status'] == (
+        "Tool 'zeta_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+    assert _tool_returns(result.new_messages()) == {
+        'alpha_refund': (
+            "Tool 'alpha_refund' is not available: its capability 'refunds' was unloaded and is no longer available."
+        )
+    }
+
+
 @pytest.mark.parametrize('stored', ['none', 'tampered'])
 async def test_cold_unload_leaves_out_tools_it_cant_offer_unchanged_without_entering(stored: str) -> None:
     """Without stored definitions that hash to the record's, a toolset that has to be entered leaves its tools out.

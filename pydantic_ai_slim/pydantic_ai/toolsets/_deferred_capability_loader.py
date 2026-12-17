@@ -419,8 +419,8 @@ def unload_capability(
         loaded=capability_id in ctx.loaded_capability_ids,
         reloadable=reloadable,
         # As the model was last given them: the capability's `prepare_tools`, which stops running with the unload,
-        # had its say over the step's tools.
-        tool_defs=[ctx.tools[name] for name in capability_tool_names(ctx.tools, capability_id)],
+        # had its say over the step's tools. In the order they were offered in, which the record's hash covers.
+        tool_defs=[tool_def for tool_def in ctx.tools.values() if tool_def.capability_id == capability_id],
     )
 
 
