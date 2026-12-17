@@ -1943,7 +1943,7 @@ class Ledger(AbstractCapability[Any]):
     defer_loading = True
 
     def __init__(self):
-        self._toolset = LedgerToolset()  # nothing opens until the model loads `ledger`
+        self._toolset = LedgerToolset(id=self.id)  # nothing opens until the model loads `ledger`
 
     def get_toolset(self):
         return self._toolset
