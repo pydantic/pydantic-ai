@@ -3033,7 +3033,7 @@ belongs in a [gateway](../../../docs/gateway.md).
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
 No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
-applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax opens the file for appending and creates and removes a file beside it, changing nothing; an elevated administrator counts as locked down, as root does elsewhere.
+applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax reads the ACLs of the file and its folder: they are locked down only when the owner and every account that can write, delete, or change the ACL is an administrator, `SYSTEM` or `TrustedInstaller`. An elevated administrator counts as locked down, as root does elsewhere.
 
 ```json
 {

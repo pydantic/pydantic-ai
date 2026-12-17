@@ -2121,7 +2121,7 @@ jobs:
       - run: uv sync --only-dev
 
       - name: run tests
-        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py
+        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py tests/pax/test_managed_settings.py::test_the_windows_api_reads_the_owner_and_entries_of_a_real_file
 
       # The remote-sandbox fakes run commands as POSIX processes on the host, so their suites must skip here.
       - name: run sandbox backend tests

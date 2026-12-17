@@ -239,66 +239,92 @@ def test_the_file_is_locked_down_unless_a_user_can_write_it_or_its_folder(
     assert managed.locked_down is (euid == 0 or not (file_writable or folder_writable))
 
 
+SYSTEM, ADMINS = 'S-1-5-18', 'S-1-5-32-544'
+STANDARD_USER, USERS = 'S-1-5-21-1-2-3-1001', 'S-1-5-32-545'
+FULL, READ, ADD_FILE = 0x1F01FF, 0x1200A9, 0x2
+
+
+def acl(owner: str, *aces: tuple[str, int], inherit_only: bool = False) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+    return managed_module._WindowsAcl(  # pyright: ignore[reportPrivateUsage]
+        owner=owner,
+        aces=tuple(managed_module._WindowsAce(sid=sid, mask=mask, inherit_only=inherit_only) for sid, mask in aces),  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+LOCKED = acl(ADMINS, (SYSTEM, FULL), (ADMINS, FULL), (USERS, READ))
+
+
+@pytest.mark.parametrize(
+    ('windows_acl', 'expected'),
+    [
+        pytest.param(LOCKED, True, id='only-privileged-write'),
+        pytest.param(acl(SYSTEM, (SYSTEM, FULL)), True, id='system-only'),
+        pytest.param(acl(STANDARD_USER, (SYSTEM, FULL), (ADMINS, FULL)), False, id='owner-can-rewrite-the-acl'),
+        pytest.param(acl(ADMINS, (SYSTEM, FULL), (STANDARD_USER, FULL)), False, id='user-has-full-control'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, ADD_FILE)), False, id='users-can-add-files'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, 0x40000)), False, id='users-can-change-the-acl'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, 0x40000000)), False, id='generic-write'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, FULL), inherit_only=True), True, id='inherit-only-entries'),
+        pytest.param(managed_module._WindowsAcl(owner=ADMINS, aces=None), False, id='no-dacl'),  # pyright: ignore[reportPrivateUsage]
+    ],
+)
+def test_only_privileged_accounts_may_own_or_write_a_locked_down_windows_file(
+    windows_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
+    expected: bool,
+) -> None:
+    assert managed_module._privileged_only(windows_acl) is expected  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.parametrize('admin', [True, False])
-@pytest.mark.parametrize('file_writable', [True, False])
-@pytest.mark.parametrize('folder_writable', [True, False])
-def test_windows_tries_the_writes_since_os_access_ignores_acls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admin: bool, file_writable: bool, folder_writable: bool
+@pytest.mark.parametrize('file_acl', [LOCKED, acl(STANDARD_USER, (STANDARD_USER, FULL))])
+@pytest.mark.parametrize('folder_acl', [LOCKED, acl(STANDARD_USER, (STANDARD_USER, FULL))])
+def test_windows_reads_the_acls_of_the_file_and_its_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    admin: bool,
+    file_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
+    folder_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
 ) -> None:
     path = write_managed(tmp_path, {})
     monkeypatch.setattr(sys, 'platform', 'win32')
     monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: admin)
 
-    def can_open(_target: Path) -> bool:
-        return file_writable
+    def read(target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        return file_acl if target == path else folder_acl
 
-    def can_create(_folder: Path) -> bool:
-        return folder_writable
-
-    monkeypatch.setattr(managed_module, '_can_open_for_writing', can_open)
-    monkeypatch.setattr(managed_module, '_can_create_in', can_create)
+    monkeypatch.setattr(managed_module, '_windows_acl', read)
     managed = load_managed_settings(path)
     assert managed is not None
-    assert managed.locked_down is (admin or not (file_writable or folder_writable))
+    assert managed.locked_down is (admin or (file_acl is LOCKED and folder_acl is LOCKED))
 
 
-def _never_writable(_path: Path) -> bool:
-    return False
-
-
-@pytest.mark.parametrize('file_writable', [True, False])
-def test_a_windows_probe_that_can_write_leaves_the_file_and_folder_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_writable: bool
-) -> None:
-    path = write_managed(tmp_path, {})
-    before = path.read_bytes()
-    monkeypatch.setattr(sys, 'platform', 'win32')
-    monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: False)
-    if not file_writable:
-        # The folder probe runs only after the file probe fails.
-        monkeypatch.setattr(managed_module, '_can_open_for_writing', _never_writable)
-    managed = load_managed_settings(path)
-    assert managed is not None
-    assert not managed.locked_down
-    assert path.read_bytes() == before
-    assert list(path.parent.iterdir()) == [path]
-
-
-def test_a_windows_probe_that_cannot_write_reports_false(tmp_path: Path) -> None:
-    """Called directly: a missing path never reaches the probes through the loader, which returns `None` first."""
-    missing = tmp_path / 'missing'
-    assert not managed_module._can_open_for_writing(missing / 'file')  # pyright: ignore[reportPrivateUsage]
-    assert not managed_module._can_create_in(missing)  # pyright: ignore[reportPrivateUsage]
-
-
-def test_a_user_writable_windows_file_is_reported_as_not_locked_down(
+def test_a_windows_acl_that_cannot_be_read_is_not_locked_down(
     tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def refuse(_target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        raise OSError(5, 'denied')
+
     monkeypatch.setattr(sys, 'platform', 'win32')
     monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: False)
+    monkeypatch.setattr(managed_module, '_windows_acl', refuse)
     managed = loaded(tmp_path, {})
     assert managed.span_attributes()['pax.managed.locked_ok'] == 'false'
     assert 'not locked down' in config_command(store, ['show'], managed=managed)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='reads a real Windows ACL')
+def test_the_windows_api_reads_the_owner_and_entries_of_a_real_file(tmp_path: Path) -> None:
+    path = tmp_path / 'file'
+    path.write_text('x')
+    windows_acl = managed_module._windows_acl(path)  # pyright: ignore[reportPrivateUsage]
+    assert windows_acl.owner.startswith('S-1-5-')
+    assert windows_acl.aces
+    assert all(ace.sid.startswith('S-1-') for ace in windows_acl.aces)
+    # `System32` is owned by `TrustedInstaller`, and only privileged accounts can write it.
+    system = managed_module._windows_acl(Path(os.environ['SystemRoot']) / 'System32')  # pyright: ignore[reportPrivateUsage]
+    assert managed_module._privileged_only(system)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(OSError):
+        managed_module._windows_acl(tmp_path / 'missing')  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(

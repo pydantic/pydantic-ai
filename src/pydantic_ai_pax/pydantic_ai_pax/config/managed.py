@@ -21,12 +21,11 @@ One module holds the format, so a change to it touches one place. The file holds
 `defaults` and `locked` name settings by their `/set` keys, such as `run.request_limit`.
 """
 
-import contextlib
 import functools
 import hashlib
 import os
+import struct
 import sys
-import uuid
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -184,9 +183,13 @@ def _json(value: JsonValue) -> str:
 
 
 def _locked_down(path: Path) -> bool:
-    """Whether only root, or on Windows an elevated administrator, can change `path` and its folder."""
+    """Whether only privileged accounts can change `path` and its folder.
+
+    On POSIX that is root, as `os.access` says. On Windows, where `os.access` ignores ACLs, it is an elevated
+    administrator, or a file and folder that only the administrators, `SYSTEM` and `TrustedInstaller` own and can write.
+    """
     if sys.platform == 'win32':
-        return _is_windows_admin() or not (_can_open_for_writing(path) or _can_create_in(path.parent))
+        return _is_windows_admin() or _only_privileged_can_change(path, path.parent)
     if os.geteuid() == 0:
         return True
     return not (os.access(path, os.W_OK) or os.access(path.parent, os.W_OK))
@@ -199,26 +202,102 @@ def _is_windows_admin() -> bool:  # pragma: no cover
     return bool(getattr(ctypes, 'windll').shell32.IsUserAnAdmin())
 
 
-def _can_open_for_writing(path: Path) -> bool:
-    """Try it, as `os.access` ignores ACLs on Windows: opening for append writes nothing."""
+_PRIVILEGED_SIDS: Final = frozenset(
+    {
+        'S-1-5-18',  # SYSTEM
+        'S-1-5-32-544',  # Administrators
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',  # TrustedInstaller
+    }
+)
+_WRITE_RIGHTS: Final = (
+    0x2  # write data, or add a file to a folder
+    | 0x4  # append data, or add a subfolder
+    | 0x10  # write extended attributes
+    | 0x40  # delete a folder's child
+    | 0x100  # write attributes
+    | 0x10000  # delete
+    | 0x40000  # change the ACL
+    | 0x80000  # take ownership
+    | 0x10000000  # generic all
+    | 0x40000000  # generic write
+)
+_DENY_ACE_TYPES: Final = frozenset({1, 6, 10, 12})
+_INHERIT_ONLY: Final = 0x08
+
+
+@dataclass(frozen=True)
+class _WindowsAce:
+    sid: str
+    mask: int
+    inherit_only: bool
+
+
+@dataclass(frozen=True)
+class _WindowsAcl:
+    owner: str
+    aces: tuple[_WindowsAce, ...] | None
+    """`None` for a missing DACL, which lets everyone do anything."""
+
+
+def _only_privileged_can_change(*paths: Path) -> bool:
+    """Whether each path has a privileged owner, who can rewrite its ACL, and no other account with a write right."""
     try:
-        with path.open('ab'):
-            return True
+        return all(_privileged_only(_windows_acl(path)) for path in paths)
     except OSError:
         return False
 
 
-def _can_create_in(folder: Path) -> bool:
-    """Create and remove one named file, not a `tempfile` one: on Windows, `tempfile` before Python 3.13.13 and 3.14.4 retries a denied create up to `os.TMP_MAX` times."""
-    probe = folder / f'.pax-write-check-{uuid.uuid4().hex}'
-    try:
-        os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-    except OSError:
+def _privileged_only(acl: _WindowsAcl) -> bool:
+    """Deny entries are ignored, so an account a deny entry blocks still counts as a writer."""
+    if acl.owner not in _PRIVILEGED_SIDS or acl.aces is None:
         return False
-    # The create already showed the folder is writable; a delete that fails changes nothing.
-    with contextlib.suppress(OSError):
-        probe.unlink()
-    return True
+    return all(ace.sid in _PRIVILEGED_SIDS for ace in acl.aces if ace.mask & _WRITE_RIGHTS and not ace.inherit_only)
+
+
+def _windows_acl(path: Path) -> _WindowsAcl:  # pragma: no cover -- Windows only
+    """Read `path`'s owner and DACL with `GetNamedSecurityInfoW`; raises `OSError` when Windows refuses."""
+    import ctypes
+
+    win_dll = getattr(ctypes, 'WinDLL')
+    advapi32 = win_dll('advapi32', use_last_error=True)
+    kernel32 = win_dll('kernel32', use_last_error=True)
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    # `SE_FILE_OBJECT`, with `OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION`.
+    status = advapi32.GetNamedSecurityInfoW(
+        str(path), 1, 0x5, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor)
+    )
+    if status:
+        raise OSError(status, f'cannot read the permissions of {path}')
+
+    def sid_text(sid: ctypes.c_void_p) -> str:
+        text = ctypes.c_wchar_p()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise OSError(f'cannot read an account of {path}')
+        try:
+            return text.value or ''
+        finally:
+            kernel32.LocalFree(text)
+
+    try:
+        if dacl.value is None:
+            return _WindowsAcl(owner=sid_text(owner), aces=None)
+        # ACL header: revision, padding, size (u16), ACE count (u16), padding. Each ACE: type, flags, size (u16), mask (u32), SID.
+        raw = ctypes.string_at(dacl.value, struct.unpack_from('<H', ctypes.string_at(dacl.value, 4), 2)[0])
+        count = struct.unpack_from('<H', raw, 4)[0]
+        aces: list[_WindowsAce] = []
+        offset = 8
+        for _ in range(count):
+            ace_type, flags, size = struct.unpack_from('<BBH', raw, offset)
+            if ace_type not in _DENY_ACE_TYPES:
+                (mask,) = struct.unpack_from('<I', raw, offset + 4)
+                sid = sid_text(ctypes.c_void_p(dacl.value + offset + 8))
+                aces.append(_WindowsAce(sid=sid, mask=mask, inherit_only=bool(flags & _INHERIT_ONLY)))
+            offset += size
+        return _WindowsAcl(owner=sid_text(owner), aces=tuple(aces))
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def load_managed_settings(path: Path | None = None) -> LoadedManaged | None:
