@@ -37,6 +37,8 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    Egress,
+    EgressProxy,
     FileUnderstanding,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -164,6 +166,7 @@ from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import SerializedContextDurability
@@ -1442,6 +1445,19 @@ class TestCompaction:
         await compacted(comp, [_user('first'), _assistant(_LONG_REPLY), _user('next')], focus='the {config} file')
         assert prompts[0].startswith('Return {"summary": ...} for ')
         assert prompts[0].endswith('Give particular weight to: the {config} file')
+
+    async def test_the_summary_run_takes_the_compacted_runs_egress_route(self):
+        proxies: list[EgressProxy | None] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[TextPart('summary')])
+
+        comp = SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750'), comp])
+        await agent.compact_history([_user('first'), _assistant(_LONG_REPLY), _user('next')])
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_keeps_tool_call_with_its_retry_prompt(self):
         comp = SummarizingCompaction(

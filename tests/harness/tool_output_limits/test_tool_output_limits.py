@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import Capability, CompactionThreshold
+from pydantic_ai.capabilities import Capability, CompactionThreshold, Egress, EgressProxy
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -77,6 +77,7 @@ from pydantic_ai_harness.tool_output_limits._payload import (
     to_text,
 )
 from pydantic_ai_harness.tool_output_limits._store import _safe_segment  # pyright: ignore[reportPrivateUsage]
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
@@ -1112,6 +1113,28 @@ class TestSummarize:
         await agent.run('call the tool', conversation_id='conversation-1')
 
         assert summary_conversations == {'conversation-1'}
+
+    async def test_summarizer_run_takes_the_tool_callers_egress_route(self):
+        proxies: list[EgressProxy | None] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[TextPart(content='THE SUMMARY')])
+
+        def large_output() -> str:
+            return 'x' * 100
+
+        agent = Agent(
+            TestModel(call_tools='all'),
+            capabilities=[
+                Egress('http://127.0.0.1:4750'),
+                ToolOutputLimits(bands=[Band(over=5, action=Summarize(model=FunctionModel(summarize)))]),
+            ],
+            toolsets=[FunctionToolset(tools=[large_output], id='large-output')],
+        )
+        await agent.run('call the tool')
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_model_summarizer_dispatches_as_durable_operation(self):
         def large_output() -> str:

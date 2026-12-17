@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import Egress, EgressProxy, LocalWorkspace
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import Model
@@ -35,6 +35,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Wor
 from pydantic_ai_harness import SmartSearch
 from pydantic_ai_harness.smart_search import SmartSearchResult, SmartSearchToolset
 
+from ..._egress_proxy import current_run_proxy
 from ..conftest import agent_run_names
 from .conftest import (
     FakeJev,
@@ -233,6 +234,19 @@ class TestSmartSearch:
         [part] = tool_returns(result.all_messages())
         assert 'OutputRetriesExceeded' in str(part.content)
         assert len(judge_requests) == 1 and result.output == 'done'
+
+    async def test_the_judge_run_takes_the_searching_runs_egress_route(self, tmp_path: Path) -> None:
+        (tmp_path / 'a.py').write_text('expired = True\n')
+        proxies: list[EgressProxy | None] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'entity': 0.9, 'operation': 0.9})])
+
+        agent = search_agent(tmp_path, FunctionModel(judge))
+        await agent.run('find it', model=calls_smart_search(), capabilities=[Egress('http://127.0.0.1:4750')])
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_no_request_room_fails_the_search(self, tmp_path: Path) -> None:
         (tmp_path / 'a.py').write_text('expired = True\n')

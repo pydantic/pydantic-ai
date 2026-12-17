@@ -13,7 +13,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelRequestContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Egress, EgressProxy
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -58,6 +58,7 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
+from ..._egress_proxy import current_run_proxy
 from ...conftest import try_import
 from .._recording_durability import SerializedContextDurability
 from ._compact import handled
@@ -1479,3 +1480,24 @@ async def test_judge_capabilities_observe_judge_requests() -> None:
     )
 
     assert seen and all(cid == 'conv-1' for cid in seen)
+
+
+async def test_the_judge_run_takes_the_compacted_runs_egress_route() -> None:
+    proxies: list[EgressProxy | None] = []
+    judge = _Judge()
+
+    def judge_on_the_route(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        proxies.append(current_run_proxy())
+        return judge(messages, info)
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            RelevanceCompaction(FunctionModel(judge_on_the_route), keep_tokens=10),
+        ],
+    )
+    await agent.compact_history(_history('a ', 'b '))
+
+    assert proxies == [EgressProxy('http://127.0.0.1:4750')]

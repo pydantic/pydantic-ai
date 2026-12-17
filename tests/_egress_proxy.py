@@ -1,4 +1,8 @@
-"""A local HTTP proxy and origin for egress tests: the proxy records what it is asked and forwards to the origin."""
+"""Helpers for egress tests.
+
+A local HTTP proxy and origin: the proxy records what it is asked and forwards to the origin. And the proxy of the
+run a model is answering, for tests that an agent the framework runs on a run's behalf takes that run's route.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,20 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai.capabilities import EgressProxy
+
+
+def current_run_proxy() -> EgressProxy | None:
+    """The egress proxy of the run that is current, called from a model function.
+
+    A model request makes its own run's context current, so for an internal agent, such as a judge or a summarizer,
+    this is the internal agent's own route, not the route of the run it works for.
+    """
+    run = get_current_run_context()
+    assert run is not None
+    return run.network.proxy
 
 
 @dataclass(frozen=True)

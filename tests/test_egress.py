@@ -281,6 +281,8 @@ class TestEgressRouting:
                 await download_under_egress(
                     'http://origin.internal/hello', proxy.url, allowed_domains=['other.internal']
                 )
+            with pytest.raises(ValueError, match='is blocked'):
+                await download_under_egress('http://evil.internal/hello', proxy.url, blocked_domains=['evil.internal'])
             with pytest.raises(ValueError, match='not a plain name'):
                 await download_under_egress(
                     'http://%65vil.internal/hello', proxy.url, blocked_domains=['evil.internal']
@@ -288,14 +290,22 @@ class TestEgressRouting:
 
             assert proxy.requests == []
 
-            origin.redirects['/to-blocked'] = 'http://%65vil.internal/hello'
-            with pytest.raises(ValueError, match='not a plain name'):
+            origin.redirects['/to-blocked'] = 'http://evil.internal/hello'
+            with pytest.raises(ValueError, match='is blocked'):
                 await download_under_egress(
                     'http://origin.internal/to-blocked', proxy.url, blocked_domains=['evil.internal']
                 )
+            origin.redirects['/to-encoded'] = 'http://%65vil.internal/hello'
+            with pytest.raises(ValueError, match='not a plain name'):
+                await download_under_egress(
+                    'http://origin.internal/to-encoded', proxy.url, blocked_domains=['evil.internal']
+                )
 
-        assert [r.target for r in proxy.requests] == ['http://origin.internal/to-blocked']
-        assert origin.hits == ['/to-blocked']
+        assert [r.target for r in proxy.requests] == [
+            'http://origin.internal/to-blocked',
+            'http://origin.internal/to-encoded',
+        ]
+        assert origin.hits == ['/to-blocked', '/to-encoded']
 
     async def test_cloud_metadata_ip_literals_stay_blocked_while_private_ips_route_to_the_proxy(self) -> None:
         """Cloud-metadata IP literals fail closed here, also after a redirect; other addresses are the proxy's to judge."""
