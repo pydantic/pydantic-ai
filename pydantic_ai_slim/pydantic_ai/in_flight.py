@@ -183,7 +183,7 @@ class InFlightWork(Generic[T]):
         The work settled as cancelled when the timeout passed, so nothing waits for it any more. It stops being
         abandoned once its task stops, and whatever the task returns or raises then is dropped.
         """
-        return self._abandoned_task is not None and not self._abandoned_task.done()
+        return self._abandoned_task is not None
 
     async def wait(self) -> None:
         """Wait until the work has settled: finished, failed or been cancelled. Never raises the work's error.
@@ -220,8 +220,11 @@ class InFlightWork(Generic[T]):
         if self._state != 'running':
             return
         if self._task is not None:
+            if self._abandon_timer is not None:
+                # Already cancelled: another cancellation could cut short the cleanup the work is still doing.
+                return
             self._task.cancel()
-            if self._cancel_timeout is not None and self._abandon_timer is None:
+            if self._cancel_timeout is not None:
                 self._abandon_timer = self._task.get_loop().call_later(self._cancel_timeout, self._abandon)
             return
         try:
@@ -250,6 +253,9 @@ class InFlightWork(Generic[T]):
         self._abandon_timer = None
         task = self._task
         assert task is not None  # `_finish` cancels the timer.
+        if task.done():
+            # It stopped in time, and `_task_done` is about to settle it with what it ended with.
+            return
         # Held so the task isn't garbage-collected while it runs.
         self._abandoned_task = task
         _abandoned_tasks.add(task)
@@ -257,6 +263,8 @@ class InFlightWork(Generic[T]):
         self._finish('cancelled')
 
     def _task_done(self, task: asyncio.Task[T]) -> None:
+        # An abandoned task's late outcome is dropped, so the handle stops holding it.
+        self._abandoned_task = None
         if task.cancelled():
             # Reading the outcome releases the `CancelledError` the task keeps, whose traceback holds its frames.
             with suppress(asyncio.CancelledError):

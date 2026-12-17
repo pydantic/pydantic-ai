@@ -480,6 +480,39 @@ async def test_work_that_swallows_its_cancellation_is_abandoned_past_its_cancel_
     assert work.abandoned is False
 
 
+async def test_work_that_fails_as_it_stops_within_its_cancel_timeout_reports_the_failure():
+    """Work that raises as it handles its cancellation, before its `cancel_timeout` passes, settles as failed."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    started = anyio.Event()
+
+    async def cleanup_fails() -> None:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            raise RuntimeError('cleanup failed')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        work = ctx.in_flight.start(cleanup_fails, kind='test', name='work', id='work', cancel_timeout=0)
+        await started.wait()
+        work.cancel()
+        # A second cancellation is a no-op once the first has started the timeout.
+        work.cancel()
+        await work.wait()
+        assert (work.state, work.abandoned) == ('failed', False)
+        return 'cancelled'
+
+    with pytest.raises(RuntimeError, match='cleanup failed'):
+        await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+
 async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emitted):
     """An output refused for work an earlier step started is refused before its output function runs."""
     saved: list[str] = []

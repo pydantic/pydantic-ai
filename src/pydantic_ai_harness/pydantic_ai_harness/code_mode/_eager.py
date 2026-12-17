@@ -61,6 +61,8 @@ class EagerCoordinator(Generic[AgentDepsT]):
 
     calls: dict[str, StreamedCodeCall] = field(default_factory=dict[str, StreamedCodeCall], init=False)
     call_ids_by_part_index: dict[int, str] = field(default_factory=dict[int, str], init=False)
+    pumps: list[InFlightWork[None]] = field(default_factory=list[InFlightWork[None]], init=False)
+    """Every pump the run started, kept after its call is dispatched or dropped so `close` sees an abandoned one."""
     feed_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True), init=False)
     run_step: int | None = field(default=None, init=False)
     first_tool_part_index: int | None = field(default=None, init=False)
@@ -122,7 +124,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
 
         Once scanning halts, dict updates can still invalidate work that has already started.
         """
-        # A pump abandoned past its cancel budget may still be feeding, so nothing more is queued behind it.
+        # A pump abandoned past its cancel budget never reaches its `CancelledError` handler, and may still be feeding.
         if call.halted or (call.pump is not None and call.pump.state == 'cancelled'):
             if isinstance(args, dict) and self._invalidates_fed_prefix(call, args, replace_dict=replace_dict):
                 await self.discard(call)
@@ -264,6 +266,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
                 # A nested tool that swallows the cancellation would otherwise hold up whatever waits for the pump.
                 cancel_timeout=CANCEL_TIMEOUT_SECONDS,
             )
+            self.pumps.append(call.pump)
 
     def _decode_args_text(self, call: StreamedCodeCall) -> Mapping[str, object] | None:
         """Decode the streamed argument text, or `None` while it does not decode or once the scan budget is spent."""
@@ -322,7 +325,8 @@ class EagerCoordinator(Generic[AgentDepsT]):
         The registry has already cancelled the pumps by the time the run's toolset exits, and an
         abandoned pump that has since finished no longer counts.
         """
-        stopped = not any(call.pump is not None and call.pump.abandoned for call in self.calls.values())
+        stopped = not any(pump.abandoned for pump in self.pumps)
+        self.pumps.clear()
         self.calls.clear()
         self.call_ids_by_part_index.clear()
         self.run_step = None
