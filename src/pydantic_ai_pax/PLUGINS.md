@@ -1935,8 +1935,9 @@ is loaded, it asks the questions instead, in the browser and this picker at once
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
 `runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
-is harness `approval_ask`, which puts each held call to the answerer as a question with `Approve`, `Approve for this
-session`, and `Deny`; a typed answer denies the call with it as the reason. The held command is printed in full above the
+uses harness `ask_permissions` to put each held call to the answerer as a question with `Approve`, `Approve for this
+session`, and `Deny`. A typed answer denies the call with that reason. For `auto` reviews, the session remembers
+commands you deny in this conversation, even after compaction. The held command is printed in full above the
 picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
 replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
 `approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
