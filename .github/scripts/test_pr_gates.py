@@ -1392,7 +1392,7 @@ def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
     # Nothing was read, so no gate reports a pass, `douwebot` included.
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
-        'compliance': 'success',
+        'compliance': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
     }
@@ -1540,7 +1540,7 @@ def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatc
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
-        'compliance': 'success',
+        'compliance': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
     }
@@ -2234,7 +2234,7 @@ def test_merge_group_fails_closed(github: ReviewGitHub):
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
-        'compliance': 'success',
+        'compliance': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
     }
@@ -3330,6 +3330,35 @@ def test_an_approval_from_before_the_branch_returned_to_the_head_doesnt_count():
         'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
         "its approval predates the head's last push; a maintainer approves the head again."
     ]
+
+
+def locked_carried_pull(*approvals: review_gates.Review) -> ReviewGitHub:
+    return queued_pull(
+        author=(CONTRIBUTOR.login, 'User'),
+        author_permission='read',
+        files=[LOCKED.filename],
+        current_reviews=[review(), *approvals],
+    )
+
+
+def test_merge_group_passes_the_compliance_lock_for_a_carried_pull_request_a_maintainer_approved():
+    assert carried_statuses(locked_carried_pull(approval())) == {
+        'douwebot': 'success',
+        'compliance': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+    }
+
+
+def test_merge_group_fails_the_compliance_lock_for_a_carried_pull_request_whose_approval_was_dismissed():
+    """The admission status can predate the dismissal, so the merge group judges the approval live."""
+    dismissed = approval(COMPLIANCE_PUSHED_AT + timedelta(minutes=10), state='DISMISSED')
+    assert carried_statuses(locked_carried_pull(approval(), dismissed)) == {
+        'douwebot': 'success',
+        'compliance': 'failure',
+        'dispositions': 'success',
+        'github-dir': 'success',
+    }
 
 
 def test_the_lock_covers_the_compliance_tests_and_itself():

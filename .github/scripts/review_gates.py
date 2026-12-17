@@ -445,14 +445,22 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
     ]
 
 
-def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
-    """`Gate: compliance lock`, whose verdict is the locked `compliance_lock.verdict`: this only reads what it needs."""
+def compliance_lock(
+    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], files: list[ChangedFile] | None = None
+) -> Verdict:
+    """`Gate: compliance lock`, whose verdict is the locked `compliance_lock.verdict`: this only reads what it needs.
+
+    `files` is the pull request's changed files when the caller has already read them.
+    """
     decisions = sorted(
         (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
     )
     return compliance_lock_module.verdict(
         changed_paths=[
-            path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path
+            path
+            for file in (github.changed_files() if files is None else files)
+            for path in (file.filename, file.previous_filename)
+            if path
         ],
         author=pull.user.login,
         head_sha=pull.head.sha,
@@ -801,16 +809,20 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
 
 
 def _live_review_verdicts(
-    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
-) -> tuple[Verdict, Verdict, bool, ReviewPullRequest]:
-    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews.
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int, files: list[ChangedFile]
+) -> tuple[dict[ReviewGate, Verdict], bool, ReviewPullRequest]:
+    """The live review verdicts for a queued pull request, from one consistent read of its reviews.
 
-    Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    These are `douwebot`, `compliance` and `dispositions`. `files` is the pull request's changed files. Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
     """
     for _ in range(3):
         reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
-        approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
         dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+        verdicts: dict[ReviewGate, Verdict] = {
+            'douwebot': douwebot_verdict(queued, pull, reviews, comments, resolved),
+            'compliance': compliance_lock(queued, pull, reviews, files),
+            'dispositions': dispositioned,
+        }
         # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
         # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
         latest = queued.pull_request()
@@ -820,7 +832,7 @@ def _live_review_verdicts(
             and queued.review_comments() == comments
             and queued.resolved_comment_ids() == resolved
         ):
-            return approval, dispositioned, lookup_failed, pull
+            return verdicts, lookup_failed, pull
         pull = latest
     raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
 
@@ -829,12 +841,11 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
     """Judge every pull request that the merge group commit carries.
 
     Each pull request is judged with the rules at admission: the `.github/` changes against the base branch the queue
-    merges into, and, for a pull request still open, the clean douwebot approval and the finding dispositions on its
-    current head, read live because a status from admission can be stale by now.
+    merges into, and, for a pull request still open, the clean douwebot approval, the compliance lock and the finding
+    dispositions on its current head, read live because a status from admission can be stale by now.
     """
     verdict = Verdict()
-    douwebot = Verdict()
-    dispositions = Verdict()
+    reviewed: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'compliance': Verdict(), 'dispositions': Verdict()}
     failed = False
     try:
         queue = github.merge_queue(QUEUE_BASE)
@@ -862,15 +873,12 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
-                approval, dispositioned, lookup_failed, pull = _live_review_verdicts(queued, pull, number)
-                failed = failed or lookup_failed
-                for gate_verdict, result in (
-                    (douwebot, approval),
-                    (dispositions, dispositioned),
-                ):
-                    gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]
-                    gate_verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 files = queued.changed_files()
+                results, lookup_failed, pull = _live_review_verdicts(queued, pull, number, files)
+                failed = failed or lookup_failed
+                for gate, result in results.items():
+                    reviewed[gate].summary += [f'#{number}: {line}' for line in result.summary]
+                    reviewed[gate].failures += [f'#{number}: {line}' for line in result.failures]
                 result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
@@ -903,12 +911,9 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                             )
     except (GateError, ValidationError, OSError) as error:
         failed = True
-        for gate_verdict in (verdict, douwebot, dispositions):
+        for gate_verdict in (verdict, *reviewed.values()):
             gate_verdict.failures.append(f'{type(error).__name__}: {error}')
-    github.status(group, 'compliance', 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
-    publish_verdicts(
-        github, group, {'github-dir': verdict, 'douwebot': douwebot, 'dispositions': dispositions}, env, url
-    )
+    publish_verdicts(github, group, {'github-dir': verdict, **reviewed}, env, url)
     return int(failed)
 
 

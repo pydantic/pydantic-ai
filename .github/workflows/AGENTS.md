@@ -334,18 +334,18 @@ when a path the pull request's own diff changes is not the pull request's head m
 or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
 queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
-longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+longer lists reports success on every `Gate:` status with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
 the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch.
 
-The other two `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
+The other three `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
 from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
 re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
 re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
 changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
-douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
-dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
-closed adds nothing to these two statuses.
+douwebot approval below, the compliance lock, and the finding dispositions. A lookup that fails fails the status.
+`Gate: review findings dispositioned` is not a required check, so its merge-group status only reports. A carried pull
+request that merged or closed adds nothing to these three statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -375,6 +375,9 @@ The two people are the PR's author and the approver; who pushed to the branch do
 open and push PRs as that maintainer, so another maintainer approves those, and a maintainer's approval counts on a PR
 someone else opened even after their agents pushed to it. The verdict itself is `verdict` in `compliance_lock.py`, so
 changing it needs the same approval; `review_gates.py` only reads the reviews, pushes and changed files it needs.
+The `pydantic-ai-review-gates` app posts the status, and the `main` ruleset requires it from that app. In a merge
+group the gate judges each carried pull request that is still open again, so an approval dismissed or withdrawn after
+admission fails the group.
 
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.
