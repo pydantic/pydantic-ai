@@ -589,14 +589,13 @@ if the head changes, capture the new SHA and restart the loop.
    - **Douwebot:** required for every same-repository PR, except an obviously trivial S PR.
      A fork PR gets no douwebot review: recreate it as a same-repository PR.
      Apply either douwebot label, or ask a maintainer to, only after the `CI` workflow has succeeded on the captured SHA (step 2).
-     A head that fails CI gets another push, which leaves douwebot's review of that head stale. First apply the
-     agent-config guard from `.github/workflows/bots.yml` to the captured base-to-head diff. If the
-     PR changes an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
-     `.claude/`, `.agents/`, or `agent_docs/`, check whether the PR author has write or admin access.
-     Without that access, do not apply `douwebot`: its security guard will refuse the review.
-     Ask a maintainer to apply `douwebot:review-agent-config` on the captured head, following the authorization contract below.
-     The gate remains unsatisfied until that authorized run posts a clean approval. With
-     that access, or when the diff does not change guarded paths, apply the `douwebot` label. Do not
+     A head that fails CI gets another push, which leaves douwebot's review of that head stale.
+     A PR that changes agent config (an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
+     `.claude/`, `.agents/` or `agent_docs/`) gets an ordinary `douwebot` review, whoever wrote it: the
+     strip step in `.github/workflows/bots.yml` deletes those files from the reviewer's copy of the head, so douwebot reviews
+     their changes from the diff under the base branch's rules, never the PR's own. That review satisfies this requirement
+     like any other, because only a write or admin user can apply `douwebot`. `douwebot:review-agent-config` still works,
+     following the authorization contract below, but is no longer needed for these PRs. Apply the `douwebot` label. Do not
      push or touch review threads while the label is present. Require the triggered run to succeed,
      and verify that the PR head still equals the captured SHA after the label is removed.
      Require a clean douwebot approval on that SHA, as the [Merge bar](#merge-bar) defines it.
@@ -647,33 +646,27 @@ if the head changes, capture the new SHA and restart the loop.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
      without a reply.
 
-   Thread mechanics — `gh` has no subcommand for either half, so both are GraphQL. Enumerate what
-   is still open, newest page last:
+   Thread mechanics — `gh` has no subcommand for either half, so use the tracked
+   [`review-threads`](review-threads) helper. Run `main`'s copy, never the one in the PR's checkout,
+   which a contributor could change. List the unresolved threads, one JSON object per thread:
 
    ```bash
-   gh api graphql --paginate -f query='
-     query($owner:String!, $name:String!, $pr:Int!, $endCursor:String) {
-       repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
-         reviewThreads(first:100, after:$endCursor) {
-           pageInfo { hasNextPage endCursor }
-           nodes { id isResolved isOutdated path
-                   comments(first:100) { nodes { databaseId author { login } body url } } } } } } }
-     ' -F owner=pydantic -F name=pydantic-ai -F pr="$PR_NUMBER" \
-     --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)'
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads | python3 -I - list "$PR_NUMBER"
    ```
 
    Read the whole `comments` list of a thread before deciding — the first comment is the finding,
-   the rest may already settle it. Reply on a thread with
-   `gh api repos/pydantic/pydantic-ai/pulls/$PR_NUMBER/comments/<databaseId>/replies -F body=@<file>`
-   — `-F` reads the file, `-f` would post the literal string `@<file>`. Pass the text through a file
-   so contributor-quoted `$(...)` and backticks are never expanded by your shell.
-   Then resolve the thread by its node `id`:
+   the rest may already settle it. Write the reply to a file so contributor-quoted `$(...)` and
+   backticks are never expanded by your shell. Reply by the thread's `id`. Add `--resolve` to
+   resolve the thread in the same call, unless a person still owes a response:
 
    ```bash
-   gh api graphql -f query='
-     mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { isResolved } } }
-     ' -F id="$THREAD_ID"
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads |
+     python3 -I - reply "$THREAD_ID" --body-file <file> --resolve
    ```
+
+   Run `resolve <id>...` the same way to resolve threads you answered earlier.
 
    Resolving is not the same as agreeing: resolve a thread you answered with evidence too. Leave
    one open only while a person still owes a response.
@@ -775,12 +768,12 @@ maintainers run them, not something this repo can show you.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
-- **Known `douwebot` refusal:** the job fails without reviewing if the PR touches an `AGENTS.md` or
+- **Agent config is reviewed under the base branch's rules:** when the PR touches an `AGENTS.md` or
   `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`, or anything under `.claude/`,
-  `.agents/` or `agent_docs/` — a security guard against a PR editing the reviewer's own
-  instructions. The guard is skipped for an author with write or admin access on the repo. Don't
-  apply the label to a PR the guard covers; the red check is the guard working.
-- When a maintainer explicitly requests review of those protected paths, apply
+  `.agents/` or `agent_docs/`, the job deletes those from its copy of the head before the reviewer
+  starts, so a PR can't edit the instructions of the reviewer judging it. The review still covers
+  their changes, from the diff. Apply `douwebot` as usual.
+- When a maintainer explicitly requests a one-head review of those paths, apply
   `douwebot:review-agent-config`. It authorizes one review only when its first `labeled` event came
   from a `User` with current write or admin permission and the PR still has the event head. Do not
   treat label presence as approval for an ordinary `douwebot` trigger or a later head. If the run

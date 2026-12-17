@@ -30,7 +30,6 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
-from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._receipts import (
     RECEIPT_EVENT_NAME,
     ReceiptInfo,
@@ -128,8 +127,7 @@ def reject_trigger_fields(
     It raises `loads_option_removed` for `preserve_loaded_capabilities` too.
 
     *removed* maps other removed fields to the message of the `TypeError` they raise, checked first. *unset* maps a
-    field to the value that counts as not passing it, as the field's old default did. Apply it above
-    `positional_args_deprecated`, so it sees the keyword arguments the caller passed.
+    field to the value that counts as not passing it, as the field's old default did.
     """
     others = dict(removed or {})
     defaults = dict(unset or {})
@@ -142,7 +140,6 @@ def reject_trigger_fields(
             init(self, *args, **{name: value for name, value in kwargs.items() if name not in defaults})
 
         functools.update_wrapper(__init__, init)
-        register_init_shim(__init__.__code__)
         setattr(cls, '__init__', __init__)
         return cls
 
