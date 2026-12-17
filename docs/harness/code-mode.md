@@ -224,6 +224,8 @@ When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-r
 
 A nested tool that raises [`ToolFailed`](../tools-advanced.md#tool-failed) the snippet doesn't catch ends `run_code` with a failed tool result instead of a retry, as for a direct call, and doesn't spend `run_code`'s retries. The result is the tool's message, after any printed output and followed by a summary of the other nested calls, if the snippet made any. A hook on the nested tool receives the tool's exception; the `ToolFailed` that `run_code` raises is a new one carrying the extra text, with the tool's exception as its `__cause__`, so a hook around `run_code` that needs a `ToolFailed` subclass's attributes walks the `__cause__` chain one step further than for a direct call. An uncaught nested `ModelRetry` is still a retry.
 
+A nested tool that raises [`ToolBlocked`](guardrails.md#tool-calls) from a tool guardrail ends the run with it, as for a direct call, even if the snippet catches it. The snippet sees only a short error naming the tool, and any further call it makes fails.
+
 Printed output over 10 MiB makes `run_code` return a model retry.
 
 ### Resource limits
@@ -591,7 +593,7 @@ agent = Agent(
 )
 ```
 
-Follow the [Pydantic AI Temporal guide](../durable_execution/temporal.md) to call the plain agent from a workflow and register its activities with `PydanticAIPlugin` and either `__pydantic_ai_agents__` or `AgentPlugin`.
+Follow the [Pydantic AI Temporal guide](temporal.md) to call the plain agent from a workflow and register its activities with `PydanticAIPlugin` and either `__pydantic_ai_agents__` or `AgentPlugin`.
 
 `run_code` executes in workflow code and runs again on replay, which rebuilds the REPL from the recorded snippets and activity results. Model requests and, by default, nested tool calls are activities, and `asyncio.gather` can schedule nested tool activities concurrently. This works with local workers and `monty_sandbox`; a remote worker whose snippets run in workflow code must be reachable whenever the workflow replays.
 
@@ -856,7 +858,7 @@ Calls into a module behave like this:
 - **Values** cross as Monty converts them, so tuples, sets, `bytes` and dates arrive unchanged. A value it can't convert fails the snippet with a `TypeError`. Return plain data.
 - **Not tool calls**: module calls don't count toward `max_tool_calls` (each one counts toward `max_suspensions`, as every sandbox pause does), and they don't appear in the message history or in the `run_code` metadata. They emit no spans of their own; instrument your functions if you want them traced.
 
-Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](../durable_execution/dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
+Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
 
 ## Sandbox restrictions
 

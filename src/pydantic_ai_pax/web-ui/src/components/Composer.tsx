@@ -5,6 +5,8 @@ import type { CompletionInfo, QueuedItem } from '../protocol'
 import { ArrowUpIcon, BoltIcon, ChevronIcon, CheckIcon, CloseIcon, StopIcon } from './icons'
 import { STEER_KEY } from '../platform'
 import { QueuePanel } from './QueuePanel'
+import { errorMessage } from '../format'
+import { useDismiss } from '../hooks'
 
 export interface ComposerHandle {
   focus: () => void
@@ -197,22 +199,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     setSuggestions([])
   }
 
-  useEffect(() => {
-    if (!models) return
-    const close = (event: Event) => {
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') return
-      if (event instanceof MouseEvent && (event.target as HTMLElement).closest('.model-picker')) return
-      event.preventDefault()
-      setModels(null)
-    }
-    // Capture phase, so Esc closes the menu before the page's own Esc handler can interrupt a turn.
-    window.addEventListener('keydown', close, true)
-    window.addEventListener('mousedown', close)
-    return () => {
-      window.removeEventListener('keydown', close, true)
-      window.removeEventListener('mousedown', close)
-    }
-  }, [models])
+  useDismiss(models, '.model-picker', () => setModels(null))
 
   /** Whether the files listed are for a draft or caret since changed. */
   const stale = () => anchor.current.text !== text || anchor.current.caret !== area.current?.selectionStart
@@ -243,7 +230,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     area.current?.focus()
   }
 
-  const report = (error: unknown) => onError(error instanceof Error ? error.message : String(error))
+  const report = (error: unknown) => onError(errorMessage(error))
   const steers = queue !== undefined && !chat
   const empty = !text.trim() && attachments.length === 0
   const held = running && !queues
@@ -297,7 +284,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
       const read = await readImages(files, attachments)
       onAttachments((current) => [...current, ...read])
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
     area.current?.focus()
   }
@@ -419,7 +406,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     try {
       setModels(await api.models())
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
 
@@ -428,7 +415,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     try {
       await session.selectModel(name)
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
 

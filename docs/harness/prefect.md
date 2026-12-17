@@ -2,9 +2,15 @@
 description: "Make Pydantic AI agents durable with Prefect, running model requests and tool calls as cached, retryable tasks in a flow you can deploy and run on a schedule."
 ---
 
-# Durable Execution with Prefect
+# Prefect Durability
 
 [Prefect](https://www.prefect.io/) is a workflow orchestration framework for building resilient data pipelines in Python, natively integrated with Pydantic AI.
+
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/prefect/)
+
+Import [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] and its supporting types from `pydantic_ai_harness.prefect`, and install the `pydantic-ai-harness[prefect]` extra. The code lives in `pydantic_ai.durable_exec.prefect` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.prefect` keep working until v3, and switching between them doesn't change any recorded flow or task name. The deprecated `PrefectAgent`, `PrefectFunctionToolset`, and `PrefectMCPToolset` are not re-exported here; they stay importable from the core path until v3.
+
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
 ## Durable Execution
 
@@ -64,23 +70,17 @@ The agent stays a normal `Agent` everywhere — outside a Prefect flow the capab
 
 See [Streaming](#streaming) for event handling inside tasks and flow code.
 
-Here is a simple but complete example of attaching durable execution to an agent. All it requires is to install Pydantic AI with Prefect:
+Here is a simple but complete example of attaching durable execution to an agent. All it requires is to install Pydantic AI Harness with the `prefect` extra, which brings in Prefect, and the model provider you use:
 
 ```bash
-pip/uv-add pydantic-ai[prefect]
-```
-
-Or if you're using the slim package, you can install it with the `prefect` optional group:
-
-```bash
-pip/uv-add pydantic-ai-slim[prefect]
+pip/uv-add "pydantic-ai-harness[prefect]" "pydantic-ai-slim[openai]"
 ```
 
 ```python {title="prefect_durability.py" test="skip - starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.prefect import PrefectDurability
+from pydantic_ai_harness.prefect import PrefectDurability
 
 agent = Agent(
     '{{ openai:medium }}',
@@ -162,7 +162,7 @@ A [custom toolset](../toolsets.md#building-a-custom-toolset) subclassing [`Abstr
 
 Unlike Temporal and DBOS, Prefect creates a task per call rather than registering its durable units up front, so [capabilities](../capabilities/overview.md) passed to `agent.run(capabilities=[...])` inside a flow are accepted. A capability that contributes an executing toolset is still rejected, by the same guard that rejects `run(toolsets=...)`: the toolset arrives after the agent's toolsets were wrapped. So is one with [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind, because operations are bound when the agent is constructed: a capability that replaces the agent's own under the same `id`, with the same operation implementations, dispatches through its tasks, and any other raises a `UserError`. Attach those at agent construction time.
 
-Inside a flow, the deprecated `PrefectAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](../harness/playwright.md), [`CDPBrowser`](../harness/cdp-browser.md), [`Peers`](../harness/peers.md) or [`IPythonCodeMode`](../harness/ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
+Inside a flow, the deprecated `PrefectAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](playwright.md), [`CDPBrowser`](cdp-browser.md), [`Peers`](peers.md) or [`IPythonCodeMode`](ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
 
 [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.root_capability.capabilities` to keep the bound [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a flow, the capabilities the list adds are treated like those passed to `agent.run(capabilities=[...])`.
 
@@ -216,6 +216,9 @@ Event stream handler tasks include the agent's name in their cache key, so two a
 flow never share a cached result. A flow retried across the upgrade that introduced this re-runs those tasks
 once instead of reading them from the cache.
 
+!!! warning "Upgrading the model request cache key"
+    A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. The model request and tool tasks' cache keys include the message history, so when a flow run started before that change, whose provider URL carried user info or a query string, retries after the upgrade, its later model requests and tool calls miss the cache and run again live, tool side effects included. Let such flow runs finish before upgrading if re-execution matters to you.
+
 ### Model Selection at Runtime
 
 [`Agent.run(model=...)`][pydantic_ai.agent.Agent.run] supports both model strings (like `'{{ openai:medium }}'`) and model instances. A model instance can't be serialized across the task boundary, and rebuilding one from its `model_id` string would build a *different* model — the same model name on whatever provider the worker's environment implies, so the request would go to another endpoint with other credentials. An instance that isn't registered ahead of time is therefore rejected with a `UserError`. There are two ways to use a specific instance: pre-register it by passing a `models` dict to [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] and reference it by key (or pass the registered instance), or pass a model-name string and build the instance inside the task with a [`ResolveModelId`](../capabilities/resolve-model-id.md) capability — the right choice when the model depends on the run's `deps`, e.g. per-user credentials. Model-name strings themselves never need registering. The agent's own model, set at construction, is always available as the default.
@@ -251,8 +254,8 @@ A default [`TaskConfig`][pydantic_ai.durable_exec.prefect.TaskConfig] for all to
 ```python {title="prefect_per_tool_config.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
-from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness.prefect import PrefectDurability, TaskConfig
 
 toolset = FunctionToolset(id='research')
 
@@ -290,7 +293,7 @@ their Prefect task, so `metadata={'prefect': False}` on an MCP tool raises a `Us
 A tool that [submits the run's output](../output.md#submit-output) with `ctx.submit_output()` needs this opt-out, as it can't submit from its own task.
 
 To keep an async function tool out of its task on any engine, set the engine-neutral
-[`durable=False`](overview.md#running-a-tool-outside-the-durable-unit) instead. A `'prefect'`
+[`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) instead. A `'prefect'`
 key on the same tool wins. The deprecated `PrefectAgent` doesn't read `durable` on the tools it wraps, so use
 `'prefect': False` there.
 
@@ -330,7 +333,7 @@ When a provider pauses a model turn mid-flight (Anthropic `pause_turn`) or runs 
 
 ### Waiting for approvals and answers
 
-A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](../harness/ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `PrefectDurability`, in flow code, the answer is a flow run input stored in the Prefect API, so an answer sent while the flow's process is down is kept, and a retried flow run finds it without asking again.
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `PrefectDurability`, in flow code, the answer is a flow run input stored in the Prefect API, so an answer sent while the flow's process is down is kept, and a retried flow run finds it without asking again.
 
 Prefect has no durable timer for this, so the wait holds the flow run's process: the flow polls the Prefect API for the answer every two seconds for as long as the wait lasts, however long a person takes, as it does for [the waits between polls of a background response](#suspended-turns-and-background-mode). If the process dies, the flow run doesn't recover by itself: give the flow `retries=`, or retry it from a deployment or an automation, and the retried flow run picks up the recorded waits.
 
@@ -351,7 +354,7 @@ Waiting from inside a task, such as an MCP tool call, isn't possible: the wait h
 
 Pass every executing toolset that needs durable wrapping to the agent constructor so its tasks are registered before the flow runs. This includes [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]: give it an explicit `id` and pass it to `Agent(toolsets=[...])`. The [`@agent.toolset`][pydantic_ai.agent.Agent.toolset] decorator registers after the engine's durable units were created, so under [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] using it inside a flow raises a `UserError`. The deprecated `PrefectAgent` doesn't run this check: inside a flow it runs the task-wrapped toolset list frozen at wrap time, so a toolset registered that late is silently left out of the run.
 
-Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but only toolsets that don't need durable wrapping are supported: non-executing toolsets like [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], whose tools are executed outside the agent run, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset]s whose tools all opt out of task wrapping with `metadata={'prefect': False}`, or are async and set [`durable=False`](overview.md#running-a-tool-outside-the-durable-unit). Other executing toolsets ([`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] and [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) and dynamic toolsets passed at runtime raise a `UserError`.
+Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but only toolsets that don't need durable wrapping are supported: non-executing toolsets like [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], whose tools are executed outside the agent run, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset]s whose tools all opt out of task wrapping with `metadata={'prefect': False}`, or are async and set [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit). Other executing toolsets ([`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] and [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) and dynamic toolsets passed at runtime raise a `UserError`.
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a flow are held to the same rule, as they also arrive after the agent's tasks were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's task a tool call is dispatched to.
 
@@ -380,7 +383,7 @@ Example:
 from prefect import flow
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
+from pydantic_ai_harness.prefect import PrefectDurability, TaskConfig
 
 agent = Agent(
     '{{ openai:medium }}',
@@ -498,6 +501,10 @@ Model and tool task cache keys deliberately leave out per-run identifiers like [
 
 **Note**: For user dependencies, `metadata` and `validation_context` to be included in cache keys, they must be serializable (e.g., Pydantic models or basic Python types). Non-serializable values are automatically excluded from cache computation.
 
+## Telemetry
+
+`PrefectDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans come from core, and Prefect records the flow and task runs. The integration is the one in [`pydantic_ai.durable_exec.prefect`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/prefect/), re-exported here.
+
 ## Observability with Prefect and Logfire
 
 Prefect provides a built-in UI for monitoring flow runs, task executions, and failures. You can:
@@ -528,7 +535,7 @@ To deploy and schedule a Prefect-durable agent, wrap it in a Prefect flow and us
 from prefect import flow
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.prefect import PrefectDurability
+from pydantic_ai_harness.prefect import PrefectDurability
 
 
 @flow

@@ -1151,7 +1151,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
 
-        Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
+        Under [Temporal](../harness/temporal.md) or [Prefect](../harness/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
         the durable units of the toolsets it adds. That call is on the instance passed to the agent, before any
         [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so this must work on that instance, and be
@@ -1218,10 +1218,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
         Once a deferred capability is loaded, this receives every function tool, as an always-on
-        capability does. Before the load it runs over the capability's own tools only, with
-        `ctx.capability_active` set to `False`: they're offered with `defer_loading` before the
-        load, so a tool it hides stays hidden there too, a description it rewrites is the one
-        offered, and the definitions don't change when the capability loads.
+        capability does. Its own toolsets aren't listed before the load, so their tools first reach
+        the model at the load, already prepared: a tool it hides or a description it rewrites never
+        does. Before the load it runs only over a tool listed outside the capability that claims it
+        (one whose `capability_id` is the capability's), with `ctx.capability_active` set to `False`,
+        and can hide or rewrite that tool but not add one.
         """
         return tool_defs
 

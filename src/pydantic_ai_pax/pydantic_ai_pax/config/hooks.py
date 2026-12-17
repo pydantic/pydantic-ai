@@ -76,6 +76,16 @@ class HookCommand(BaseModel):
     """Run only for these tool names; every tool when left out. Tool events only."""
     timeout: float = Field(default=60, gt=0, le=3600, allow_inf_nan=False)
     """Seconds before the command is stopped and reported as failed."""
+    pin: bool = False
+    """In a project's table, run an argv's program or interpreter script from a private copy of the bytes approved,
+    so a write landing just before the start does not run; the script's `$0` or `__file__` is then the copy's path.
+    A pinned command with nothing to copy does not run."""
+
+    @model_validator(mode='after')
+    def _pin_only_an_argv(self) -> 'HookCommand':
+        if self.pin and isinstance(self.command, str):
+            raise ValueError('`pin` needs an argv list `command`, not a shell string')
+        return self
 
 
 class HookTable(BaseModel):
@@ -111,6 +121,14 @@ class HooksSettings(HookTable):
     project: str | None = None
     """The folder holding `.pax` (or `.clai`) for a project's table. It runs only in sessions under that folder, since
     the approval is saved with your settings, which every repository shares."""
+
+    @model_validator(mode='after')
+    def _pin_only_in_a_project(self) -> 'HooksSettings':
+        if self.project is None and any(
+            command.pin for event in get_args(HookEvent) for command in self.commands(event)
+        ):
+            raise ValueError("`pin` applies only to a project's `hooks` table")
+        return self
 
     def project_files(self, workspace: Path | None = None) -> list[Path]:
         """The project files the table's commands run, by `command_files` from the project folder and `workspace`.

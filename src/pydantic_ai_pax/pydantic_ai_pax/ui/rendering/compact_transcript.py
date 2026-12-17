@@ -12,7 +12,6 @@ from functools import partial
 from pathlib import PurePosixPath
 from typing import Literal, Protocol
 
-from rich.ansi import AnsiDecoder
 from rich.console import Console
 from rich.text import Text
 
@@ -35,8 +34,9 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     draw_result_row,
     inspection_argument,
     print_diff,
+    print_expanded_shell,
     print_shell_header,
-    shell_text,
+    render_to_ansi,
     terminal_text,
     tool_arguments_text,
     tool_failure_reason,
@@ -432,13 +432,14 @@ def _render_collapsed(
         return ''
     if interactive:
         lines[-1] = _append_expand_hint(lines[-1], width=width)
-    output = io.StringIO()
-    console = Console(file=output, force_terminal=True, color_system=colors, width=width, height=24)
-    for line in lines:
-        console.print(line, overflow='ellipsis', no_wrap=True)
-    if state.trailing_blank:
-        console.print()
-    return output.getvalue()
+
+    def draw(console: Console) -> None:
+        for line in lines:
+            console.print(line, overflow='ellipsis', no_wrap=True)
+        if state.trailing_blank:
+            console.print()
+
+    return render_to_ansi(draw, width=width, colors=colors, height=24)
 
 
 def _render_expanded_shell(console: Console, entry: _ToolEntry, *, shell_lines: int) -> None:
@@ -451,22 +452,7 @@ def _render_expanded_shell(console: Console, entry: _ToolEntry, *, shell_lines: 
         log = entry.shell_output_path if entry.shell_truncated or entry.shell_exit_code is None else None
         draw_result_row(console, text=' · '.join(parts), role=theme.ERROR if failed else theme.MUTED, log=log)
     if entry.shell_output:
-        decoder = AnsiDecoder()
-        lines = entry.shell_output.removesuffix('\n').split('\n')
-        limit = max(0, shell_lines)
-        for line in lines[:limit]:
-            console.print(
-                Text('    ') + shell_text(line.removesuffix('\r'), decoder),
-                style=theme.color(theme.MUTED),
-                no_wrap=True,
-                overflow='ignore',
-                crop=False,
-            )
-        if len(lines) > limit:
-            console.print(
-                Text(f'    … +{len(lines) - limit} more lines', style=theme.color(theme.MUTED)),
-                no_wrap=True,
-            )
+        print_expanded_shell(console, entry.shell_output, limit=max(0, shell_lines))
     if entry.failure_reason:
         draw_result_row(console, text=entry.failure_reason, role=theme.ERROR)
 
@@ -501,10 +487,9 @@ def _render_expanded_entry(
     elif isinstance(entry, _NoteEntry):
         rendered = render_markdown(source=entry.text, width=width, thinking=False, colors=colors)
     else:
-        output = io.StringIO()
-        console = Console(file=output, force_terminal=True, color_system=colors, width=width, height=24)
-        _render_expanded_tool(console, entry, shell_lines=shell_lines)
-        rendered = output.getvalue()
+        rendered = render_to_ansi(
+            partial(_render_expanded_tool, entry=entry, shell_lines=shell_lines), width=width, colors=colors, height=24
+        )
     if cacheable:
         entry.rendered_cache = (key, rendered)
     return rendered
@@ -525,8 +510,15 @@ def _render_expanded(
         if index:
             output.write('\n')
         if state.dropped_entries and index == state.omitted_at:
-            notice = Console(file=output, force_terminal=True, color_system=colors, width=width, height=24)
-            notice.print(_omitted_row(state.dropped_entries, state.dropped_failed), overflow='ellipsis', no_wrap=True)
+            row = _omitted_row(state.dropped_entries, state.dropped_failed)
+            output.write(
+                render_to_ansi(
+                    lambda console: console.print(row, overflow='ellipsis', no_wrap=True),
+                    width=width,
+                    colors=colors,
+                    height=24,
+                )
+            )
             output.write('\n')
         output.write(
             _render_expanded_entry(
