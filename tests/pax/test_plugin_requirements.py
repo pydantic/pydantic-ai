@@ -654,9 +654,17 @@ async def test_ask_user_unattended_settings_are_tagged_for_older_builds(
     """A build that predates the settings drops them and keeps asking, instead of rejecting the declaration."""
     harness = Harness(tmp_path)
     await harness.loader.command(
-        ['add', 'ask_user', 'pydantic_ai_pax.builtin_plugins.ask_user_menu', '{"questions": false}']
+        [
+            'add',
+            'ask_user',
+            'pydantic_ai_pax.builtin_plugins.ask_user_menu',
+            '{"questions": false, "question_timeout_seconds": 60}',
+        ]
     )
-    assert tags(harness.store, 'ask_user') == {'questions': ['ask-user-unattended']}
+    assert tags(harness.store, 'ask_user') == {
+        'questions': ['ask-user-unattended'],
+        'question_timeout_seconds': ['ask-user-unattended'],
+    }
     monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'ask-user-unattended'})
     older = PluginLoader[None](
         store=harness.store,
@@ -667,7 +675,10 @@ async def test_ask_user_unattended_settings_are_tagged_for_older_builds(
     await older.load('ask_user', reason='enabled')
     entry = next(entry for entry in older.entries() if entry.name == 'ask_user')
     assert entry.loaded is not None
-    assert entry.ignored == 'ask_user: ignored saved questions (needs ask-user-unattended); using defaults.'
+    assert (
+        entry.ignored
+        == 'ask_user: ignored saved question_timeout_seconds, questions (needs ask-user-unattended); using defaults.'
+    )
 
 
 def test_plugin_class_requires_passes_tags_through_from_host() -> None:
