@@ -159,9 +159,9 @@ def render_computer_event(event: AgentStreamEvent) -> RenderableType | None:
 
 @dataclass
 class _FullAccessComputerUse(WrapperCapability[None]):
-    """Harness `ComputerUse` that refuses `computer` calls once `/permissions` leaves `full`.
+    """Harness `ComputerUse` that refuses `computer` calls outside `/permissions full`.
 
-    The tool stays declared for the run, so a mid-run change doesn't move the cached tools prefix.
+    The tool stays declared whatever `/permissions` says, so changing it doesn't move the cached tools prefix.
     """
 
     full_access: Callable[[], bool] = field(repr=False)
@@ -170,9 +170,7 @@ class _FullAccessComputerUse(WrapperCapability[None]):
         self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
         if tool_def.tool_kind == COMPUTER_KIND.id and not self.full_access():
-            raise SkipToolExecution(
-                'The user left /permissions full, so the computer tool does nothing until they run it again.'
-            )
+            raise SkipToolExecution('The computer tool does nothing until the user runs /permissions full.')
         return await super().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
 
@@ -184,17 +182,12 @@ class DesktopComputerUse(AbstractCapability[None]):
     """
 
     full_access: Callable[[], bool] = field(repr=False)
-    """Whether `/permissions` is `full`, read at each run and each `computer` call: like harness on a read-only
-    workspace, no `computer` tool in a run that starts outside it, as the screen can change anything."""
+    """Whether `/permissions` is `full`, read at each `computer` call, which is refused outside it as the screen can
+    change anything."""
     _computer_use: ComputerUse[None] = field(default_factory=ComputerUse[None], init=False, repr=False)
 
     async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
         backend = ctx.workspace.backend
-        if (
-            computer_use_on(ctx.messages)
-            and self.full_access()
-            and isinstance(backend, SupportsDisplay)
-            and backend.display is not None
-        ):
+        if computer_use_on(ctx.messages) and isinstance(backend, SupportsDisplay) and backend.display is not None:
             return _FullAccessComputerUse(await self._computer_use.for_run(ctx), full_access=self.full_access)
         return AbstractCapability[None]()

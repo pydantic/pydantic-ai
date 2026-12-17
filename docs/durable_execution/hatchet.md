@@ -105,7 +105,7 @@ A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. 
 
 ### Capabilities at Runtime
 
-Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
+Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](../harness/temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
 
 ### Dynamic Toolsets
 
@@ -132,6 +132,8 @@ A run's `timeout=` counts from the time the durable task first started the run, 
     - the `request_timeout` that [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] gives a retry, which is what's left of the first attempt's when a `request_timeout` is set
 
 With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
+
+A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. A durable task started before that change, whose provider URL carried user info or a query string, can fail its replay with `NonDeterminismError`, as the model request task's input now holds the redacted URL while Hatchet compares it with the raw one it recorded: let it finish on the previous version before upgrading.
 
 ### Streaming
 

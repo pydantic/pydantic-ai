@@ -40,7 +40,7 @@ from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -151,22 +151,29 @@ async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMem
     runners = scripted(['color', 'note', None], ['blue'], ['my private note'])
 
     async def paint(args: list[str]) -> str:
-        return '\n'.join(await run_worker(lambda: run_flow(FieldMenu(source), runners)))
+        return '\n'.join(await run_flow_async(FieldMenu(source), runners))
 
     commands = Commands()
     commands.register(Command(name='paint', description='Paint', handler=paint))
     assert await commands.execute_async('/paint the fence') == 'Saved color.\nSaved note.'
-    menu = 'tests.pax.test_ui_telemetry:test_a_command_its_menu_and_the_fields_it_changes_nest.paint'
+    step, edit = 'ui.menus.field_menu:_next_step', 'ui.menus.field_menu:_edit'
+    picked = (f'menu {step}', {'menu': step, 'result': 'tuple'})
+    edited = (f'menu {edit}', {'menu': edit, 'result': 'str'})
     assert recorded(exporter) == [
+        picked,
         ('Paint field color set', {'menu': 'Paint', 'field': 'color', 'choice': 'blue'}),
+        edited,
+        picked,
         ('Paint field note set', {'menu': 'Paint', 'field': 'note'}),
-        (f'menu {menu}', {'menu': menu, 'result': 'list'}),
+        edited,
+        (f'menu {step}', {'menu': step, 'result': 'NoneType'}),
         ('command /paint', {'command': 'paint', 'arguments': 2}),
     ]
-    color, note, opened, command = exporter.get_finished_spans()
-    assert all(span.parent is not None for span in (color, note, opened))
-    assert color.parent == note.parent == opened.context
-    assert opened.parent == command.context
+    *widgets, command = exporter.get_finished_spans()
+    _, color, color_edit, _, note, note_edit, _ = widgets
+    assert color.parent == color_edit.context and note.parent == note_edit.context
+    menus = [span for span in widgets if span not in (color, note)]
+    assert all(span.parent == command.context for span in menus)
     assert all(
         span.instrumentation_scope and span.instrumentation_scope.name == 'pax'
         for span in exporter.get_finished_spans()
@@ -225,8 +232,8 @@ async def test_a_menu_its_owner_cancels_says_so(exporter: InMemorySpanExporter) 
 
 
 def test_operation_names_are_where_the_menu_was_written() -> None:
-    assert telemetry.operation_name(run_flow) == 'ui.menus.field_menu:run_flow'
-    assert telemetry.operation_name(partial(partial(run_flow))) == 'ui.menus.field_menu:run_flow'
+    assert telemetry.operation_name(run_flow_async) == 'ui.menus.field_menu:run_flow_async'
+    assert telemetry.operation_name(partial(partial(run_flow_async))) == 'ui.menus.field_menu:run_flow_async'
     assert telemetry.operation_name(FieldMenu.build) == 'ui.menus.field_menu:FieldMenu.build'
     assert telemetry.operation_name(Paint()) == 'tests.pax.test_ui_telemetry:Paint'
     assert telemetry.operation_name(len) == 'builtins:len'

@@ -74,6 +74,8 @@ target, to load it.
 
 `home_dir` also walks up, to that workspace directory inclusive, in place of the stopping point `walk_up` names. For a remote sandbox, use its home (for example `home_dir='/home/user'` on E2B), not the agent host's `Path.home()`. If `home_dir`, with its symlinks followed, is not an ancestor of the working directory, only the working directory is scanned.
 
+`exclude_files` names workspace files, matched after symlinks are followed, that the walk-up and nested traversal skip for the next of `filenames` in that directory, such as a home's `.claude/CLAUDE.md` that you load as a user-global file instead.
+
 Precedence is ancestor-first, workspace-last: broadest context first, most specific last. Files are deduped by content hash, so two ancestors with identical content load once. A file in an ancestor is labeled relative to the working directory, such as `../AGENTS.md`, not by its absolute path.
 
 #### Shared instruction symlinks
@@ -218,12 +220,6 @@ the workspace, so there is no nested context to surface. Each directory in the
 chain must itself resolve inside the working directory, so a symlinked directory
 in the path can't surface an instruction file from outside it.
 
-`traversal_tool_names` and `traversal_path_arg` are deprecated. Setting either
-to a non-default value emits `HarnessDeprecationWarning` and keeps the old
-tool-name and argument sniffing path active for hosts that do not emit events.
-With the defaults, sniffing is disabled, so a `FileSystem` event cannot deliver
-the same note twice.
-
 ## Trust
 
 Walk-up files become part of the agent's instructions, so the model gives them the same weight as the instructions you write yourself. That is what the strategy is for, and it means the working directory and every directory the walk-up reaches (`home_dir`, the repository root for `walk_up='repo_root'`, or every ancestor for `'all'`) should hold only instruction files you would put in your own instructions.
@@ -283,6 +279,7 @@ RepoContext(
     walk_up='repo_root',            # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
     home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
+    exclude_files=(),               # files the walk-up and nested traversal skip
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
@@ -293,13 +290,9 @@ RepoContext(
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages'),  # fnmatch patterns Strategy 3 skips
     nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
-    traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
-    traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
 )
 ```
-
-`workspace_dir=` is deprecated and ignored: the working directory comes from the workspace.
 
 ## Scope
 
@@ -317,7 +310,7 @@ Nested traversal now sends a nested instruction file again when it changed since
 
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. These reads are not traced separately. Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. These reads are not traced separately.
 
 ## Further reading
 

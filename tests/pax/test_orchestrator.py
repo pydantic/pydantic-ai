@@ -875,6 +875,8 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
         # A session that closes ends the following; the next use opens it again, as it was saved.
         await tools.session_start(made.ctx, workspace, 'block')
         await made.blocked.wait()
+        # Input still queued keeps the session busy after its cancelled turn ends, until it closes.
+        await tools.session_send(made.ctx, workspace, 'queued')
         entered = anyio.Event()
         wait = SessionView.wait
 

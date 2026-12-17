@@ -760,8 +760,7 @@ async def move_heads(
 local session store behind Pax's resume browser: alongside the messages it
 keeps Pax's workspace, title, naming, and busy-process metadata. It was
 called `SqliteConversationStore` before the [conversation
-stores](../conversation_store/) took that name; the old name still imports from
-this module, with a `HarnessDeprecationWarning`. For conversations in an
+stores](../conversation_store/) took that name. For conversations in an
 application, use core's `ConversationStore`; to copy heads already saved here,
 see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
 A conversation head is separate from run checkpoints: it includes accepted
@@ -795,8 +794,14 @@ read `None` until their next save sets it to the previous `updated_at`.
 Naming has its own metadata version: `name(source=..., title=..., ...)` cannot
 overwrite a newer content revision, newer name, or manual title, and leaves the
 activity timestamp alone. `delete(source=...)` atomically removes the
-conversation and its run records from the same SQLite database, keeping shared
-media; it is not secure erasure. A live local PID marks an unfinished
+conversation and its run records, including the delegated runs below them
+(linked by `parent_run_id`) that no other saved conversation owns, from the same SQLite database, keeping shared
+media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
+step data of every run whose `run_completed` or `run_failed` event is older than
+the cutoff, in small transactions. It keeps conversation heads, the run a
+`running`, `failed` or `cancelled` head may still recover from, and any run
+with a kept run below it. A `SnapshotHistorySource` then no longer finds the
+pruned runs' snapshots, such as messages compaction dropped. A live local PID marks an unfinished
 conversation busy. This is not a distributed lease: don't share the database
 between hosts. On Linux, a process started after the last save means the PID was
 reused, so the conversation is not busy; elsewhere PID reuse is conservatively
@@ -815,13 +820,6 @@ it. `listing(forked_from=...)` filters by it.
 
 The database is created owner-only where supported and is not encrypted. There
 is no automatic conversation TTL or media garbage collection.
-
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import; Pax now has its own copy, and the
-conversation store is unaffected. Copy what you use before the module is removed
-in a future release. Until then, `SessionNamer` users must join the worker
-before closing its model clients or storage; failed or timed-out naming requests
-may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 
