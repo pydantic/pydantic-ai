@@ -495,14 +495,14 @@ class TestServer:
     async def test_a_sender_whose_process_is_gone_is_refused(
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        bind_stale(group, DEAD_ID)
         write_record(group, DEAD_ID)
 
         def kill(pid: int, signal: int) -> None:
             raise ProcessLookupError
 
         monkeypatch.setattr('pydantic_ai_harness.peers._socket.os.kill', kill)
-        async with self.member(network, group) as (path, _, bob_id):
+        # A listening socket that answers nothing valid keeps the listing from removing the registration.
+        async with serve_raw(group, DEAD_ID, b'garbage'), self.member(network, group) as (path, _, bob_id):
             reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
             assert reply['delivery']['reason'] == 'unknown sender'
 
