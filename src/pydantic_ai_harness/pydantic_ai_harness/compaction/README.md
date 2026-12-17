@@ -1060,9 +1060,13 @@ composite, resolved in workflow code, so it works under Temporal too.
 > [!WARNING]
 > **Compatibility impact: nested durable strategies need an id.** Earlier releases didn't record a
 > nested summarizer's model call: under Temporal it failed in the workflow sandbox, and on DBOS,
-> Prefect and the Harness engines it ran in workflow code. A durable run whose `TieredCompaction` or
+> Prefect and the Harness engines it ran in workflow code. A new durable run whose `TieredCompaction` or
 > `FallbackCompaction` has no `id` and holds such a strategy raises `UserError` until you pass one.
-> A workflow recorded on an earlier release replays its nested strategies inline as it recorded
+> Attach the composite at agent construction with a stable `id=`. Passing it only to
+> `agent.run(capabilities=...)` now raises `UserError` for unbound operations even with an `id`.
+> Replay compatibility does not bypass per-run registration checks. Finish in-flight workflows that pass it per run on the
+> previous version before upgrading workers.
+> For construction-time composites, an older workflow replays its nested strategies inline as it recorded
 > them on Temporal, DBOS, Absurd, AWS Lambda and pgtask. Prefect, Azure Durable Task and Hatchet
 > can't tell such a workflow apart yet, so let in-flight workflows there that compacted through a
 > nested durable strategy finish on the earlier version before upgrading workers.

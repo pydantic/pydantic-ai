@@ -1143,6 +1143,24 @@ async def test_per_run_cheap_tiers(dbos: DBOS) -> None:
     assert await _per_run_cheap() == 'done'
 
 
+@DBOS.workflow()
+async def _per_run_summarizer() -> None:
+    tiers = TieredCompaction[None](tiers=[_summarizer('tier')], target_tokens=1, id='tiers')
+    await _per_run_agent.run('continue', message_history=_nested_history(), capabilities=[tiers])
+
+
+@pytest.mark.parametrize('patched', [True, False])
+async def test_per_run_summarizer_requires_registration(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    async def patch_answer(patch_name: str) -> bool:
+        return patched
+
+    monkeypatch.setattr(DBOS, 'patch_async', patch_answer)
+    with pytest.raises(UserError, match='Capabilities added per-run'):
+        await _per_run_summarizer()
+
+
 class _ExtraOperation(TieredCompaction[None]):
     def durable_traits(self) -> DurableTraits:
         return replace(super().durable_traits(), operations_need_id=True)
