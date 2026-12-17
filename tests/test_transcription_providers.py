@@ -185,6 +185,37 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
     assert 'words' in disabled_res.provider_details
     assert requests[2].url.path == '/openai/v1/audio/transcriptions'
 
+    # 3a. `timestamps=False` without `groq_response_format` still uses `verbose_json` so billing (`duration`) works
+    default_disabled_reqs: list[httpx.Request] = []
+    default_disabled_model = _groq_model(
+        'whisper-large-v3-turbo',
+        lambda req: httpx.Response(
+            200,
+            json=(
+                {
+                    'text': 'Hello Marcelo.',
+                    'language': 'english',
+                    'duration': 5.0,
+                    'segments': [{'text': 'Hello Marcelo.', 'start': 0.0, 'end': 2.0}],
+                }
+                if b'name="response_format"\r\n\r\nverbose_json\r\n' in req.content
+                else {'text': 'Hello Marcelo.'}
+            ),
+        ),
+        default_disabled_reqs,
+    )
+    default_disabled_res = await default_disabled_model.transcribe(AUDIO, settings={'timestamps': False})
+    assert default_disabled_res.timestamps == []
+    assert default_disabled_res.language == 'english'
+    assert default_disabled_res.usage == RequestUsage(audio_seconds=5.0)
+    assert default_disabled_res.provider_details == {
+        'language': 'english',
+        'duration': 5.0,
+        'segments': [{'text': 'Hello Marcelo.', 'start': 0.0, 'end': 2.0}],
+    }
+    assert b'name="response_format"\r\n\r\nverbose_json\r\n' in default_disabled_reqs[0].content
+    assert b'name="timestamp_granularities' not in default_disabled_reqs[0].content
+
     # 3b. `profile={'supports_url_passthrough': False}` downloads and uploads bytes instead of forwarding `url`
     groq_no_pt_reqs: list[httpx.Request] = []
     groq_no_pt_client = AsyncGroq(

@@ -283,4 +283,4 @@ def _resolve_response_format(
                 stacklevel=3,
             )
         return explicit
-    return 'json' if timestamps_setting is False else 'verbose_json'
+    return 'verbose_json'
