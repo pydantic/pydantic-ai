@@ -29,15 +29,15 @@ agent = Agent(
 ```mermaid
 flowchart TB
     accTitle: Report Stale Files: name files that changed since the model saw them
-    accDescr: FileSystem tools emit read and write events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. A file whose hash no longer matches, or that was deleted, is named in a StaleFilesPart sent to the model with the request.
-    fs["FileSystem tools<br/>read and write files"]
+    accDescr: FileSystem tools emit read, write, delete, move and copy events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. A file whose hash no longer matches, or that was deleted, is named in a StaleFilesPart sent to the model with the request.
+    fs["FileSystem tools<br/>read and change files"]
     rec["ReportStaleFiles()<br/>records content hashes"]:::capability
     other["user, another agent,<br/>or a build step"]:::external
     ws[("workspace")]:::external
     check["ReportStaleFiles()<br/>re-reads recorded files<br/>before each request"]:::capability
     part["StaleFilesPart names<br/>changed and deleted files"]
     model["model"]:::external
-    fs -->|"FileReadEvent,<br/>FileWrittenEvent"| rec
+    fs -->|"read, write, delete,<br/>move and copy events"| rec
     other -->|"changes or<br/>deletes a file"| ws
     rec --> check
     ws --> check
@@ -47,7 +47,7 @@ flowchart TB
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
-- It records the content hash of every file a [`FileSystem`](filesystem.md) tool reads or writes, from the `FileReadEvent` and `FileWrittenEvent` it emits. A file tool of your own takes part by emitting the same events. The model's own writes and edits refresh the record, so they are not reported.
+- It records the content hash of every file a [`FileSystem`](filesystem.md) tool reads or writes, from the `FileReadEvent` and `FileWrittenEvent` it emits. A file tool of your own takes part by emitting the same events. The model's own writes and edits refresh the record, so they are not reported. Its own deletes, moves and copies, from `FileDeletedEvent`, `FileMovedEvent` and `FileCopiedEvent`, are not reported either: a delete forgets the file, a move forgets its source and records its destination, and a copy records its destination. A moved or copied file whose source wasn't read to announce the change, such as one past the diff bound, is forgotten until the model reads it again.
 - Before each model request, it reads the recorded files through the run's [workspace](../workspace.md) (`ctx.workspace`), so it works the same on a local directory, a remote sandbox, or a filesystem-only workspace. A file whose bytes no longer match its record is named in a request-scoped `StaleFilesPart`, a [capability part](../capabilities/custom.md#capability-parts):
 
     ```text

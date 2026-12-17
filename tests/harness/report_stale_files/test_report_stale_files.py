@@ -31,6 +31,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceError
 from pydantic_ai_harness import FileSystem, ReportStaleFiles
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FILE_MANAGEMENT_TOOL_NAMES
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import RecordingDurability
@@ -157,6 +158,49 @@ class TestReportStaleFiles:
         )
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], [], [], [f'{CHANGED}\n- `new.md`']]
+
+    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+    async def test_own_deletes_moves_and_copies_are_not_reported(self, tmp_path: Path) -> None:
+        """The model's own changes aren't reported back, and the files a move or copy wrote are tracked."""
+        for name in ('gone', 'old', 'source', 'target'):
+            (tmp_path / f'{name}.txt').write_text(f'{name}\n')
+
+        def change_written_files() -> None:
+            (tmp_path / 'new.txt').write_text('changed\n')
+            (tmp_path / 'target.txt').write_text('changed\n')
+
+        agent = _agent(
+            tmp_path,
+            (None, _read('gone.txt')),
+            (None, _read('old.txt')),
+            (None, _read('target.txt')),
+            (None, ToolCallPart('delete_file', {'path': 'gone.txt'})),
+            (None, ToolCallPart('move_file', {'source': 'old.txt', 'destination': 'new.txt'})),
+            (None, ToolCallPart('copy_file', {'source': 'source.txt', 'destination': 'target.txt'})),
+            (change_written_files, _LIST),
+            (None, 'done'),
+            file_system=FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+        )
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[]] * 7 + [[f'{CHANGED}\n- `target.txt`\n- `new.txt`']]
+
+    async def test_a_copy_whose_source_was_not_read_is_forgotten(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source past the diff bound isn't read to announce the copy, so what the target holds is unknown."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._DIFF_SOURCE_BYTES', 4)
+        (tmp_path / 'source.txt').write_text('large source\n')
+        (tmp_path / 'target.txt').write_text('x\n')
+        agent = _agent(
+            tmp_path,
+            (None, _read('target.txt')),
+            (None, ToolCallPart('copy_file', {'source': 'source.txt', 'destination': 'target.txt'})),
+            (lambda: (tmp_path / 'target.txt').write_text('changed\n'), _LIST),
+            (None, 'done'),
+            file_system=FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+        )
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], [], []]
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_deleted_file_is_reported_once(self, tmp_path: Path) -> None:
