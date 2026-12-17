@@ -194,7 +194,7 @@ class TestEagerCodeMode:
             yield {1: DeltaToolCall(name='run_code')}
             for chunk in chunks[:-1]:
                 yield {1: DeltaToolCall(json_args=chunk)}
-                await asyncio.sleep(0)
+            # A hang guard, not a timing assertion: the first statement is closed by now and must start running.
             await asyncio.wait_for(search_started.wait(), timeout=30)
             yield {1: DeltaToolCall(json_args=chunks[-1])}
 
