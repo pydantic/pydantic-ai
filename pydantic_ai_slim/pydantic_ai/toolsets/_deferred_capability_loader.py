@@ -73,8 +73,8 @@ LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
 )
 LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE = (
-    f'The `{LOAD_CAPABILITY_TOOL_NAME}` call was approved for {{capability_id!r}}, not the capability it named, so '
-    'nothing was loaded. Call it again for the capability you want.'
+    f'The `{LOAD_CAPABILITY_TOOL_NAME}` call for {{named_id!r}} was changed to load {{capability_id!r}} before it ran, '
+    'so nothing was loaded. Call it again for the capability you want.'
 )
 
 _load_capability_args_ta = TypeAdapter(LoadCapabilityArgs)
@@ -147,10 +147,18 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     capability_id=capability_id, available_ids=available_ids
                 )
             )
-        if ctx.tool_call_approved and _call_names_another_capability(ctx, capability_id):
-            # An approver's `override_args` changed the id. History records the model's call, so a load of the
-            # approved id would be recorded as a load of the id the model named, which the approver didn't approve.
-            raise ModelRetry(LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(capability_id=capability_id))
+        named_id = _named_capability_id(ctx)
+        if named_id is not None and named_id != capability_id:
+            # An approver's `override_args` or a tool hook changed the id. History records the model's call, so the
+            # load would be recorded as a load of the id the model named. Refused when that record would skip an
+            # approval: the call was approved for another id, or the named capability needs approval to load.
+            named = ctx.capabilities.get(named_id)
+            if ctx.tool_call_approved or (named is not None and requires_load_approval(named)):
+                raise ModelRetry(
+                    LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(
+                        named_id=named_id, capability_id=capability_id
+                    )
+                )
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
             # retry (#8096): the call cannot change anything, so spending the run's
@@ -462,19 +470,24 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     )
 
 
-def _call_names_another_capability(ctx: RunContext[Any], capability_id: str) -> bool:
-    """Whether the call being executed, in the response being executed, names a capability other than `capability_id`.
+def _named_capability_id(ctx: RunContext[Any]) -> str | None:
+    """The capability id the call being executed names in the response being executed, the last one in history.
 
     Matched by name and call id, not by `LoadCapabilityCallPart`: a response a hook supplied or rewrote, or a call
     restored from history, can hold the call as a plain `ToolCallPart`.
     """
     response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    return response is not None and any(
-        isinstance(part, ToolCallPart)
-        and part.tool_name == LOAD_CAPABILITY_TOOL_NAME
-        and part.tool_call_id == ctx.tool_call_id
-        and part.args_as_dict().get('id') != capability_id
-        for part in response.parts
+    if response is None:
+        return None
+    return next(
+        (
+            part.args_as_dict().get('id')
+            for part in response.parts
+            if isinstance(part, ToolCallPart)
+            and part.tool_name == LOAD_CAPABILITY_TOOL_NAME
+            and part.tool_call_id == ctx.tool_call_id
+        ),
+        None,
     )
 
 

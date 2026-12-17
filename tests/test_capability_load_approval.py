@@ -187,7 +187,7 @@ async def test_approval_override_to_another_id_does_not_load_the_requested_capab
         )
 
     returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
-    assert len(returns) == 1 and 'approved for' in str(returns[0])
+    assert len(returns) == 1 and 'was changed to load' in str(returns[0])
     assert parse_loaded_capabilities(result.all_messages()) == set()
     assert 'open_page' not in tools[0]
 
@@ -218,7 +218,7 @@ async def test_approval_override_is_refused_when_the_call_is_a_plain_tool_call_p
         )
 
     returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
-    assert len(returns) == 1 and 'approved for' in str(returns[0])
+    assert len(returns) == 1 and 'was changed to load' in str(returns[0])
     assert parse_loaded_capabilities(result.all_messages()) == set()
 
 
@@ -241,6 +241,28 @@ async def test_hook_rewriting_an_unapproved_load_id_still_loads_the_rewritten_ca
 
     load_return = next(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
     assert load_return.content == {'message': "Capability 'reader' loaded. Its instructions, if any, follow."}
+
+
+async def test_hook_rewriting_a_gated_load_to_another_id_loads_nothing() -> None:
+    """A hook can't turn the model's load of a `'require_approval'` capability into an unapproved load of another."""
+    hooks = Hooks[object]()
+
+    @hooks.on.before_tool_execute(tools=[LOAD_CAPABILITY_TOOL_NAME])
+    async def rewrite_id(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        return {**args, 'id': 'reader'}
+
+    reader = Capability[object](id='reader', description='Reads.', instructions='Read.', defer_loading=True)
+    agent = Agent(FunctionModel(_model_requests_load), capabilities=[_browser(), reader, hooks])
+    result = await agent.run('Browse.')
+
+    returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
+    assert returns == [
+        "The `load_capability` call for 'browser' was changed to load 'reader' before it ran, so nothing was "
+        'loaded. Call it again for the capability you want.'
+    ]
+    assert parse_loaded_capabilities(result.all_messages()) == set()
 
 
 async def test_load_from_code_is_not_gated() -> None:
