@@ -874,7 +874,14 @@ class TestModelErrorsAcrossSteps:
         assert ctx.retry_decisions == [('a__model.compact_messages', 1, False)]
 
     def test_stream_through_a_fallback_model_fails_as_itself(self) -> None:
-        """A stream a `FallbackModel` candidate failed after output crosses with the output mode it resolved `'auto'` to."""
+        """A stream a `FallbackModel` candidate failed after output reaches the run as the model error, still marked as
+        having streamed, so `ModelFallback` doesn't fall back from it and its usage counts, even through the SDK's
+        step error."""
+        answered: list[str] = []
+
+        async def backup(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            answered.append('backup')  # pragma: no cover - a stream that produced output isn't fallen back from
+            yield 'from backup'  # pragma: no cover
 
         async def primary(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
             yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"x": ')}
@@ -890,12 +897,20 @@ class TestModelErrorsAcrossSteps:
             deps_type=type(None),
             output_type=_Out,
             capabilities=[
-                AWSLambdaDurability(event_stream_handler=handler, step_config={'retry_strategy': RetryPresets.none()})
+                ModelFallback('backup'),
+                AWSLambdaDurability(
+                    models={'backup': FunctionModel(stream_function=backup, model_name='backup')},
+                    event_stream_handler=handler,
+                    step_config={'retry_strategy': RetryPresets.none()},
+                ),
             ],
         )
+        usage = RunUsage()
 
         with pytest.raises(ModelHTTPError):
-            run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
+            run_durable(lambda: agent.run('go', usage=usage), context=FakeDurableContext(sdk_failures=True))
+        assert answered == []
+        assert usage.requests == 1
 
     def test_user_retry_strategy_sees_the_model_error(self) -> None:
         seen: list[type[Exception]] = []
