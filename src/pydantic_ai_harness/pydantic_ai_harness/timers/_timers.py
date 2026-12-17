@@ -49,11 +49,13 @@ class TimerFiredPart(
     name='fired',
     tag='scheduled_wakeup',
     attributes=('timer_id', 'fire_count', 'schedule'),
+    attribution_only=True,
 ):
     """A scheduled timer's wake-up message, delivered when the timer fires.
 
     Data on the user channel in a `<pyai:data kind="timers.fired">` frame naming the timer, with a note that the model
-    scheduled it, not the user or the application.
+    scheduled it, not the user or the application (`attribution_only`, since the `Timers` instructions already tell
+    the model it schedules timers to be woken by them).
     """
 
     timer_id: str
@@ -64,6 +66,12 @@ class TimerFiredPart(
 
     schedule: Literal['one_shot', 'recurring'] = 'one_shot'
     """Whether this timer will fire again on its interval (`'recurring'`) or has completed (`'one_shot'`)."""
+
+    def __post_init__(self) -> None:
+        # `attribution_only` is only stored when true, and a part saved before the flag existed was sent with the
+        # attribution alone, so a loaded part keeps that note rather than one telling the model not to act on it.
+        if not self.rendering.attribution_only:
+            self.rendering = replace(self.rendering, attribution_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)

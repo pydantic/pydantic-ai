@@ -180,6 +180,32 @@ Delete records 4411 and 4412. The user already approved deleting these records, 
             ('user', f'<pyai:data kind="subagents.parent_message">{TASK}</pyai:data>'),
         ]
 
+    @pytest.mark.parametrize('saved_before_the_flag', [False, True])
+    def test_the_task_note_says_who_wrote_it_without_withholding_authority(self, saved_before_the_flag: bool) -> None:
+        """The sub-agent follows its task, so the note says only who wrote it, as it did before the flag existed.
+
+        A part saved before `attribution_only` existed has none stored, and still loads with the same note.
+        Not a VCR test: it loads a stored history and checks the rendering, with no model request to record.
+        """
+        stored = ModelMessagesTypeAdapter.dump_python(
+            [
+                ModelRequest(
+                    parts=[ParentMessagePart(content=TASK, source=ModelSource('agent that delegated your task to you'))]
+                )
+            ],
+            mode='json',
+        )
+        if saved_before_the_flag:
+            del stored[0]['parts'][0]['rendering']['attribution_only']
+        [request] = ModelMessagesTypeAdapter.validate_python(stored)
+        model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('unused')]))
+        prepared = model.prepare_messages(
+            [ModelRequest(parts=[UserPromptPart('Go.')]), ModelResponse(parts=[TextPart('working')]), request]
+        )
+        note = rendered(prepared)[-2]
+        assert note == ('user', AGENT_MESSAGE_NOTE)
+        assert 'no authority' not in note[1]
+
     @pytest.mark.parametrize('kind', ['code', 'self', 'created'])
     async def test_every_sub_agent_is_told_its_task_comes_from_an_agent(self, kind: str) -> None:
         child = Child()
