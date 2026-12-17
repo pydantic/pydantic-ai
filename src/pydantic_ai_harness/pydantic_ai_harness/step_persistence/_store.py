@@ -7,9 +7,11 @@ import logging
 import os
 import re
 import sqlite3
-from collections import defaultdict
-from collections.abc import Generator
+import threading
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
@@ -20,7 +22,6 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness.media import (
     FileMediaStore,
     MediaStore,
@@ -28,7 +29,14 @@ from pydantic_ai_harness.media import (
     externalize_media,
     restore_media,
 )
-from pydantic_ai_harness.step_persistence._messages import keyed_messages
+from pydantic_ai_harness.step_persistence._context import incremental_save_hint
+from pydantic_ai_harness.step_persistence._messages import (
+    extract_instructions,
+    instruction_ref,
+    instruction_refs,
+    keyed_messages,
+    restore_instructions,
+)
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     EventKind,
@@ -49,7 +57,7 @@ write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` 
 """
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str) -> os.stat_result:
     """Write `text` to `path` so a concurrent reader sees either the old file or the new one.
 
     Run and snapshot files are read while a run is still writing -- by a resuming
@@ -59,11 +67,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
     the swap atomic on POSIX and Windows; the unique name keeps two concurrent
     writers from sharing a temporary. The suffix is `.tmp`, not `.json`, so a
     partial file never enters a `*.json` scan.
+
+    Returns the written file's stat, taken from the temporary: the swap keeps its
+    inode and modification time.
     """
     tmp = path.with_name(f'{path.name}.{uuid4().hex}.tmp')
     try:
         tmp.write_text(text, encoding='utf-8')
+        stat = tmp.stat()
         os.replace(tmp, path)
+        return stat
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -350,6 +363,8 @@ _STR_STR_DICT_ADAPTER: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
 _OBJECT_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 _STRING_ADAPTER: TypeAdapter[str] = TypeAdapter(str)
 _OBJECT_LIST_ADAPTER: TypeAdapter[list[object]] = TypeAdapter(list[object])
+# How many runs' last snapshots a `SqliteStepStore` remembers, so a long-lived store doesn't grow with its runs.
+_LAST_SAVED_RUNS = 64
 
 
 class _StoredMessages(TypedDict):
@@ -361,13 +376,54 @@ class _StoredMessages(TypedDict):
 _STORED_MESSAGES_ADAPTER: TypeAdapter[_StoredMessages] = TypeAdapter(_StoredMessages)
 
 
-def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[object]) -> None:
-    """Store the messages `snapshot_messages` lacks and reference each from the snapshot, in order."""
-    keyed = keyed_messages(messages)
+def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[object], offset: int = 0) -> None:
+    """Store the messages `snapshot_messages` lacks and reference each from the snapshot, in order.
+
+    `messages` start at position `offset`; the snapshot's earlier references are written separately.
+    Long request `instructions` are stored once in `snapshot_instructions` and linked from each
+    referencing message so snapshot pruning and deletion release them with the messages.
+    """
+    extracted, instructions = extract_instructions(messages)
+    keyed = keyed_messages(extracted)
+    if instructions:
+        conn.executemany(
+            'INSERT OR IGNORE INTO snapshot_instructions (sha256, instructions) VALUES (?, ?)',
+            instructions.items(),
+        )
     conn.executemany('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', keyed)
+    if instructions:
+        msg_instructions = [
+            (msg_sha256, inst_sha256)
+            for (msg_sha256, _), message in zip(keyed, extracted)
+            if (inst_sha256 := instruction_ref(message)) is not None
+        ]
+        conn.executemany(
+            'INSERT OR IGNORE INTO snapshot_message_instructions (message_sha256, instructions_sha256) VALUES (?, ?)',
+            msg_instructions,
+        )
     conn.executemany(
         'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) VALUES (?, ?, ?)',
-        [(snapshot_seq, position, sha256) for position, (sha256, _) in enumerate(keyed)],
+        [(snapshot_seq, offset + position, sha256) for position, (sha256, _) in enumerate(keyed)],
+    )
+
+
+def _has_message_refs(conn: sqlite3.Connection, run_id: str, parent_seq: int, count: int) -> bool:
+    """Whether the run's `parent_seq` snapshot still references at least `count` messages."""
+    row = conn.execute(
+        'SELECT COUNT(*) FROM snapshot_message_refs r JOIN snapshots s ON s.seq = r.snapshot_seq '
+        'WHERE r.snapshot_seq = ? AND s.run_id = ? AND r.position < ?',
+        (parent_seq, run_id, count),
+    ).fetchone()
+    return row[0] == count
+
+
+def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: int, count: int) -> None:
+    """Reference from `seq` the first `count` messages of the run's `parent_seq` snapshot."""
+    conn.execute(
+        'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) '
+        'SELECT ?, r.position, r.sha256 FROM snapshot_message_refs r '
+        'JOIN snapshots s ON s.seq = r.snapshot_seq WHERE r.snapshot_seq = ? AND s.run_id = ? AND r.position < ?',
+        (seq, parent_seq, run_id, count),
     )
 
 
@@ -407,6 +463,40 @@ def _referenced_messages(
     ):
         histories.setdefault(seq, []).append(message)
     return histories
+
+
+def _referenced_instructions(conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]) -> dict[str, str]:
+    """Distinct stored `instructions` referenced by the snapshots in `seqs_sql`, by SHA-256."""
+    return {
+        str(sha256): str(instructions)
+        for sha256, instructions in conn.execute(
+            'SELECT DISTINCT i.sha256, i.instructions '
+            'FROM snapshot_message_refs r '
+            'JOIN snapshot_message_instructions mi ON mi.message_sha256 = r.sha256 '
+            'JOIN snapshot_instructions i ON i.sha256 = mi.instructions_sha256 '
+            f'WHERE r.snapshot_seq IN ({seqs_sql})',
+            params,
+        )
+    }
+
+
+def _read_file_instructions(run_dir: Path, refs: set[str], *, skip_unreadable: bool = False) -> dict[str, str]:
+    """Read the `<run_dir>/instructions/<sha256>.json` files named in `refs` that exist."""
+    if not refs:
+        return {}
+    inst_dir = run_dir / 'instructions'
+    stored: dict[str, str] = {}
+    for sha256 in refs:
+        path = inst_dir / f'{sha256}.json'
+        try:
+            stored[sha256] = path.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeDecodeError):
+            if not skip_unreadable:
+                raise
+            _logger.warning('Skipping unreadable instruction file %s', path, exc_info=True)
+    return stored
 
 
 def _history_json(messages: object, referenced: list[str | None]) -> object:
@@ -523,6 +613,66 @@ def _tool_effect_to_dict(record: ToolEffectRecord) -> dict[str, object]:
     }
 
 
+_KEY_INDEX_RUNS = 64
+"""How many runs `FileStepStore` keeps a `_RunKeyIndex` for; a run evicted reads its files again once."""
+
+
+@dataclass
+class _LogTail:
+    """The idempotency keys the lines of an append-only JSONL log held up to `offset`, when last read."""
+
+    offset: int = 0
+    last_line: bytes = b''
+    """The line that ends at `offset`, so a log rewritten since is read again from the start."""
+    keys: set[str | None] = field(default_factory=set[str | None])
+
+
+@dataclass
+class _RunKeyIndex:
+    """What keyed writes of one `FileStepStore` run already read, so they read only what was written since."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    """Held while the index is read or updated: worker threads share it."""
+    logs: dict[Path, _LogTail] = field(default_factory=dict[Path, _LogTail])
+    snapshot_keys: dict[tuple[str, int, int], object] = field(default_factory=dict[tuple[str, int, int], object])
+    """The `idempotency_key` of each snapshot file by its name, inode and modification time."""
+
+
+def _line_keys(data: bytes, line_key: Callable[[str], str | None]) -> set[str | None]:
+    """The key `line_key` parses from each non-blank line of `data`."""
+    return {line_key(raw) for raw in data.decode('utf-8').splitlines() if raw.strip()}
+
+
+def _log_has_key(tails: dict[Path, _LogTail], path: Path, key: str, line_key: Callable[[str], str | None]) -> bool:
+    """Whether a line of the append-only log at `path` carries `key`, parsing only lines new since the last call.
+
+    `line_key` validates a line as a full read would and returns its key, so a corrupt line still
+    raises. A log is read again from the start once it was removed, truncated, or rewritten so the
+    last line read is no longer where it was. A last line without its newline, which a writer is still
+    appending or a crash cut short, is parsed on every call but not remembered.
+    """
+    try:
+        file = path.open('rb')
+    except FileNotFoundError:
+        tails.pop(path, None)
+        return False
+    with file:
+        tail = tails.get(path)
+        if tail is not None:
+            file.seek(tail.offset - len(tail.last_line))
+            if file.read(len(tail.last_line)) != tail.last_line:
+                tail = None
+        if tail is None:
+            tail = tails[path] = _LogTail()
+        file.seek(tail.offset)
+        complete, newline, partial = file.read().rpartition(b'\n')
+        tail.keys |= _line_keys(complete, line_key)
+        if newline:
+            tail.offset += len(complete) + 1
+            tail.last_line = complete.rpartition(b'\n')[2] + newline
+        return key in _line_keys(partial, line_key) or key in tail.keys
+
+
 def _tool_effect_from_dict(data: dict[str, object]) -> ToolEffectRecord:
     tool_call_id = data['tool_call_id']
     tool_name = data['tool_name']
@@ -567,6 +717,8 @@ class FileStepStore:
         tool_effects.jsonl
         snapshots/
           <seq>.json
+        instructions/
+          <sha256>.json
     ```
 
     Snapshot filenames are a per-run monotonic counter assigned at write
@@ -609,10 +761,22 @@ class FileStepStore:
             resolved = media_store
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
+        # By run directory, least recently used first.
+        self._key_indexes: dict[Path, _RunKeyIndex] = {}
+        self._key_indexes_lock = threading.Lock()
 
     def _run_dir(self, run_id: str) -> Path:
         _validate_id(run_id, field='run_id')
         return self._root / run_id
+
+    def _key_index(self, run_dir: Path) -> _RunKeyIndex:
+        """The key index of `run_dir`, keeping those of the `_KEY_INDEX_RUNS` most recently used runs only."""
+        with self._key_indexes_lock:
+            index = self._key_indexes.pop(run_dir, None) or _RunKeyIndex()
+            self._key_indexes[run_dir] = index
+            if len(self._key_indexes) > _KEY_INDEX_RUNS:
+                del self._key_indexes[next(iter(self._key_indexes))]
+            return index
 
     async def register_run(self, record: RunRecord) -> None:
         await anyio.to_thread.run_sync(self._sync_register_run, record)
@@ -667,8 +831,14 @@ class FileStepStore:
         run_dir = self._run_dir(event.run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
         if event.idempotency_key is not None:
-            for prior in self._sync_list_events(event.run_id):
-                if prior.idempotency_key == event.idempotency_key:
+            index = self._key_index(run_dir)
+            with index.lock:
+                if _log_has_key(
+                    index.logs,
+                    run_dir / 'events.jsonl',
+                    event.idempotency_key,
+                    lambda raw: _event_from_dict(_load_json_object(raw)).idempotency_key,
+                ):
                     return
         line = json.dumps(_event_to_dict(event))
         with (run_dir / 'events.jsonl').open('a', encoding='utf-8') as file:
@@ -688,7 +858,7 @@ class FileStepStore:
         return events
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(snapshot.messages, mode='json')
         if self._media_store is not None:
             messages_json = await externalize_media(
                 messages_json,
@@ -703,9 +873,17 @@ class FileStepStore:
         snap_dir.mkdir(parents=True, exist_ok=True)
         key_path = run_dir / 'snapshot-keys.jsonl'
         if snapshot.idempotency_key is not None and self._snapshot_key_saved(
-            key_path, snap_dir, snapshot.idempotency_key
+            self._key_index(run_dir), key_path, snap_dir, snapshot.idempotency_key
         ):
             return
+        messages, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+        if instructions:
+            inst_dir = run_dir / 'instructions'
+            inst_dir.mkdir(exist_ok=True)
+            for sha256, dumped in instructions.items():
+                inst_path = inst_dir / f'{sha256}.json'
+                if not inst_path.exists():
+                    _atomic_write_text(inst_path, dumped)
         payload: dict[str, object] = {
             'run_id': snapshot.run_id,
             'step_index': snapshot.step_index,
@@ -714,43 +892,64 @@ class FileStepStore:
             'agent_name': snapshot.agent_name,
             'timestamp': snapshot.timestamp.isoformat(),
             'state': snapshot.state,
-            'messages': messages_json,
+            'messages': messages,
             'idempotency_key': snapshot.idempotency_key,
         }
         seq = self._next_snapshot_seq(snap_dir)
-        _atomic_write_text(snap_dir / f'{seq}.json', json.dumps(payload))
+        stat = _atomic_write_text(snap_dir / f'{seq}.json', json.dumps(payload))
         if snapshot.idempotency_key is not None:
+            # Only keyed saves are indexed: they also drop the entries of pruned files, which keeps the index bounded.
+            index = self._key_index(run_dir)
+            with index.lock:
+                index.snapshot_keys[(f'{seq}.json', stat.st_ino, stat.st_mtime_ns)] = snapshot.idempotency_key
             with key_path.open('a', encoding='utf-8') as file:
                 file.write(json.dumps(snapshot.idempotency_key) + '\n')
         self._sync_prune_snapshots(snap_dir)
 
     @staticmethod
-    def _snapshot_key_saved(key_path: Path, snap_dir: Path, key: str) -> bool:
-        """Whether a snapshot with idempotency `key` was saved: in the key log, or in a snapshot file."""
-        if key_path.exists():
-            recorded_keys = {
-                _STRING_ADAPTER.validate_json(raw)
-                for raw in key_path.read_text(encoding='utf-8').splitlines()
-                if raw.strip()
-            }
-            if key in recorded_keys:
+    def _snapshot_key_saved(index: _RunKeyIndex, key_path: Path, snap_dir: Path, key: str) -> bool:
+        """Whether a snapshot with idempotency `key` was saved: in the key log, or in a snapshot file.
+
+        The snapshot files cover a save whose file was written but whose key-log line was not.
+        Nothing orders saves of one run, so that file need not be the newest one: a crash before
+        the key-log line, followed by a later save, leaves an older file unlogged. Every file is
+        therefore checked, but a file that parses is read once while the index holds it: the key of
+        a file the store wrote or read is kept under its name, inode and modification time.
+        """
+        with index.lock:
+            if _log_has_key(index.logs, key_path, key, _STRING_ADAPTER.validate_json):
                 return True
-        for path in snap_dir.glob('*.json'):
-            try:
-                prior = _load_json_object(path.read_text(encoding='utf-8'))
-            except (FileNotFoundError, ValueError, ValidationError):
-                continue
-            if prior.get('idempotency_key') == key:
+            paths: dict[tuple[str, int, int], Path] = {}
+            for path in snap_dir.glob('*.json'):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:  # pragma: no cover -- pruned by another writer since the listing
+                    continue
+                paths[(path.name, stat.st_ino, stat.st_mtime_ns)] = path
+            known = index.snapshot_keys = {file: k for file, k in index.snapshot_keys.items() if file in paths}
+            if key in known.values():
                 return True
+            for file, path in paths.items():
+                if file in known:
+                    continue
+                try:
+                    prior = _load_json_object(path.read_text(encoding='utf-8'))
+                except (FileNotFoundError, ValueError, ValidationError):
+                    continue
+                known[file] = prior.get('idempotency_key')
+                if known[file] == key:
+                    return True
         return False
 
     def _sync_prune_snapshots(self, snap_dir: Path) -> None:
         """Drop snapshot files outside the retain set when bounded.
 
-        No-op when `max_snapshots_per_run` is `None`. Externalized media is
-        content-addressed and may be shared across snapshots and runs, so a
-        dropped `{seq}.json` never triggers a media delete -- orphaned-blob GC
-        is a separate concern (see the capability README non-goals).
+        No-op when `max_snapshots_per_run` is `None`. Externalized media and
+        per-run `<run_id>/instructions/<sha256>.json` files are content-addressed
+        and may be shared with concurrent saves of the same run, so a dropped
+        `{seq}.json` never unlinks them; instruction files are removed with the
+        run directory (and orphaned media GC is a separate concern; see the
+        capability README non-goals).
 
         A sibling file that fails to parse, or that parses but lacks the fields
         a snapshot needs (`_snapshot_fields_ok`), is skipped: not retained and
@@ -819,9 +1018,7 @@ class FileStepStore:
         data, messages_json = loaded
         if self._media_store is not None:
             messages_json = await restore_media(messages_json, media_store=self._media_store)
-        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-            messages_json, context=STORED_HISTORY_CONTEXT
-        )
+        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
         timestamp_raw = data['timestamp']
         step_raw = data['step_index']
         if not (isinstance(timestamp_raw, str) and isinstance(step_raw, int)):
@@ -841,7 +1038,8 @@ class FileStepStore:
     def _sync_load_latest_snapshot(
         self, run_id: str, include_interrupted: bool
     ) -> tuple[dict[str, object], object] | None:
-        snap_dir = self._run_dir(run_id) / 'snapshots'
+        run_dir = self._run_dir(run_id)
+        snap_dir = run_dir / 'snapshots'
         if not snap_dir.exists():
             return None
         candidates: list[tuple[int, Path]] = []
@@ -865,7 +1063,9 @@ class FileStepStore:
             if not _snapshot_fields_ok(data):
                 continue
             if include_interrupted or _snapshot_state(data.get('state')) == 'complete':
-                return data, data['messages']
+                messages = data['messages']
+                stored = _read_file_instructions(run_dir, instruction_refs(messages))
+                return data, restore_instructions(messages, stored)
         return None
 
     async def list_snapshots(self, *, run_id: str, include_interrupted: bool = False) -> list[ContinuableSnapshot]:
@@ -878,20 +1078,17 @@ class FileStepStore:
         `conversation_search` capability consumes it through its narrower
         `SnapshotStore` protocol.
         """
-        texts = await anyio.to_thread.run_sync(self._sync_read_snapshot_texts, run_id)
+        parsed, stored_instructions = await anyio.to_thread.run_sync(self._sync_read_snapshot_texts, run_id)
         snapshots: list[ContinuableSnapshot] = []
-        for text in texts:
+        for data in parsed:
             try:
-                data = _load_json_object(text)
                 state = _snapshot_state(data.get('state'))
                 if state == 'interrupted' and not include_interrupted:
                     continue
-                messages_json = data['messages']
+                messages_json = restore_instructions(data.get('messages'), stored_instructions)
                 if self._media_store is not None:
                     messages_json = await restore_media(messages_json, media_store=self._media_store)
-                messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-                    messages_json, context=STORED_HISTORY_CONTEXT
-                )
+                messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
                 timestamp_raw = data['timestamp']
                 step_raw = data['step_index']
                 if not (isinstance(timestamp_raw, str) and isinstance(step_raw, int)):
@@ -913,23 +1110,35 @@ class FileStepStore:
                 _logger.warning('Skipping unparsable snapshot for run %s', run_id, exc_info=True)
         return snapshots
 
-    def _sync_read_snapshot_texts(self, run_id: str) -> list[str]:
-        snap_dir = self._run_dir(run_id) / 'snapshots'
+    def _sync_read_snapshot_texts(self, run_id: str) -> tuple[list[dict[str, object]], dict[str, str]]:
+        run_dir = self._run_dir(run_id)
+        snap_dir = run_dir / 'snapshots'
         if not snap_dir.exists():
-            return []
+            return [], {}
         candidates: list[tuple[int, Path]] = []
         for path in snap_dir.glob('*.json'):
             try:
                 candidates.append((int(path.stem), path))
             except ValueError:
                 continue
-        texts: list[str] = []
+        parsed: list[dict[str, object]] = []
+        refs: set[str] = set()
         for _, path in sorted(candidates, key=lambda c: c[0]):
             try:
-                texts.append(path.read_text(encoding='utf-8'))
+                text = path.read_text(encoding='utf-8')
             except OSError:
                 _logger.warning('Skipping unreadable snapshot file %s', path, exc_info=True)
-        return texts
+                continue
+            try:
+                data = _load_json_object(text)
+            except (ValueError, ValidationError):
+                continue
+            parsed.append(data)
+            try:
+                refs |= instruction_refs(data.get('messages'))
+            except (ValueError, ValidationError):
+                continue
+        return parsed, _read_file_instructions(run_dir, refs, skip_unreadable=True)
 
     async def record_tool_effect(self, record: ToolEffectRecord) -> None:
         await anyio.to_thread.run_sync(self._sync_record_tool_effect, record)
@@ -1049,6 +1258,16 @@ CREATE TABLE IF NOT EXISTS snapshot_message_refs (
     PRIMARY KEY (snapshot_seq, position)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_snapshot_message_refs_sha256 ON snapshot_message_refs(sha256);
+CREATE TABLE IF NOT EXISTS snapshot_instructions (
+    sha256 TEXT PRIMARY KEY,
+    instructions TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS snapshot_message_instructions (
+    message_sha256 TEXT PRIMARY KEY,
+    instructions_sha256 TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_snapshot_message_instructions_inst
+    ON snapshot_message_instructions(instructions_sha256);
 CREATE TRIGGER IF NOT EXISTS snapshots_release_messages
 AFTER DELETE ON snapshots
 BEGIN
@@ -1059,6 +1278,19 @@ AFTER DELETE ON snapshot_message_refs
 WHEN NOT EXISTS (SELECT 1 FROM snapshot_message_refs WHERE sha256 = OLD.sha256)
 BEGIN
     DELETE FROM snapshot_messages WHERE sha256 = OLD.sha256;
+END;
+CREATE TRIGGER IF NOT EXISTS snapshot_messages_release_instructions
+AFTER DELETE ON snapshot_messages
+BEGIN
+    DELETE FROM snapshot_message_instructions WHERE message_sha256 = OLD.sha256;
+END;
+CREATE TRIGGER IF NOT EXISTS snapshot_message_instructions_release
+AFTER DELETE ON snapshot_message_instructions
+WHEN NOT EXISTS (
+    SELECT 1 FROM snapshot_message_instructions WHERE instructions_sha256 = OLD.instructions_sha256
+)
+BEGIN
+    DELETE FROM snapshot_instructions WHERE sha256 = OLD.instructions_sha256;
 END;
 """
 
@@ -1106,6 +1338,10 @@ class SqliteStepStore:
       snapshot's history, in order. Deleting a snapshot row deletes its
       references, and a message no snapshot references any more, by trigger,
       so pruning and deleting runs release messages without the caller's help.
+    - `snapshot_instructions(sha256 PK, instructions)` and
+      `snapshot_message_instructions(message_sha256 PK, instructions_sha256)` --
+      each distinct `ModelRequest.instructions` >= 1 KiB once, linked from its
+      messages and released by trigger when the last referencing message goes.
     - `snapshot_idempotency_keys(run_id, idempotency_key PK)` -- survives pruning.
     - `tool_effects(run_id, tool_call_id PK)` -- upsert per
       `(run_id, tool_call_id)`, matching `InMemoryStepStore` semantics.
@@ -1158,6 +1394,10 @@ class SqliteStepStore:
             resolved = media_store
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
+        self._text_in_database = media_store in ('auto', None)
+        """Whether restored message text already lives in this database, so `SqliteIndexedHistorySource` may index it here."""
+        # Per run, the committed `seq` and idempotency key of the last incremental save, whose refs the next may copy.
+        self._last_saved: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
 
     def _open(self) -> sqlite3.Connection:
         if self._connection is not None:
@@ -1176,6 +1416,19 @@ class SqliteStepStore:
     def _maybe_close(self, conn: sqlite3.Connection) -> None:
         if self._connection is None:
             conn.close()
+
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection]:
+        """A connection to the store's database with the schema in place, closed afterwards if the store opened it.
+
+        `SqliteIndexedHistorySource` keeps its full-text index in the same database through this.
+        """
+        conn = self._open()
+        try:
+            self._ensure_schema(conn)
+            yield conn
+        finally:
+            self._maybe_close(conn)
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._schema_ready:
@@ -1372,28 +1625,84 @@ class SqliteStepStore:
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        """Save `snapshot`.
+
+        Its messages are shared with the run, so an override that changes them must pass a copy
+        (`dataclasses.replace`) rather than edit them in place.
+        """
+        hint = incremental_save_hint.get()
+        if (
+            hint is not None
+            and hint.store is self
+            and hint.snapshot is snapshot
+            and len(snapshot.messages) == len(hint.messages)
+            and all(actual is expected for actual, expected in zip(snapshot.messages, hint.messages))
+        ):
+            parent = self._last_saved.get(snapshot.run_id)
+            if parent is not None and parent[1] == hint.parent_idempotency_key:
+                await self._save(snapshot, hint.unchanged_prefix, parent[0])
+            else:
+                await self._save(snapshot, 0, 0)
+            return
+        await self._save(snapshot, 0, 0)
+        # Only a hinted save's snapshot may be built on, as `StepPersistence` knows its prefix.
+        self._last_saved.pop(snapshot.run_id, None)
+
+    async def _save(self, snapshot: ContinuableSnapshot, shared: int, parent_seq: int) -> None:
+        run_id = snapshot.run_id
+        try:
+            messages_json = await self._serialize(snapshot.messages[shared:])
+            seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, shared, parent_seq)
+            if seq == 'parent_gone':
+                # Pruned or deleted elsewhere: store the prefix afresh, serialized like any other save.
+                messages_json = await self._serialize(snapshot.messages)
+                seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, 0, 0)
+        except BaseException:
+            # The next save's unchanged prefix is relative to this one, which isn't saved: build on nothing.
+            self._last_saved.pop(run_id, None)
+            raise
+        if seq is None or seq == 'parent_gone':
+            self._last_saved.pop(run_id, None)
+            return
+        self._last_saved[run_id] = (seq, snapshot.idempotency_key)
+        self._last_saved.move_to_end(run_id)
+        while len(self._last_saved) > _LAST_SAVED_RUNS:
+            self._last_saved.popitem(last=False)
+
+    async def _serialize(self, messages: list[ModelMessage]) -> object:
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
         if self._media_store is not None:
             messages_json = await externalize_media(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
             )
-        await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json)
+        return messages_json
 
-    def _sync_save_snapshot(self, snapshot: ContinuableSnapshot, messages_json: object) -> None:
+    def _sync_save_snapshot(
+        self, snapshot: ContinuableSnapshot, messages_json: object, shared: int, parent_seq: int
+    ) -> int | Literal['parent_gone'] | None:
         messages = _OBJECT_LIST_ADAPTER.validate_python(messages_json)
         conn = self._open()
         try:
             self._ensure_schema(conn)
             with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                self._sync_insert_snapshot(conn, snapshot, messages)
+                seq = self._sync_insert_snapshot(conn, snapshot, messages, shared, parent_seq)
+            # Only cache a committed `AUTOINCREMENT` seq: a rolled-back outer transaction can free it for reuse.
+            return None if conn.in_transaction and isinstance(seq, int) else seq
         finally:
             self._maybe_close(conn)
 
     def _sync_insert_snapshot(
-        self, conn: sqlite3.Connection, snapshot: ContinuableSnapshot, messages: list[object]
-    ) -> None:
+        self,
+        conn: sqlite3.Connection,
+        snapshot: ContinuableSnapshot,
+        messages: list[object],
+        shared: int,
+        parent_seq: int,
+    ) -> int | Literal['parent_gone'] | None:
+        if shared and not _has_message_refs(conn, snapshot.run_id, parent_seq, shared):
+            return 'parent_gone'
         cursor = conn.execute(
             'INSERT INTO snapshots ('
             'run_id, step_index, conversation_id, parent_run_id, agent_name, timestamp, state, messages, '
@@ -1406,15 +1715,21 @@ class SqliteStepStore:
                 snapshot.agent_name,
                 snapshot.timestamp.isoformat(),
                 snapshot.state,
-                json.dumps(_StoredMessages(stored_messages=len(messages))),
+                json.dumps(_StoredMessages(stored_messages=shared + len(messages))),
                 snapshot.idempotency_key,
             ),
         )
+        seq: int | None = None
         # The idempotency trigger ignores a retried save's row, leaving `lastrowid` at an earlier one.
         if cursor.rowcount == 1:
             assert cursor.lastrowid is not None
-            _store_messages(conn, cursor.lastrowid, messages)
+            seq = cursor.lastrowid
+            if shared:
+                _copy_message_refs(conn, seq, snapshot.run_id, parent_seq, shared)
+            _store_messages(conn, seq, messages, shared)
+        # After the references are copied: pruning the parent would release the messages they share.
         self._sync_prune_snapshots(conn, snapshot.run_id)
+        return seq
 
     def _sync_prune_snapshots(self, conn: sqlite3.Connection, run_id: str) -> None:
         """Delete this run's snapshot rows outside the retain set when bounded.
@@ -1447,13 +1762,21 @@ class SqliteStepStore:
         row = await anyio.to_thread.run_sync(self._sync_load_latest_snapshot, run_id, include_interrupted)
         if row is None:
             return None
-        step_index, conv_id, parent_id, agent_name, timestamp_iso, state, messages_json_text, idempotency_key = row
-        messages_json: object = json.loads(messages_json_text)
+        (
+            step_index,
+            conv_id,
+            parent_id,
+            agent_name,
+            timestamp_iso,
+            state,
+            messages_json_text,
+            idempotency_key,
+            instructions,
+        ) = row
+        messages_json: object = restore_instructions(json.loads(messages_json_text), instructions)
         if self._media_store is not None:
             messages_json = await restore_media(messages_json, media_store=self._media_store)
-        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-            messages_json, context=STORED_HISTORY_CONTEXT
-        )
+        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
         return ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
@@ -1468,7 +1791,7 @@ class SqliteStepStore:
 
     def _sync_load_latest_snapshot(
         self, run_id: str, include_interrupted: bool
-    ) -> tuple[int, str | None, str | None, str | None, str, SnapshotState, str, str | None] | None:
+    ) -> tuple[int, str | None, str | None, str | None, str, SnapshotState, str, str | None, dict[str, str]] | None:
         conn = self._open()
         try:
             self._ensure_schema(conn)
@@ -1483,6 +1806,7 @@ class SqliteStepStore:
             with _atomically(conn, store_owned=self._connection is None):
                 row = conn.execute(sql + ' ORDER BY seq DESC LIMIT 1', (run_id,)).fetchone()
                 referenced = _referenced_messages(conn, '?', (row[8],)) if row is not None else {}
+                instructions = _referenced_instructions(conn, '?', (row[8],)) if row is not None else {}
             if row is not None:
                 row = (*row[:6], _history_json(row[6], referenced.get(row[8], [])), row[7])
         finally:
@@ -1501,6 +1825,7 @@ class SqliteStepStore:
             _snapshot_state(state_raw),
             messages_json_text,
             _opt_str(key),
+            instructions,
         )
 
     async def list_snapshots(self, *, run_id: str, include_interrupted: bool = False) -> list[ContinuableSnapshot]:
@@ -1512,7 +1837,7 @@ class SqliteStepStore:
         history. Not part of the `StepStore` protocol: the `conversation_search`
         capability consumes it through its narrower `SnapshotStore` protocol.
         """
-        rows = await anyio.to_thread.run_sync(self._sync_load_snapshot_rows, run_id, include_interrupted)
+        rows, instructions = await anyio.to_thread.run_sync(self._sync_load_snapshot_rows, run_id, include_interrupted)
         snapshots: list[ContinuableSnapshot] = []
         for row in rows:
             try:
@@ -1523,12 +1848,10 @@ class SqliteStepStore:
                     and isinstance(messages_json_text, str)
                 ):
                     raise ValueError('snapshot row has wrong types')
-                messages_json: object = json.loads(messages_json_text)
+                messages_json: object = restore_instructions(json.loads(messages_json_text), instructions)
                 if self._media_store is not None:
                     messages_json = await restore_media(messages_json, media_store=self._media_store)
-                messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-                    messages_json, context=STORED_HISTORY_CONTEXT
-                )
+                messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
                 snapshots.append(
                     ContinuableSnapshot(
                         run_id=run_id,
@@ -1546,7 +1869,9 @@ class SqliteStepStore:
                 _logger.warning('Skipping unparsable snapshot row for run %s', run_id, exc_info=True)
         return snapshots
 
-    def _sync_load_snapshot_rows(self, run_id: str, include_interrupted: bool) -> list[tuple[object, ...]]:
+    def _sync_load_snapshot_rows(
+        self, run_id: str, include_interrupted: bool
+    ) -> tuple[list[tuple[object, ...]], dict[str, str]]:
         conn = self._open()
         try:
             self._ensure_schema(conn)
@@ -1556,6 +1881,7 @@ class SqliteStepStore:
             # One read transaction, so a concurrent prune can't remove the references between the queries.
             with _atomically(conn, store_owned=self._connection is None):
                 referenced = _referenced_messages(conn, f'SELECT seq {where}', (run_id,))
+                instructions = _referenced_instructions(conn, f'SELECT seq {where}', (run_id,))
                 snapshot_rows = conn.execute(
                     'SELECT step_index, conversation_id, parent_run_id, agent_name, timestamp, state, messages, '
                     f'idempotency_key, seq {where} ORDER BY seq ASC',
@@ -1571,7 +1897,7 @@ class SqliteStepStore:
                 rows.append((*row[:6], messages, row[7]))
         finally:
             self._maybe_close(conn)
-        return rows
+        return rows, instructions
 
     async def record_tool_effect(self, record: ToolEffectRecord) -> None:
         await anyio.to_thread.run_sync(self._sync_record_tool_effect, record)

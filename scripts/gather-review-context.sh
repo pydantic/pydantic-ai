@@ -165,8 +165,17 @@ PR_BODY=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json body --jq '.body')
   echo "$PR_BODY" | grep -oiP '(?:closes|fixes|resolves|close|fix|resolve)\s+https://github\.com/[^/]+/[^/]+/issues/\K\d+' || true
 } | sort -u | while read -r ISSUE_NUM; do
   echo "=== Issue #${ISSUE_NUM} ==="
-  gh issue view "$ISSUE_NUM" --repo "$REPO" --json title,body,author,comments --jq '"## \(.title)\nBy: \(.author.login)\n\(.body)\n\n### Comments:\n\(.comments | map("#### \(.author.login) (\(.authorAssociation))\n\(.body)\n") | join("\n"))"'
-done > "$CTX/related-issues.txt"
+  # A deleted or transferred issue doesn't resolve. Note it and go on: the PR still gets its review. Any other
+  # failure, such as a rate limit, still stops here rather than reviewing without the issue's context.
+  if ! ISSUE_ERR=$(gh issue view "$ISSUE_NUM" --repo "$REPO" --json title,body,author,comments --jq '"## \(.title)\nBy: \(.author.login)\n\(.body)\n\n### Comments:\n\(.comments | map("#### \(.author.login) (\(.authorAssociation))\n\(.body)\n") | join("\n"))"' 2>&1 >&3); then
+    if [[ "$ISSUE_ERR" != *'Could not resolve to an issue or pull request'* ]]; then
+      echo "$ISSUE_ERR" >&2
+      exit 1
+    fi
+    echo "(#${ISSUE_NUM} does not resolve to an issue in ${REPO}, so it was left out)"
+  fi
+# The issue text goes to fd 3, the file; only `gh`'s error is captured.
+done > "$CTX/related-issues.txt" 3>&1
 [ -s "$CTX/related-issues.txt" ] || echo "(No issues referenced in PR description)" > "$CTX/related-issues.txt"
 
 # Fetch base branch for function-context diffs

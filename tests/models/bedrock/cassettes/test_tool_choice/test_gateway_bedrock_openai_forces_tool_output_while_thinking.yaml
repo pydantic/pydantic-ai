@@ -1,0 +1,92 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - f94f83e1-4c5f-4278-98d6-235114073f40
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "529"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: How many positive integers below 10000 have a digit sum of exactly 20?
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: final_result
+              inputSchema:
+                json:
+                  properties:
+                    count:
+                      type: integer
+                  required:
+                  - count
+                  title: DigitCount
+                  type: object
+              description: The final response which ends this conversation
+          toolChoice:
+            any: {}
+        additionalModelRequestFields:
+          reasoning:
+            effort: low
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.000952USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0010USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 1505
+        output:
+          message:
+            content:
+            - reasoningContent:
+                redactedContent: >-
+                  cnNuX2V5SmhiR2NpT2lKRlV6STFOaUlzSW5SNWNDSTZJbUZ5WTJncmFuZHpJaXdpY0hKdlptbHNaU0k2SW1GeVkyZ3RNU0lzSW1semN5STZJbUYzY3lJc0ltdHBaQ0k2SW5sdk5FTmhURmxqVTJ4aFkybFlVblZPVW5SMWRuQTNOMVoyWW5wT1pqUnBkekEzU2pkd1duaGlUa1VpTENKalpYSjBhV1pwWTJGMFpTSTZJbVY1U21oaVIyTnBUMmxLUmxWNlNURk9hVWx6U1c1U05XTkRTVFpKYlVaNVdUSm5kR015Ykc1aWJWWjVTekp3TTJONVNYTkpia0o1WWpKYWNHSkhWV2xQYVVwb1kyMU9iMHhVUldsTVEwcHdZek5OYVU5cFNtaGtNMDFwVEVOS2NtRlhVV2xQYVVsNVZHNU9TR1Z1V205aE1uUlhaRmRrTUZnd1ZuSk9WbWhvVm1wT1RWRjZTWGxXZWtVMVRWZGpOV0ZWV1hwVVJYQjNWbTFhYm1SdFNtNUpiakF1WlhsS2NXUXljMmxQYm5OcFlUTlNOVWxxYjJsU1ZVMXBURU5LYW1OdVdXbFBhVXBSVEZSSk1VNXBTWE5KYm1kcFQybEtiMVpWTlZSV1ZUVXlaV3hPUWxkRk5WTlpWemx0V1cxT1YxRnVjRFZXYWxwNFpIcEtWMko2Vms1a1ZFNU1Zek5zZUZWWFRtOWpXRlpHU1dsM2FXVlRTVFpKYm5CUVYyeEpOVTR3U2toV1ZWRXpVbTVXZWxJeFduUlRNRko2WkZoc01FMUlRVEJpZWswMFlsUnNObFV6YkdoaU0xcENWV3h3WVZoNloybE1RMG94WXpKVmFVOXBTbnBoVjJOcFRFTkthR0pIWTJsUGFVcEdWWHBKTVU1cFNYTkpiWFJ3V2tOSk5rbHViSFpPUlU1b1ZFWnNhbFV5ZUdoWk1teFpWVzVXVDFWdVVqRmtia0V6VGpGYU1sbHVjRTlhYWxKd1pIcEJNMU5xWkhkWGJtaHBWR3RWYVdaVGQybGpTRXAyWkcxc2ExcFlTbnBKYW5CaVNXMDVhR0ZUU21STVEwb3pZMjFzTUZwV09XMWpiVGwwU1dwdmVFNTZhekpOVkZrMFRtcFZkMHhEU2pOamJXd3dXbFk1TVdKdVVuQmlRMGsyVFZSak5VNXFTVEZPVkVFeFRVTjNhV050Vm1oYVJqa3hZbTVTY0dKRFNUWk5WR2MxVFVSck1VMUVVWGROU0RBdWVEWnNUM05NZFRCSE5FTlBRbloxYm1oUlVEaG1SRXA1TUZkS1ZWRkVlRTExTUZCRU9WWktjRWxNUm5Oa00xcHBaWE5zVVRFeVNteEVaVE5SUkVocE9EbHFNR2t5VWs1bFJsWnFZVzFrZG1sVVZuWnJhSGNpTENKcGMzTmZiV1YwWVNJNmV5SnliM1YwYVc1bklqb2lTVUZFT0NKOWZRLmV5SndjbTkwWldOMFpXUWlPaUpsZVVwcFkyMUdkVmt5YUdaaFYxRnBUMmxLVFdONlVrNVZNVGx6VFVVMU1XSXhSblpUV0U1UVQwWkdSbUpJWkZKSmFYZHBZekpHYzJSRFNUWkpibWhzWkdwU2RGZHNVakZrUjBwMlYwaEdOVlF5ZEVwVGF6VkZVakJWTTFGclJsTlRSbFp5WVZaa2Mxa3lWa2xUYlVwS1RXMW9OVmRFVVdsTVEwcHFZakkxTUZwWE5UQllNalYyWW0xT2JFbHFiMmxUYlZvMVlsVjBWbGd5U1hsTk1IaFhUV3BhYWs5VFNYTkpia3BzV1RKc2QyRlhWblZrU0UxcFQyeDBOMGx1UW5OWldGSnRZak5LZEVscWIybFpXR1I2U1dsM2FXRXliR3RKYW05cFYxVk9hV1J1VWpST1ZVNXVUMGhDUzFWVE1VOU1XR3hOVWtWU2JHSXpjR3hPYW1SU1ZqQjRiRTVGYTNSVVJFNVpVMFZ3VkZKWE9YbFNVMGx6U1cxV2RWa3pTalZqU0ZKc1drWTVhV050Um5WWk1tZHBUMmxLU0Zwc2JHdGlhM2MxWW0xS1ZHUllVbkpVUm5CdldYcGFjbU14T1hSaVJrWk9XbTVHZVZsVmR6QlBWMDE1WTFWYWNGSlVhekpqV0VKb1ZGTXhNbEl6Ykd0YVJWb3lXVEJPYkdOWVdUTlpWRXBSVWpKTk1tRXlNVTlWVldoc1VsWkdNbGxVVG1oa1ZFcDZZMWhyTlZWSFRrUmlNVVpDWVcxT2NsSnJaREJoUjNSR1pFaHNjV1JYU1hSa2JWWm1WREU0TUUxSVJuTk5WVEZNVGxWd2NGUXlaREZqUkZJMldEQmtkbUp0T0hsYVZtaExZbXRzYTJGcVRsRk5NazQxVDFoR2VHRkdjRFpaTVVKcFpETkNSR1ZYY0VwVWJuQlNaVlZOTUZGdVduTmhXRnBLWlcweE1tUXlNREZhTTJSVFRsZFNabGxYU214V2FURTFZbXRhYkdOVmJHWlZhbXh4V0hwT1NreFhkSEJXVldSVFRGZGFSVlpJY0VWVFIxcGhaRVprVEdOdVZUSlZWbHA0WlVkc1RGRnNTbFJaVmtKSFkwVktkRTlJU1ROWGJYQlhWVVpGZWxveWRIRlVNMlJIVWtkcmRHSklVbEZTTVhCVVpXczVWRmd3WkhGbGEyTXhaVlZzU2xOVVdsSk9NM0IzVVd4c01HRkZkRTlWUkU1V1RtNWtjbVF4UW5GT1JYUllVMnN4V2sxVVNqQmlSVEIwWlZVeFIxbFZWbmRXUkdONFpXcEdNbUpITUhsUmFrWk1WVlpPU1UxdFRraFpNV2g1Vld4c2Rsb3hTbmRrYTBweFpETkNVR1ZzVG5aTlJWbzFVVE5XUldOVmVFTlBWbHBDV0RCS2JGSkhSa1pNVlVaU1pHNVpORlJzUms5bFJGWTBVbGMxVW1OdVFtbGtNR1JIV210U1RXUXpiSHBWVlZKTFZHczBNbUl5V2t4YVYyY3dVbXhzY0ZSRlVrOWhNalUxWkRGR05WbFdRbnBSVlVwWldtNUtSRk5IYkRGTlJGcHZURlJTTUZGc1VuRlRhbHB2WlVWT1FtSlhjRVpaVjBaclVWaE9iVkZYY0VoVVZGSTJaV3RXYTFKNlJtWlBSM00wVVcxa1VWTldPVEZUVlhBeVdteGtNRmd3YkhaaGJXODBZbXBzZUdGVWFFMWtWVll6VkZaQ2JWUXdkRmhaVjNodVVrVmtWMDlFYUVoVU0zQmhWVU5LT1ZoWU1DSXNJbU5wY0dobGNuUmxlSFFpT2lJM2QwaHdlVkZtUkRab09WbGlaVU5zTVZwRk1uTjVUVGQxZG5KQ1MyWlhlbVExWTJWeWExa3dZVEk1V2xOWVgybE1TV1pYZWtWNVkwbFJjbUkwUm5wRVNsTjFRWFEwTUVaRFVWSk5RMlpNYVc0M2NHMXdObXRPYUd4dVJERmxhek5VZUVZMVEzb3hTa2RVV0c1bWNXVklTVmRMYzJZeFQyTmhRWGhJTTFsZmRIZHRWVlJIYmpkWlNtSnJRbmhCTWs1S1JXaDNVekE1Y1hZM1YwSXlSMjFRTm1kdmFHcGxZbGRtVVV4TmRtRldiM1ZrWTFaTVZubFRRVlJETFd4MWJsb3dlbVF3TmtZeGNsWjVZazR6UkhCVlVFcDRaRkprVldSNFkwODJZMDB3T0RaSFQwTkJVVEpuVFdSdk5qWTRka3QzVTBodlJURndXRXcyVlZoRWNtdEdWekJyWjNkUGRFSk5ZVTU1WDBSd1FteHRXbmxIVWpkWk9VaFVSbEk0YzI5SkxVeDBZVmQwU21GQk9GTkZWaTFtYzNkMVZrZE9MVXcwTW5GUFUxVXpNbFl3TVV4TWFURnpjbEYxTlRWa0xXcHdaa3gxTFhCcVdXazRkRE5NTlZWdVJ6UXdMVEZtWHpoc0xVRTJkSG8wV2xJdFJrWktRbmQzWjB0dGMxUnZVRkJaV1hKS1MxOTRhMkp6VlZkMWRtdFlaa04zVkcxTVlWWXpTRmROVjNab2Jtb3pPWEZFTW5OVGFVRXlSWGwxVVV4V2MxODJPV2x2Y0hnMWNHNUlaMjFGZFhsV1ZHTk1kMGR4VlhaSlRWODNNMEZQYTFKUmJsTkVjME5MU2xadWRuTXlVbEZzT0UxVGFYTkNhbXA1VkZWMlluWXRaR0kyUldOTkxXZElRemxZYTNaMlkwOUdVVGRVTldkdFVGQTBlbmx6TjNoQlpUUnFaMGRXWWtKWlgwbHdXVE5YV0VGV1dtaEdkVk5DYkhGRVFtOWFZVXhIZGtobFgzQjNWbEJVTlhGT09XcGFjRTVLWkRsUGNtbFFNR1l5WlVaU09VdEZMVkJuUlV3MlR6VkJTMHhhUlZjeU5uVlJjMkp6YVdabE4yWlJSMUpQUjBKTGNVaHNZa3c0T1dsYU1DMU1aVmcyVmpsdGNGQktZa2xxTm1oR1Nrc3RWV3RJWWkxVGEzVTNRMVYyVmtkSVFVMXdSMlZXUmtWTk9EZExaR0ZFWjFGVVkySXRUMlZETTBreE56ZHdMVVZqU0U4MlVsbEtZMTlvU21WV1VFWlhWVkIzU0ZSclkwNUdNM3BxVG5KTlFtSXpZVzVSVlhrMFNsVnVkV040VDNndFRWTkRaVUpMYzNwQ05HNUxhMkV0ZDFCeGRqWmplVWhQTVVnMmFsOWpObmREVlRNM2JsVTRTMDF1UTBGaVNVWnFMVTFHYWkxcVRFdGhkblU0TFcxMk0xSjNkazVGV0ROVGNHWlpURTFhT1c1a2VYSjRkR3RoVTBVMk9EWnZXbGROV2toWWRuZHpaRE0xYkRsZlkwOUNkVEV6VkhoTVNXRkJUMmRTTUdSYVpVWXlWRzV5VTNaNlYxZG5kVXhUZDBnMVEyaGlka001YlZFNFZUazBNRGhSWjNjdFpFTkdTbVJYUVNKOS4xXzRVdDJVX2l0YnNjSFFpODlvdlFkbE93bmlpWjUzMkFoWFVCcnNaazk2a0xMUzVOVGlvOGpnVHZxMENLN1NLUlUtNVdUTmxidlFjbE9sNEpxbzlWQQ==
+            - toolUse:
+                input:
+                  count: 633
+                name: final_result
+                toolUseId: call_c66fc655d8ed5ef797159aea56cf6404
+            role: assistant
+        stopReason: tool_use
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 61
+          outputTokens: 83
+          serverToolUsage: {}
+          totalTokens: 144
+          logfire_ai_gateway:
+            cost: "0.000952"
+          pydantic_ai_gateway:
+            cost_estimate: "0.000952"
+  recorded_at: 2026-12-02T02:54:00.978623+00:00

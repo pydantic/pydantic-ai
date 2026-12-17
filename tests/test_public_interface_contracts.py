@@ -43,7 +43,8 @@ with try_import() as prefect_imports:
 # "Public" here means the defining module path and the class name carry no leading underscore, and
 # the class is not a `StreamedResponse` implementation -- see `kw_only_walker.py`, which owns both
 # rules and explains why. Classes that hand-write a keyword-only `__init__` under
-# `@dataclass(init=False)` are already safe and are deliberately absent.
+# `@dataclass(init=False)` are already safe and are deliberately absent, and so are subclasses that
+# take their public base's constructor unchanged, since the base's entry already covers it.
 #
 # This list only ever shrinks. Converting an entry to keyword-only breaks positional callers, so
 # the drain path is a major version: drop entries here in the same change that flips them,
@@ -80,6 +81,7 @@ _KW_ONLY_ALLOWLIST: frozenset[str] = frozenset(
         'pydantic_ai.models.fallback.FallbackModel',
         # The capability counterpart, variadic for the same reason: `ModelFallback(m1, m2)`.
         'pydantic_ai.capabilities.model_fallback.ModelFallback',
+        'pydantic_ai.capabilities.model_from_credentials.ModelFromCredentials',
         'pydantic_ai.models.function.DeltaToolCall',
         'pydantic_ai.models.instrumented.InstrumentedModel',
         'pydantic_ai.output.OutputContext',
@@ -231,6 +233,11 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     ('AbstractAgent', 'run_stream_events'): frozenset({'infer_name'}),
     ('AbstractAgent', 'run_stream_sync'): frozenset({'infer_name'}),
     ('AbstractAgent', 'run_sync'): frozenset({'infer_name'}),
+    ('WrapperAgent', 'iter'): frozenset({'infer_name'}),
+    ('WrapperAgent', 'compact_history'): frozenset({'infer_name'}),
+    # Same for `infer_name`. `focus` and `reason` are folded into the `compact=` options the run is
+    # given, which is how a run receives them.
+    ('AbstractAgent', 'compact_history'): frozenset({'infer_name', 'focus', 'reason'}),
     # Stored rather than delegated: `realtime()` builds an `AgentRealtime` that holds the whole
     # configuration until `session()` opens the connection, so every keyword lands on a private
     # dataclass field (`_deps=deps`) rather than on a same-named parameter. The rename is what the
@@ -248,6 +255,7 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
             'capabilities',
             'usage_limits',
             'metadata',
+            'user_id',
             'run_id',
         }
     ),
@@ -274,6 +282,8 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     ('DBOSAgent', 'run'): frozenset({'cancellation_token', 'timeout'}),
     ('DBOSAgent', 'run_sync'): frozenset({'cancellation_token', 'timeout'}),
     ('DBOSAgent', 'run_stream'): frozenset({'cancellation_token', 'timeout'}),
+    # Also `infer_name`: the wrapper's name is fixed when it's built, so there's nothing to infer.
+    ('DBOSAgent', 'compact_history'): frozenset({'cancellation_token', 'timeout', 'infer_name'}),
     ('PrefectAgent', 'run'): frozenset({'cancellation_token', 'timeout'}),
     ('PrefectAgent', 'run_sync'): frozenset({'cancellation_token', 'timeout'}),
     ('PrefectAgent', 'run_stream'): frozenset({'cancellation_token', 'timeout'}),

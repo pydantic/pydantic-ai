@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import ReportToolErrors, ToolGuardrail
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolResultInfo
 from pydantic_ai_harness.report_tool_errors import ToolErrorInfo
@@ -88,6 +89,10 @@ def _agent(model: FunctionModel, *capabilities: AbstractCapability[None]) -> Age
     def delegate() -> str:
         raise UsageLimitExceeded('The whole tree is out of budget')
 
+    @agent.tool_plain
+    def remote_command() -> str:
+        raise WorkspaceUnavailableError('exec connection failed; command may have run')
+
     return agent
 
 
@@ -134,8 +139,11 @@ class TestReportToolErrors:
         with pytest.raises(ZeroDivisionError):
             _agent(_scripted([_divide('c1', 0)]), report).run_sync('go')
 
-    @pytest.mark.parametrize(('tool_name', 'error'), [('misconfigured', UserError), ('delegate', UsageLimitExceeded)])
-    def test_setup_errors_and_exhausted_budgets_still_end_the_run(self, tool_name: str, error: type[Exception]) -> None:
+    @pytest.mark.parametrize(
+        ('tool_name', 'error'),
+        [('misconfigured', UserError), ('delegate', UsageLimitExceeded), ('remote_command', WorkspaceUnavailableError)],
+    )
+    def test_errors_a_retry_cannot_fix_still_end_the_run(self, tool_name: str, error: type[Exception]) -> None:
         agent = _agent(_scripted([ToolCallPart(tool_name, {}, tool_call_id='c1')]), ReportToolErrors())
         with pytest.raises(error):
             agent.run_sync('go')

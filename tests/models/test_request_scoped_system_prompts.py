@@ -21,9 +21,9 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from pydantic import JsonValue
@@ -695,6 +695,7 @@ async def test_retry_without_response_drops_the_request_scoped_prompt():
         ['<system>Reminder: be terse. This is request 2.</system>'],
     ]
     assert request_scoped_texts(result.all_messages()) == ['Reminder: be terse. This is request 2.']
+    assert result.conversation.messages == result.all_messages()
 
 
 @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
@@ -771,6 +772,118 @@ def test_request_scoped_prompt_round_trips_through_serialization():
     ]
 
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+
+NATIVE_REQUEST_SCOPE = ModelProfile(supports_inline_system_prompts=True, supports_request_scoped_system_prompts=True)
+
+
+async def review_budget_runs(
+    seed_scope: Literal['conversation', 'request'], profile: ModelProfile | None
+) -> tuple[list[list[tuple[str, str, str]]], list[tuple[int, str, str]]]:
+    """The issue's scenario: a run on a history holding a dynamic prompt with `seed_scope`, then a continuation.
+
+    The continuation is given the first run's history as stored and loaded again. Returns what each request sent, in
+    order (each system prompt with its scope, each user prompt, each answer) and, after the continuation, each dynamic
+    part in history with its index.
+    """
+    sent: list[list[tuple[str, str, str]]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request: list[tuple[str, str, str]] = []
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, SystemPromptPart):
+                    request.append(('system', part.content, part.scope))
+                else:
+                    assert isinstance(part, UserPromptPart | TextPart)
+                    request.append((part.part_kind, str(part.content), ''))
+        sent.append(request)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    remaining = 2
+    agent = Agent(FunctionModel(respond, profile=profile))
+
+    @agent.system_prompt(dynamic=True)
+    def review_budget() -> str:
+        return f'Review slots left: {remaining}'
+
+    (prompt,) = await agent.system_prompt_parts()
+    first = await agent.run(
+        message_history=[ModelRequest(parts=[replace(prompt, scope=seed_scope), UserPromptPart('Review invoice A.')])]
+    )
+    remaining = 1
+    stored = ModelMessagesTypeAdapter.dump_json(first.all_messages())
+    second = await agent.run('Review invoice B.', message_history=ModelMessagesTypeAdapter.validate_json(stored))
+    dynamic_parts = [
+        (index, part.content, part.scope)
+        for index, message in enumerate(second.all_messages())
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and part.dynamic_ref
+    ]
+    return sent, dynamic_parts
+
+
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+async def test_reevaluated_dynamic_prompt_keeps_request_scope():
+    """A dynamic prompt rewritten with its new value keeps `scope='request'`, so it's still sent with its own request only.
+
+    The first run sends it at the end of the request that holds it. The continuation rewrites it where it is, in a
+    request that's been answered, so no later request shows it, the new value included.
+    https://github.com/pydantic/pydantic-ai/issues/15625
+    """
+    sent, dynamic_parts = await review_budget_runs('request', None)
+
+    assert sent == snapshot(
+        [
+            [('user-prompt', 'Review invoice A.', ''), ('user-prompt', '<system>Review slots left: 2</system>', '')],
+            [
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
+                ('user-prompt', 'Review invoice B.', ''),
+            ],
+        ]
+    )
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'request')])
+
+
+async def test_reevaluated_dynamic_prompt_keeps_request_scope_with_native_support():
+    """A model that clears request-scoped prompts itself is sent the rewritten prompt where it is, for its API to clear."""
+    sent, dynamic_parts = await review_budget_runs('request', NATIVE_REQUEST_SCOPE)
+
+    assert sent == snapshot(
+        [
+            [('system', 'Review slots left: 2', 'request'), ('user-prompt', 'Review invoice A.', '')],
+            [
+                ('system', 'Review slots left: 1', 'request'),
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
+                ('user-prompt', 'Review invoice B.', ''),
+            ],
+        ]
+    )
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'request')])
+
+
+@pytest.mark.parametrize(
+    'profile', [pytest.param(None, id='no-native-support'), pytest.param(NATIVE_REQUEST_SCOPE, id='native-support')]
+)
+async def test_reevaluated_conversation_scoped_dynamic_prompt_is_rewritten_in_place(profile: ModelProfile | None):
+    """A conversation-scoped dynamic prompt, the only kind `Agent.system_prompt` makes, is still rewritten where it is."""
+    sent, dynamic_parts = await review_budget_runs('conversation', profile)
+
+    assert sent == snapshot(
+        [
+            [('system', 'Review slots left: 2', 'conversation'), ('user-prompt', 'Review invoice A.', '')],
+            [
+                ('system', 'Review slots left: 1', 'conversation'),
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
+                ('user-prompt', 'Review invoice B.', ''),
+            ],
+        ]
+    )
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'conversation')])
 
 
 def tool_loop_history() -> list[ModelMessage]:
@@ -910,21 +1023,21 @@ async def test_sealed_model_keeps_request_scoped_prompts_in_sealed_clear_at_entr
 
 
 @pytest.mark.parametrize(
-    'make_client, expected',
+    'make_client',
     [
-        pytest.param(lambda: AsyncAnthropicBedrock(aws_region='us-east-1'), True, id='bedrock'),
-        pytest.param(lambda: AsyncAnthropicFoundry(api_key='x', base_url='https://example.com'), False, id='foundry'),
+        pytest.param(lambda: AsyncAnthropicBedrock(aws_region='us-east-1'), id='bedrock'),
+        pytest.param(lambda: AsyncAnthropicFoundry(api_key='x', base_url='https://example.com'), id='foundry'),
     ],
 )
 @pytest.mark.parametrize('model_name', ['claude-sonnet-5-5', 'claude-haiku-5-5'])
 @pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
-def test_request_scoped_support_follows_the_transport_on_sealed_models(
-    make_client: Callable[[], AsyncAnthropicClient], expected: bool, model_name: str
+def test_request_scoped_support_on_sealed_models_across_transports(
+    make_client: Callable[[], AsyncAnthropicClient], model_name: str
 ):
-    """The entry needs a transport that serves the `system` role, whatever the model's lasting messages use."""
+    """A sealed model's lasting messages are `<system>` blocks, but its request-scoped ones are `system` entries."""
     model = AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=make_client()))
     assert model.profile.get('supports_inline_system_prompts') is False
-    assert model.profile.get('supports_request_scoped_system_prompts') is expected
+    assert model.profile.get('supports_request_scoped_system_prompts') is True
 
 
 @pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
@@ -943,14 +1056,8 @@ async def test_anthropic_request_scoped_opt_out_through_the_profile(
         profile=AnthropicModelProfile(supports_request_scoped_system_prompts=False),
     )
     native = AnthropicModel('claude-opus-5-5', provider=provider)
-    foundry = AnthropicModel(
-        'claude-opus-5-5',
-        provider=AnthropicProvider(anthropic_client=AsyncAnthropicFoundry(api_key='x', base_url='https://example.com')),
-    )
     assert model.profile.get('supports_inline_system_prompts') is True
     assert native.profile.get('supports_request_scoped_system_prompts') is True
-    # Microsoft Foundry serves no `system` role, so it can't serve a request-scoped one either.
-    assert foundry.profile.get('supports_request_scoped_system_prompts') is False
 
     await send(model, tool_loop_history())
 

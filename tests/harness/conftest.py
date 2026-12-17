@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import pytest
 
@@ -19,6 +19,17 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
+from tests.conftest import Instrumented, try_import
+from tests.temporal_utils import release_workflow_references
+
+with try_import() as openai_imports_successful:
+    from openai.types import responses
+
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.models.openai_codex import OpenAICodexModel
+    from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
+    from pydantic_ai.providers.openai_codex import OpenAICodexProvider
+    from tests.models.mock_openai import MockOpenAIResponses, response_message
 
 if TYPE_CHECKING:
     from logfire.testing import CaptureLogfire
@@ -48,6 +59,9 @@ __all__ = (
     'IsPartialDict',
     'IsStr',
     'agent_run_names',
+    'Instrumented',
+    'openai_imports_successful',
+    'openai_without_token_counting',
 )
 
 # Temporal markers live in `tests/harness/_temporal.py`: modules defining workflows must not import
@@ -55,6 +69,15 @@ __all__ = (
 
 # Prevent accidental real model requests during tests.
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
+
+
+@pytest.fixture(autouse=True)
+def release_temporal_test_state(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Apply `release_workflow_references` to the harness tests marked `temporal`."""
+    if request.node.get_closest_marker('temporal'):
+        yield from release_workflow_references()
+    else:
+        yield
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -87,6 +110,31 @@ def pixeltable_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """Keep Pixeltable's catalog out of `~/.pixeltable`; it reads the variable once per process."""
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('PIXELTABLE_HOME', str(tmp_path_factory.mktemp('pixeltable')))
+        yield
+
+
+@pytest.fixture(scope='session')
+def pixeltable_catalog(pixeltable_home: None) -> None:
+    """Start Pixeltable's catalog, an embedded Postgres server, once per process, outside the per-test time budget.
+
+    The first Pixeltable call in a process starts it, which takes seconds and more on a loaded runner. Started here, it
+    isn't charged to whichever test happens to run first.
+    """
+    import pixeltable as pxt
+
+    pxt.list_tables()
+
+
+@pytest.fixture(scope='session', autouse=True)
+def ipython_profile(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Keep every IPython kernel a test launches off the developer's profile, its startup scripts and its history.
+
+    Otherwise every kernel on the machine writes its history to `~/.ipython/profile_default/history.sqlite`. A kernel
+    that hits a SQLite error there moves the file away, and a kernel whose history thread connects after the move
+    writes to a new file with no tables: the thread's error lands in the output of the cell that is running.
+    """
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
         yield
 
 
@@ -166,6 +214,37 @@ class CountingModel(WrapperModel):
         return RequestUsage(input_tokens=self.input_tokens)
 
 
+def openai_without_token_counting(provider: Literal['openai-codex', 'openai-chatgpt'], text: str) -> Model:
+    """A model on `provider`, which can't count tokens, whose mock client streams `text` as every response.
+
+    Neither provider serves `responses/input_tokens`. The mock client keeps every request, and the token refresh
+    a real client would make, in the process.
+    """
+    response = response_message([])
+    client = MockOpenAIResponses.create_mock_stream(
+        [
+            responses.ResponseCreatedEvent(response=response, type='response.created', sequence_number=0),
+            responses.ResponseTextDeltaEvent(
+                type='response.output_text.delta',
+                delta=text,
+                item_id='msg_1',
+                output_index=0,
+                content_index=0,
+                logprobs=[],
+                sequence_number=1,
+            ),
+            responses.ResponseCompletedEvent(
+                response=response.model_copy(update={'status': 'completed'}),
+                type='response.completed',
+                sequence_number=2,
+            ),
+        ]
+    )
+    if provider == 'openai-codex':
+        return OpenAICodexModel('gpt-5.5', provider=OpenAICodexProvider(openai_client=client))
+    return OpenAIResponsesModel('gpt-5.5', provider=OpenAIChatGPTProvider(openai_client=client))
+
+
 def agent_run_names(capfire: CaptureLogfire) -> list[str]:
     """The `agent_name` of every agent run span, in export order.
 
@@ -177,6 +256,23 @@ def agent_run_names(capfire: CaptureLogfire) -> list[str]:
         for span in capfire.exporter.exported_spans_as_dict()
         if 'agent_name' in span['attributes']
     ]
+
+
+def enclosing_agent_runs(capfire: CaptureLogfire, agent_name: str) -> list[str]:
+    """The `agent_name`s of the agent runs whose spans enclose the `agent_name` run's span, innermost first.
+
+    Walks up all of the span's ancestors, so a run started inside a tool call or model request still counts
+    as inside the agent run around them, and a run emitted as its own root has none.
+    """
+    spans = capfire.exporter.exported_spans_as_dict()
+    by_id = {span['context']['span_id']: span for span in spans}
+    span = next(span for span in spans if span['attributes'].get('agent_name') == agent_name)
+    names: list[str] = []
+    while (parent_ref := span['parent']) is not None:
+        span = by_id[parent_ref['span_id']]
+        if 'agent_name' in span['attributes']:
+            names.append(str(span['attributes']['agent_name']))
+    return names
 
 
 @pytest.fixture(scope='session')

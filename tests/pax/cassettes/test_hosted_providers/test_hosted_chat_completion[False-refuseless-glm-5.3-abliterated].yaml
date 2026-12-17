@@ -1,0 +1,80 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.refuseless.com/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "110"
+      content-type:
+      - application/json
+      host:
+      - api.refuseless.com
+    body:
+      type: json
+      content:
+        model: glm-5.3-abliterated
+        stream: false
+        messages:
+        - role: user
+          content: Reply with exactly OK.
+  response:
+    status: 200
+    headers:
+      access-control-allow-headers:
+      - >-
+        Authorization, Content-Type, Accept, Idempotency-Key, X-Title, HTTP-Referer,
+        OpenAI-Organization, OpenAI-Project, X-Stainless-Lang, X-Stainless-Package-Version,
+        X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime,
+        X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout
+      access-control-allow-methods:
+      - GET, POST, OPTIONS
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - x-request-id
+      access-control-max-age:
+      - "86400"
+      cache-control:
+      - no-cache, no-transform
+      content-type:
+      - application/json
+      nel:
+      - "{\"report_to\":\"cf-nel\",\"success_fraction\":0.0,\"max_age\":604800}"
+      permissions-policy:
+      - camera=(), microphone=(), geolocation=()
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      report-to:
+      - "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=ZR6CzEry%2FONRFDVDHEWlajS3L1s4uF1zMfeUygHIf9tmHKam%2Bz8b%2BDwaRIr8rGxy7A%2BbNQc7WCd2nL1yjHCIZ6IaljReGTs5DvWKzUAyHUPlWCx%2FajWpzQfAoT%2BAaltmXKxl3g%3D%3D\"}]}"
+      strict-transport-security:
+      - max-age=86400; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch
+    body:
+      type: json
+      content:
+        id: chatcmpl-6aadf264552f
+        object: chat.completion
+        created: 1796873417
+        model: glm-5.3-abliterated
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: OK
+            reasoning_content: "The user has explicitly instructed: \"Reply with exactly OK.\" This means the response must be only the word \"OK\" with no extra characters, spacing, or punctuation. I need to ensure there's no deviation from this requirement to match the instruction precisely."
+          finish_reason: stop
+        usage:
+          prompt_tokens: 36
+          completion_tokens: 54
+          total_tokens: 90
+  recorded_at: 2026-12-10T03:30:17.960223+00:00

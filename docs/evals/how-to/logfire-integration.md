@@ -326,7 +326,7 @@ Check:
 
 1. **Token is set**: `echo $LOGFIRE_TOKEN`
 2. **Configuration is correct**:
-   ```python {test="skip"}
+   ```python {test="skip - needs Logfire credentials"}
    import logfire
 
    logfire.configure(send_to_logfire=True)  # Force sending

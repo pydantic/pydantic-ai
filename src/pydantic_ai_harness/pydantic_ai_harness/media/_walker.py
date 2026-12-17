@@ -167,13 +167,32 @@ def _text_content(node: dict[str, object]) -> str | None:
     content = node.get('content')
     if not isinstance(content, str):
         return None
-    if isinstance(node.get('part_kind'), str) or node.get('kind') in _TEXT_CONTENT_KINDS:
+    if _has_text_discriminator(node):
         return content
     return None
 
 
+def _has_text_discriminator(node: dict[str, object]) -> bool:
+    return isinstance(node.get('part_kind'), str) or node.get('kind') in _TEXT_CONTENT_KINDS
+
+
 def _is_external_marker(node: dict[str, object]) -> bool:
-    return node.get(_EXTERNAL_MARKER) is True
+    """Does `node` have the shape of a marker `externalize_media` writes?
+
+    A marker is the node it replaced less the externalized field, plus the
+    marker keys, so it keeps the discriminator the writer matched on: a binary
+    marker keeps `kind == 'binary'` and has no `data`, and a text marker keeps
+    the `_text_content` discriminator and has no `content`. Escaping moves only
+    `_MARKER_METADATA_KEYS`, so neither shape depends on the marker format
+    version. A dict carrying `_EXTERNAL_MARKER` without either shape is caller
+    data. One with either shape but no string reference is a damaged marker,
+    and `_read_reference` raises on it.
+    """
+    if node.get(_EXTERNAL_MARKER) is not True:
+        return False
+    if node.get('kind') == 'binary' and 'data' not in node:
+        return True
+    return node.get(_TEXT_MARKER) is True and _has_text_discriminator(node) and 'content' not in node
 
 
 def _literal_payload(node: dict[str, object]) -> dict[str, object] | None:
@@ -223,6 +242,15 @@ async def externalize_media(node: object, *, media_store: MediaStore, threshold_
         f'`externalize_media` takes a JSON tree, got {type(node).__name__}; '
         "serialize messages with `ModelMessagesTypeAdapter.dump_python(messages, mode='json')` first"
     )
+
+
+def may_externalize(data: bytes, *, threshold_bytes: int) -> bool:
+    """Whether `externalize_media` could change the tree `data`, a JSON document, parses to.
+
+    It only externalizes a payload of at least `threshold_bytes`, which takes at least as many bytes as JSON,
+    and only wraps a dict carrying one of its reserved keys.
+    """
+    return len(data) >= threshold_bytes or any(key.encode() in data for key in _LITERAL_TRIGGER_KEYS)
 
 
 async def _externalize_dict(node: dict[str, object], media_store: MediaStore, threshold_bytes: int) -> object:

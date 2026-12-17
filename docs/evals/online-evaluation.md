@@ -205,7 +205,7 @@ Each event has `event.name = 'gen_ai.evaluation.result'` and a short human-reada
 - `gen_ai.evaluation.name` — the evaluator class name when `evaluate()` returns a scalar, or the mapping key when it returns `{'accuracy': ..., 'score': ...}`. Source: [`EvaluationResult.name`][pydantic_evals.evaluators.EvaluationResult] / [`EvaluatorFailure.name`][pydantic_evals.evaluators.EvaluatorFailure].
 - `gen_ai.evaluation.score.value` — populated for `bool` (`True`→`1.0`, `False`→`0.0`) and numeric returns. Omitted for `str` returns.
 - `gen_ai.evaluation.score.label` — populated for `bool` (`True`→`'pass'`, `False`→`'fail'`) and `str` returns (used directly as the label). Omitted for numeric returns.
-- `gen_ai.evaluation.explanation` — `EvaluationResult.reason` on success or `EvaluatorFailure.error_message` on failure. Omitted when absent. Set via `reason=...` when constructing an `EvaluationResult` inside a custom evaluator.
+- `gen_ai.evaluation.explanation` — `EvaluationResult.reason` on success or `EvaluatorFailure.error_message` on failure. Omitted when absent, or when the run [excludes content](#excluding-content). Set via `reason=...` when constructing an `EvaluationResult` inside a custom evaluator.
 - `error.type` (failure events only) — the exception class name (e.g. `'ValueError'`) when the failure was built from a caught exception; falls back to `'pydantic_evals.EvaluatorFailure'` for `EvaluatorFailure` instances constructed without it. Absent on successful evaluations. Source: `EvaluatorFailure.error_type`.
 - `gen_ai.evaluation.target` — `@evaluate(target=...)` or agent `name`. See [Target](#target).
 - `gen_ai.evaluation.evaluator.version` — the return value of [`get_evaluator_version`][pydantic_evals.evaluators.Evaluator.get_evaluator_version]; omitted when it returns `None`, which is the default. See [Evaluator Versioning](#evaluator-versioning).
@@ -216,7 +216,7 @@ Two `logfire.scorer.*` attributes make the record lossless and groupable. They u
 - `logfire.scorer.score_type` — the type of the evaluator's return value: `'pass_fail'` for `bool`, `'numeric'` for `int`/`float`, `'categorical'` for `str`. This tells a passed assertion apart from a `1.0` score or a `'pass'` label, which share `score.value`/`score.label`. Omitted on failure events, which have no value.
 - `logfire.scorer.run_id` — a UUID shared by every event (results and failures) from one function or agent call's evaluators, including evaluators routed to different sinks. Each call gets a new ID, so consumers can group the results of one scoring pass.
 
-[OTel baggage](https://pydantic.dev/docs/logfire/reference/baggage/) entries (if any) are also attached to each event as attributes — configurable via `include_baggage` on the config. The `gen_ai.*` and `error.type` attributes above always win on conflict with baggage, and baggage keys in the `logfire.scorer.*` namespace are dropped.
+[OTel baggage](https://pydantic.dev/docs/logfire/reference/baggage/) entries (if any) are also attached to each event as attributes — configurable via `include_baggage` on the config. Baggage keys in the `gen_ai.evaluation.*` and `logfire.scorer.*` namespaces, and the `error.type` key, are dropped, so the attributes above always come from the evaluation.
 
 For example, the `OutputNotEmpty` evaluator above, decorated as `@evaluate(OutputNotEmpty(), target='customer_support')` and returning `True` for a given call, emits one event with:
 
@@ -239,6 +239,16 @@ from pydantic_evals.online import OnlineEvalConfig
 
 config = OnlineEvalConfig(emit_otel_events=False)
 ```
+
+#### Excluding content
+
+An explanation or a failure message can quote what the evaluator judged: [`Contains`][pydantic_evals.evaluators.Contains] puts part of the output in its reason, and an exception's message often repeats the value it rejected. When [`OnlineEvaluation`][pydantic_evals.online_capability.OnlineEvaluation] evaluates an agent run that is instrumented with [`include_content=False`](../logfire.md#excluding-prompts-and-completions), its events leave out `gen_ai.evaluation.explanation`, a failure event's body leaves out the error message (`evaluation: accuracy failed`), and the `evaluator: <name>` span of an evaluator that raised records only the exception's type. Under [durable execution](#durable-execution), an engine can run the evaluators on another worker, as Temporal does. Then a run instrumented with `include_content=True` keeps content in its evaluation telemetry only if that worker isn't instrumented or includes content too.
+
+Everything else is emitted as usual, including:
+
+- A categorical `gen_ai.evaluation.score.label`, which the body repeats: it's whatever string the evaluator returns, so an evaluator that returns text from the run exports that text.
+- The events of an agent run that isn't instrumented, such as one whose agent has `instrument=False` while `Agent.instrument_all()` sets `include_content=False`, and of a function decorated with [`@evaluate`][pydantic_evals.online.evaluate]: neither has an `include_content` to follow. To keep explanations out of those, set `emit_otel_events=False` and send results to a [sink](#sinks).
+- The spans of [`LLMJudge`][pydantic_evals.evaluators.LLMJudge]'s judge agent, which follow [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] rather than the evaluated run's instrumentation.
 
 #### Evaluator Versioning
 
@@ -1034,7 +1044,7 @@ An agent can have several `OnlineEvaluation` capabilities, for example with diff
 
 Under [durable execution](../durable_execution/overview.md), the agent run is workflow code that the engine replays, so the capability doesn't sample or dispatch evaluators there. Instead it runs sampling and dispatch as one [durable operation](../capabilities/custom.md#durable-capability-operations) (a Temporal activity, DBOS step or Prefect task) after the run. The engine records that operation, so a replay returns the recorded result rather than evaluating the run again, and sampling callables and evaluators run outside workflow code.
 
-This once-per-run guarantee needs a durability capability, such as [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] or [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability]. Under the deprecated `TemporalAgent`, `DBOSAgent` and `PrefectAgent` wrappers, the capability still samples and dispatches in workflow code, so a replay can evaluate a run again. Migrate to the durability capability as described for [Temporal](../durable_execution/temporal.md#wrapper-agent-path-deprecated), [DBOS](../durable_execution/dbos.md#wrapper-agent-path-deprecated) and [Prefect](../durable_execution/prefect.md#wrapper-agent-path-deprecated).
+This once-per-run guarantee needs a durability capability, such as [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] or [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability]. Under the deprecated `TemporalAgent`, `DBOSAgent` and `PrefectAgent` wrappers, the capability still samples and dispatches in workflow code, so a replay can evaluate a run again. Migrate to the durability capability as described for [Temporal](../harness/temporal.md#wrapper-agent-path-deprecated), [DBOS](../harness/dbos.md#wrapper-agent-path-deprecated) and [Prefect](../harness/prefect.md#wrapper-agent-path-deprecated).
 
 Durable operations are identified by their capability's [`id`][pydantic_ai.capabilities.AbstractCapability.id], so give the capability one when the agent has a durability capability. Agent construction raises a [`UserError`][pydantic_ai.exceptions.UserError] without it:
 
@@ -1067,7 +1077,7 @@ Keep the `id` stable once workflows that use it are deployed, as it names the re
 
 Each `OnlineEvaluation` capability adds one durable operation to each completed run unless every one of its evaluators' sample rates is `0`, including runs where none ends up sampled. A failed run gets one under the same condition, and only when one of its evaluators has `run_on_errors=True`.
 
-Sampling happens inside the operation, after the run. An exception from a `sample_rate` callable without an `on_sampling_error` handler fails the operation, and the engine retries it according to its retry policy. Once the operation has failed for good, so does the run, unless the run had already failed: then its own exception reaches the caller, with a warning that the evaluation wasn't dispatched. Temporal's default activity retry policy has no attempt limit, so set `on_sampling_error` to keep such a workflow from retrying indefinitely. A `retry_policy` with `maximum_attempts` in the `activity_config` of [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] also limits it, but that config applies to the agent's model and tool activities too; see [Activity Configuration](../durable_execution/temporal.md#activity-configuration).
+Sampling happens inside the operation, after the run. An exception from a `sample_rate` callable without an `on_sampling_error` handler fails the operation, and the engine retries it according to its retry policy. Once the operation has failed for good, so does the run, unless the run had already failed: then its own exception reaches the caller, with a warning that the evaluation wasn't dispatched. Temporal's default activity retry policy has no attempt limit, so set `on_sampling_error` to keep such a workflow from retrying indefinitely. A `retry_policy` with `maximum_attempts` in the `activity_config` of [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] also limits it, but that config applies to the agent's model and tool activities too; see [Activity Configuration](../harness/temporal.md#activity-configuration).
 
 !!! warning "Upgrading with workflows in flight"
     The operation adds a step to the workflow's history after each agent run. A workflow that started on an earlier version and recorded more steps after an agent run finds a different step there when it replays on this version, and fails with a nondeterminism error on Temporal or an unexpected step error on DBOS. Let such workflows finish before deploying, or keep them on workers running the earlier version.

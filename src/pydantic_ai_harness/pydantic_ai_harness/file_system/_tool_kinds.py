@@ -30,7 +30,7 @@ class ReadFileArgs(TypedDict):
     path: str
     """File path relative to the working directory."""
     offset: NotRequired[int]
-    """Zero-based line offset to start reading from."""
+    """Line number to start reading from (1-indexed)."""
     limit: NotRequired[int | None]
     """Maximum number of lines to return."""
 
@@ -145,7 +145,7 @@ READ_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'read_file', args=ReadFileArgs)
 """The kind of `FileSystem`'s `read_file` tool, whatever it is named."""
 
 WRITE_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'write_file', args=WriteFileArgs)
-"""The kind of `FileSystem`'s `write_file` tool, whatever it is named."""
+"""The kind of a whole-file `write_file` tool, such as `FileSystem`'s or the ACP editor's, whatever it is named."""
 
 EDIT_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'edit_file', args=EditFileArgs)
 """The kind of `FileSystem`'s `edit_file` tool, whatever it is named."""
@@ -179,14 +179,14 @@ class ReadFileCallPart(ToolCallPart[ReadFileArgs], kind=READ_FILE_KIND):
 class ReadFileReturnPart(ToolReturnPart, kind=READ_FILE_KIND):
     """A successful return of `FileSystem`'s `read_file` tool, under whatever name it was offered.
 
-    `content` is the numbered text with its header as a `str`, or `[header, BinaryContent]` for an
-    image or PDF. A return that failed or was denied stays a plain `ToolReturnPart` with this kind's
-    `tool_kind`, as its content is an error.
+    `content` is the numbered text with its header as a `str`, or `[header, BinaryContent]` for a
+    file `read_file` returns as itself (an image, PDF or video). A return that failed or was denied
+    stays a plain `ToolReturnPart` with this kind's `tool_kind`, as its content is an error.
     """
 
 
 class WriteFileCallPart(ToolCallPart[WriteFileArgs], kind=WRITE_FILE_KIND):
-    """A call to `FileSystem`'s `write_file` tool, under whatever name it was offered."""
+    """A call to a whole-file `write_file` tool, such as `FileSystem`'s or the ACP editor's, under whatever name it was offered."""
 
 
 class EditFileCallPart(ToolCallPart[EditFileArgs], kind=EDIT_FILE_KIND):
@@ -234,6 +234,9 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
     'grep': GREP_KIND,
 }
 """The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
+
+WRITE_TOOL_KINDS: frozenset[str] = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
+"""Tool kind IDs for tools that create or modify files or directories, such as `FileSystem`'s and the ACP editor's `write_file`."""
 
 
 def step_aside_for_read_file(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:

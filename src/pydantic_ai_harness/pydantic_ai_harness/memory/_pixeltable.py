@@ -222,16 +222,16 @@ class PixeltableMemoryStore:
             matches=result.matches, scanned=result.scanned, truncated=result.truncated or content_truncated
         )
 
-    def _locked(self, fn: Callable[[], _T]) -> _T:
+    def _locked(self, func: Callable[[], _T]) -> _T:
         with self._lock:
             try:
-                return fn()
+                return func()
             except pxt.NotFoundError:
                 # The cached handle goes stale if the table was dropped; recreate and retry once.
                 # The retry is safe: the drop discarded every file and receipt, so the operation runs
                 # again against the new, empty table exactly as a fresh call would.
                 self._table = None
-                return fn()
+                return func()
 
     def _ensure_table(self) -> pxt.Table:
         if self._table is not None:
@@ -365,7 +365,12 @@ class PixeltableMemoryStore:
                 _insert_rows(t, [{'path': path, **values, 'fingerprint': None}])
             return
         where = (t.path == path) & (t.kind == row['kind']) & (t.version == row['version'])
-        if t.update(values, where=where).row_count_stats.upd_rows != 1:
+        stats = t.update(values, where=where).row_count_stats
+        # Pixeltable 0.7.25 renamed `upd_rows` to `updated_rows`; the declared floor, 0.7.21, has only `upd_rows`.
+        updated = getattr(stats, 'updated_rows', None)
+        if not isinstance(updated, int):
+            updated = stats.upd_rows
+        if updated != 1:
             action = 'deleted' if deleting else 'written'
             raise MemoryConflictError(f'memory path {path!r} changed before it could be {action}')
 
