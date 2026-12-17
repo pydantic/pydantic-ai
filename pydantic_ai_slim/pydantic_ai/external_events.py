@@ -327,12 +327,13 @@ async def wait_for_external_event(
             return quickly and be safe to call again. `ask` can also be a capability's
             [`@durable_operation`][pydantic_ai.capabilities.durable_operation] method, bound to the capability,
             with its leading arguments bound with `functools.partial`, as `HandleDeferredToolCalls` and
-            Pydantic AI Harness's `AskUser` pass it. On Temporal and Azure Durable Task, the wait then runs it
-            as that capability's own durable operation, an activity that calls the method with the
-            activity's `RunContext`, like a tool (on Temporal, on the worker's copy of the capability); other
+            Pydantic AI Harness's `AskUser` pass it. On Temporal, Azure Durable Task and Hatchet, the wait then
+            runs it as that capability's own durable operation, an activity or child task that calls the method
+            with its own `RunContext`, like a tool (on Temporal, on the worker's copy of the capability); other
             engines call it inside the wait's durable unit, as they call any `ask`. The capability needs an
-            `id`. On Azure Durable Task, `ask` has to be such an operation: orchestrator code can't do I/O,
-            so a plain function has nowhere to run.
+            `id`. On Azure Durable Task and Hatchet, `ask` has to be such an operation: orchestrator code
+            can't do I/O on Azure Durable Task, and on Hatchet the child task can run on another worker, so a
+            plain function has nowhere to run.
         timeout: How long to wait before giving up, or `None` to wait without a limit (or, in a
             durable run, as long as the engine allows). In process, it also bounds `ask`: an async
             `ask` still running when it elapses is cancelled.
@@ -344,7 +345,7 @@ async def wait_for_external_event(
         ExternalEventError: The timeout elapsed, or the token was resolved with a failure.
         UserError: The wait was requested from inside a durable unit, such as a tool call, or inside a
             durable agent run on an engine that does not support waiting for external events; or, on Azure
-            Durable Task, `ask` isn't a capability's durable operation; or `ask` returned a value that can't
+            Durable Task or Hatchet, `ask` isn't a capability's durable operation; or `ask` returned a value that can't
             be converted to JSON.
     """
     return await _wait_for_external_event(name, ask=ask, timeout=timeout, on_wait=None)
