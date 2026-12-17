@@ -11,18 +11,30 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai.capabilities import CombinedCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnStart
+from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
@@ -995,3 +1007,162 @@ async def test_session_prompt_with_extra_prompts_on_clean_history_screens_all_pa
     assert 'clean third' in screened[1]
     assert 'fourth BLOCK_EXTRA' in screened[1]
     assert len(seen_parts) == 1
+
+
+async def _session_with_pending_deferred(tmp_path: Path, agent: Agent[None, str]) -> Session[None, str]:
+    db_path = tmp_path / 'sessions.db'
+    store = SqliteSessionStore(database=db_path)
+    workspace = str(tmp_path)
+    paused_call = ToolCallPart('danger', {'cmd': 'rm -rf tmp'}, tool_call_id='call-deferred-1')
+    paused_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('initial')]),
+        ModelResponse(parts=[paused_call]),
+    ]
+    summary = ConversationSummary(workspace=workspace, title='paused', outcome='running', run_id='run-1')
+    await store.save(summary=summary, messages=paused_messages)
+    await PendingDeferredStore(database=db_path).save(
+        summary.id,
+        run_id='run-1',
+        requests=DeferredToolRequests(approvals=[paused_call]),
+        messages=paused_messages,
+    )
+    session = Session(agent, deps=None, conversations=store, workspace=tmp_path)
+    await session.resume(summary.id, unattended=True)
+    assert session.pending_deferred is not None
+    return session
+
+
+async def test_batched_prompt_over_pending_deferred_requests_delivers_and_persists_all_entries(
+    tmp_path: Path,
+) -> None:
+    seen_requests: list[ModelRequest] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        last = messages[-1]
+        assert isinstance(last, ModelRequest)
+        seen_requests.append(last)
+        yield 'after deferred batch'
+
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None))
+
+    @agent.tool_plain
+    def danger(cmd: str) -> str:
+        return cmd  # pragma: no cover
+
+    session = await _session_with_pending_deferred(tmp_path, agent)
+    result = await session.prompt('first', extra_prompts=[('second', ()), ('third', ())])
+
+    assert result.output == 'after deferred batch'
+    assert len(seen_requests) == 1
+    assert any(
+        isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-deferred-1' for part in seen_requests[0].parts
+    )
+    assert [part.content for part in seen_requests[0].parts if isinstance(part, UserPromptPart)] == [
+        'first',
+        'second',
+        'third',
+    ]
+    persisted_request = next(
+        m
+        for m in session.messages
+        if isinstance(m, ModelRequest) and any(isinstance(p, UserPromptPart) and p.content == 'first' for p in m.parts)
+    )
+    assert [part.content for part in persisted_request.parts if isinstance(part, UserPromptPart)] == [
+        'first',
+        'second',
+        'third',
+    ]
+
+
+@pytest.mark.parametrize('parallel', [False, True])
+async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_guardrail(
+    tmp_path: Path, parallel: bool
+) -> None:
+    screened: list[str] = []
+    model_called = False
+
+    def guard(prompt: str) -> GuardrailResult:
+        screened.append(prompt)
+        if 'FORBIDDEN_DEFERRED' in prompt:
+            return GuardrailResult.block('blocked deferred batch')
+        return GuardrailResult.allow()  # pragma: no cover
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal model_called
+        model_called = True  # pragma: no cover
+        yield 'should not answer'  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        deps_type=type(None),
+        capabilities=[InputGuardrail(guard=guard, parallel=parallel)],
+    )
+
+    @agent.tool_plain
+    def danger(cmd: str) -> str:
+        return cmd  # pragma: no cover
+
+    session = await _session_with_pending_deferred(tmp_path, agent)
+    result = await session.prompt('first ok', extra_prompts=[('second FORBIDDEN_DEFERRED', ()), ('third ok', ())])
+
+    assert result.output == 'blocked deferred batch'
+    assert len(screened) == 1
+    assert 'first ok' in screened[0]
+    assert 'FORBIDDEN_DEFERRED' in screened[0]
+    assert 'third ok' in screened[0]
+    if not parallel:
+        assert not model_called
+
+
+async def test_session_prompt_with_none_text_and_extra_prompts_delivers_and_screens_all_entries() -> None:
+    screened: list[str] = []
+    seen_parts: list[list[object]] = []
+
+    def guard(prompt: str) -> GuardrailResult:
+        screened.append(prompt)
+        return GuardrailResult.allow()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_parts.append([part.content for part in _last_user_parts(messages)])
+        yield 'received extras'
+
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=[InputGuardrail(guard=guard)])
+    session = Session(agent, deps=None)
+    result = await session.prompt(None, extra_prompts=[('extra-one', ()), ('extra-two', ())])
+
+    assert result.output == 'received extras'
+    assert seen_parts == [['extra-one', 'extra-two']]
+    assert _all_user_contents(session.messages) == ['extra-one', 'extra-two']
+    assert len(screened) == 1
+    assert 'extra-one' in screened[0]
+    assert 'extra-two' in screened[0]
+
+
+async def test_batched_prompt_with_sole_combined_capability_preserves_entries_without_flattening() -> None:
+    class _SoleGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None) -> Workspace | None:
+            return None
+
+    screened: list[str] = []
+    seen_parts: list[list[object]] = []
+
+    def guard(prompt: str) -> GuardrailResult:
+        screened.append(prompt)
+        return GuardrailResult.allow()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_parts.append([part.content for part in _last_user_parts(messages)])
+        yield 'sole ok'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[InputGuardrail(guard=guard)]
+    )
+    session = Session(agent, deps=None, plugins=[_SoleGroup(capabilities=[])])
+    result = await session.prompt('first', extra_prompts=[('second', ())])
+
+    assert result.output == 'sole ok'
+    assert session.reads_peer_input is False
+    assert seen_parts == [[['first', 'second']]]
+    assert len(screened) == 1
+    assert 'first' in screened[0]
+    assert 'second' in screened[0]
