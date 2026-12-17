@@ -141,7 +141,7 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
         # The factory is this capability's code, so what it enqueues is held to this capability's authority. A context
         # already attributed stays as it is: under a `WrapperCapability` the run registers instead of this one, it's
         # the wrapper's, as in the rest of this capability's code.
-        if ctx._capability is None:  # pyright: ignore[reportPrivateUsage]
+        if ctx._own_capability() is None:  # pyright: ignore[reportPrivateUsage]
             ctx = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
         capability = self.capability_func(ctx)
         if inspect.isawaitable(capability):
