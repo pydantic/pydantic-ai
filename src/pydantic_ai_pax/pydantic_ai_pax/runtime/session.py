@@ -1167,8 +1167,9 @@ def workspace_path_authority(
     personal = (
         personal_files_authority(operator_paths, workspace=root, roots=roots, authority=authority) if roots else {}
     )
-    # An untrusted folder needs its untrusted paths only to cap your own files beside it.
-    lowered = _untrusted_entries(untrusted, root) if authority != 'none' or personal else {}
+    # A folder at `'none'` needs its untrusted paths only to cap your own files, so only with `trust`. Its own
+    # entries count too, not just `untrusted`: one may be a link that leads to your files outside the folder.
+    lowered = _untrusted_entries(untrusted, root) if authority != 'none' or roots else {}
     # Each untrusted path caps every way the workspace may read it, as each of your own paths is checked every way.
     caps = [cap for path in lowered for cap in _readings(root / path)]
     granted: dict[str, Authority] = {
