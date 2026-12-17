@@ -947,10 +947,15 @@ estimated tokens, so clears come in large batches; otherwise it leaves the reque
 compaction capability, like a summarizer. With `min_clear_fraction=0.25`, a clear has to bring the
 history down to 75% of its size. It applies only where declining hands the request on: a threshold
 any capability may serve, like a `CompactionThreshold` without a `capability`, or one with
-`fallback=True`. A threshold whose `capability` is this `ClearToolResults` without `fallback`, and a
-request with another reason, like a `/compact` command or a context overflow, clear as without it.
-`Coder` sets `0.25`; its own threshold is scoped to its `ClearToolResults`, so past it `Coder` still
-clears.
+`fallback=True`. With no compaction capability after it, such a request goes unserved. A threshold
+whose `capability` is this `ClearToolResults` without `fallback`, and a request with another reason,
+like a `/compact` command or a context overflow, clear as without it. Past 90% of the serving model's
+context window, measured as `CompactionThreshold` measures it, it never applies: the next request may
+overflow before a later capability compacts, so it clears whatever it can. With a default
+`CompactionThreshold()` at 85%, a small clear hands over between 85% and 90%. When the model's window
+isn't known, it applies at any size. `Coder` sets `0.25`; its own threshold alone is scoped to its
+`ClearToolResults`, so past it `Coder` still clears, but when an open threshold asks at the same time,
+the two requests merge into one any capability may serve, and the fraction applies up to 90%.
 
 ## `WarnNearLimits` thresholds
 

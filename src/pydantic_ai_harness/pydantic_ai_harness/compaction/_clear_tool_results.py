@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 
+from pydantic_ai._context_size import recorded_context_window
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
@@ -21,11 +22,21 @@ from pydantic_ai_harness.compaction._shared import (
     PartPosition,
     ToolPair,
     cleared_count,
+    estimate_context_tokens,
     estimate_token_count,
     iter_tool_pairs,
     rebuild_with_cleared,
     user_turn_starts,
 )
+
+_FRACTION_CEILING = 0.9
+"""Share of the serving model's context window past which `min_clear_fraction` no longer applies.
+
+Declining a threshold's request trusts a later capability to compact, but none may be left: a merged request can be
+open with nothing after `ClearToolResults`, and a summarizer can decline too. This close to the window the next
+request may overflow, and not every provider reports an overflow to compact on, so a clear here clears whatever it
+can. It's above `CompactionThreshold`'s default `0.85`, so past that threshold a small clear still hands over first.
+"""
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
@@ -107,9 +118,14 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
 
     It applies only where declining hands the request on: a threshold's request any capability may serve
     ([`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] is `None`), or one that falls back to
-    the others ([`fallback`][pydantic_ai.capabilities.CompactionRequest.fallback]). A threshold scoped to this
-    capability alone, like `Coder`'s own, and requests with another reason, like a `/compact` command or a context
-    overflow, clear as without it. `None` always clears.
+    the others ([`fallback`][pydantic_ai.capabilities.CompactionRequest.fallback]). With no compaction capability
+    after it, such a request goes unserved. A threshold scoped to this capability alone, like `Coder`'s own, and
+    requests with another reason, like a `/compact` command or a context overflow, clear as without it.
+
+    It never applies once the history is past 90% of the serving model's context window, as
+    `CompactionThreshold` measures both, since the next request may overflow before a later capability compacts:
+    there it clears whatever it can. When the model's window isn't known, it applies at any size. `None` always
+    clears.
     """
 
     tokenizer: Callable[[str], int] | None = None
@@ -157,7 +173,8 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         """Blank old tool results in place, with a note saying how many were cleared. A `focus` is ignored.
 
         Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`, or, for a
-        threshold's request another capability may serve, less than `min_clear_fraction` of the history.
+        threshold's request another capability may serve, less than `min_clear_fraction` of the history while it's
+        under 90% of the model's known context window.
         """
         return await traced_compaction(
             ctx,
@@ -200,6 +217,8 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         # others: one scoped to this capability alone would leave nothing compacting, so it clears as without it.
         hands_over = request.reason == 'threshold' and (request.capabilities is None or request.fallback)
         min_fraction = self.min_clear_fraction if hands_over else None
+        if min_fraction is not None and self._near_window(request):
+            min_fraction = None
         if self.min_clear_tokens is None and min_fraction is None:
             return False
         before = estimate_token_count(request.messages, self.tokenizer)
@@ -207,6 +226,20 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
             return True
         return min_fraction is not None and reclaimed < before * min_fraction
+
+    def _near_window(self, request: CompactionRequest) -> bool:
+        """Whether the history is past `_FRACTION_CEILING` of the serving model's window, when that window is known."""
+        model = request.conversation_request.model
+        # The window and the size as `CompactionThreshold` reads them: a durable request's recorded window first.
+        window = recorded_context_window(request.messages, model.model_name)
+        if window is None:
+            window = model.context_window
+        if window is None:
+            return False
+        size = estimate_context_tokens(
+            request.messages, self.tokenizer, model_request_parameters=request.conversation_request.parameters
+        )
+        return size > window * _FRACTION_CEILING
 
     def _positions(self, pairs: list[ToolPair], start: int) -> tuple[set[PartPosition], set[PartPosition]]:
         """Where the results, and with `clear_tool_inputs` the calls, of *pairs* to clear are: after *start*."""

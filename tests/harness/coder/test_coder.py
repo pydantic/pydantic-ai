@@ -1314,21 +1314,33 @@ async def test_coder_threshold_and_a_users_threshold_both_request(
 @pytest.mark.parametrize(
     ('users_threshold', 'summarizer', 'input_tokens', 'oldest_result', 'handler'),
     [
-        pytest.param(True, True, 60_000, 'found', 'summarizing', id='open-threshold-small-clear-hands-over'),
-        pytest.param(True, True, 60_000, 'found ' * 10_000, 'clear_tool_results', id='open-threshold-large-clear'),
-        pytest.param(False, False, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-alone'),
-        pytest.param(False, True, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-with-summarizer'),
+        pytest.param('tokens', True, 60_000, 'found', 'summarizing', id='open-threshold-small-clear-hands-over'),
+        pytest.param('tokens', True, 60_000, 'found ' * 10_000, 'clear_tool_results', id='open-threshold-large-clear'),
+        pytest.param(None, False, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-alone'),
+        pytest.param(None, True, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-with-summarizer'),
+        pytest.param('tokens', False, 60_000, 'found', None, id='open-threshold-alone-under-ceiling'),
+        pytest.param('tokens', False, 145_000, 'found', None, id='open-threshold-alone-merged-under-ceiling'),
+        pytest.param('tokens', False, 185_000, 'found', 'clear_tool_results', id='open-threshold-alone-past-ceiling'),
+        pytest.param('default', True, 175_000, 'found', 'summarizing', id='default-threshold-under-ceiling'),
+        pytest.param('default', True, 185_000, 'found', 'clear_tool_results', id='default-threshold-past-ceiling'),
     ],
 )
 async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
-    tmp_path: Path, users_threshold: bool, summarizer: bool, input_tokens: int, oldest_result: str, handler: str
+    tmp_path: Path,
+    users_threshold: str | None,
+    summarizer: bool,
+    input_tokens: int,
+    oldest_result: str,
+    handler: str | None,
 ) -> None:
     """Past a threshold any capability may serve, Coder's `ClearToolResults` clears only to free a quarter of the history.
 
     A history held at a threshold leaves only the result that just fell outside the kept pairs to clear, and clearing
     it rewrites the cached prompt for a few hundred tokens: a summarizer next to `Coder` serves that request instead.
-    Coder's own 70% threshold is for its `ClearToolResults` alone, so nothing else would compact if it declined: past
-    it, a small clear still clears, with or without a summarizer.
+    Without one, nothing compacts, until the history passes 90% of the window: there a clear can't wait any longer,
+    so it clears whatever it can, also when Coder's own 70% threshold was merged into the open one. Coder's own
+    threshold alone is for its `ClearToolResults` alone, so nothing else would compact if it declined: past it, a small
+    clear still clears, with or without a summarizer.
     """
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1338,18 +1350,20 @@ async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
         if not any(
             isinstance(part, ToolReturnPart) and part.tool_call_id == 'now' for m in messages for part in m.parts
         ):
-            # 60k is past the 50k threshold below and under Coder's own 70% of 200k; 145k is past Coder's own.
+            # 60k is past the 50k threshold below and under Coder's own 70% of 200k; 145k is past Coder's own; 175k is
+            # past the default 85% threshold; 185k is past the 90% of the window past which a clear never declines.
             return ModelResponse(
                 parts=[ToolCallPart('lookup', {}, tool_call_id='now')], usage=RequestUsage(input_tokens=input_tokens)
             )
         return ModelResponse(parts=[TextPart('done')])
 
     # The summarizer is listed after `Coder`, so it only runs where Coder's `ClearToolResults` declines.
+    thresholds = {None: [], 'tokens': [CompactionThreshold(tokens=50_000)], 'default': [CompactionThreshold()]}
     agent = Agent[object](
-        FunctionModel(respond),
+        FunctionModel(respond, profile=ModelProfile(context_window=200_000)),
         capabilities=[
             LocalWorkspace(tmp_path),
-            *([CompactionThreshold(tokens=50_000)] if users_threshold else []),
+            *thresholds[users_threshold],
             Coder[object](repo_context=False),
             *([SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1)] if summarizer else []),
         ],
@@ -1370,7 +1384,7 @@ async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
     result = await agent.run('go', message_history=earlier)
 
     assert result.output == 'done'
-    assert [record.handler for record in result.compactions] == [handler]
+    assert [record.handler for record in result.compactions] == ([handler] if handler else [])
 
 
 @pytest.mark.parametrize(

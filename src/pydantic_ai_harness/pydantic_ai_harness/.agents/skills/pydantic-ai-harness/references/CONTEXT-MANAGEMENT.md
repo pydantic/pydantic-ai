@@ -192,9 +192,12 @@ whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (
 `min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
 sets) makes a `'threshold'` request that another capability may serve (`request.capabilities is None`, or
 `request.fallback`) clear only when that reclaims a quarter of the history, and otherwise returns `None` so
-the next compaction capability, like a summarizer, compacts instead. A threshold scoped to it alone, like
-`Coder`'s own 70% one, and other reasons clear as without it, so past `Coder`'s own threshold it still
-clears whatever is outside the newest results. Core `search_tools` /
+the next compaction capability, like a summarizer, compacts instead; with none after it, the request goes
+unserved. A threshold scoped to it alone, like `Coder`'s own 70% one, and other reasons clear as without
+it, but `Coder`'s request merged with an open threshold's is open, so the fraction applies there too. Past
+90% of the model's known context window (as `CompactionThreshold` measures it) the fraction never applies
+and it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at
+85%, a small clear hands over between 85% and 90%. With an unknown window it applies at any size. Core `search_tools` /
 `load_capability` returns are never cleared.
 
 ### `DeduplicateFileReads`

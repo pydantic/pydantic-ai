@@ -28,7 +28,7 @@ import pydantic_ai
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
-from pydantic_ai._context_size import mark_context_input_tokens
+from pydantic_ai._context_size import mark_context_input_tokens, mark_context_window
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -3299,6 +3299,37 @@ class TestClearToolResults:
             ),
             capabilities=(cap,),
             fallback=fallback,
+        )
+        result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+        assert (result is not None) == clears
+
+    @pytest.mark.parametrize(
+        ('context_window', 'recorded_window', 'clears'),
+        [
+            pytest.param(None, None, False, id='unknown-window-declines'),
+            pytest.param(100_000, None, False, id='under-ceiling-declines'),
+            pytest.param(1_100, None, True, id='past-ceiling-clears'),
+            pytest.param(100_000, 1_100, True, id='past-recorded-ceiling-clears'),
+        ],
+    )
+    async def test_min_clear_fraction_stops_applying_near_the_window(
+        self, context_window: int | None, recorded_window: int | None, clears: bool
+    ):
+        """Past 90% of the serving model's window a small clear still clears: no later handler may be left in time.
+
+        A window a durable request recorded is read first, as `CompactionThreshold` reads it.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        model = TestModel(profile=ModelProfile(context_window=context_window))
+        call, tool_return = _pair('fn', 'tc1', 'tiny')
+        assert isinstance(call, ModelResponse)
+        mark_context_window(call, model.model_name, recorded_window)
+        request = CompactionRequest(
+            reason='threshold',
+            messages=[_user('x' * 4_000), call, tool_return],
+            conversation_request=CompactionModelRequest(
+                model=model, settings=None, parameters=ModelRequestParameters()
+            ),
         )
         result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
         assert (result is not None) == clears
