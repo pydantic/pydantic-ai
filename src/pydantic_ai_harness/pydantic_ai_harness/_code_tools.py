@@ -330,10 +330,12 @@ def segment_content(content: str | Sequence[UserContent]) -> str | list[UserCont
     """
     if not isinstance(content, NestedCallContent):
         return [content] if isinstance(content, str) else list(content)
-    if not (segments := content.segments):
+    if not content.matches_segments():
         # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
         return content
-    return NestedCallContent([replace(segment, content=segment_content(segment.content)) for segment in segments])
+    return NestedCallContent(
+        [replace(segment, content=segment_content(segment.content)) for segment in content.segments]
+    )
 
 
 def record_nested_call(

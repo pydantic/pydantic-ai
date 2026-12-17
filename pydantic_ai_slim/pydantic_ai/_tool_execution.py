@@ -196,6 +196,11 @@ class NestedCallSegment:
 
     capability_id: str | None
     content: str | Sequence[_messages.UserContent]
+    """The called tool's `ToolReturn.content`.
+
+    A called tool that runs other tools in turn returns its own `NestedCallContent` here, which `owned_segments`
+    recurses into.
+    """
 
 
 class NestedCallContent(list[_messages.UserContent]):
@@ -216,8 +221,8 @@ class NestedCallContent(list[_messages.UserContent]):
 
     @property
     def segments(self) -> tuple[NestedCallSegment, ...]:
-        """Each called tool's content in dispatch order, or none once the items were edited in place."""
-        return self._original if self.matches_segments() else ()
+        """Each called tool's content in dispatch order, as it was before any in-place edit of the items."""
+        return self._original
 
     def matches_segments(self) -> bool:
         """Whether the items are still the segments' content, rather than edited in place, such as by a hook."""
