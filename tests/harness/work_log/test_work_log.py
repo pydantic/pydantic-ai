@@ -1659,6 +1659,11 @@ class TestWorkLogStores:
         with pytest.raises(WorkspaceError, match=r'00000003-0{16}\.json` in the workspace is a symlink'):
             await store.read(workspace, 'log')
         (logs / _name('log') / f'00000003-{"0" * 16}.json').unlink()
+        # A cold append of a key whose entry is a symlink to another log's valid entry is refused, not counted as written.
+        (logs / _name('log') / _entry_name(3, 'k3')).symlink_to(other_entry)
+        with pytest.raises(WorkspaceError, match='is a symlink'):
+            await WorkspaceWorkLogStore().append(workspace, 'log', _record('k3'))
+        (logs / _name('log') / _entry_name(3, 'k3')).unlink()
 
         (logs / _name('log')).rename(tmp_path / 'moved')
         (logs / _name('log')).symlink_to(tmp_path / 'moved')

@@ -297,17 +297,6 @@ def _parse_entry(content: bytes) -> WorkLogEntry | None:
         raise
 
 
-async def _written_seq(workspace: Workspace, directory: _LogDirectory, seqs: dict[str, int], digest: str) -> int | None:
-    """The `seq` of the entry written under `digest`, `None` if there is none or a crash cut its write short."""
-    seq = seqs.get(digest)
-    if seq is None or digest not in directory.unverified:
-        return seq
-    if _parse_entry(await workspace.read_bytes(posixpath.join(directory.path, f'{seq:08d}-{digest}.json'))) is None:
-        return None
-    directory.unverified.discard(digest)
-    return seq
-
-
 @dataclass
 class WorkspaceWorkLogStore:
     """One file per entry in the run's workspace, or in a workspace of its own.
@@ -389,19 +378,18 @@ class WorkspaceWorkLogStore:
                     if (match := _ENTRY_FILE.fullmatch(entry.name)) is not None
                 }
                 directory.unverified = set(seqs)
-            if (seq := await _written_seq(workspace, directory, seqs, digest)) is None:
-                seq = seqs.get(digest) or len(seqs) + 1
-                name = f'{seq:08d}-{digest}.json'
-                path = posixpath.join(directory.path, name)
-                # A symlink planted under the name would carry the write out of the store directory.
-                if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
-                    raise WorkspaceError(
-                        f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.'
-                    )
+            seq = seqs.get(digest)
+            if seq is not None and digest not in directory.unverified:
+                return seq
+            seq = seq or len(seqs) + 1
+            name = f'{seq:08d}-{digest}.json'
+            path = await self._entry_path(workspace, directory, log_id, name)
+            # An entry listed before this store wrote it may have been cut short by a crash, so it's read once.
+            if digest not in seqs or _parse_entry(await workspace.read_bytes(path)) is None:
                 await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
-                directory.unverified.discard(digest)
+            directory.unverified.discard(digest)
             return seq
 
     async def read(
@@ -422,15 +410,23 @@ class WorkspaceWorkLogStore:
         ]
         paths = sorted((seq, path) for seq, path in listed if start <= seq and (stop is None or seq < stop))
         entries: list[WorkLogEntry] = []
-        for _, path in paths:
-            # `read_bytes` follows a symlink planted under an entry's name, which could carry another log's entry.
-            name = posixpath.basename(path)
-            if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
-                raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
+        for _, listed_path in paths:
+            path = await self._entry_path(workspace, directory, log_id, posixpath.basename(listed_path))
             # An entry a crash cut short was never fully written.
             if (entry := _parse_entry(await workspace.read_bytes(path))) is not None:
                 entries.append(entry)
         return entries
+
+    async def _entry_path(self, workspace: Workspace, directory: _LogDirectory, log_id: str, name: str) -> str:
+        """The path of the entry file `name`, refused if it's a symlink.
+
+        A symlink planted under an entry's name could carry a write out of the store directory, or a read to another
+        log's entry.
+        """
+        path = posixpath.join(directory.path, name)
+        if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
+            raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
+        return path
 
     async def _directory(self, workspace: Workspace, log_id: str) -> _LogDirectory:
         """The log's directory in `workspace`, created and checked on first use, then cached.
