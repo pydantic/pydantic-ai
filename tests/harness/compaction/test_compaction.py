@@ -7599,9 +7599,9 @@ class _Cart(TypedDict):
     items: list[_CartItem]
 
 
-def _stated(key: str, value: Callable[[], Any]) -> Capability[Any]:
+def _stated(key: str, value: Callable[[], object]) -> Capability[object]:
     """A `Capability` stating what `value` returns under `key` at `'user'` authority, with `@capability.state`."""
-    capability = Capability[Any]()
+    capability = Capability[object]()
     capability.state(authority='user', key=key)(value)
     return capability
 
