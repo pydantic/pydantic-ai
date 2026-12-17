@@ -124,7 +124,9 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        if isinstance(tool, _WrappedTool):
+        # Only a tool this gate offered past its own skipped wrapper bypasses it: one a nested gate offered goes
+        # through this gate's wrapper like any other tool, so it can still guard or transform the call.
+        if isinstance(tool, _WrappedTool) and tool.source_toolset.key is self.key:
             # Dispatch with the `tool_def` we were handed: a toolset wrapping this one may have changed it since.
             return await tool.source_toolset.call_tool(
                 name, tool_args, ctx, replace(tool.source_tool, tool_def=tool.tool_def)

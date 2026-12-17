@@ -635,6 +635,51 @@ async def test_deferred_wrapper_toolset_hides_a_tool_it_adds_to_the_wrapped_tool
     )
 
 
+@dataclass
+class _DenySecretCallsToolset(WrapperToolset[object]):
+    """Lists every tool, but refuses a call to `secret`."""
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+    ) -> Any:
+        if name == 'secret':
+            raise ModelRetry('Calling `secret` is not allowed.')
+        return await super().call_tool(name, tool_args, ctx, tool)
+
+
+@dataclass
+class _DenySecretCalls(AbstractCapability[object]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return _DenySecretCallsToolset(toolset)
+
+
+async def test_deferred_wrapper_toolset_guards_calls_to_tools_a_nested_skipped_wrapper_offers() -> None:
+    """An outer deferred wrapper's call guard still runs for a tool an inner, skipped relocating wrapper offers.
+
+    Not a VCR test: whether the capabilities are loaded is decided from history, not by the provider, and the
+    stand-in wrappers are what's under test.
+    """
+    seen: list[list[str]] = []
+    calls = [ToolCallPart('secret', {}), ToolCallPart('public', {})]
+    capability = CombinedCapability[object](
+        [_DenySecretCalls(id='deny', defer_loading=True), _RelocateTools(id='relocate', defer_loading=True)]
+    )
+    agent = _agent_with_secret_and_public_tools(capability, calls, seen)
+
+    result = await agent.run('go')
+
+    assert seen == snapshot(
+        [
+            ['load_capability', 'public', 'secret'],
+            ['load_capability', 'public', 'secret'],
+            ['load_capability', 'public', 'secret'],
+        ]
+    )
+    assert _tool_outcomes(result.all_messages()) == snapshot(
+        [('secret', 'Calling `secret` is not allowed.'), ('public', 'Public.')]
+    )
+
+
 def test_toolset_capability_get_toolset():
     """Toolset capability returns its toolset."""
     ts = FunctionToolset()
