@@ -337,7 +337,7 @@ class TestSubAgentsTaskControl:
             ),
             capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
         )
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         reports = task_texts(result.all_messages())
         assert [('slow result' in report, 'fast result' in report) for report in reports] == [
@@ -373,7 +373,7 @@ class TestSubAgentsTaskControl:
             FunctionModel(respond),
             capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
         )
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert result.output == 'Done.'
         reports = task_texts(result.all_messages())
