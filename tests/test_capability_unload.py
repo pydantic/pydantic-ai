@@ -1088,7 +1088,40 @@ async def test_a_revocation_a_history_processor_strips_is_recorded_after_the_wit
     messages = second.all_messages()
     assert code_unloaded_capability_ids(messages) == {'refunds': False}
     assert _records(messages) == [_REVOKE]
+    # The processor strips it again on each step, and it fills the request it was in again, so one request is added
+    # for it, once, and no empty request is left behind.
     assert messages[5].parts == [_REVOKE]
+    assert len(messages) == len(history) + len(second.new_messages()) + 1
+    assert all(message.parts for message in messages)
+
+
+def test_a_revocation_a_history_processor_keeps_stripping_fills_the_request_it_emptied() -> None:
+    """Recorded at the start, the revocation fills the empty request the processor left there on the step before.
+
+    Otherwise each step would add a request ahead of the one the processor emptied, and empty requests would pile up.
+    Not a VCR test: a run can't record a revocation without the load it ended, so this calls the function the
+    processing step calls on a hand-built history, once per step, as the run would.
+    """
+    prompt = ModelRequest(parts=[UserPromptPart('Was I refunded?')])
+    closing, closed = make_text_response('closing'), make_text_response('closed')
+    again = ModelRequest(parts=[UserPromptPart('Again?')])
+    history: list[ModelMessage] = [prompt, closing, ModelRequest(parts=[_REVOKE]), closed, again]
+
+    for _ in range(3):
+        history = keep_revocations_after_processing(
+            history, _without_revocation_parts(history), deferred_ids={'refunds'}
+        )
+
+    # The request the processor emptied of the original record stays as the processor left it, and only it.
+    assert [message.parts for message in history] == [
+        [_REVOKE],
+        prompt.parts,
+        closing.parts,
+        [],
+        closed.parts,
+        again.parts,
+    ]
+    assert code_unloaded_capability_ids(history) == {'refunds': False}
 
 
 async def test_a_revocation_a_history_processor_drops_after_a_providers_compaction_keeps_its_place() -> None:

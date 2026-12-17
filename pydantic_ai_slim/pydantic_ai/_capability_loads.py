@@ -292,32 +292,42 @@ def keep_revocations_after_processing(
     A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
     it outlives a compaction, or the model could load the capability again. The record goes right after the message
     holding the latest compaction part, or else at the start, and in any case after the last load of a revoked
-    capability the processor kept, or the withdrawal of its instructions, as `keep_capability_revocations` places it. Unlike compaction's records, it doesn't
-    skip the requests after a provider's compaction in a response: the processor runs on every request, and the
-    record would go ahead of the new prompt while that is the last message and after it once the model answered,
-    moving the cached prefix. Sending the history merges it into the request after it, tool results first, so it
-    doesn't come between a tool call in that response and its result. A no-op when nothing was dropped, including on
-    its own result, so a processor that keeps dropping it gets it back in the same place on every request.
+    capability the processor kept, or the withdrawal of its instructions, as `keep_capability_revocations` places
+    it. Unlike compaction's records, it doesn't skip the requests after a provider's compaction in a response: the
+    processor runs on every request, and the record would go ahead of the new prompt while that is the last message
+    and after it once the model answered, moving the cached prefix. Sending the history merges it into the request
+    after it, tool results first, so it doesn't come between a tool call in that response and its result.
+
+    Where the processor left an empty request in that place, as one that strips the record from the request it
+    recorded it in before does, the record fills it rather than going ahead of it, so such a processor doesn't leave
+    another empty request behind on every step. It doesn't join a request holding anything else, which would tie the
+    record to what the processor does with that request: one that drops each request holding a revocation would
+    drop that request's load or withdrawal with it. A no-op when nothing was dropped, including on its own result,
+    so a processor that keeps dropping it gets it back in the same place on every request.
     """
     revocations = _lost_revocations(original, processed, deferred_ids=deferred_ids)
     if not revocations:
         return processed
     compaction = latest_compaction_index(processed)
-    return _record_revocations(processed, revocations, index=0 if compaction is None else compaction + 1)
+    return _record_revocations(
+        processed, revocations, index=0 if compaction is None else compaction + 1, fill_empty=True
+    )
 
 
 def _record_revocations(
-    messages: list[ModelMessage], revocations: list[CapabilityLoadDeltaPart], *, index: int
+    messages: list[ModelMessage], revocations: list[CapabilityLoadDeltaPart], *, index: int, fill_empty: bool = False
 ) -> list[ModelMessage]:
     """*messages* with *revocations* recorded at *index*, or later, after the last load or withdrawal of a revoked capability.
 
     When that load or withdrawal is in the last message, the request being sent, which stays last, the records join
-    it after it.
+    it after it. With *fill_empty*, an empty request where they go is filled with them rather than kept ahead of them.
     """
     revoked = {capability_id for part in revocations for capability_id in part.unloaded}
     index = max(index, _after_last_anchor(messages, revoked))
     if index == len(messages) and messages and isinstance(last := messages[-1], ModelRequest):
         return [*messages[:-1], replace(last, parts=[*last.parts, *revocations])]
+    if fill_empty and index < len(messages) and isinstance(empty := messages[index], ModelRequest) and not empty.parts:
+        return [*messages[:index], replace(empty, parts=[*revocations]), *messages[index + 1 :]]
     return [*messages[:index], ModelRequest(parts=[*revocations]), *messages[index:]]
 
 
