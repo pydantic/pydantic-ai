@@ -263,7 +263,7 @@ async def test_every_adapter_sends_the_catalog_on_the_user_channel(case: MapperC
 @pytest.mark.parametrize(
     'tool_name,args_json,error',
     [
-        ('missing', '{}', "The server has no tool 'missing'. Call one of the tools its catalog lists."),
+        ('missing', '{}', "The MCP server has no tool 'missing'. Call one of the tools its catalog lists."),
         ('add', '{"a": 1,', '`args_json` is not valid JSON: Expecting property name enclosed in double quotes'),
         ('add', '[1, 2]', '`args_json` must encode a JSON object.'),
     ],
@@ -1713,7 +1713,7 @@ async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_c
         # Reached once the `RenamedToolset` fix lands; until then, the assertion on `deleted` above fails.
         outcome = ('success', 'deleted the draft')  # pragma: no cover
     else:
-        outcome = ('retried', "The server has no tool 'x_delete'. Call one of the tools its catalog lists.")
+        outcome = ('retried', "The MCP server has no tool 'x_delete'. Call one of the tools its catalog lists.")
     last_return = tool_returns(result.all_messages())[-1]
     assert (last_return.tool_name, last_return.outcome, last_return.content) == ('call_mcp_46b42b42_tool', *outcome)
 
@@ -1805,7 +1805,7 @@ async def test_a_filter_outside_tool_search_code_mode_or_tool_bridge_keeps_its_e
     assert (last_return.tool_name, last_return.outcome, last_return.content) == (
         'call_mcp_46b42b42_tool',
         'retried',
-        "The server has no tool 'delete'. Call one of the tools its catalog lists.",
+        "The MCP server has no tool 'delete'. Call one of the tools its catalog lists.",
     )
 
 

@@ -254,8 +254,9 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         tool_name: str = tool_args['tool_name']
         if tool_name not in group.tools:
             # The namespace stays out of what the model reads in the framework's voice, as in the gate tool's name.
-            holder = f'The {group.wording.source}' if group.wording.author == 'Its author' else group.wording.author
-            raise ModelRetry(f'{holder} has no tool {tool_name!r}. Call one of the tools its catalog lists.')
+            raise ModelRetry(
+                f'The {group.wording.source} has no tool {tool_name!r}. Call one of the tools its catalog lists.'
+            )
         try:
             arguments = json.loads(tool_args['args_json'])
         except ValueError as e:
