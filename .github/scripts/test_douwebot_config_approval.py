@@ -391,7 +391,22 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert 'douwebot-opencode' in publish['needs']
     publish_step = next(step for step in publish['steps'] if step.get('id') == 'publish')
     assert "needs.douwebot-opencode.result == 'success'" in publish_step['if']
-    assert 'needs.douwebot-opencode.outputs.result' in publish_step['env']['REVIEW_RESULT']
+    # The result travels as an artifact: GitHub drops a job output whose value matches any secret.
+    assert 'result' not in review['outputs']
+    assert 'result' not in fallback['outputs']
+    assert publish_step['env']['REVIEW_RESULT_FILE'] == '${{ runner.temp }}/douwebot-result/result.json'
+    uploads = {
+        job_name: next(step for step in job['steps'] if step.get('uses', '').startswith('actions/upload-artifact@'))
+        for job_name, job in (('review', review), ('douwebot-opencode', fallback))
+    }
+    assert uploads['review']['with']['name'] == 'douwebot-review-result'
+    assert uploads['douwebot-opencode']['with']['name'] == 'douwebot-opencode-result'
+    assert all(upload['with']['if-no-files-found'] == 'error' for upload in uploads.values())
+    downloads = [step for step in publish['steps'] if step.get('uses', '').startswith('actions/download-artifact@')]
+    assert len(downloads) == 2
+    for download in downloads:
+        assert "'douwebot-opencode-result' || 'douwebot-review-result'" in download['with']['name']
+        assert download['with']['path'] == '${{ runner.temp }}/douwebot-result'
     assert (
         publish_step['env']['REVIEW_ENGINE']
         == "${{ needs.review.outputs.fallback != 'true' && 'claude' || needs.douwebot-opencode.outputs.engine }}"
