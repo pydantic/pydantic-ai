@@ -309,14 +309,20 @@ class TestToolBudgets:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(_scripted([_search('a')], [_search('b')]), ToolBudgets(total=1))
+        agent = _agent(_scripted([_search('a')], [_search('b')]), ToolBudgets(total=1, id='budgets'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Research it')
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'tool call refused']
         assert dict(span.attributes or {}) == snapshot(
-            {'tool_budgets.reason': 'total', 'tool_budgets.tool_name': 'search'}
+            {
+                'pydantic_ai.tool_budgets.reason': 'total',
+                'gen_ai.tool.name': 'search',
+                'gen_ai.tool.call.id': 'search-b',
+                'pydantic_ai.capability.id': 'budgets',
+                'pydantic_ai.capability.namespace': 'tool_budgets',
+            }
         )
 
     @pytest.mark.parametrize(

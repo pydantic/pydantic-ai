@@ -10,7 +10,6 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, ClassVar, Literal, NamedTuple, NotRequired, Protocol, cast, runtime_checkable
 
-from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
@@ -259,6 +258,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     any `'ask'`, so approving a call never runs one a rule denies. A call held by a managed rule or by `max_mode`
     is `person_only`, like a protected change.
     """
+
+    telemetry_namespace = 'permissions'
 
     mode: PermissionMode | Callable[[RunContext[AgentDepsT]], PermissionMode] = 'full'
     """The permission mode, or a function returning it for a run, which must be deterministic in a durable run."""
@@ -754,15 +755,15 @@ def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
 
 
 def _trace(ctx: RunContext[AgentDepsT], mode: PermissionMode, decision: _Decision) -> None:
-    """Record the decision on the open `execute_tool` span; the reason only with `trace_include_content`."""
-    span = get_current_span()
-    if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
-        return
-    span.set_attributes(
-        {'permissions.decision': decision.verdict, 'permissions.source': decision.source, 'permissions.mode': mode}
+    """Record the decision on the call's `execute_tool` span; the reason only with `trace_include_content`."""
+    ctx.instrumentation.annotate_tool_call(
+        {
+            'pydantic_ai.permissions.decision': decision.verdict,
+            'pydantic_ai.permissions.source': decision.source,
+            'pydantic_ai.permissions.mode': mode,
+        },
+        content=None if decision.reason is None else {'pydantic_ai.permissions.reason': decision.reason},
     )
-    if decision.reason is not None and ctx.trace_include_content:
-        span.set_attribute('permissions.reason', decision.reason)
 
 
 def _nests_tool_return(result: object) -> bool:
