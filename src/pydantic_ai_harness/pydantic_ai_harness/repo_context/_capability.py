@@ -670,16 +670,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Enqueue nested context after an authorized filesystem traversal, write or edit."""
         if not self.nested_traversal:
             return
-        working_dir = await self._working_dir(ctx.workspace)
         path = Path(await ctx.workspace.resolve(event.path, base=event.root_dir))
         directory = path if isinstance(event, DirectoryListedEvent) else path.parent
         # Only a full write shows the model a whole file: a read can return a window of it, and an edit changes part.
         full_write = isinstance(event, FileWrittenEvent) and not isinstance(event, FileEditedEvent)
         written_file = path if full_write else None
-        try:
-            directory.relative_to(working_dir)
-        except ValueError:
-            return
         await self._enqueue_context(ctx, directory, written_file=written_file)
 
     async def _enqueue_context(
@@ -694,6 +689,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         Files are enqueued shallowest first, so the most specific file is the latest one the model reads.
         """
         working_dir = await self._working_dir(ctx.workspace)
+        if not directory.is_relative_to(working_dir):
+            return
         real_working_dir: Path | None = None
         in_history = self._sync_surfaced_dirs(ctx.messages)
         for current in self._chain_until_excluded(directory, working_dir):
@@ -741,10 +738,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return 'stop' if self._nested_excluded(real, real_working_dir) else 'surface'
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
-        try:
-            parts = directory.relative_to(working_dir).parts
-        except ValueError:
-            return False
+        parts = directory.relative_to(working_dir).parts
         return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude)
 
     async def _enqueue_directory(

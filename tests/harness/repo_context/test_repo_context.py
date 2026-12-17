@@ -1996,9 +1996,15 @@ class TestNestedTraversal:
             'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path)
         )
 
-    async def test_customized_sniff_skips_a_context_file_outside_the_workspace(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('alias_inside', [False, True])
+    async def test_customized_sniff_skips_a_context_file_outside_the_workspace(
+        self, tmp_path: Path, alias_inside: bool
+    ) -> None:
         workspace = tmp_path / 'workspace'
         workspace.mkdir()
+        if alias_inside:
+            (workspace / 'nested').mkdir()
+            (tmp_path / 'outside').symlink_to(workspace / 'nested', target_is_directory=True)
         outside = _write(tmp_path / 'outside' / 'AGENTS.md', 'OUTSIDE BODY')
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
