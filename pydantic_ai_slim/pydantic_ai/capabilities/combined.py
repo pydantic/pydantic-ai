@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
+import anyio
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
@@ -50,6 +51,7 @@ from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -750,6 +752,55 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 await capability.before_run(cap_ctx)
+
+    # --- Activation lifecycle hooks ---
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Activate each active child that isn't yet, in dispatch order, recording it in the run's activation record.
+
+        If a child's `on_activate` raises, the children this call activated before it are deactivated again, so
+        a failed activation leaves nothing of it behind.
+        """
+        await self._activate(ctx)
+
+    async def _activate(self, ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
+        """Do what `on_activate` does, returning the children this call activated, in order."""
+        activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+        newly_activated: list[AbstractCapability[AgentDepsT]] = []
+        try:
+            for capability in self._dispatch:
+                if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                    continue
+                if id(capability) in activated:
+                    # Already active, but a combination it passes `on_activate` straight on to, like a per-step
+                    # `DynamicCapability`'s, can hold a deferred capability loaded since: activate that one now.
+                    if (inner := _activation_combination(capability)) is not None:
+                        newly_activated.extend(await inner._activate(cap_ctx))
+                    continue
+                await capability.on_activate(cap_ctx)
+                activated[id(capability)] = capability
+                newly_activated.append(capability)
+        except BaseException as error:
+            rollback_errors = await _roll_back_failed_activation(newly_activated, ctx, error)
+            if rollback_errors and isinstance(error, Exception):
+                raise ExceptionGroup(
+                    '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
+                ) from None
+            raise
+        return newly_activated
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Deactivate every child the run activated, in reverse order of activation, then raise what failed.
+
+        A failing `on_deactivate` doesn't stop the others: its exception is raised once all of them ran, with
+        several raised together as an `ExceptionGroup`.
+        """
+        activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+        mine = {id(capability) for capability in self._dispatch}
+        errors = await _deactivate_in_order(
+            [capability for key, capability in reversed(activated.items()) if key in mine], ctx
+        )
+        raise_deactivation_errors(errors)
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         for capability in self._dispatch:
@@ -1609,6 +1660,81 @@ def _settings_entry(
 
         return attributed_settings
     return cap_settings
+
+
+def _activation_combination(capability: AbstractCapability[AgentDepsT]) -> CombinedCapability[AgentDepsT] | None:
+    """The combination that `capability`'s `on_activate` only passes on to, through wrappers that don't override it.
+
+    Activating that combination again activates only what in it isn't active yet, so it's safe for a recorded one.
+    """
+    while isinstance(capability, WrapperCapability) and type(capability).on_activate is WrapperCapability.on_activate:
+        capability = capability.wrapped
+    return capability if isinstance(capability, CombinedCapability) else None
+
+
+def _dispatch_tree(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
+    """`capability` and every capability it dispatches its hooks to, through wrappers and combinations."""
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _dispatch_tree(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability._dispatch:  # pyright: ignore[reportPrivateUsage]
+            yield from _dispatch_tree(child)
+
+
+async def deactivate_departed(ctx: RunContext[AgentDepsT]) -> None:
+    """Deactivate each activated capability the run no longer has, as a per-step `DynamicCapability` drops one.
+
+    In reverse order of activation and shielded from cancellation, each dropped from the run's activation record, so
+    loading it again activates it again. Every one is deactivated, and what their `on_deactivate` raised is raised
+    afterwards, as at the end of the run.
+    """
+    activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    root = ctx.root_capability
+    assert root is not None, 'a run step has its root capability'
+    present = {id(capability) for capability in _dispatch_tree(root)}
+    departed = [capability for key, capability in reversed(activated.items()) if key not in present]
+    errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        errors = await _deactivate_in_order(departed, ctx)
+    raise_deactivation_errors(errors)
+
+
+async def _roll_back_failed_activation(
+    newly_activated: list[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT], error: BaseException
+) -> list[Exception]:
+    """Deactivate what an activation that raised `error` had activated, returning what their `on_deactivate` raised.
+
+    Also on a cancellation, shielded so the cancellation can't skip it. Not when a durable engine suspends the run,
+    which isn't over: the resumed run deactivates them at its end.
+    """
+    errors: list[Exception] = []
+    if not suspends_run(ctx, error):
+        with anyio.CancelScope(shield=True):
+            errors = await _deactivate_in_order(reversed(newly_activated), ctx)
+    return errors
+
+
+async def _deactivate_in_order(
+    capabilities: Iterable[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT]
+) -> list[Exception]:
+    """Deactivate `capabilities` in the order given, dropping each from the run's activation record first.
+
+    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped. The error a
+    durable engine suspends the run with is raised at once, unwrapped, as `suspends_run` says.
+    """
+    errors: list[Exception] = []
+    for capability in list(capabilities):
+        # An earlier wrapper may already have deactivated this child through its group.
+        if ctx._activated_capabilities.pop(id(capability), None) is None:  # pyright: ignore[reportPrivateUsage]
+            continue
+        try:
+            await capability.on_deactivate(_ctx_for_cap(capability, ctx))
+        except Exception as error:
+            if suspends_run(ctx, error):
+                raise
+            errors.append(error)
+    return errors
 
 
 def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
