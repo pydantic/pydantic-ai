@@ -9,10 +9,12 @@ from unittest.mock import patch
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
+from pydantic_core import to_json
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, ModelRetry
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -23,9 +25,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
@@ -239,3 +243,101 @@ async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None
 
     assert compact.call_args is not None
     assert compact.call_args.kwargs['capabilities'] == [group]
+
+
+class _AnsweredBy(AbstractCapability[None]):
+    """Mark each response as from `provider`, as a real OpenAI or Anthropic model would."""
+
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        response.provider_name = self.provider
+        return response
+
+
+@pytest.mark.usefixtures('small_limit')
+@pytest.mark.parametrize('provider', ['openai', 'openai-codex', 'anthropic'])
+async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) -> None:
+    """Not a VCR test: an oversized call would make an unwieldy cassette; `responses` records every replayed call's size.
+
+    Pax refuses only an OpenAI or Codex call; Anthropic's runs as sent.
+    """
+    limit = LIMIT
+    reported = LIMIT * 3 + 1
+    ran: list[int] = []
+    replayed: list[int] = []
+    wrapper = len('{"code":""}')
+
+    async def run_code(code: str) -> str:
+        ran.append(len(code))
+        return 'done'
+
+    async def responses(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        replayed.extend(
+            len(part.args_as_json_str())
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolCallPart)
+        )
+        calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if calls < 2:
+            size = reported if calls == 0 else limit
+            arguments = to_json({'code': 'x' * (size - wrapper)}).decode()
+            assert len(arguments) == size
+            yield {0: DeltaToolCall(name='run_code', json_args=arguments, tool_call_id=f'call_{calls + 1}')}
+        else:
+            yield 'continuing'
+
+    agent = Agent(
+        FunctionModel(stream_function=responses),
+        deps_type=type(None),
+        tools=[run_code],
+        capabilities=[_AnsweredBy(provider)],
+    )
+    session = Session(agent, deps=None)
+
+    result = await session.prompt('run it')
+
+    assert result.output == 'continuing'
+    retried = [
+        (part.tool_call_id, part.content)
+        for message in session.messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    # Either way, an oversized call is replayed clamped and the one at the limit in full.
+    assert replayed == snapshot([4067, 4067, 10000])
+    if provider == 'anthropic':
+        assert (ran, retried) == ([reported - wrapper, limit - wrapper], [])
+        return
+    assert ran == [limit - wrapper]
+    assert retried == snapshot(
+        [
+            (
+                'call_1',
+                'Tool call call_1 was not run: its arguments are 30,001 characters, over the 10,000-character limit. Split the work into smaller calls, each under the limit.',
+            )
+        ]
+    )
+
+
+async def test_an_oversized_call_from_run_code_still_runs() -> None:
+    """Not a VCR test: a call made inside `run_code` is in no model response, so no recorded exchange carries it."""
+    clamp = ClampOversizedParts[None](max_part_chars=10)
+    args = {'content': 'x' * 20}
+    sent = ToolCallPart('write_file', args, tool_call_id='call_1')
+    nested = ToolCallPart('write_file', args, tool_call_id='call_1')
+    ctx = RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        messages=[ModelResponse(parts=[sent], provider_name='openai')],
+    )
+    tool_def = ToolDefinition(name='write_file')
+
+    assert await clamp.before_tool_validate(ctx, call=nested, tool_def=tool_def, args=args) == args
+    with pytest.raises(ModelRetry, match='over the 10-character limit'):
+        await clamp.before_tool_validate(ctx, call=sent, tool_def=tool_def, args=args)

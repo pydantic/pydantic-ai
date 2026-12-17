@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, replace
-from typing import TYPE_CHECKING
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import KW_ONLY, dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 from pydantic import JsonValue
 from pydantic_core import to_json
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -17,11 +19,13 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
 )
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
 
 if TYPE_CHECKING:
+    from pydantic_ai.capabilities import RawToolArgs
     from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 
 _CLAMP_MARKER = '\n[clamped: removed {removed} of {original} characters]\n'
 """Inserted between the head and tail slices of a clamped part. `{removed}` and `{original}`
@@ -57,6 +61,11 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
       args' shape, with each long string in them clamped, so it survives the
       `ModelMessagesTypeAdapter` round-trip that persistence relies on; one that would still be
       oversized is left as it is.
+
+    Clamping only shortens the history copy of a call that already ran. A provider that rejects any string over a
+    fixed length (OpenAI's is 1,048,576 characters) would still fail the request, and asking the model to redo the
+    work in smaller calls could repeat the call's side effects. List such providers in `refuse_oversized_calls_from`
+    to refuse their new oversized calls before they run instead: the model is asked to split the work.
 
     Request-side parts (user prompts, tool returns, system prompts) are out of scope: user
     input should not be silently rewritten, and oversized tool *returns* are the job of
@@ -107,6 +116,15 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     clamp_tool_call_args: bool = True
     """When `True`, also clamp oversized `ToolCallPart` args, not just response text."""
 
+    refuse_oversized_calls_from: frozenset[str] = field(default_factory=frozenset[str])
+    """Provider names (`ModelResponse.provider_name`) whose new tool calls with arguments over `max_part_chars` are
+    refused before they run, with a retry asking the model to split the work.
+
+    Only calls in the latest model response are refused: a call made from inside `run_code` never reaches a
+    provider. Nor is a `run_code` call whose first statements eager execution already ran: it runs whole, and only
+    its history copy is clamped. Requires `max_part_chars`.
+    """
+
     tokenizer: Callable[[str], int] | None = None
     """Optional tokenizer for accurate token counting.
 
@@ -126,6 +144,8 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             raise ValueError('keep_head_chars must be non-negative.')
         if self.keep_tail_chars < 0:
             raise ValueError('keep_tail_chars must be non-negative.')
+        if self.refuse_oversized_calls_from and self.max_part_chars is None:
+            raise ValueError('refuse_oversized_calls_from requires max_part_chars.')
 
     def _is_oversized(self, text: str) -> bool:
         if self.max_part_chars is not None and len(text) > self.max_part_chars:
@@ -195,6 +215,21 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return None if args is None else replace(part, args=args, id=None)
         return None
 
+    async def before_tool_validate(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        """Refuse a new call from a `refuse_oversized_calls_from` provider whose arguments are over `max_part_chars`."""
+        limit = self.max_part_chars
+        if limit is None or not _from_provider(ctx.messages, call, self.refuse_oversized_calls_from):
+            return args
+        size = len(call.args_as_json_str())
+        if size <= limit or _started_eagerly(ctx, call):
+            return args
+        raise ModelRetry(
+            f'Tool call {call.tool_call_id} was not run: its arguments are {size:,} characters, over the '
+            f'{limit:,}-character limit. Split the work into smaller calls, each under the limit.'
+        )
+
     async def compact(
         self,
         messages: list[ModelMessage],
@@ -246,3 +281,25 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return request_context
         # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
         return replace(request_context, messages=compacted)
+
+
+def _from_provider(messages: Sequence[ModelMessage], call: ToolCallPart, providers: frozenset[str]) -> bool:
+    """Whether `call` is in the latest model response, and that response came from one of `providers`."""
+    if not providers:
+        return False
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response is not None and response.provider_name in providers and any(part is call for part in response.parts)
+
+
+def _started_eagerly(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+    """Whether eager `CodeMode` execution already began running `call` while its arguments streamed."""
+    # Not imported: `code_mode` needs the optional `pydantic-monty`, and without it loaded no eager toolset exists.
+    eager = sys.modules.get('pydantic_ai_harness.code_mode._eager')
+    tools = ctx.tool_manager.tools if ctx.tool_manager is not None else None
+    tool = tools.get(call.tool_name) if eager is not None and tools else None
+    if eager is None or tool is None:
+        return False
+    eager_toolset: type[EagerCodeModeToolset[Any]] = eager.EagerCodeModeToolset
+    # `CodeMode` provides `run_code` from its own toolset, as `CodeModeToolset.from_run_context` relies on.
+    toolset = tool.toolset
+    return isinstance(toolset, eager_toolset) and toolset.execution.started(call.tool_call_id)

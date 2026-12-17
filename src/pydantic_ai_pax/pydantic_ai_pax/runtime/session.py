@@ -333,9 +333,14 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
 
     A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
+    A new tool call from OpenAI or Codex with longer arguments isn't run: the model is asked to split it.
     """
 
     max_part_chars: int | None = 1_048_576
+    refuse_oversized_calls_from: frozenset[str] = field(default_factory=lambda: frozenset({'openai', 'openai-codex'}))
+    """OpenAI documents no such limit; both its APIs answer a longer tool-call argument with a 400, as reported in
+    #18336: "string too long. Expected a string with maximum length 1048576", code `string_above_max_length`, on
+    `input[N].arguments` (Responses) and `messages[N].tool_calls[0].function.arguments` (Chat Completions)."""
 
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""

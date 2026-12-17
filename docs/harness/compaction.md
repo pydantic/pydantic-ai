@@ -387,6 +387,20 @@ It clamps two kinds of part in each `ModelResponse`:
 - **Response text** (`TextPart`): the critical case, a runaway text part.
 - **Tool-call args** (`ToolCallPart`), when `clamp_tool_call_args=True` (the default), such as a runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid function arguments; the call already executed, so only the history copy shrinks. Set `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`, `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when persisted history is restored (for example a `StepPersistence` resume), which the `_clamped` object would fail: each long string in them is clamped. Args that aren't a JSON object, such as a call cut off mid-stream, are cut as one raw string, and valid args that would still be oversized are left as they are.
 
+To refuse oversized calls instead, list in `refuse_oversized_calls_from` the providers (by `ModelResponse.provider_name`) that reject any string over a fixed length: OpenAI's Chat Completions and Responses APIs answer a tool-call argument over 1,048,576 characters with a 400 `string_above_max_length`. A new call from a listed provider whose arguments pass `max_part_chars` isn't run; the model is asked to split the work into smaller calls. Clamping a call that already ran would not help there: the model would redo the work in one more oversized call. It is off by default and needs `max_part_chars`. A call made inside `run_code` never reaches the provider, so it is never refused, and neither is a `run_code` call that [eager execution](code-mode.md) already started running while it streamed: it runs whole, and only its history copy is clamped.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness.compaction import ClampOversizedMessages
+
+agent = Agent(
+    'openai:gpt-5.2',
+    capabilities=[
+        ClampOversizedMessages(max_part_chars=1_048_576, refuse_oversized_calls_from=frozenset({'openai'})),
+    ],
+)
+```
+
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input should not be rewritten, and oversized tool returns are for [`ToolOutputLimits`](tool-output-limits.md), which reduces a return when the tool produces it. `ClearToolResults` keeps the newest `keep_pairs` results intact, and with `keep_pairs=0` blanks a fresh return rather than shrinking it.
 
 It clamps before every request on its own per-part trigger, not when compaction is requested, so register it on the agent next to the compaction capabilities rather than as a tier:

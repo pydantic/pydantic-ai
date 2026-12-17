@@ -343,6 +343,11 @@ class EagerCoordinator(Generic[AgentDepsT]):
         await call.pump.wait()
         return call.pump.state == 'succeeded'
 
+    def started(self, tool_call_id: str) -> bool:
+        """Whether a statement of the streamed call `tool_call_id` was handed to the REPL to run."""
+        call = self.calls.get(tool_call_id)
+        return call is not None and call.pumps_started > 0
+
     async def discard(self, call: StreamedCodeCall) -> None:
         call.queue.clear()
         if call.pump is not None:

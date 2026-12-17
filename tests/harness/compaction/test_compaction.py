@@ -3765,6 +3765,10 @@ class TestClampOversizedMessages:
         with pytest.raises(ValueError, match='keep_tail_chars must be non-negative'):
             ClampOversizedMessages(max_part_chars=10, keep_tail_chars=-1)
 
+    def test_validation_refusal_needs_max_part_chars(self):
+        with pytest.raises(ValueError, match='refuse_oversized_calls_from requires max_part_chars'):
+            ClampOversizedMessages(max_part_tokens=10, refuse_oversized_calls_from=frozenset({'openai'}))
+
     async def test_clamps_oversized_response_text(self):
         text = 'H' * 50 + ' ' * 5_000 + 'T' * 50
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)

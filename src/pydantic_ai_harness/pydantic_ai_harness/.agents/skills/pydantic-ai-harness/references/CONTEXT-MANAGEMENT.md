@@ -298,10 +298,12 @@ step. Failures, `not_smaller` and the `request_limit` decline work as on `Summar
 
 ### `ClampOversizedMessages`
 
-`ClampOversizedMessages(*, max_part_tokens=None, max_part_chars=None, keep_head_chars=2_000, keep_tail_chars=2_000, clamp_tool_call_args=True, tokenizer=None)`:
+`ClampOversizedMessages(*, max_part_tokens=None, max_part_chars=None, keep_head_chars=2_000, keep_tail_chars=2_000, clamp_tool_call_args=True, refuse_oversized_calls_from=frozenset(), tokenizer=None)`:
 head/tail-truncates one oversized `TextPart` or `ToolCallPart` args in a `ModelResponse`. Needs
 one of the two `max_part_*`. Keep head + tail well below the threshold. Never touches tool
-returns or user prompts.
+returns or user prompts. `refuse_oversized_calls_from` (provider names, needs `max_part_chars`)
+refuses a new call from those providers with args over `max_part_chars` before it runs, asking
+the model to split it; never a call inside `run_code` or one eager Code Mode already started.
 
 ### `FallbackCompaction`
 
