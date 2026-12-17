@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import anyio
@@ -47,6 +48,19 @@ class Counting:
         self.store = SqliteStepStore(
             database=db, media_store=self.media, media_threshold_bytes=1, max_snapshots_per_run=max_snapshots_per_run
         )
+
+
+class Mirrored(SqliteStepStore):
+    """A `SqliteStepStore` that also hands a copy of each snapshot, as it's saved, to `mirror`.
+
+    `mirror` gets no incremental save hint, so it serializes every history in full, independently of this store.
+    """
+
+    mirror: SqliteStepStore
+
+    async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+        await self.mirror.save_snapshot(replace(snapshot, messages=deepcopy(snapshot.messages)))
+        await super().save_snapshot(snapshot)
 
 
 def _rows(db: Path) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
@@ -95,7 +109,8 @@ class TestIncrementalSnapshots:
         assert latest.messages == result.all_messages()
 
     async def test_stored_rows_match_a_store_that_serializes_everything(self, tmp_path: Path) -> None:
-        incremental = SqliteStepStore(database=tmp_path / 'incremental.db')
+        incremental = Mirrored(database=tmp_path / 'incremental.db')
+        full = incremental.mirror = SqliteStepStore(database=tmp_path / 'full.db')
         agent = Agent(
             FunctionModel(lookup_twice),
             deps_type=type(None),
@@ -106,14 +121,12 @@ class TestIncrementalSnapshots:
         def lookup(q: str) -> str:
             return q
 
-        await agent.run('start')
+        result = await agent.run('start')
         snapshots = await incremental.list_snapshots(run_id='r1')
-        assert len(snapshots) == 3
-        full = SqliteStepStore(database=tmp_path / 'full.db')
-        for snapshot in snapshots:
-            # `save_snapshot` serializes the whole history.
-            await full.save_snapshot(snapshot)
-        assert await full.list_snapshots(run_id='r1') == snapshots
+        assert [len(snapshot.messages) for snapshot in snapshots] == [3, 5, 6]
+        assert snapshots[-1].messages == result.all_messages()
+        # Every history read back from the deltas matches the one saved in full when the step ran.
+        assert snapshots == await full.list_snapshots(run_id='r1')
         incremental_refs, incremental_stored = _rows(tmp_path / 'incremental.db')
         full_refs, full_stored = _rows(tmp_path / 'full.db')
         assert incremental_stored == full_stored
@@ -124,12 +137,16 @@ class TestIncrementalSnapshots:
     async def test_incremental_saves_deduplicate_long_instructions_outside_media_store(self, tmp_path: Path) -> None:
         instructions = 'Follow the rules. ' * 500
         inc_db = tmp_path / 'incremental.db'
-        counting = Counting(inc_db)
+        full_db = tmp_path / 'full.db'
+        media = CountingMediaStore(database=tmp_path / 'media.db')
+        incremental = Mirrored(database=inc_db, media_store=media, media_threshold_bytes=1)
+        full_media = CountingMediaStore(database=tmp_path / 'full.media.db')
+        full = incremental.mirror = SqliteStepStore(database=full_db, media_store=full_media, media_threshold_bytes=1)
         agent = Agent(
             FunctionModel(lookup_twice),
             deps_type=type(None),
             instructions=instructions,
-            capabilities=[StepPersistence(store=counting.store, run_id='r1')],
+            capabilities=[StepPersistence(store=incremental, run_id='r1')],
         )
 
         @agent.tool_plain
@@ -138,15 +155,12 @@ class TestIncrementalSnapshots:
 
         result = await agent.run('start')
         # Only the 6 text parts went to the media store; instructions stayed in `snapshot_instructions`.
-        assert counting.media.puts == 6
-        snapshots = await counting.store.list_snapshots(run_id='r1')
-        assert len(snapshots) == 3
+        assert (media.puts, full_media.puts) == (6, 2 + 3 + 4)
+        snapshots = await incremental.list_snapshots(run_id='r1')
+        assert [len(snapshot.messages) for snapshot in snapshots] == [3, 5, 6]
         assert snapshots[-1].messages == result.all_messages()
-
-        full_db = tmp_path / 'full.db'
-        full = SqliteStepStore(database=full_db, media_store=counting.media, media_threshold_bytes=1)
-        for snapshot in snapshots:
-            await full.save_snapshot(snapshot)
+        assert snapshots == await full.list_snapshots(run_id='r1')
+        # The deltas reference the same stored messages, though fewer times, as the full saves.
         assert _rows(inc_db)[1] == _rows(full_db)[1]
         with closing(sqlite3.connect(inc_db)) as conn:
             assert conn.execute('SELECT COUNT(*) FROM snapshot_instructions').fetchone()[0] == 1
