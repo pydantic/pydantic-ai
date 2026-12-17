@@ -345,12 +345,12 @@ def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     for tool in group.tools.values():
         authority = _lower_authority(authority, tool.tool_def.description_authority)
     # The gate tool's name lets the model match this catalog to its gate; the namespace is data here, never in a
-    # definition.
+    # definition. Sorted by name, so a server that lists the same tools in another order doesn't restate its catalog.
     catalog = json.dumps(
         {
             'gate_tool': group.tool_name,
             group.wording.catalog_key: group.name,
-            'tools': [_catalog_entry(tool.tool_def) for tool in group.tools.values()],
+            'tools': [_catalog_entry(group.tools[name].tool_def) for name in sorted(group.tools)],
         },
         ensure_ascii=False,
     )

@@ -831,10 +831,11 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
         for part in statements(result.all_messages())
         if isinstance(part, InstructionDeltaPart)
     }
+    # Each catalog lists the tools by name, not in the order the server lists them.
     assert {key: [tool['name'] for tool in catalog['tools']] for key, catalog in catalogs.items()} == snapshot(
         {
             'capability:docs.example.com': ['add'],
-            'capability:other': ['wiki_add', 'wiki_subtract', 'wiki_negate'],
+            'capability:other': ['wiki_add', 'wiki_negate', 'wiki_subtract'],
             'capability:both': ['kept_add'],
         }
     )
