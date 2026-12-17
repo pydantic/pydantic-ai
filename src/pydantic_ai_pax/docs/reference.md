@@ -4903,9 +4903,13 @@ On Windows, the agent's workspace is a `WindowsWorkspace` on the launch director
 in PowerShell; Pax does not provide repository context or skills there yet.
 `coder` clears old tool results as the context fills, and exposes Harness
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
-scoped to the current conversation and earlier unarchived saved sessions in the same repository
-(including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+over the current conversation and every earlier unarchived saved session, so the model can recall
+turns compaction dropped or prior decisions from any repository. It searches a full-text index in
+`sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
+the first build can take many minutes, and until it finishes, search covers the
+current conversation and the saved sessions in the same repository (including verified linked and
+removed worktrees) or directory outside Git. A build that is cut short, by quitting for example,
+resumes where it stopped the next time Pax starts. While **Conversation
 search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.

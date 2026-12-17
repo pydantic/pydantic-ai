@@ -1,25 +1,51 @@
-"""Repo-scoped session recall for `CoderPlugin` over Harness `ConversationSearch`."""
+"""Session recall for `CoderPlugin` over Harness `ConversationSearch`.
+
+Every saved session through the step store's search index, and this repository's by scanning until it is built.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import asyncio
+import logging
+import sys
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import anyio
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability, Capability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
+    HistoryMatch,
+    HistoryMatches,
+    HistorySource,
     SnapshotHistorySource,
     SnapshotStore,
+    SqliteIndexedHistorySource,
 )
-from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
-from pydantic_ai_harness.step_persistence import RunRecord
+from pydantic_ai_harness.conversation_search._source import (
+    delta_keys,
+    inherited_count,
+    part_hashes,
+    without_compaction_artifacts,
+)
+from pydantic_ai_harness.conversation_search._toolset import (
+    DEFAULT_BM25_B,
+    DEFAULT_BM25_K1,
+    DEFAULT_MAX_SCANNED_MESSAGES,
+    newest_sections,
+    rank_windows,
+)
+from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
 from pydantic_ai_pax.runtime.imported_sessions import held_with
+from pydantic_ai_pax.runtime.session import SessionStepStore
 from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
 
 _SCAN_LIMIT = 5000
@@ -39,11 +65,22 @@ _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
 _StepRunSpec = tuple[bool, _ConvCacheKey | None]
 
+_INDEX_RETRY_SECONDS = 60.0
+"""How long a process waits before building the search index again after a failure, or while another builds it."""
+
+_INDEX_OVERFETCH = 3
+"""How many times `limit` matches to ask the index for when some conversations are filtered out after ranking."""
+
+_WARMUP_QUERY = 'index'
+"""Any word: a search with `limit=0` only brings the index up to date."""
+
+_logger = logging.getLogger(__name__)
+
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
-    '(including messages dropped by context compaction) and earlier saved sessions in this '
-    'repository and its worktrees. Reach for it when the current context lacks a prior '
-    'decision, failed attempt, file path, or detail.'
+    '(including messages dropped by context compaction) and earlier saved sessions: all of them '
+    'once its search index is built, and until then those in this repository and its worktrees. '
+    'Reach for it when the current context lacks a prior decision, failed attempt, file path, or detail.'
 )
 
 
@@ -325,23 +362,251 @@ def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list
     return sum(len(entry[1]) for entry in cache.values()) + len(messages) <= _CACHE_MAX_MESSAGES
 
 
+class SearchIndex:
+    """The FTS5 search index in a `sessions.db`, which one background task per process brings up to date.
+
+    Building it reads every stored message once, which takes minutes on a large database, so searches scan their
+    fallback until it is `ready`. The index commits each run as it goes, so a build that is cut short resumes, and a
+    lock file beside the database lets one Pax process build it while the others wait for it.
+    """
+
+    def __init__(self, database: Path) -> None:
+        self.database = database
+        # A plain store on the same file: `SqliteIndexedHistorySource` takes no subclass, and `SessionStepStore`
+        # only changes how writes fail, not what a run's history holds.
+        self.source = SqliteIndexedHistorySource(SqliteStepStore(database=database))
+        self.ready = False
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        """Start bringing the index up to date in the background, unless it is or that already runs."""
+        if self.ready or (self._task is not None and not self._task.done()):
+            return
+        self._task = asyncio.get_running_loop().create_task(self._build(), name='pax-search-index')
+
+    async def wait(self) -> None:
+        """Wait for the build `start` began, if any, to finish."""
+        if self._task is not None:
+            await asyncio.shield(self._task)
+
+    async def stop(self) -> None:
+        """Cancel a build in progress; what it committed stays."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.wait((task,))
+
+    async def _build(self) -> None:
+        while True:
+            try:
+                with _build_lock(self.database) as held:
+                    if held:
+                        await self.source.search(
+                            _WARMUP_QUERY, conversation_id=None, run_id=None, limit=0, context_lines=0
+                        )
+                        self.ready = True
+                        return
+            except Exception:
+                _logger.warning('Building the conversation search index failed; retrying later', exc_info=True)
+            await anyio.sleep(_INDEX_RETRY_SECONDS)
+
+
+_INDEXES: dict[Path, SearchIndex] = {}
+"""One index per database in this process, shared by every plugin and conversation that searches it."""
+
+
+def search_index(store: object) -> SearchIndex | None:
+    """The search index of Pax's `sessions.db` step store, or `None` for any other store."""
+    if not isinstance(store, SessionStepStore) or store.search_database is None:
+        return None
+    database = store.search_database.resolve()
+    if (index := _INDEXES.get(database)) is None:
+        index = _INDEXES[database] = SearchIndex(database)
+    return index
+
+
+@contextmanager
+def _build_lock(database: Path) -> Iterator[bool]:
+    """Hold the lock file beside `database` without waiting, yielding whether this process got it."""
+    if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only; Windows builds without the lock.
+        yield True
+        return
+    import fcntl
+
+    with database.with_name(f'{database.name}.search-index.lock').open('a') as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(file, fcntl.LOCK_UN)
+
+
+class IndexedHistorySource:
+    """A `SearchableHistorySource` over a `SearchIndex`, scanning `fallback` until the index is built.
+
+    `allowed` returns the conversations a match may come from, or `None` for any; the index ranks every
+    conversation, so matches outside it are dropped after ranking.
+    """
+
+    def __init__(
+        self,
+        index: SearchIndex,
+        fallback: HistorySource,
+        *,
+        allowed: Callable[[], Awaitable[set[str] | None]] | None = None,
+    ) -> None:
+        self._index = index
+        self._fallback = fallback
+        self._allowed = allowed
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Sequence[HistoryMatch]:
+        """Matches from the index once it is built; until then, from scanning the fallback."""
+        if not self._index.ready:
+            return await _scan(
+                self._fallback,
+                query,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                limit=limit,
+                context_lines=context_lines,
+            )
+        allowed = None if self._allowed is None else await self._allowed()
+        matches = await self._index.source.search(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit if allowed is None else limit * _INDEX_OVERFETCH,
+            context_lines=context_lines,
+        )
+        return [match for match in matches if allowed is None or match.conversation_id in allowed][:limit]
+
+
+async def _scan(
+    source: HistorySource,
+    query: str,
+    *,
+    conversation_id: str | None,
+    run_id: str | None,
+    limit: int,
+    context_lines: int,
+) -> HistoryMatches:
+    """What `ConversationSearch` finds over `source` itself: BM25 over the newest in-scope messages."""
+    runs = await source.list_runs()
+    runs = [
+        run
+        for run in runs
+        if (conversation_id is None or run.conversation_id == conversation_id)
+        and (run_id is None or run.run_id == run_id)
+    ]
+    loaded: list[tuple[str, list[ModelMessage], int]] = []
+    owners: dict[str, RunRecord] = {}
+    seen: set[str] = set()
+    for run in runs:
+        messages = await source.run_history(run_id=run.run_id)
+        inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
+        if messages := messages[inherited:]:
+            loaded.append((run.run_id, messages, inherited))
+            owners[run.run_id] = run
+    sections, total = newest_sections(loaded, DEFAULT_MAX_SCANNED_MESSAGES)
+    _, windows = rank_windows(
+        query,
+        sections,
+        Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
+        limit=limit,
+        context_lines=context_lines,
+    )
+    return HistoryMatches(
+        (
+            HistoryMatch(
+                messages=[section.messages[index] for index in window],
+                conversation_id=owners[section.label].conversation_id,
+                run_id=section.label,
+                first_index=section.first_index + window.start,
+            )
+            for section, window, _, _ in windows
+        ),
+        searched_messages=sum(len(section.messages) for section in sections),
+        total_messages=total,
+    )
+
+
+def _allowed_conversations(
+    sessions: SessionCatalog,
+    *,
+    conversation_id: Callable[[], str],
+    active_model: Callable[[], str | None],
+    cross_model: bool,
+) -> Callable[[], Awaitable[set[str]]]:
+    """The saved, unarchived conversations recall may quote, and the current one.
+
+    Unless `cross_model`, only those held with the active model, as `RepoHistorySource` keeps them.
+    """
+
+    async def allowed() -> set[str]:
+        entries = await sessions.listing(limit=_SCAN_LIMIT, archived=False, backfill_names=False)
+        model = active_model()
+        return {entry.id for entry in entries if cross_model or held_with(entry, model)} | {conversation_id()}
+
+    return allowed
+
+
 def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:
-    """Build Harness `ConversationSearch` capabilities for `host`, scoped to the repository when possible."""
+    """Build Harness `ConversationSearch` capabilities for `host`.
+
+    Over Pax's `sessions.db`, recall searches every saved session through the step store's search index, and the
+    repository's sessions by scanning until it is built; over another store, the repository's sessions only.
+    """
     raw_store = host.conversation.step_store
     snapshot_store = raw_store if isinstance(raw_store, SnapshotStore) else None
+    index = search_index(raw_store)
     if host.sessions is not None:
-        source = RepoHistorySource(
+
+        def active_model() -> str | None:
+            return m if isinstance((m := host.conversation.model), str) else None
+
+        repo = RepoHistorySource(
             step_store=snapshot_store,
             sessions=host.sessions,
             workspace=lambda: host.directory,
             conversation_id=lambda: host.conversation.conversation_id,
-            active_model=lambda: m if isinstance((m := host.conversation.model), str) else None,
+            active_model=active_model,
             cross_model=cross_model,
         )
+        source: HistorySource | IndexedHistorySource = repo
+        if index is not None:
+            source = IndexedHistorySource(
+                index,
+                repo,
+                allowed=_allowed_conversations(
+                    host.sessions,
+                    conversation_id=lambda: host.conversation.conversation_id,
+                    active_model=active_model,
+                    cross_model=cross_model,
+                ),
+            )
         return (
             ConversationSearch[DepsT](source, scope='all', add_instructions=False),
             Capability[DepsT](id='coder_session_recall', instructions=REPO_RECALL_INSTRUCTIONS),
         )
     if snapshot_store is not None:
-        return (ConversationSearch[DepsT](SnapshotHistorySource(snapshot_store), scope='conversation'),)
+        return (ConversationSearch[DepsT](conversation_source(snapshot_store), scope='conversation'),)
     return ()
+
+
+def conversation_source(store: SnapshotStore) -> HistorySource | IndexedHistorySource:
+    """The source of a `scope='conversation'` search over `store`: its search index once built, if it has one."""
+    fallback = SnapshotHistorySource(store)
+    index = search_index(store)
+    return fallback if index is None else IndexedHistorySource(index, fallback)

@@ -71,8 +71,9 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.compaction._fallback_window import (
     _FallbackWindowThreshold,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
+from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, tasks_folder
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
@@ -652,7 +653,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         store = self.host.conversation.step_store
         if not self.settings.search_history or not isinstance(store, SnapshotStore):
             return ()
-        return (ConversationSearch(SnapshotHistorySource(store), scope='conversation'),)
+        return (ConversationSearch(conversation_source(store), scope='conversation'),)
 
     def get_commands(self) -> Sequence[Command]:
         return (

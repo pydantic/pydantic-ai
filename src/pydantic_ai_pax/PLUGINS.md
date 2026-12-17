@@ -1453,7 +1453,7 @@ settings using the former import paths are redirected to the new modules.
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
-| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
+| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
@@ -1619,10 +1619,15 @@ the requests are unchanged. The setting is tagged `coder-require-verification`, 
 ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
 counts as an edit and a check, and the instruction the model gets.
 
-`conversation_search=true` (the default) adds repo-scoped harness `ConversationSearch`
+`conversation_search=true` (the default) adds harness `ConversationSearch`
 (`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
-covering this conversation (including messages dropped by compaction) and earlier unarchived saved
-sessions in the same repository and its verified worktrees (or the exact directory outside Git).
+covering this conversation (including messages dropped by compaction) and every earlier unarchived
+saved session, whatever its repository, through harness `SqliteIndexedHistorySource`'s FTS5 index in
+`sessions.db` (`coder_recall.SearchIndex`). The index is built in the background from session start,
+by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
+short resumes; until this process's build finishes, search scans this conversation and the sessions in
+the same repository and its verified worktrees (or the exact directory outside Git) as before.
+Sessions with no step records (imports that were never continued) are only reached by that scan.
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
 saving `conversation_search=true` in `/plugins configure coder` opts in to searching across all models in
@@ -1843,7 +1848,7 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
 and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds harness
-`ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
+`ConversationSearch(<session step store's search index, or SnapshotHistorySource until it is built>, scope='conversation')`, so the model
 can search what compaction dropped from the current conversation only; while `coder`'s `conversation_search`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
