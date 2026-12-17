@@ -3718,7 +3718,7 @@ async def _decisions(
     person: _Person | None = None,
     review: Callable[[RunContext[None], ToolCallPart], Awaitable[bool]] | None = None,
 ) -> list[dict[str, object]]:
-    """Run `calls` with core instrumentation on, and return the `permissions.*` attributes of each tool span."""
+    """Run `calls` with instrumentation on, and return the `pydantic_ai.permissions.*` attributes of each tool span."""
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -3733,7 +3733,7 @@ async def _decisions(
     )
     await agent.run('go', conversation_id='c')
     return [
-        {key: value for key, value in (span.attributes or {}).items() if key.startswith('permissions.')}
+        {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.permissions.')}
         for span in exporter.get_finished_spans()
         if span.name.startswith('execute_tool')
     ]
@@ -3746,17 +3746,30 @@ class TestPermissionsTelemetry:
 
         assert await _decisions(
             [], 'auto', ('run_command', {'command': 'ls'}), include_content=True, review=review
-        ) == [{'permissions.decision': 'allow', 'permissions.source': 'reviewed', 'permissions.mode': 'auto'}]
+        ) == [
+            {
+                'pydantic_ai.permissions.decision': 'allow',
+                'pydantic_ai.permissions.source': 'reviewed',
+                'pydantic_ai.permissions.mode': 'auto',
+            }
+        ]
 
     @pytest.mark.parametrize('include_content', [False, True])
     async def test_a_denied_call_records_the_decision_and_the_reason_only_with_content(
         self, include_content: bool
     ) -> None:
-        reason = {'permissions.reason': 'No recursive deletes.'} if include_content else {}
+        reason = {'pydantic_ai.permissions.reason': 'No recursive deletes.'} if include_content else {}
 
         assert await _decisions(
             _RULES, 'full', ('run_command', {'command': 'rm -rf /'}), include_content=include_content
-        ) == [{'permissions.decision': 'deny', 'permissions.source': 'rule', 'permissions.mode': 'full', **reason}]
+        ) == [
+            {
+                'pydantic_ai.permissions.decision': 'deny',
+                'pydantic_ai.permissions.source': 'rule',
+                'pydantic_ai.permissions.mode': 'full',
+                **reason,
+            }
+        ]
 
     @pytest.mark.parametrize(
         ('mode', 'call', 'expected'),
@@ -3775,9 +3788,9 @@ class TestPermissionsTelemetry:
 
         assert await _decisions(rules, mode, call) == [
             {
-                'permissions.decision': expected['decision'],
-                'permissions.source': expected['source'],
-                'permissions.mode': mode,
+                'pydantic_ai.permissions.decision': expected['decision'],
+                'pydantic_ai.permissions.source': expected['source'],
+                'pydantic_ai.permissions.mode': mode,
             }
         ]
 
@@ -3794,7 +3807,7 @@ class TestPermissionsTelemetry:
     ) -> None:
         [decision] = await _decisions(rules, mode, ('run_command', {'command': 'cat x'}), include_content=True)
 
-        assert decision['permissions.reason'] == reason
+        assert decision['pydantic_ai.permissions.reason'] == reason
 
     async def test_a_call_denied_inside_code_mode_records_the_decision_on_its_own_span(self) -> None:
         exporter = InMemorySpanExporter()
@@ -3814,19 +3827,23 @@ class TestPermissionsTelemetry:
         await agent.run('go')
 
         assert {
-            span.name: {key: value for key, value in (span.attributes or {}).items() if key.startswith('permissions.')}
+            span.name: {
+                key: value
+                for key, value in (span.attributes or {}).items()
+                if key.startswith('pydantic_ai.permissions.')
+            }
             for span in exporter.get_finished_spans()
             if span.name.startswith('execute_tool')
         } == {
             'execute_tool lookup': {
-                'permissions.decision': 'deny',
-                'permissions.source': 'rule',
-                'permissions.mode': 'full',
+                'pydantic_ai.permissions.decision': 'deny',
+                'pydantic_ai.permissions.source': 'rule',
+                'pydantic_ai.permissions.mode': 'full',
             },
             'execute_tool run_code': {
-                'permissions.decision': 'allow',
-                'permissions.source': 'mode',
-                'permissions.mode': 'full',
+                'pydantic_ai.permissions.decision': 'allow',
+                'pydantic_ai.permissions.source': 'mode',
+                'pydantic_ai.permissions.mode': 'full',
             },
         }
 
@@ -3841,7 +3858,7 @@ class TestPermissionsTelemetry:
             await agent.run('go')
 
         [span] = exporter.get_finished_spans()
-        assert not [key for key in span.attributes or {} if key.startswith('permissions.')]
+        assert not [key for key in span.attributes or {} if key.startswith('pydantic_ai.permissions.')]
 
     async def test_approved_and_remembered_calls_say_why_they_ran(self) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True))
@@ -3849,7 +3866,7 @@ class TestPermissionsTelemetry:
 
         decisions = await _decisions([], 'read-only', call, call, person=person)
 
-        assert [(d['permissions.decision'], d['permissions.source']) for d in decisions] == [
+        assert [(d['pydantic_ai.permissions.decision'], d['pydantic_ai.permissions.source']) for d in decisions] == [
             ('ask', 'mode'),
             ('allow', 'approved'),
             ('allow', 'remembered'),
