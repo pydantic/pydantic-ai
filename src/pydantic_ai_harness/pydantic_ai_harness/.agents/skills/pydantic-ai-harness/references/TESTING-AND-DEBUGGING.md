@@ -263,7 +263,10 @@ since `double` moved into the sandbox.
 ## Capture Spans
 
 In an app, `logfire.configure()` plus `logfire.instrument_pydantic_ai()` traces every run; harness
-capabilities add their own spans (`memory.write`, nested tool calls under `run_code`). In tests, attach
+capabilities add their own spans (`memory.write`, nested tool calls under `run_code`), and each call a
+tool or hook makes on the run's workspace, such as a `FileSystem` read or a sandbox command, is a
+[`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under
+its tool (or run) span. In tests, attach
 the core `Instrumentation` capability with an in-memory exporter:
 
 ```python

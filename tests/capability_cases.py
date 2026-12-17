@@ -9,9 +9,10 @@ here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
 `tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal),
-`tests/harness/test_durable_prefect.py` (Prefect) and `tests/harness/test_durable_aws_lambda.py` (AWS Lambda), which
-check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset or a tool
-hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
+`tests/harness/test_durable_prefect.py` (Prefect), `tests/harness/test_durable_aws_lambda.py` (AWS Lambda),
+`tests/harness/test_durable_absurd.py` (Absurd) and `tests/harness/test_durable_pgtask.py` (pgtask), which check the
+units its calls record against its `durable_steps`. A case whose capability contributes a toolset or a tool hook
+declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
 whose calls need a stand-in from the tests defines its calls here.
@@ -207,10 +208,10 @@ class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
-    `DURABLE_TEMPORAL`, `DURABLE_PREFECT` and `DURABLE_AWS_LAMBDA` fail when a case records anything else. The run's
-    own model requests are left out, as every case makes one per call, one per follow-up its calls' `follow_ups`
-    counts, and one to answer. A case whose tools do no I/O through a durable unit records nothing, which is checked
-    too.
+    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD` and `DURABLE_PGTASK` fail when a case
+    records anything else. The run's own model requests are left out, as every case makes one per call, one per
+    follow-up its calls' `follow_ups` counts, and one to answer. A case whose tools do no I/O through a durable unit
+    records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -229,6 +230,14 @@ class DurableSteps:
     """AWS Lambda step names, without the `<agent name>__` prefix: `function_toolset__<toolset id>.call_tool:<tool
     name>` for a function tool, `capability__<id>.<operation>` for a `durable_operation` or a workspace call, and
     `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    absurd: tuple[str, ...] = ()
+    """Absurd step names, without the `<agent name>__` prefix or the `#<n>` that tells a step's repeats apart:
+    `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
+    `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    pgtask: tuple[str, ...] = ()
+    """pgtask step names, without the `<agent name>__` prefix or the occurrence that tells a step's repeats apart:
+    `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
+    `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -237,7 +246,9 @@ class DurableSteps:
     """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
     a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
-    def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda']) -> tuple[str, ...]:
+    def for_engine(
+        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask']
+    ) -> tuple[str, ...]:
         """The units the calls record under `engine`."""
         match engine:
             case 'dbos':
@@ -248,6 +259,10 @@ class DurableSteps:
                 return self.prefect
             case 'aws_lambda':
                 return self.aws_lambda
+            case 'absurd':
+                return self.absurd
+            case 'pgtask':
+                return self.pgtask
             case _:
                 assert_never(engine)
 
@@ -411,9 +426,11 @@ ECHO_STEPS = DurableSteps(
     temporal=('toolset__echo__call_tool',),
     prefect=('Call Tool: echo',),
     aws_lambda=('function_toolset__echo.call_tool:echo',),
+    absurd=('function_toolset__echo.call_tool:echo',),
+    pgtask=('function_toolset__echo.call_tool:echo',),
 )
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
-runs it in, the task Prefect does, and the step AWS Lambda does."""
+runs it in, the task Prefect does, and the step AWS Lambda, Absurd and pgtask do."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -711,6 +728,8 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
             aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
@@ -752,12 +771,14 @@ CASES: dict[str, CapabilityCase] = {
         # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
-        # Prefect and AWS Lambda name a model request's unit after its model, so the fallback model's request is a
-        # unit of its own.
+        # Prefect, AWS Lambda, Absurd and pgtask name a model request's unit after its model, so the fallback model's
+        # request is a unit of its own.
         durable_steps=DurableSteps(
             temporal=ECHO_STEPS.temporal,
             prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
             aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
+            absurd=('model.request.conformance:fallback', *ECHO_STEPS.absurd),
+            pgtask=('model.request.conformance:fallback', *ECHO_STEPS.pgtask),
         ),
     ),
     'RetryOnModelErrors': CapabilityCase(
@@ -1060,7 +1081,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
+PENDING_ENGINES: tuple[Engine, ...] = ('azure_durable_task', 'render', 'hatchet')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1338,6 +1359,30 @@ AWS Lambda runs a function tool in a step named after its toolset's `id`, so the
 a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers.
 """
 
+DURABLE_ABSURD = Contract(
+    'durable_absurd', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('absurd')
+)
+"""D1: in an Absurd task, a case's calls record the checkpoints its `durable_steps.absurd` lists, and a retry of the
+task, which Absurd runs again from its stored checkpoints, serves their results without a request. `TestAbsurd`
+(`tests/harness/test_durable_absurd.py`) checks it. Its exemptions are the cases Absurd's support table marks
+`refused` or `broken`.
+
+Absurd runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what a
+retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
+"""
+
+DURABLE_PGTASK = Contract(
+    'durable_pgtask', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('pgtask')
+)
+"""D1: in a pgtask task, a case's calls record the checkpoints its `durable_steps.pgtask` lists, and a retry of the
+task, which pgtask runs again from its stored checkpoints, serves their results without a request. `TestPGTask`
+(`tests/harness/test_durable_pgtask.py`) checks it. Its exemptions are the cases pgtask's support table marks
+`refused` or `broken`.
+
+pgtask runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what a
+retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
+"""
+
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
 policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
@@ -1360,6 +1405,8 @@ CONTRACTS = (
     DURABLE_TEMPORAL,
     DURABLE_PREFECT,
     DURABLE_AWS_LAMBDA,
+    DURABLE_ABSURD,
+    DURABLE_PGTASK,
     DEFAULT_ID_MATCHES_COMBINE,
 )
 """Every contract, so a meta-test can check each one's exemptions."""
