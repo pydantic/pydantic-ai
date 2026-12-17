@@ -204,7 +204,7 @@ async def show(ctx, event):
     print(f'{event.fraction:.0%}')
 ```
 
-Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -227,7 +227,7 @@ async def compact_command(history: list[ModelMessage]) -> list[ModelMessage]:
     )
 ```
 
-It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span measures with the strategy's own `tokenizer`.
+It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. The span measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to: ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer. Strategies that drop or blank content ignore it. It reaches every tier of a `TieredCompaction` and every strategy of a `FallbackCompaction`. A `focus` passed to `compact=`, `ctx.request_compaction()` or `CompactOnRequest`'s tool works the same way.
 
@@ -480,7 +480,7 @@ It runs when compaction is requested, and leaves a note in a `CompactionPart` as
 
 ## `SlidingWindowCompaction`: keep only the recent tail
 
-When compaction is requested, `SlidingWindowCompaction` discards the oldest whole messages down to a tail, keeping tool calls paired. In their place, right after the standing system prompt, it leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] saying "N earlier messages (~T tokens) were left out.", which models receive in the same frame as a [summary](#summarizingcompaction-compress-do-not-discard).
+When compaction is requested, `SlidingWindowCompaction` discards the oldest whole messages down to a tail, keeping tool calls paired. In their place, right after the standing system prompt, it leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] saying "N earlier messages (~T tokens) were left out.", which models receive in the same frame as a [summary](#summarizingcompaction-compress-do-not-discard), followed by a note saying that earlier messages were left out and the frame records that.
 
 ```python
 from pydantic_ai import Agent
@@ -551,11 +551,11 @@ Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tool
 
 `model_settings` merges over the inherited settings and the summary model's defaults without mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer agent's capabilities do not run on the summary call. `incremental=True` (the default) updates the newest existing summary as an anchor (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). `keep_messages=0` still keeps the newest message, the request being answered.
 
-The summary is a [`CompactionPart`][pydantic_ai.messages.CompactionPart] in its own `ModelRequest`, right after the standing system prompt, which is the only thing ahead of it: a request-side compaction part is where every model's history starts. The first user message is summarized with the rest, so the summary prompt asks for the user's original request and standing constraints. With [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow the summary verbatim, then any receipt and the kept tail. Passing the removed `preserve_first_user_message` raises a `TypeError`. Provider models receive it as user-voice text inside `<pyai:conversation_summary>`, saying a separate summarization model wrote it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model wrote it from history that can include tool output. As a compaction part it is a compaction boundary, which would reset [tool discoveries](#tool-search-discoveries-across-compaction) and on-demand capability loads before it, so Pydantic AI [records them again after it](#on-demand-capabilities-across-compaction). [`WarnOnCacheBusts`](warn-on-cache-busts.md) reports its cache drop as `compacted`.
+The summary is a [`CompactionPart`][pydantic_ai.messages.CompactionPart] in its own `ModelRequest`, right after the standing system prompt, which is the only thing ahead of it: a request-side compaction part is where every model's history starts. The first user message is summarized with the rest, so the summary prompt asks for the user's original request and standing constraints. With [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow the summary verbatim, then any receipt and the kept tail. Passing the removed `preserve_first_user_message` raises a `TypeError`. Provider models receive it as data from the summarization model, in a `<pyai:conversation_summary>` frame followed by a note saying the earlier conversation was compacted and the summary stands in for it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model wrote it from history that can include tool output. As a compaction part it is a compaction boundary, which would reset [tool discoveries](#tool-search-discoveries-across-compaction) and on-demand capability loads before it, so Pydantic AI [records them again after it](#on-demand-capabilities-across-compaction). [`WarnOnCacheBusts`](warn-on-cache-busts.md) reports its cache drop as `compacted`.
 
 The strategy marks its own summaries, and their write time, in the part's model-invisible `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older release whose opening request holds summaries as system prompt parts starting `Summary of previous conversation:` keeps them in the standing system prompt, which every request still sends, until a reset drops them; the next summary is written fresh, not as an update of them.
 
-`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
+`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
 
@@ -992,8 +992,6 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.WarnNearLimits
 
 ::: pydantic_ai_harness.compaction.ReportContextUsage
-
-::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
 

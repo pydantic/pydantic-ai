@@ -7,15 +7,21 @@ import ntpath
 import posixpath
 import shlex
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from typing import Literal, Protocol, cast
 
 import anyio
+from opentelemetry.trace import INVALID_SPAN, Span
+from opentelemetry.util.types import AttributeValue
 from typing_extensions import get_protocol_members
 
+from pydantic_ai._media_types import media_type_for_file_name
+from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._telemetry import open_core_span
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority
+from pydantic_ai.messages import Authority, BinaryContent
 
 from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
 from .protocol import (
@@ -37,6 +43,10 @@ from .protocol import (
     validate_timeout,
 )
 from .unavailable import UnavailableWorkspace
+
+# Set while a workspace call's span is open, so the calls it makes in turn, through wrapped layers or for its own
+# checks (a `run`'s `stat` of its `cwd`, a `move`'s `realpath`s), add no spans of their own.
+_IN_TRACED_CALL: ContextVar[bool] = ContextVar('_IN_TRACED_CALL', default=False)
 
 __all__ = ('Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'lowest_authority_under')
 
@@ -624,6 +634,23 @@ class Workspace(WorkspaceBackend):
         backend = self._backend
         if not isinstance(backend, SupportsCommands):
             raise UserError('This workspace does not support command execution.')
+        # No command text: a wrapper can rewrite the command, as a sandbox does with `env`, before the call that
+        # opens the span sees it.
+        with self._span('run', content={}) as span:
+            result = await self._run_on_backend(backend, command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+            span.set_attribute('process.exit.code', result.exit_code)
+            return result
+
+    async def _run_on_backend(
+        self,
+        backend: SupportsCommands,
+        command: WorkspaceCommand,
+        *,
+        shell: bool,
+        env: Mapping[str, str] | None,
+        timeout: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
         if cwd is None:
             return await backend.run(command, shell=shell, env=env, timeout=timeout)
         if isinstance(backend, Workspace):
@@ -685,29 +712,79 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         return paths.isabs(path) and (self.platform == 'posix' or paths.splitdrive(path)[0] != '')
 
+    @contextmanager
+    def _span(self, operation: str, *, content: Mapping[str, AttributeValue]) -> Generator[Span]:
+        """Open `workspace {operation}` on the tracer of the run making the call.
+
+        Only the call a tool or hook makes opens one: the calls it makes in turn add none. The run is the current
+        run context: the run whose hook or tool made the call, also when several runs share the workspace. A call
+        outside a run, such as on `result.workspace` after it, records nothing.
+        """
+        backend = self._backend
+        run = get_current_run_context()
+        if run is None or _IN_TRACED_CALL.get() or isinstance(backend, UnavailableWorkspace):
+            yield INVALID_SPAN
+            return
+        missing: FileNotFoundError | None = None
+        token = _IN_TRACED_CALL.set(True)
+        try:
+            with open_core_span(run, f'workspace {operation}', content=content) as span:
+                try:
+                    yield span
+                except FileNotFoundError as error:
+                    # A missing file is an answer, often to a probe for a file that may not exist, not a failure:
+                    # it leaves the status unset, like a non-zero exit code.
+                    span.set_attribute('error.type', 'FileNotFoundError')
+                    missing = error
+                finally:
+                    # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.
+                    if span.is_recording() and (ref := backend.ref) is not None:
+                        span.set_attributes(
+                            {'pydantic_ai.workspace.provider': ref.provider, 'pydantic_ai.workspace.id': ref.id}
+                        )
+        finally:
+            _IN_TRACED_CALL.reset(token)
+        if missing is not None:
+            raise missing
+
     async def read_bytes(self, path: str) -> bytes:
         """Read a file's contents as bytes."""
-        return await self._filesystem.read_bytes(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('read_bytes', content={'file.path': path}) as span:
+            data = await self._filesystem.read_bytes(path)
+            span.set_attribute('file.size', len(data))
+            return data
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes to a file, creating missing parents and replacing existing contents."""
-        await self._filesystem.write_bytes(await self.resolve(path), data)
+        path = await self.resolve(path)
+        with self._span('write_bytes', content={'file.path': path}) as span:
+            span.set_attribute('file.size', len(data))
+            await self._filesystem.write_bytes(path, data)
 
     async def stat(self, path: str) -> FileEntry:
         """Return metadata for a file or directory."""
-        return await self._filesystem.stat(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('stat', content={'file.path': path}):
+            return await self._filesystem.stat(path)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         """List the entries of a directory (non-recursive)."""
-        return await self._filesystem.list_dir(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('list_dir', content={'file.path': path}):
+            return await self._filesystem.list_dir(path)
 
     async def make_dir(self, path: str) -> None:
         """Create a directory, including missing parents."""
-        await self._filesystem.make_dir(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('make_dir', content={'file.path': path}):
+            await self._filesystem.make_dir(path)
 
     async def remove(self, path: str) -> None:
         """Remove a file, or a directory and its contents."""
-        await self._filesystem.remove(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('remove', content={'file.path': path}):
+            await self._filesystem.remove(path)
 
     async def move(self, src: str, dst: str) -> None:
         """Move or rename a file or directory to `dst`, replacing a file there.
@@ -728,24 +805,25 @@ class Workspace(WorkspaceBackend):
         `src` gone and raises `FileNotFoundError`, though the move worked.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
-        backend = self._backend
-        if isinstance(backend, Workspace):
-            if not self._transfers_through_file_methods():
-                # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
-                return await backend.move(source, destination)
-            self._refuse_bypassing_a_transfer_policy('move')
-        source_is_dir = await self._check_transfer(source, destination, 'move')
-        native = None if isinstance(backend, Workspace) else backend
-        if isinstance(native, SupportsMove):
-            await native.move(source, destination)
-        elif not source_is_dir and await self._differ_only_in_case(source, destination):
-            await self._move_to_other_case(source, destination)
-        elif isinstance(native, SupportsCopy):
-            await native.copy(source, destination)
-            await self.remove(source)
-        else:
-            await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=None)
-            await self.remove(source)
+        with self._span('move', content={'file.path': source}):
+            backend = self._backend
+            if isinstance(backend, Workspace):
+                if not self._transfers_through_file_methods():
+                    # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+                    return await backend.move(source, destination)
+                self._refuse_bypassing_a_transfer_policy('move')
+            source_is_dir = await self._check_transfer(source, destination, 'move')
+            native = None if isinstance(backend, Workspace) else backend
+            if isinstance(native, SupportsMove):
+                await native.move(source, destination)
+            elif not source_is_dir and await self._differ_only_in_case(source, destination):
+                await self._move_to_other_case(source, destination)
+            elif isinstance(native, SupportsCopy):
+                await native.copy(source, destination)
+                await self.remove(source)
+            else:
+                await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=None)
+                await self.remove(source)
 
     async def copy(self, src: str, dst: str) -> None:
         """Copy a file, or a directory tree, to `dst`, replacing a file there.
@@ -768,19 +846,20 @@ class Workspace(WorkspaceBackend):
         anything is written. If a tree copy fails partway, the part of `dst` it wrote is removed.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
-        backend = self._backend
-        if isinstance(backend, Workspace):
-            if not self._transfers_through_file_methods():
-                # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
-                return await backend.copy(source, destination)
-            self._refuse_bypassing_a_transfer_policy('copy')
-        source_is_dir = await self._check_transfer(source, destination, 'copy')
-        native = None if isinstance(backend, Workspace) else backend
-        if isinstance(native, SupportsCopy):
-            await native.copy(source, destination)
-        else:
-            mover = native if isinstance(native, SupportsMove) else None
-            await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=mover)
+        with self._span('copy', content={'file.path': source}):
+            backend = self._backend
+            if isinstance(backend, Workspace):
+                if not self._transfers_through_file_methods():
+                    # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+                    return await backend.copy(source, destination)
+                self._refuse_bypassing_a_transfer_policy('copy')
+            source_is_dir = await self._check_transfer(source, destination, 'copy')
+            native = None if isinstance(backend, Workspace) else backend
+            if isinstance(native, SupportsCopy):
+                await native.copy(source, destination)
+            else:
+                mover = native if isinstance(native, SupportsMove) else None
+                await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=mover)
 
     def _transfers_through_file_methods(self) -> bool:
         """Whether `move` and `copy` must use this workspace's own file methods rather than its backend's."""
@@ -1009,7 +1088,9 @@ class Workspace(WorkspaceBackend):
 
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
-        return await self._filesystem.exists(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('exists', content={'file.path': path}):
+            return await self._filesystem.exists(path)
 
     async def realpath(self, path: str) -> str:
         """Follow every symlink in `path` in the environment, like `os.path.realpath(path, strict=False)`.
@@ -1028,15 +1109,31 @@ class Workspace(WorkspaceBackend):
             # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
             path = paths.join(await self.working_dir(), path)
         backend = self._backend
-        if isinstance(backend, SupportsRealpath):
-            return await backend.realpath(path)
-        if isinstance(backend, SupportsCommands):
-            return await _ShellFilesystem(backend).realpath(path)
-        return paths.normpath(path)
+        with self._span('realpath', content={'file.path': path}):
+            if isinstance(backend, SupportsRealpath):
+                return await backend.realpath(path)
+            if isinstance(backend, SupportsCommands):
+                return await _ShellFilesystem(backend).realpath(path)
+            return paths.normpath(path)
 
     async def read_text(self, path: str, *, encoding: str = 'utf-8') -> str:
         """Read a file as text; undecodable bytes raise `UnicodeDecodeError`."""
         return (await self.read_bytes(path)).decode(encoding)
+
+    async def read_file(self, path: str) -> BinaryContent:
+        """Read a file as [`BinaryContent`][pydantic_ai.messages.BinaryContent], to hand to a user, an app or a model.
+
+        The media type comes from the file name's extension, as in
+        [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path], and is
+        `application/octet-stream` when the extension is unknown. An image comes back as a
+        [`BinaryImage`][pydantic_ai.messages.BinaryImage].
+
+        The whole file is read into memory, with no size limit: check
+        [`stat`][pydantic_ai.workspaces.Workspace.stat]`(path).size` first to refuse large files.
+        """
+        data = await self.read_bytes(path)
+        media_type = media_type_for_file_name(self.paths.basename(path))
+        return BinaryContent.narrow_type(BinaryContent(data=data, media_type=media_type))
 
     async def write_text(self, path: str, content: str, *, encoding: str = 'utf-8') -> None:
         """Write text to a file."""
