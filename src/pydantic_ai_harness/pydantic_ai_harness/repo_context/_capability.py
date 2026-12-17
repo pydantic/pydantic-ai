@@ -878,8 +878,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         )
 
     def _already_noted(self, key: str, in_history: dict[str, str | None], texts: tuple[str, str]) -> bool:
-        """Whether `key` holds a note with one of `texts`, or a parallel traversal enqueued one during the awaits."""
-        return in_history.get(key) in texts or key in self._pending_dirs
+        """Whether `key` holds a note with one of `texts`."""
+        return in_history.get(key) in texts
 
     def _surfaced(self, key: str, in_history: dict[str, str | None]) -> bool:
         if key in self._loaded_dirs or key in self._pending_dirs:
