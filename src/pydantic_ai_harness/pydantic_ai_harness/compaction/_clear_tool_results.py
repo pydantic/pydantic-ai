@@ -46,7 +46,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     Cache tradeoff: clearing rewrites message content, which invalidates the provider's
     prompt cache from the clear point onward (the next request pays a cache-write).  Use
     `min_clear_tokens` to skip clearing that reclaims too little to be worth busting the
-    cache.
+    cache, and `min_clear_fraction` to clear past a threshold only in large batches.
 
     Example:
         ```python
@@ -96,6 +96,17 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     Protects the prompt cache from being invalidated for a trivial gain. `None` always clears.
     """
 
+    min_clear_fraction: float | None = None
+    """Past a size threshold, only clear if doing so reclaims at least this share of the history's estimated tokens.
+
+    A history held at a threshold, like `CompactionThreshold`'s, crosses it again after a few requests, and each
+    time only the results that just fell outside `keep_pairs` are left to clear. Clearing those few invalidates the
+    prompt cache from the oldest of them on for little gain, request after request. With `0.25`, a clear has to bring
+    the history down to 75% of its size; otherwise the request is left to the next capability, like a summarizer.
+    Requests with another reason, like a `/compact` command or a context overflow, clear as without it. `None`
+    always clears.
+    """
+
     tokenizer: Callable[[str], int] | None = None
     """Optional tokenizer for accurate token counting.
 
@@ -134,11 +145,14 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
             raise ValueError('`keep_turns` must be non-negative.')
         if self.min_clear_tokens is not None and self.min_clear_tokens < 0:
             raise ValueError('min_clear_tokens must be non-negative.')
+        if self.min_clear_fraction is not None and not 0 < self.min_clear_fraction < 1:
+            raise ValueError('`min_clear_fraction` must be greater than 0 and less than 1.')
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """Blank old tool results in place, with a note saying how many were cleared. A `focus` is ignored.
 
-        Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`.
+        Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`, or, for a
+        threshold's request, less than `min_clear_fraction` of the history.
         """
         return await traced_compaction(
             ctx,
@@ -172,9 +186,13 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         count = cleared_count(messages, cleared)
         if not count:
             return None
-        if self.min_clear_tokens is not None:
-            reclaimed = estimate_token_count(messages, self.tokenizer) - estimate_token_count(cleared, self.tokenizer)
-            if reclaimed < self.min_clear_tokens:
+        min_fraction = self.min_clear_fraction if request.reason == 'threshold' else None
+        if self.min_clear_tokens is not None or min_fraction is not None:
+            before = estimate_token_count(messages, self.tokenizer)
+            reclaimed = before - estimate_token_count(cleared, self.tokenizer)
+            if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
+                return None
+            if min_fraction is not None and reclaimed < before * min_fraction:
                 return None
         compacted, part = with_cleared_note(cleared, count)
         return handler_result(self.strategy_id, request, compacted, part)

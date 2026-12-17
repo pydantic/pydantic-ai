@@ -939,6 +939,15 @@ model knows results are missing. A later clear takes the latest compaction part'
 earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less
 than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
+A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
+the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt
+cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` makes a threshold's
+request (reason `'threshold'`) clear only when that reclaims at least that share of the history's
+estimated tokens, so clears come in large batches; otherwise it leaves the request to the next
+capability, like a summarizer listed after it. With `min_clear_fraction=0.25`, a clear has to bring
+the history down to 75% of its size. A request with another reason, like a `/compact` command or a
+context overflow, clears as without it. `Coder` sets `0.25`.
+
 ## `WarnNearLimits` thresholds
 
 Warnings start at `warning_threshold` (default `0.7` of the limit) and turn CRITICAL for iterations
@@ -1032,7 +1041,8 @@ can fall back. `skip_on` was removed with the `'tier_failed'` skip it selected.
 
 Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the
 provider's prompt cache from the edit onward, so the next request pays a cache write.
-`ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it. For
+`ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it, and
+`min_clear_fraction` skips a threshold's clear that reclaims too small a share of the history. For
 `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
 
 `ResetCompaction` keeps the standing system prompt as it was, so the cached prefix stays valid

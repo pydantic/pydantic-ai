@@ -1312,6 +1312,64 @@ async def test_coder_threshold_and_a_users_threshold_both_request(
 
 
 @pytest.mark.parametrize(
+    ('oldest_result', 'handler'),
+    [
+        pytest.param('found', 'summarizing', id='small-clear-hands-over-to-the-summarizer'),
+        pytest.param('found ' * 10_000, 'clear_tool_results', id='large-clear-clears'),
+    ],
+)
+async def test_coder_clears_past_a_threshold_only_in_large_batches(
+    tmp_path: Path, oldest_result: str, handler: str
+) -> None:
+    """Past a threshold, Coder's `ClearToolResults` clears only when that frees a quarter of the history.
+
+    A history held at a threshold leaves only the result that just fell outside the kept pairs to clear, and clearing
+    it rewrites the cached prompt for a few hundred tokens: a summarizer next to `Coder` serves that request instead.
+    """
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == 'now' for m in messages for part in m.parts
+        ):
+            # Past the 50k threshold below, and under Coder's own 70% of 200k.
+            return ModelResponse(
+                parts=[ToolCallPart('lookup', {}, tool_call_id='now')], usage=RequestUsage(input_tokens=60_000)
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    # Listed after `Coder`, as Pax's chain is, so it only runs where Coder's `ClearToolResults` declines.
+    agent = Agent[object](
+        FunctionModel(respond),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            CompactionThreshold(tokens=50_000),
+            Coder[object](repo_context=False),
+            SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1),
+        ],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    # An earlier turn whose oldest result is the only one outside the 3 newest once `lookup` returns.
+    earlier: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('earlier ' * 2_000)])]
+    for tool_call_id, content in [('a', oldest_result), ('b', 'found'), ('c', 'found')]:
+        earlier += [
+            ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=tool_call_id)]),
+            ModelRequest(parts=[ToolReturnPart('lookup', content, tool_call_id=tool_call_id)]),
+        ]
+    earlier.append(ModelResponse(parts=[TextPart('ok')]))
+    result = await agent.run('go', message_history=earlier)
+
+    assert result.output == 'done'
+    assert [record.handler for record in result.compactions] == [handler]
+
+
+@pytest.mark.parametrize(
     ('ask', 'summarizes'),
     [
         pytest.param(False, False, id='coders-threshold'),

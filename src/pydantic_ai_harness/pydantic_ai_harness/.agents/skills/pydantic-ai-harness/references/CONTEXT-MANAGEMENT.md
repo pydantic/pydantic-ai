@@ -173,7 +173,7 @@ can't be reached: the outermost chain then logs a warning and sets `compaction.t
 
 ### `ClearToolResults`
 
-`ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, tokenizer=None, tools=None, keep_turns=None)`:
+`ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, min_clear_fraction=None, tokenizer=None, tools=None, keep_turns=None)`:
 blanks old tool results, keeping the newest `keep_pairs`, and writes a `CompactionPart` note: "N earlier
 tool results were cleared to save context. Call the tool again if you need its result." It returns `None`
 when nothing is cleared or the clear is under `min_clear_tokens`, and never clears the request being answered. `keep_turns=N` replaces that count: it
@@ -189,7 +189,9 @@ toward `keep_pairs`. Setting `tools` with `exclude_tools`, or a non-default `kee
 It runs when a result is cleared (again on a later request when `min_clear_tokens` drops a clear
 that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
 whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
-`min_clear_tokens` skips clears too small to be worth a cache bust. Core `search_tools` /
+`min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
+sets) makes a `'threshold'` request clear only when that reclaims a quarter of the history, and otherwise
+returns `None` so a summarizer listed after it compacts instead; other reasons are unaffected. Core `search_tools` /
 `load_capability` returns are never cleared.
 
 ### `DeduplicateFileReads`

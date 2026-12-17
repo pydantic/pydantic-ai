@@ -3249,6 +3249,43 @@ class TestClearToolResults:
         result = await _handle(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]']
 
+    @pytest.mark.parametrize('fraction', [0, 1, -0.5])
+    def test_validation_min_clear_fraction(self, fraction: float):
+        with pytest.raises(ValueError, match='`min_clear_fraction` must be greater than 0 and less than 1'):
+            ClearToolResults(min_clear_fraction=fraction)
+
+    async def test_threshold_clears_a_small_gain_without_min_clear_fraction(self):
+        """Without `min_clear_fraction`, a threshold's request clears whatever is outside the kept pairs."""
+        messages: list[ModelMessage] = [_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')]
+        result = await compacted(ClearToolResults(keep_pairs=0), messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
+    @pytest.mark.parametrize(
+        ('reason', 'clears'),
+        [
+            pytest.param('threshold', False, id='threshold'),
+            pytest.param('manual', True, id='manual'),
+            pytest.param('context_overflow', True, id='context-overflow'),
+        ],
+    )
+    async def test_min_clear_fraction_leaves_a_small_threshold_clear_to_the_next_capability(
+        self, reason: str, clears: bool
+    ):
+        """Past a threshold, a clear that reclaims less than `min_clear_fraction` of the history declines.
+
+        Requests with another reason clear as before.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')]
+        result = await compacted(cap, messages, reason=reason)
+        assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
+
+    async def test_min_clear_fraction_clears_a_large_threshold_clear(self):
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [_user('x' * 1_000), *_pair('fn', 'tc1', 'y ' * 2_000)]
+        result = await compacted(cap, messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
     async def test_no_tool_pairs_is_noop(self):
         cap = ClearToolResults(keep_pairs=0)
         messages: list[ModelMessage] = [_user('a'), _assistant('b')]
