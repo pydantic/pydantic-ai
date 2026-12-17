@@ -2823,6 +2823,27 @@ Oldest.\
         assert '<previous-summary>' in prompts[0]
         assert 'Previous context here.' in prompts[0]
 
+    async def test_incremental_sends_a_legacy_summary_past_the_standing_prompt_only_as_the_anchor(self):
+        """A legacy summary after the standing prompt is the anchor the new one extends, so the transcript leaves it out.
+
+        Showing it as a `system` element too would send the summarizer its text twice.
+        """
+        model, prompts = _prompt_recorder('Extended summary.')
+        comp = SummarizingCompaction(model=model, keep_messages=1, incremental=True)
+        messages: list[ModelMessage] = [
+            _user('first'),
+            _assistant('response 1'),
+            ModelRequest(
+                parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Legacy context.'), UserPromptPart(content='second')]
+            ),
+            _assistant('response 2'),
+            _user('third'),
+        ]
+        await handled(comp, messages)
+        assert prompts[0].count('Legacy context.') == 1
+        assert '<previous-summary>\nLegacy context.\n</previous-summary>' in prompts[0]
+        assert 'second' in prompts[0]
+
     async def test_incremental_instruction_is_appended(self):
         notes = 'Keep the list of open PRs current.'
         prompts: list[str] = []
