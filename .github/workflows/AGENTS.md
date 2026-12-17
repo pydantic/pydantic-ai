@@ -93,6 +93,9 @@ restores them with its own `actions/cache/restore` step, only when `github.ref` 
 passes `cache-hit` to the action; a job on a pull request event installs the pinned tools every run.
 Give `setup-uv` `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
+Pin every `astral-sh/setup-uv` call with `version: "0.13.7"`, the same value in each. An unpinned call installs the
+latest uv, and a release from the same day can break CI (0.14.0 fails `uv run --script` under `UV_FROZEN=1`).
+
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
 `CACHE_INPUTS` in `.github/scripts/workflow_caches.py` lists the actions such a job may use, and the
