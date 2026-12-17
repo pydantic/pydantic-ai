@@ -48,7 +48,6 @@ __all__ = (
     'claim_run_work_task',
     'current_run_clock',
     'inherited_run_deadline',
-    'outside_run_work',
     'provide_run_binding',
     'provide_run_deadline',
     'take_run_binding',
@@ -205,29 +204,21 @@ class RunCancellation:
     def cancel_from_run_work(self) -> None:
         """Request cancellation for [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel].
 
-        Like `cancel()`, and when this call is the one that requests the cancellation from a task the run drives (see
-        `claim_run_work()` and `claim_run_work_task()`), other than the driving one, like a graph node's or a tool's, it
-        also cancels that task the way the run's teardown would, so the cancellation lands at the caller's next `await`.
+        Like `cancel()`, and when called from a task the run drives (see `claim_run_work()` and
+        `claim_run_work_task()`), like a graph node's or a tool's, it also cancels that task the way the run's teardown
+        would, so the cancellation lands at the caller's next `await`.
         """
-        requested_before = self.cancel_requested
         self.cancel()
         work = _run_work.get()
-        if requested_before or work is None or work.cancellation is not self:
+        if work is None:
             return
         try:
             task = asyncio.current_task()
         except RuntimeError:
             # No running loop here: synchronous code in a worker thread, which a cancellation can't reach.
             return
-        with self._lock:
-            if (
-                task is None
-                or task not in work.claims
-                or self._finished
-                or task is self._owner
-                or task.get_loop() is not self._loop
-            ):
-                return
+        if task is None or task not in work.claims:
+            return
         # Deferred to the next loop iteration: a caller that suspends at an `await` is cancelled there, while one that
         # returns without awaiting finishes normally first, its value discarded as ever; the driving task tears the run down.
         task.get_loop().call_soon(self._deliver_to_run_work, task, work.claims[task])
@@ -236,7 +227,7 @@ class RunCancellation:
         with self._lock:
             # A task already being cancelled, by teardown for one, gets it at its next `await` anyway, and a second
             # native cancel would cut its cleanup.
-            if self._finished or task.done() or task is self._owner or task.cancelling():
+            if self._finished or task.done() or task is self._owner:
                 return
             if scope is None:
                 self._issue(task)
@@ -305,7 +296,9 @@ class RunCancellation:
     async def deliver_requested(self) -> None:
         """Let a requested cancellation land before the caller dispatches a model request or a tool call.
 
-        A hook that calls `RunContext.cancel()` and returns without awaiting would otherwise reach the dispatch with
+        This stops the dispatch in the task that called `RunContext.cancel()`, the only task `cancel_from_run_work()`
+        schedules a delivery to. Another task that reaches the dispatch after the request, such as a parallel sibling
+        tool, isn't stopped here: the run cancels it when it ends. A hook that calls `RunContext.cancel()` and returns without awaiting would otherwise reach the dispatch with
         the cancellation undelivered. One checkpoint is enough: `cancel_from_run_work()` schedules the delivery with
         `call_soon`, which runs before the checkpoint resumes, so the checkpoint raises in the caller's task. Without a
         requested cancellation this does nothing.
@@ -433,9 +426,6 @@ def claim_run_work(func: Callable[_P, CoroutineType[Any, Any, _R]]) -> Callable[
             raise asyncio.CancelledError
         finally:
             claims.pop(task, None)
-            # An escaping exception's traceback keeps this frame alive: don't let it hold the task (and its scope,
-            # which references the task), or the task, which holds that exception, can only be freed by the gc.
-            del task, scope, work, claims
 
     return wrapper
 
@@ -453,20 +443,6 @@ def claim_run_work_task() -> None:
             return
         assert task is not None
         work.claims[task] = None
-
-
-@contextmanager
-def outside_run_work() -> Generator[None]:
-    """Start tasks in this context as work the run doesn't drive step by step, like in-flight work.
-
-    The run cancels such work itself when it ends, so a `RunContext.cancel()` from it is delivered only to the task
-    driving the run.
-    """
-    token = _run_work.set(None)
-    try:
-        yield
-    finally:
-        _run_work.reset(token)
 
 
 @dataclasses.dataclass

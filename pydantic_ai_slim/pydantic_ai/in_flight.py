@@ -18,7 +18,6 @@ from typing_extensions import TypeVar
 from pydantic_graph import End
 
 from . import _durable_replay, _utils
-from ._cancel import outside_run_work
 from ._enqueue import PendingMessageQueue, run_queue
 from ._instrumentation import record_uncaught_errors
 from .exceptions import UserError
@@ -407,9 +406,7 @@ class InFlightRegistry:
         # Reserved until the work is added, as an eager task factory runs `fn` inside `create_task()`.
         self._starting.add(id)
         try:
-            # The run cancels or drains this work when it ends, so a `ctx.cancel()` from it doesn't cancel its own task.
-            with outside_run_work():
-                task = loop.create_task(_call(fn, started), name=f'in_flight {kind} {id}')
+            task = loop.create_task(_call(fn, started), name=f'in_flight {kind} {id}')
             work = InFlightWork[T](
                 id=id,
                 kind=kind,
