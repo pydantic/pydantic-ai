@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Generator
 from contextlib import ExitStack
@@ -1603,6 +1604,37 @@ class TestModelErrorsAcrossActivities:
             assert completed(durable_worker, durable_worker.schedule(orchestrator)) == 400
         assert calls == ['request']
         assert durable_worker.timers == []
+
+    def test_error_that_cant_cross_fails_the_activity(self, durable_worker: InMemoryWorker) -> None:
+        """A model error whose fields can't be encoded, like a body that isn't UTF-8, fails as `TaskFailedError`."""
+
+        def unencodable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError(500, 'primary', body=b'\xff')
+
+        agent = Agent(FunctionModel(unencodable), name='a', capabilities=[AzureDurableTaskDurability()])
+
+        with registered_agent(durable_worker, agent):
+            run = schedule_agent(durable_worker, agent, 'Hi', deps=None)
+            with pytest.raises(OrchestrationFailedError, match='Activity task #1 failed: status_code: 500'):
+                completed(durable_worker, run)
+
+    def test_model_error_this_worker_cant_rebuild(self, durable_worker: InMemoryWorker) -> None:
+        def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+
+        def tamper(name: str, result: str | None) -> str | None:
+            assert result is not None
+            recorded = json.loads(result)
+            recorded['model_error'] = {'error': {'module': 'pydantic_ai.exceptions', 'qualname': 'NoSuchError'}}
+            return json.dumps(recorded)
+
+        agent = Agent(FunctionModel(reject), name='a', capabilities=[AzureDurableTaskDurability()])
+        durable_worker.tamper_result = tamper
+
+        with registered_agent(durable_worker, agent):
+            run = schedule_agent(durable_worker, agent, 'Hi', deps=None)
+            with pytest.raises(OrchestrationFailedError, match='model error this worker cannot rebuild'):
+                completed(durable_worker, run)
 
 
 def test_unbound_capability_cannot_register() -> None:

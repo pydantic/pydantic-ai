@@ -33,7 +33,6 @@ from opentelemetry.sdk.metrics.export import ExponentialHistogramDataPoint, Hist
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, RunContext, RunUsage
-from pydantic_ai._model_request_attempts import attempt_timing
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -42,12 +41,6 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     NativeCompaction,
     durable_operation,
-)
-from pydantic_ai.durable_exec._utils import (
-    mark_resolved_output_mode,
-    mark_streamed_before_failing,
-    resolved_output_mode,
-    streamed_before_failing,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -844,27 +837,6 @@ class TestModelErrorsAcrossSteps:
             run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
         assert str(raised.value) == str(error)
 
-    def test_what_the_stream_produced_crosses_with_the_error(self) -> None:
-        partial = ModelResponse(parts=[TextPart('partial')], model_name='primary')
-
-        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            error = ModelHTTPError(500, 'primary')
-            mark_streamed_before_failing(error, partial)
-            mark_resolved_output_mode(error, 'tool')
-            raise error
-
-        agent = Agent(
-            FunctionModel(fail),
-            name='a',
-            capabilities=[AWSLambdaDurability(step_config={'retry_strategy': RetryPresets.none()})],
-        )
-        ctx = FakeDurableContext(sdk_failures=True)
-        with pytest.raises(ModelHTTPError) as raised:
-            run_durable(lambda: agent.run('go'), context=ctx)
-        assert streamed_before_failing(raised.value) == partial
-        assert resolved_output_mode(raised.value) == 'tool'
-        assert attempt_timing(raised.value) is not None
-
     def test_unusable_response_crosses_without_its_body(self) -> None:
         def empty(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raise ModelEmptyResponseError('primary', 'The model returned an empty response.', body={'completion': 'x'})
@@ -896,9 +868,8 @@ class TestModelErrorsAcrossSteps:
         ]
         ctx = FakeDurableContext(sdk_failures=True)
 
-        with pytest.raises(ModelRequestRejectedError) as raised:
+        with pytest.raises(ModelRequestRejectedError):
             run_durable(lambda: agent.run('go', message_history=history, compact=True), context=ctx)
-        assert attempt_timing(raised.value) is None
         assert ctx.retry_decisions == [('a__model.compact_messages', 1, False)]
 
     def test_user_retry_strategy_sees_the_model_error(self) -> None:

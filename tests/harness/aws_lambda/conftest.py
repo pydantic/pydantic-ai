@@ -102,10 +102,8 @@ def _sdk_step_error(error: Exception) -> Exception:
 
             error_object.raise_as_operation_error(StepError)
         # SDK versions before 2.0 raise a `CallableRuntimeError` instead of a `StepError`.
-        to_callable_runtime_error: Callable[[], Exception] = getattr(  # pragma: no cover
-            error_object, 'to_callable_runtime_error'
-        )
-        raise to_callable_runtime_error()  # pragma: no cover
+        to_callable_runtime_error: Callable[[], Exception] = getattr(error_object, 'to_callable_runtime_error')
+        raise to_callable_runtime_error()
     except Exception as sdk_error:
         return sdk_error
 
