@@ -4248,6 +4248,31 @@ class TestNotReadOnlyTools:
         assert (await agent.run('go')).output == 'mutated x'
         assert reviewed == ['mutate']
 
+    async def test_an_auto_ceiling_leaves_commands_to_their_own_handling(self) -> None:
+        """A shell tool annotated `read_only=False` is still a command: an unmatched one runs under an `'auto'` ceiling."""
+        ran: list[str] = []
+
+        def run_command(command: str) -> str:
+            ran.append(command)
+            return 'ran'
+
+        shell = Tool(
+            run_command,
+            metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'},
+            annotations=ToolAnnotations(read_only=False),
+        )
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': 'pwd'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[shell],
+            capabilities=[Permissions('full', max_mode='auto')],
+        )
+
+        await agent.run('go')
+
+        assert ran == ['pwd']
+
     async def test_an_auto_ceiling_asks_a_person_who_can_remember_it(self) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True))
         call = ('mutate', {'target': 'x'})

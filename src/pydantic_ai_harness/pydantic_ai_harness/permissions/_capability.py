@@ -92,10 +92,9 @@ history rewrites, `sudo`, network clients, and package installs. Each is searche
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
-_PROTECTED_REASONS: dict[PermissionAction, str] = {
+_PROTECTED_REASONS: dict[Literal['command', 'write'], str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
     'write': 'This file write changes a protected path, so only a person can approve it.',
-    'tool': 'This tool call may change a protected path, so only a person can approve it.',
 }
 
 
@@ -585,7 +584,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
         Under an `'auto'` `max_mode`, a tool that is not read-only is held as the person's own `'auto'` holds it.
         """
-        if mode == 'auto' and (asked := _tool_asks(tool_def, args, "The maximum permission mode, 'auto',")):
+        if (
+            mode == 'auto'
+            # Commands, file writes and IPython cells keep their own handling, as in `_mode_asks`.
+            and command is None
+            and tool_def.tool_kind not in {*WRITE_TOOL_KINDS, IPYTHON_RUN_CODE_KIND.id}
+            and (asked := _tool_asks(tool_def, args, "The maximum permission mode, 'auto',"))
+        ):
             return self._held_by_mode(asked, mode)
         if self.review is not None and mode == 'auto' and command is not None:
             asked = _Asked(action='command', subject=command, reason=_REVIEW_REASON)
@@ -602,7 +607,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             or (matched := await self._protects(ctx, subject, posix=posix)) is None
         ):
             return None
-        action, text = subject
+        action, text = cast("tuple[Literal['command', 'write'], str]", subject)
         return _Asked(
             action=action,
             subject=text,
