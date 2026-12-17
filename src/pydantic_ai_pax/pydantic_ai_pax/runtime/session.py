@@ -54,6 +54,7 @@ from pydantic_ai.messages import (
     TextPart,
     UserContent,
     UserPromptPart,
+    repair_messages,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext, infer_model
 from pydantic_ai.models.wrapper import WrapperModel
@@ -348,30 +349,36 @@ def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | 
     return text
 
 
-@dataclass
-class _BatchedPrompts(AbstractCapability[DepsT]):
-    """Append batched follow-up `UserPromptPart`s to the run's opening request, keeping each entry's boundary."""
+def _combined_prompt(parts: Sequence[UserPromptPart]) -> str | Sequence[UserContent]:
+    """Combine `UserPromptPart` contents for `typed_prompt`, keeping a single part as-is."""
+    if len(parts) == 1:
+        return parts[0].content
+    combined: list[UserContent] = []
+    for part in parts:
+        if isinstance(part.content, str):
+            combined.append(part.content)
+        else:
+            combined.extend(part.content)
+    return combined
 
-    parts: list[UserPromptPart]
 
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position='outermost')
-
-    async def before_model_request(
-        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        if not self.parts:
-            return request_context
-        extra = tuple(self.parts)
-        self.parts.clear()
-        request = request_context.messages[-1]
-        assert isinstance(request, ModelRequest)
-        updated = replace(request, parts=[*request.parts, *extra])
-        request_context.messages = [*request_context.messages[:-1], updated]
-        # Mirror into persisted history so `all_messages()`, replay, and `/rewind` keep every batched entry.
-        if ctx.messages and ctx.messages[-1] is request:  # pragma: no branch
-            ctx.messages[-1] = updated
-        return request_context
+def _batched_opening_inputs(
+    content: str | Sequence[UserContent] | None,
+    previous: Sequence[ModelMessage],
+    submitted: Sequence[ModelRequest],
+    *,
+    batched: bool,
+    deferred_results: DeferredToolResults | None,
+) -> tuple[str | Sequence[UserContent] | None, Sequence[ModelMessage]]:
+    """Pass a batched `ModelRequest` as the opening request so core sets `ctx.prompt` to all parts."""
+    if content is None or not batched or deferred_results is not None:
+        return content, previous
+    base = (
+        repair_messages(previous, repair_last_response=True)
+        if previous and previous[-1].state == 'interrupted'
+        else previous
+    )
+    return None, [*base, *submitted]
 
 
 @dataclass
@@ -2777,18 +2784,19 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AgentRunResult[OutputT]:
         # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
         # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
-        self.typed_prompt = [*([text] if text else []), *images] if images else text
+        content: str | Sequence[UserContent] | None = (
+            _prompt_content(text, images) if text is not None or images else None
+        )
+        extra_parts = tuple(
+            UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
+        )
+        prompt_parts = (UserPromptPart(content), *extra_parts) if content is not None else ()
+        self.typed_prompt = _combined_prompt(prompt_parts) if prompt_parts else None
         self._running = self._in_turn = True
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content: str | Sequence[UserContent] | None = (
-                _prompt_content(text, images) if text is not None or images else None
-            )
-            extra_parts = tuple(
-                UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
-            )
-            submitted = [ModelRequest(parts=[UserPromptPart(content), *extra_parts])] if content is not None else []
+            submitted = [ModelRequest(parts=list(prompt_parts))] if prompt_parts else []
             pending = self._checkpoint.take()
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
@@ -2800,7 +2808,7 @@ class Session(Generic[DepsT, OutputT]):
                     previous=self._messages,
                     submitted=submitted,
                     content=content,
-                    extra_parts=extra_parts,
+                    batched=bool(extra_parts),
                     model=model,
                     override_active=model is not None,
                     model_settings=model_settings,
@@ -2828,7 +2836,7 @@ class Session(Generic[DepsT, OutputT]):
         previous: Sequence[ModelMessage],
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
-        extra_parts: tuple[UserPromptPart, ...],
+        batched: bool,
         model: str | None,
         override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
@@ -2865,15 +2873,16 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
-                    if content is not None and extra_parts:
-                        capabilities.insert(0, _BatchedPrompts[DepsT](list(extra_parts)))
+                    run_content, run_previous = _batched_opening_inputs(
+                        content, previous, submitted, batched=batched, deferred_results=deferred_results
+                    )
                     if content is not None and self._monty_notes:
                         # Monty holds what the user's cells did; tell the model before this prompt.
                         capabilities.append(MontyCellNotes(self._take_monty_notes))
                     self._checkpoint.tracking = True
                     result = await self._run_prompt_turn(
-                        content,
-                        previous=previous,
+                        run_content,
+                        previous=run_previous,
                         run_model=run_model,
                         active_models=active_models,
                         model=model,

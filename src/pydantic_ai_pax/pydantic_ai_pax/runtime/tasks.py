@@ -600,15 +600,16 @@ class Tasks:
                 )
             )
         for call_id, tool_name in self._foreground_tools():
-            clean_name = terminal_text(tool_name)
+            clean_name = terminal_text(tool_name, keep='')
+            clean_id = terminal_text(call_id[:8], keep='')
             candidates.append(
                 BackgroundCandidate(
                     kind='tool',
                     id=call_id,
                     name=clean_name,
-                    label=f'Tool: {clean_name} [{call_id[:8]}]',
+                    label=f'Tool: {clean_name} [{clean_id}]',
                     detail=(
-                        f'Tool call: `{clean_name}` [{call_id[:8]}]\n'
+                        f'Tool call: `{clean_name}` [{clean_id}]\n'
                         'Moves the running call to the background without restarting it; '
                         'its result arrives automatically.'
                     ),
@@ -680,7 +681,7 @@ class Tasks:
         if not any(record.backgroundable for record in running) and len(tools) == 1:
             call_id, tool_name = tools[0]
             if self.calls is not None and self.calls.background(call_id):
-                return f'Moved `{terminal_text(tool_name)}` to background.'
+                return f'Moved `{terminal_text(tool_name, keep="")}` to background.'
             return 'No foreground tasks. /tasks opens the task inspector.'
         if self.request_picker is not None:
             status = self.request_picker()
@@ -740,7 +741,9 @@ class Tasks:
     def _tool_panel_row(self, call_id: str, tool_name: str, *, glyph: str) -> str:
         """One backgrounded tool call's status row in the live panel."""
         accent, info, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.INFO), theme.sgr(theme.MUTED)
-        return f'{accent}{glyph} {info}{terminal_text(tool_name)} {muted}[{call_id[:8]}] · background\x1b[0m'
+        clean_name = terminal_text(tool_name, keep='')
+        clean_id = terminal_text(call_id[:8], keep='')
+        return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] · background\x1b[0m'
 
     def _panel_hint(self, *, has_tasks: bool = True) -> str:
         """The panel's last row: `/tasks` inspect, and `Ctrl+B` background while a task or tool can be."""
@@ -748,7 +751,7 @@ class Tasks:
         tools = self._foreground_tools()
         can_background = bool(tools) or any(record.backgroundable for record in self._foreground_tasks())
         if not has_tasks:
-            target = f' {terminal_text(tools[0][1])}' if len(tools) == 1 else ''
+            target = f' {terminal_text(tools[0][1], keep="")}' if len(tools) == 1 else ''
             return f'{accent}Ctrl+B{muted} background{target}\x1b[0m'
         hint = f'{accent}/tasks{muted} inspect'
         if can_background:

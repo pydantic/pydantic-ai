@@ -436,11 +436,7 @@ async def test_session_runtime_ctrl_b_backgrounds_running_tool_in_real_turn(
 
         async def trigger_ctrl_b() -> str:
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            first_notice = shell.tasks.promote()
-            if mode == 'picker':
-                # Second press while picker is pending returns 'pending' rather than opening a duplicate overlay.
-                assert shell._request_background_picker() == 'pending'  # pyright: ignore[reportPrivateUsage]
-            return first_notice
+            return shell.tasks.promote()
 
         trigger_task = asyncio.create_task(trigger_ctrl_b())
         outcome = await shell.run_turn(TurnStart(text='run slow'))
@@ -456,9 +452,7 @@ async def test_session_runtime_ctrl_b_backgrounds_running_tool_in_real_turn(
     assert shell.tasks.calls.live() == ()
 
 
-async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_request_background_picker_returns_unavailable_outside_turn(tmp_path: Path) -> None:
     shell = create_shell(
         Agent(),
         deps=None,
@@ -472,32 +466,112 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
         workspace=tmp_path,
         load_plugins=False,
     )
-    # Without an active turn, `_request_background_picker` returns 'unavailable'.
+    # Without an active turn `_mid_turn_commands` is `None`, so the Ctrl+B chord cannot open the picker.
     assert shell._request_background_picker() == 'unavailable'  # pyright: ignore[reportPrivateUsage]
 
-    # With a bound editor, `_run_background_picker` writes the notice to the editor and repaints.
-    class _FakeEditor:
-        def __init__(self) -> None:
-            self.notice = ''
-            self.painted = 0
 
-        def paint(self) -> None:
-            self.painted += 1
+@pytest.mark.parametrize('key', [Key.ENTER, Key.ESCAPE])
+async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    a_started = asyncio.Event()
+    b_started = asyncio.Event()
+    release_tools = asyncio.Event()
+    picker_returned = asyncio.Event()
+    notice_painted = asyncio.Event()
 
-    fake_editor = _FakeEditor()
-    shell.editor = fake_editor  # type: ignore[assignment]
-    shell.tasks.calls = _StubCalls([('c1', 'run_command', False), ('c2', 'run_code', False)])
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if any(
+            isinstance(part, ToolReturnPart)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        ):
+            release_tools.set()
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(name='slow_a', json_args='{}', tool_call_id='call_a'),
+            1: DeltaToolCall(name='slow_b', json_args='{}', tool_call_id='call_b'),
+        }
 
-    _feed(monkeypatch, Key.ENTER)
-    await shell._run_background_picker()  # pyright: ignore[reportPrivateUsage]
-    assert fake_editor.notice == 'Moved `run_command` to background.'
-    assert fake_editor.painted == 1
+    agent = Agent(FunctionModel(stream_function=stream_fn))
 
-    # Esc in the picker returns empty message and leaves the editor notice unchanged.
-    shell.tasks.calls = _StubCalls([('c1', 'run_command', False), ('c2', 'run_code', False)])
-    _feed(monkeypatch, Key.ESCAPE)
-    await shell._run_background_picker()  # pyright: ignore[reportPrivateUsage]
-    assert fake_editor.painted == 1
+    @agent.tool_plain
+    async def slow_a() -> str:
+        a_started.set()
+        await release_tools.wait()
+        return 'a-done'
+
+    @agent.tool_plain
+    async def slow_b() -> str:
+        b_started.set()
+        await release_tools.wait()
+        return 'b-done'
+
+    _feed(monkeypatch, key)
+    real_open = open_background_picker
+
+    async def tracked_picker(tasks: Tasks) -> str:
+        try:
+            return await real_open(tasks)
+        finally:
+            picker_returned.set()
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.background_picker.open_background_picker', tracked_picker)
+
+    surface = SurfaceTerminal(width=80, height=24)
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=surface, force_terminal=True, width=80, height=24),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+    )
+    assert shell.terminal is not None
+    assert shell.tasks.calls is not None
+    shell.plugins = (BackgroundTools(calls=shell.tasks.calls),)
+
+    notices_painted: list[str] = []
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with shell.process, agent, shell.terminal._opened(shell):  # pyright: ignore[reportPrivateUsage]
+            editor = shell.terminal.editor
+            assert editor is not None
+            real_paint = editor.paint
+
+            def spy_paint() -> None:
+                notices_painted.append(editor.notice)
+                real_paint()
+                if editor.notice:
+                    notice_painted.set()
+
+            monkeypatch.setattr(editor, 'paint', spy_paint)
+            turn_task = asyncio.create_task(shell.run_turn(TurnStart(text='run both')))
+            await asyncio.wait_for(asyncio.gather(a_started.wait(), b_started.wait()), timeout=READINESS_WAIT_TIMEOUT)
+
+            editor.feed('ctrl-b')
+            await asyncio.wait_for(picker_returned.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            if key == Key.ENTER:
+                await asyncio.wait_for(notice_painted.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                assert editor.notice == 'Moved `slow_a` to background.'
+                assert 'Moved `slow_a` to background.' in notices_painted
+                assert ('call_a', 'slow_a', True) in shell.tasks.calls.live()
+                assert ('call_b', 'slow_b', False) in shell.tasks.calls.live()
+            else:
+                assert all(not bg for _, _, bg in shell.tasks.calls.live())
+
+            release_tools.set()
+            outcome = await asyncio.wait_for(turn_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert outcome.outcome == 'completed', outcome.error
+            if key == Key.ESCAPE:
+                assert editor.notice == ''
+                assert all(not notice for notice in notices_painted)
 
 
 async def test_create_shell_interactive_vs_headless_coder_background_tools(tmp_path: Path) -> None:
@@ -781,3 +855,40 @@ async def test_background_task_rejects_finished_already_backgrounded_and_non_bac
     )
     # In a mixed `background_all`, finished/already-backgrounded tasks are not counted alongside a live tool.
     assert ui.background_all([finished_cand, already_bg_cand, tool_cand]) == 'Moved `run_command` to background.'
+
+
+def test_tool_call_id_and_name_control_bytes_are_escaped_in_picker_and_panel() -> None:
+    dirty_id = '\x1b[31mc\n\x07d123456'
+    dirty_name = 'run\x1b[2J\ncmd\t'
+    calls = _StubCalls([(dirty_id, dirty_name, False), ('other-id', 'ok_tool', True)])
+    ui, _ = _tasks_with(calls=calls)
+
+    # Picker candidate label and detail escape control bytes and line breaks in both tool_name and call_id[:8].
+    [candidate] = ui.background_candidates()
+    assert candidate.id == dirty_id
+    for text in (candidate.name, candidate.label, candidate.detail):
+        assert '\x1b' not in text
+        assert '\x07' not in text
+    assert '\n' not in candidate.label
+    assert '\t' not in candidate.label
+    assert '\\x1b[31mc\\x0a\\x07' in candidate.label
+    assert '\\x1b[31mc\\x0a\\x07' in candidate.detail
+    assert 'run\\x1b[2J\\x0acmd\\x09' in candidate.label
+
+    # Live panel hint escapes tool_name control bytes too.
+    hint_rows = ui.rows('*')
+    assert any('run\\x1b[2J\\x0acmd\\x09' in row for row in hint_rows)
+    assert all('\x07' not in row and '\n' not in row for row in hint_rows)
+
+    # Single-tool Ctrl+B promotion escapes tool_name control bytes and moves it to background.
+    notice = ui.promote()
+    assert notice == 'Moved `run\\x1b[2J\\x0acmd\\x09` to background.'
+
+    # Backgrounded tool panel row escapes call_id[:8] and tool_name control bytes (no injected ESC/BEL/LF).
+    bg_rows = ui.rows('*')
+    tool_row = next(row for row in bg_rows if 'run\\x1b[2J\\x0acmd\\x09' in row)
+    assert '[\\x1b[31mc\\x0a\\x07]' in tool_row
+    assert '\x07' not in tool_row
+    assert '\n' not in tool_row
+    assert '\x1b[31m' not in tool_row
+    assert '\x1b[2J' not in tool_row

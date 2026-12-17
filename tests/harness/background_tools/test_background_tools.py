@@ -3281,16 +3281,16 @@ class TestRunningCalls:
         started_scope = asyncio.Event()
         cancelled_scope = asyncio.Event()
 
-        class _CancelViaScope(AbstractCapability[Any]):
+        class _CancelViaScope(AbstractCapability[None]):
             async def wrap_tool_execute(
                 self,
-                ctx: RunContext[Any],
+                ctx: RunContext[None],
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
+                args: ValidatedToolArgs,
                 handler: WrapToolExecuteHandler,
-            ) -> Any:
+            ) -> object:
                 async with anyio.create_task_group() as group:
 
                     async def cancel_when_started() -> None:
@@ -3307,7 +3307,8 @@ class TestRunningCalls:
 
         agent3 = Agent(
             FunctionModel(scope_model),
-            capabilities=[_CancelViaScope(), BackgroundTools(calls=calls)],
+            deps_type=type(None),
+            capabilities=[_CancelViaScope(), BackgroundTools[None](calls=calls)],
         )
 
         @agent3.tool_plain
@@ -3692,16 +3693,16 @@ class TestRunningCalls:
         cleaned_up = asyncio.Event()
         completed = False
 
-        class CancelAfterAdopt(AbstractCapability[Any]):
+        class CancelAfterAdopt(AbstractCapability[None]):
             async def wrap_tool_execute(
                 self,
-                ctx: RunContext[Any],
+                ctx: RunContext[None],
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
+                args: ValidatedToolArgs,
                 handler: WrapToolExecuteHandler,
-            ) -> Any:
+            ) -> object:
                 result = await handler(args)
                 if yield_before_cancel:
                     await asyncio.sleep(0)
@@ -3716,7 +3717,8 @@ class TestRunningCalls:
 
         agent = Agent(
             FunctionModel(model_fn),
-            capabilities=[CancelAfterAdopt(), BackgroundTools(calls=calls)],
+            deps_type=type(None),
+            capabilities=[CancelAfterAdopt(), BackgroundTools[None](calls=calls)],
         )
 
         @agent.tool_plain

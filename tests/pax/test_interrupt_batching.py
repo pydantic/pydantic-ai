@@ -16,6 +16,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -917,3 +918,80 @@ async def test_session_prompt_with_none_text_and_image_submits_image() -> None:
     assert result.output == 'saw image'
     assert seen_parts == [[[image]]]
     assert _all_user_contents(session.messages) == [[image]]
+
+
+@pytest.mark.parametrize('parallel', [False, True])
+async def test_input_guardrail_screens_second_batched_followup(tmp_path: Path, parallel: bool) -> None:
+    first_streaming = anyio.Event()
+    screened: list[str] = []
+    model_calls: list[list[object]] = []
+
+    def block_secret(prompt: str) -> GuardrailResult:
+        screened.append(prompt)
+        if 'FORBIDDEN_SECOND' in prompt:
+            return GuardrailResult.block('blocked batched secret')
+        return GuardrailResult.allow()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        model_calls.append([part.content for part in _last_user_parts(messages)])
+        if len(model_calls) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'model should not answer blocked batch'  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        capabilities=[InputGuardrail(guard=block_secret, parallel=parallel)],
+    )
+    transcript = StringIO()
+    shell = _shell(agent, tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'first ok', 'second FORBIDDEN_SECOND', 'third ok')
+            live.feed('escape')
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert len(screened) == 2
+    assert 'first ok' in screened[1]
+    assert 'FORBIDDEN_SECOND' in screened[1]
+    assert 'third ok' in screened[1]
+    if not parallel:
+        assert model_calls == [['start']]
+    plain = Text.from_ansi(transcript.getvalue()).plain
+    assert 'blocked batched secret' in plain
+    assert 'model should not answer blocked batch' not in plain
+
+
+async def test_session_prompt_with_extra_prompts_on_clean_history_screens_all_parts() -> None:
+    screened: list[str] = []
+    seen_parts: list[list[object]] = []
+
+    def guard(prompt: str) -> GuardrailResult:
+        screened.append(prompt)
+        if 'BLOCK_EXTRA' in prompt:
+            return GuardrailResult.block('blocked extra')
+        return GuardrailResult.allow()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_parts.append([part.content for part in _last_user_parts(messages)])
+        yield 'ok'
+
+    session = Session(
+        Agent(FunctionModel(stream_function=stream), capabilities=[InputGuardrail(guard=guard)]), deps=None
+    )
+    allowed = await session.prompt('clean first', extra_prompts=[('clean second', ())])
+    assert allowed.output == 'ok'
+    assert seen_parts == [['clean first', 'clean second']]
+
+    blocked = await session.prompt('clean third', extra_prompts=[('fourth BLOCK_EXTRA', ())])
+    assert blocked.output == 'blocked extra'
+    assert len(screened) == 2
+    assert 'clean third' in screened[1]
+    assert 'fourth BLOCK_EXTRA' in screened[1]
+    assert len(seen_parts) == 1
