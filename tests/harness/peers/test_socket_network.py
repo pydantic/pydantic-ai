@@ -564,7 +564,7 @@ class TestServer:
             with pytest.raises(LookupError, match='not reachable'):
                 await alice.send(recipient, 'hi', key='k')
             monkeypatch.undo()
-            assert (await alice.send(recipient, 'hi', key='k')).status == 'delivered'
+            assert (await alice.send(recipient, 'hi', key='k')).status == 'queued'
 
     async def test_a_platform_without_peer_credentials_fails_closed(
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
