@@ -1,6 +1,7 @@
 import re
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import UTC
 from typing import cast
 from unittest.mock import AsyncMock
@@ -9,6 +10,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.direct import (
+    _PARTS_ONLY_PREPARATION_RENDERS,  # pyright: ignore[reportPrivateUsage]
     StreamedResponseSync,
     _prepare_model,  # pyright: ignore[reportPrivateUsage]
     model_request,
@@ -16,19 +18,30 @@ from pydantic_ai.direct import (
     model_request_stream_sync,
     model_request_sync,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    CapabilityLoadDeltaPart,
+    CapabilityPart,
     FinalResultEvent,
+    InstructionBaselinePart,
+    InstructionCapabilityPart,
     InstructionDeltaPart,
     InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     ModelResponseStreamEvent,
+    OperatorSource,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RetryFeedbackPart,
+    RetryInfo,
+    RetryPromptPart,
+    SpeechPart,
     SystemPromptPart,
     TextPart,
     TextPartDelta,
@@ -341,7 +354,8 @@ def _request_parts(messages: list[ModelMessage]) -> list[tuple[str, object]]:
 async def test_model_request_prepares_stored_history_with_instruction_change(stream: bool):
     """A stored history holding an `InstructionDeltaPart` is prepared, rather than raising in the adapter.
 
-    `FunctionModel` rejects an unprojected instruction change the way every provider adapter does.
+    `FunctionModel` rejects an unprojected instruction change the way every provider adapter does. Not a VCR
+    test: the claim is about the prepared messages the model receives, which a provider cassette doesn't assert.
     """
     received: list[list[ModelMessage]] = []
 
@@ -392,7 +406,8 @@ Be verbose.
 async def test_model_request_with_stored_tool_availability_delta(native: bool, fallback: bool):
     """A tool-availability change is prepared away only for a model that can't send it as it is.
 
-    A model with a native tool-addition channel gets the history untouched, as before.
+    A model with a native tool-addition channel gets the history untouched, as before. Not a VCR test: the claim
+    is about the messages the model receives, which a provider cassette doesn't assert.
     """
     received: list[list[ModelMessage]] = []
 
@@ -419,7 +434,8 @@ async def test_model_request_sends_plain_history_unprepared():
     """A history with nothing only preparation can render goes out as it was handed over.
 
     A mid-conversation `SystemPromptPart` would be wrapped in `<system>` tags by `prepare_messages`;
-    without a part that needs preparation it reaches the model untouched.
+    without a part that needs preparation it reaches the model untouched. Not a VCR test: the claim is about the
+    messages the model receives, which a provider cassette doesn't assert.
     """
     received: list[list[ModelMessage]] = []
 
@@ -435,3 +451,58 @@ async def test_model_request_sends_plain_history_unprepared():
     await model_request(FunctionModel(respond), history)
 
     assert received == [history]
+
+
+@dataclass(kw_only=True)
+class NotePart(InstructionCapabilityPart, namespace='test_direct'):
+    pass
+
+
+def _legacy_retry_prompt() -> RetryPromptPart:  # pyright: ignore[reportDeprecated]
+    with pytest.warns(PydanticAIDeprecationWarning):
+        return RetryPromptPart(content='Try again.')  # pyright: ignore[reportDeprecated]
+
+
+_STORED_PARTS: dict[type, Callable[[], ModelRequestPart]] = {
+    RetryFeedbackPart: lambda: RetryFeedbackPart(content='Try again.', retry=RetryInfo(cause='model_retry')),
+    RetryPromptPart: _legacy_retry_prompt,  # pyright: ignore[reportDeprecated]
+    InstructionDeltaPart: lambda: InstructionDeltaPart(
+        id=InstructionId(AgentInstructionSource()), content='Be verbose.'
+    ),
+    InstructionBaselinePart: lambda: InstructionBaselinePart(instructions=[InstructionPart('Be concise.')]),
+    CapabilityLoadDeltaPart: lambda: CapabilityLoadDeltaPart(loaded=['search']),
+    CapabilityPart: lambda: NotePart(content='Be brief.', source=OperatorSource()),
+    SpeechPart: lambda: SpeechPart(speaker='user', transcript='Hello again'),
+}
+
+
+def test_stored_part_cases_cover_every_part_preparation_renders():
+    """Every part `pydantic_ai.direct` prepares a history for has a case below.
+
+    Not a VCR test: it checks the test's own cases against a constant, and no model is called.
+    """
+    assert set(_STORED_PARTS) == set(_PARTS_ONLY_PREPARATION_RENDERS)
+
+
+@pytest.mark.parametrize('part_type', list(_STORED_PARTS), ids=lambda part_type: part_type.__name__)
+async def test_model_request_prepares_stored_part(part_type: type):
+    """A stored history holding a part only preparation renders reaches the model with that part rendered away.
+
+    Not a VCR test: the claim is about the prepared messages the model receives, which a provider cassette
+    doesn't assert.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi')]),
+        ModelRequest(parts=[_STORED_PARTS[part_type](), UserPromptPart('Again')]),
+    ]
+    await model_request(FunctionModel(respond), history)
+
+    [sent] = received
+    assert not any(isinstance(part, part_type) for message in sent for part in message.parts)
