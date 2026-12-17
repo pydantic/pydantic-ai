@@ -3280,6 +3280,13 @@ class _PagePart(DataCapabilityPart, namespace='test_instrumented', name='page', 
                     {
                         'part_kind': 'capability',
                         'kind': 'test_instrumented.page',
+                        'capability_id': 'reminders',
+                        'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': 'reminders'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
                         'capability_id': '[REDACTED]',
                         'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
                         'authority': 'none',
@@ -3342,6 +3349,13 @@ class _PagePart(DataCapabilityPart, namespace='test_instrumented', name='page', 
                     {
                         'part_kind': 'capability',
                         'kind': 'test_instrumented.page',
+                        'capability_id': 'reminders',
+                        'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': 'reminders'},
+                        'authority': 'none',
+                    },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
                         'capability_id': '<pager:1a2b3c>',
                         'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
                         'authority': 'none',
@@ -3375,6 +3389,9 @@ async def test_a_capability_part_records_who_it_came_from(
             content='Via a server.',
             source=CapabilitySource('mcp:example.com', authority='none'),
             capability_id='mcp:example.com',
+        ),
+        _PagePart(
+            content='Lowered.', source=CapabilitySource('reminders', authority='none'), capability_id='reminders'
         ),
         # From an unnamed capability in an earlier run, under the id that run assigned it.
         _PagePart(content='From before.', source=ImportedSource('claude-code'), capability_id='<pager:1a2b3c>'),
