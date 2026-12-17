@@ -473,7 +473,8 @@ class _ContentIdCapability(AbstractCapability[object]):
 async def test_seeded_capability_parts_honor_include_content(include_content: bool) -> None:
     """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on.
 
-    That includes the id of a session capability that comes from content, which the part names.
+    That includes the id of a session capability that comes from content, which the part names, on the session span
+    and on the `chat` span of a response, whose input holds the seeded history.
     """
     settings, exporter = _settings(include_content=include_content)
     history: list[ModelMessage] = [
@@ -492,14 +493,18 @@ async def test_seeded_capability_parts_honor_include_content(include_content: bo
     ]
     agent: Agent[None, str] = Agent(capabilities=[_ContentIdCapability(id='SENTINEL-content-id')])
     agent.instrument = settings
-    async with agent.realtime(_Model(_Connection([ResponseDone()])), message_history=history).session() as session:
+    conn = _Connection([OutputTranscript(text='Done.'), ResponseDone(provider_response_id='resp-1')])
+    async with agent.realtime(_Model(conn), message_history=history).session() as session:
         _ = [e async for e in session]
 
-    [session_span] = [s for s in exporter.get_finished_spans() if s.name == 'invoke_agent agent']
-    exported = json.dumps(dict(session_span.attributes or {}), default=str)
-    assert 'pydantic_ai.all_messages' in exported
-    for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data', 'SENTINEL-content-id'):
-        assert (sentinel in exported) is include_content
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    for name, key in (
+        ('invoke_agent agent', 'pydantic_ai.all_messages'),
+        ('chat gpt-realtime', 'gen_ai.input.messages'),
+    ):
+        exported = str((spans[name].attributes or {})[key])
+        for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data', 'SENTINEL-content-id'):
+            assert (sentinel in exported) is include_content, (name, sentinel)
 
 
 async def test_nested_agent_run_nests_under_session_span() -> None:
