@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Generic
+from typing import Any, Generic, get_args
 
 import anyio
 import anyio.abc
@@ -44,7 +44,7 @@ from pydantic_ai_harness.sub_agents._events import (
     agent_mailbox,
     task_mailbox,
 )
-from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, task_message
+from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, TaskAuthority, task_message
 from pydantic_ai_harness.sub_agents._tasks import CANCELLED_ANSWER
 from pydantic_ai_harness.sub_agents._toolset import delegation_level
 from pydantic_ai_harness.sub_agents._transport import SubAgentTransport
@@ -200,13 +200,15 @@ class SubAgentWorker(Generic[AgentDepsT]):
         """Receive and run tasks for every agent, until cancelled."""
         async with anyio.create_task_group() as group:
             for name, agent in self.agents.items():
-                group.start_soon(self._serve_agent, group, name, agent)
+                # Serving the task authority mailbox is how this worker declares that it applies task authority.
+                for task_authority in get_args(TaskAuthority):
+                    group.start_soon(self._serve_agent, group, name, agent, agent_mailbox(name, task_authority))
 
     async def _serve_agent(
-        self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object]
+        self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object], mailbox: str
     ) -> None:
         while True:
-            start = await self.transport.receive(agent_mailbox(name))
+            start = await self.transport.receive(mailbox)
             if isinstance(start, TaskRequestEvent):
                 group.start_soon(self._run, agent, start)
             else:

@@ -465,6 +465,29 @@ class TestSubAgentsTaskAuthorityUser:
         assert instructions == AGENT_CONSENT_INSTRUCTION
         assert sent == [('user', TASK)]
 
+    @pytest.mark.parametrize(
+        ('task_authority', 'mailbox'), [('none', 'agent:remote:task-authority'), ('user', 'agent:remote')]
+    )
+    async def test_a_worker_from_before_task_authority_gets_only_user_prompts(
+        self, task_authority: TaskAuthority, mailbox: str
+    ) -> None:
+        """Such a worker reads only `agent:<name>` and runs every prompt as its user's, so a task at `'none'` never
+        reaches it and fails unaccepted. One at `'user'` is sent there, where that worker picks it up."""
+        transport = InMemoryTransport()
+        control = TaskControl(
+            remote_agents=[RemoteSubAgent(name='remote', task_authority=task_authority)],
+            transport=transport,
+            accept_timeout=0.01,
+        )
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control)])
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+            [returned] = tool_returns(result.all_messages())
+            assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in returned
+            start = await transport.receive(mailbox)
+        assert isinstance(start, TaskAssignedEvent)
+        assert start.task_authority == task_authority
+
     async def test_a_created_agent_keeps_its_instructions_and_user_prompt(self) -> None:
         child = Child()
         dynamic = DynamicAgents[object](instructions_authority='operator', task_authority='user')

@@ -160,17 +160,15 @@ class SubAgentMessageEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, dispatc
     def mailbox(self) -> str:
         """The address a transport delivers this message to.
 
-        `agent:<agent_name>` for a message that starts a run, `task:<task_id>:worker` for one the running
-        task receives, and `task:<task_id>:parent` for one its parent receives.
+        `task:<task_id>:worker` for a message the running task receives, and `task:<task_id>:parent` for one its
+        parent receives. A message that starts a run goes to its agent's mailbox, as `TaskRequestEvent.mailbox` says.
         """
-        if self.recipient == 'worker':
-            return agent_mailbox(self.agent_name)
         return task_mailbox(self.task_id, 'worker' if self.recipient == 'task' else 'parent')
 
 
-def agent_mailbox(agent_name: str) -> str:
-    """The mailbox of the worker serving `agent_name`, which receives the messages that start a run."""
-    return f'agent:{agent_name}'
+def agent_mailbox(agent_name: str, task_authority: TaskAuthority) -> str:
+    """The mailbox of the workers serving `agent_name` that receives the messages starting a run at `task_authority`."""
+    return f'agent:{agent_name}' if task_authority == 'user' else f'agent:{agent_name}:task-authority'
 
 
 def task_mailbox(task_id: str, side: Literal['worker', 'parent']) -> str:
@@ -226,6 +224,15 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     trace_context: dict[str, str] = field(default_factory=dict[str, str])
     """W3C trace context of the delegation, so a worker in another process continues the delegating run's trace."""
+
+    @property
+    def mailbox(self) -> str:
+        """`agent:<agent_name>` for a prompt at `task_authority='user'`, else `agent:<agent_name>:task-authority`.
+
+        Only a worker that applies task authority serves the second, so a worker from before it, which would run the
+        prompt as its user's own words, never receives a prompt it must not.
+        """
+        return agent_mailbox(self.agent_name, self.task_authority)
 
 
 @dataclass(kw_only=True)
