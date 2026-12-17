@@ -22,12 +22,17 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import dataclasses
+import functools
 import threading
-from collections.abc import Callable, Generator
+import weakref
+from collections.abc import Callable, Generator, MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from types import CoroutineType
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+
+import anyio
 
 from . import _utils
 from .exceptions import UserError
@@ -39,8 +44,11 @@ __all__ = (
     'CancellationToken',
     'RunBinding',
     'RunCancellation',
+    'claim_run_work',
+    'claim_run_work_task',
     'current_run_clock',
     'inherited_run_deadline',
+    'outside_run_work',
     'provide_run_binding',
     'provide_run_deadline',
     'take_run_binding',
@@ -130,6 +138,7 @@ class RunCancellation:
         self._owner: asyncio.Task[object] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._issued: dict[asyncio.Task[object], int] = {}
+        self._delivered: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
         self._requested = False
         self._timed_out = False
         self._finished = False
@@ -194,6 +203,61 @@ class RunCancellation:
         """
         self._request(timed_out=False)
 
+    def cancel_from_run_work(self) -> None:
+        """Request cancellation for [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel].
+
+        Like `cancel()`, and when this call is the one that requests the cancellation from a task the run drives (see
+        `claim_run_work()` and `claim_run_work_task()`), other than the driving one, like a graph node's or a tool's, it
+        also cancels that task the way the run's teardown would, so the cancellation lands at the caller's next `await`.
+        """
+        requested_before = self.cancel_requested
+        self.cancel()
+        work = _run_work.get()
+        if requested_before or work is None or work.cancellation is not self:
+            return
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            # No running loop here: synchronous code in a worker thread, which a cancellation can't reach.
+            return
+        with self._lock:
+            if (
+                task is None
+                or task not in work.claims
+                or self._finished
+                or task is self._owner
+                or task.get_loop() is not self._loop
+            ):
+                return
+        # Deferred to the next loop iteration: a caller that suspends at an `await` is cancelled there, while one that
+        # returns without awaiting finishes first and keeps its result; the driving task tears the run down.
+        task.get_loop().call_soon(self._deliver_to_run_work, task, work.claims[task])
+
+    def _deliver_to_run_work(self, task: asyncio.Task[object], scope: anyio.CancelScope | None) -> None:
+        with self._lock:
+            # A task already being cancelled, by teardown for one, gets it at its next `await` anyway, and a second
+            # native cancel would cut its cleanup.
+            if self._finished or task.done() or task is self._owner or task.cancelling():
+                return
+            if scope is None:
+                self._issue(task)
+            else:
+                self._delivered.add(task)
+                scope.cancel()
+
+    @contextmanager
+    def running_work(self) -> Generator[None]:
+        """Open a step of the run's own work for `cancel_from_run_work()`.
+
+        Tasks that the step's code claims with `claim_run_work()` or `claim_run_work_task()` become run work. Tasks started from this context
+        without a claim, like a tool's own `asyncio.create_task()`, are left alone.
+        """
+        token = _run_work.set(_RunWork(self))
+        try:
+            yield
+        finally:
+            _run_work.reset(token)
+
     def expire(self) -> None:
         """Request cancellation because the run's deadline passed, so the run ends with `RunTimedOut`.
 
@@ -234,6 +298,15 @@ class RunCancellation:
             if self._finished or owner is None or owner.done() or owner in self._issued:
                 return
             self._issue(owner)
+
+    def issued_tasks(self) -> frozenset[asyncio.Task[object]]:
+        """The tasks this controller has cancelled and not yet released, which teardown shouldn't cancel again.
+
+        Includes run work given its cancellation through its claimed scope, whose shielded cleanup a native cancel
+        would cut.
+        """
+        with self._lock:
+            return frozenset(self._issued) | frozenset(self._delivered)
 
     def _issue(self, task: asyncio.Task[object]) -> None:
         self._issued[task] = self._issued.get(task, 0) + 1
@@ -304,6 +377,85 @@ class RunCancellation:
                     if task.cancelling() > 0:
                         task.uncancel()
         self._issued.clear()
+
+
+@dataclasses.dataclass(eq=False)
+class _RunWork:
+    """The run's own work in one step: the cancellation it belongs to and the tasks the run drives for it.
+
+    Each task maps to the cancel scope a `RunContext.cancel()` from it cancels, or to `None` to cancel the task itself.
+    """
+
+    cancellation: RunCancellation
+    claims: weakref.WeakKeyDictionary[asyncio.Task[Any], anyio.CancelScope | None] = dataclasses.field(
+        default_factory=weakref.WeakKeyDictionary[asyncio.Task[Any], anyio.CancelScope | None]
+    )
+
+
+_run_work: ContextVar[_RunWork | None] = ContextVar('pydantic_ai.run_work', default=None)
+
+
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
+
+
+def claim_run_work(func: Callable[_P, CoroutineType[Any, Any, _R]]) -> Callable[_P, CoroutineType[Any, Any, _R]]:
+    """Mark a graph node's run as work the run drives in its task, so a `RunContext.cancel()` from it is delivered to it.
+
+    Like the run's teardown of its graph tasks, the delivery cancels an `anyio.CancelScope` the function runs in rather
+    than the task itself, so it stops at the shields of the function's own `anyio.CancelScope`s. If that scope
+    swallows the cancellation, the task still ends cancelled.
+
+    Tasks that the run's code starts without claiming, like a tool's own `asyncio.create_task(...)`, are left alone.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        work = _run_work.get()
+        # Outside a step of a run, nothing delivers to the scope: the function just runs in it.
+        claims: MutableMapping[asyncio.Task[Any], anyio.CancelScope | None] = work.claims if work is not None else {}
+        task = asyncio.current_task()
+        assert task is not None
+        scope = anyio.CancelScope()
+        try:
+            with scope:
+                claims[task] = scope
+                return await func(*args, **kwargs)
+            # Only reached when the scope swallowed its own cancellation: the task still ends cancelled.
+            raise asyncio.CancelledError
+        finally:
+            claims.pop(task, None)
+            # An escaping exception's traceback keeps this frame alive: don't let it hold the task (and its scope,
+            # which references the task), or the task, which holds that exception, can only be freed by the gc.
+            del task, scope, work, claims
+
+    return wrapper
+
+
+def claim_run_work_task() -> None:
+    """Mark the current task, a tool call's, as work the run drives, so a `RunContext.cancel()` from it is delivered to it.
+
+    Like the run's teardown of its tool tasks, the delivery cancels the task itself, once, so the tool's async cleanup
+    after the `CancelledError` still runs.
+    """
+    if (work := _run_work.get()) is not None:
+        task = asyncio.current_task()
+        assert task is not None
+        work.claims[task] = None
+
+
+@contextmanager
+def outside_run_work() -> Generator[None]:
+    """Start tasks in this context as work the run doesn't drive step by step, like in-flight work.
+
+    The run cancels such work itself when it ends, so a `RunContext.cancel()` from it is delivered only to the task
+    driving the run.
+    """
+    token = _run_work.set(None)
+    try:
+        yield
+    finally:
+        _run_work.reset(token)
 
 
 @dataclasses.dataclass
