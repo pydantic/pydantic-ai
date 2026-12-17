@@ -324,23 +324,42 @@ def _bedrock_stream_event(event_type: str, payload: dict[str, Any]) -> bytes:
 
 
 @pytest.mark.parametrize(
-    'message_stop, expected_cost',
+    'message_stop, expected_cost, expected_details',
     [
         pytest.param(
-            {'stopReason': 'end_turn', 'additionalModelResponseFields': GATEWAY_COST_BLOCKS}, Decimal('0.5'), id='cost'
+            {'stopReason': 'end_turn', 'additionalModelResponseFields': GATEWAY_COST_BLOCKS},
+            Decimal('0.5'),
+            # Gateway-only fields expose nothing: the cost blocks are consumed as `usage.cost`, not exposed.
+            {'finish_reason': 'end_turn'},
+            id='cost',
         ),
         # A response-cache hit is free.
         pytest.param(
             {'stopReason': 'end_turn', 'additionalModelResponseFields': {'logfire_ai_gateway': {'cost': '0'}}},
             Decimal('0'),
+            {'finish_reason': 'end_turn'},
             id='cache-hit',
         ),
+        # A user-requested field beside the gateway blocks is exposed without them.
+        pytest.param(
+            {
+                'stopReason': 'end_turn',
+                'additionalModelResponseFields': {'stop_sequence': 'four', **GATEWAY_COST_BLOCKS},
+            },
+            Decimal('0.5'),
+            {'finish_reason': 'end_turn', 'additional_model_response_fields': {'stop_sequence': 'four'}},
+            id='mixed',
+        ),
         # Without a reported cost, the genai-prices estimate applies.
-        pytest.param({'stopReason': 'end_turn'}, Decimal('0.0198'), id='no-cost'),
+        pytest.param({'stopReason': 'end_turn'}, Decimal('0.0198'), {'finish_reason': 'end_turn'}, id='no-cost'),
     ],
 )
 async def test_gateway_reported_cost_bedrock_stream(
-    allow_model_requests: None, capfire: CaptureLogfire, message_stop: dict[str, Any], expected_cost: Decimal
+    allow_model_requests: None,
+    capfire: CaptureLogfire,
+    message_stop: dict[str, Any],
+    expected_cost: Decimal,
+    expected_details: dict[str, Any],
 ):
     """The gateway reports a stream's cost in `messageStop`, before the `metadata` event that carries the tokens."""
     content = b''.join(
@@ -365,6 +384,7 @@ async def test_gateway_reported_cost_bedrock_stream(
     async with agent.run_stream('hello') as result:
         assert await result.get_output() == 'hi'
     assert result.usage.cost == expected_cost
+    assert result.response.provider_details == expected_details
     assert _request_span_cost(capfire) == float(expected_cost)
 
 
