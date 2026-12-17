@@ -31,13 +31,13 @@ async def finish_terminal_retry(message: str) -> str:
 class TerminalRetryWorkflow:
     @workflow.run
     async def run(self, custom_sleep: bool) -> str:
+        message: str | None = None
         with Agent.using_sleep(workflow.sleep) if custom_sleep else nullcontext():
             try:
                 await _terminal_retry_agent.run('hello')
             except UserError as exc:
                 message = str(exc)
-            else:
-                raise AssertionError('expected the model attempt limit')
+        assert message is not None, 'expected the model attempt limit'
         return await workflow.execute_activity(
             finish_terminal_retry, message, start_to_close_timeout=timedelta(seconds=5)
         )
