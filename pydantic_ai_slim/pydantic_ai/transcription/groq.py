@@ -24,6 +24,7 @@ from ._helpers import (
     resolve_single_language,
     warn_unsupported_common_settings,
 )
+from ._languages import normalize_language
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -241,7 +242,7 @@ class GroqTranscriptionModel(TranscriptionModel):
 
         return TranscriptionResult(
             response.text,
-            language=language or None,
+            language=normalize_language(language),
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,

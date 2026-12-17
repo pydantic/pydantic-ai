@@ -25,6 +25,7 @@ from ._helpers import (
     validate_extra_body,
     warn_unsupported_common_settings,
 )
+from ._languages import normalize_language
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -223,12 +224,14 @@ class CohereTranscriptionModel(TranscriptionModel):
         provider_details: dict[str, Any] = {}
         if duration is not None:
             provider_details['duration'] = duration
+        if language is not None:
+            provider_details['language'] = language
         if segments := payload.get('segments'):
             provider_details['segments'] = segments
 
         return TranscriptionResult(
             payload['text'],
-            language=language if language and language != 'auto' else None,
+            language=normalize_language(language),
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,

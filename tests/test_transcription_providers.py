@@ -154,10 +154,12 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
             ),
         )
     assert result.text == 'Hello Marcelo.'
-    assert result.language == 'english'
+    assert result.language == 'en'
     assert result.provider_response_id == 'req_groq_123'
     assert result.timestamps == [SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word')]
-    assert result.provider_details is not None and 'segments' in result.provider_details
+    assert result.provider_details is not None
+    assert result.provider_details['language'] == 'english'
+    assert 'segments' in result.provider_details
     assert 'words' not in result.provider_details
     assert result.usage == RequestUsage(audio_seconds=5.0)
     assert result.cost().total_price > Decimal('0')
@@ -206,7 +208,7 @@ async def test_groq_transcription_url_passthrough_timestamps_and_errors(env: Tes
     )
     default_disabled_res = await default_disabled_model.transcribe(AUDIO, settings={'timestamps': False})
     assert default_disabled_res.timestamps == []
-    assert default_disabled_res.language == 'english'
+    assert default_disabled_res.language == 'en'
     assert default_disabled_res.usage == RequestUsage(audio_seconds=5.0)
     assert default_disabled_res.provider_details == {
         'language': 'english',
@@ -410,7 +412,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
     with pytest.raises(UserError, match='Invalid media type'):
         await model.transcribe(BinaryContent(data=b'x', media_type='audio/ogg\r\nX-Injected: 1'))
     assert result.text == 'Hello (laughter) world'
-    assert result.language == 'eng'
+    assert result.language == 'en'
     assert result.provider_response_id == 'tr_123'
     assert result.usage == RequestUsage(audio_seconds=4.5)
     assert result.timestamps == [
@@ -687,6 +689,8 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     assert model.profile.get('supports_keyterms') is True
     assert res.text == 'Hello world.\nSecond channel.'
     assert res.language == 'en'
+    assert res.provider_details is not None
+    assert res.provider_details['detected_language'] == 'en'
     assert res.provider_response_id == 'dg_req_1'
     # Multichannel billing: 10s * 2 channels = 20 billed audio_seconds
     assert res.usage == RequestUsage(audio_seconds=20.0)
@@ -859,6 +863,8 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     )
     alt_res = await DeepgramTranscriptionModel('nova-3', provider=alt_lang_provider).transcribe(AUDIO)
     assert alt_res.language == 'fr'
+    assert alt_res.provider_details is not None
+    assert alt_res.provider_details['languages'] == ['fr']
     assert alt_res.provider_response_id == 'hdr_dg'
     assert alt_res.usage == RequestUsage(unmeasured_requests=1)
 
@@ -1008,6 +1014,7 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     assert body.index('name="timestamp_granularities[]"') < body.index('name="file"')
     assert res.text == 'Hello Marcelo.'
     assert res.language == 'en'
+    assert res.provider_details == {'duration': 5.0, 'language': 'en'}
     assert res.provider_response_id == 'co_req_1'
     assert res.usage == RequestUsage(audio_seconds=5.0)
     assert res.timestamps == [SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word')]
@@ -1034,7 +1041,9 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     assert seg_res.provider_response_id == 'co_trace_1'
     assert seg_res.usage == RequestUsage()
     assert seg_res.timestamps == [SpeechTimestamp(text='Hi.', start_ms=0, duration_ms=300, granularity='word')]
-    assert seg_res.provider_details is not None and 'segments' in seg_res.provider_details
+    assert seg_res.provider_details is not None
+    assert seg_res.provider_details['language'] == 'auto'
+    assert 'segments' in seg_res.provider_details
     assert (await seg_model.transcribe(AUDIO, settings={'timestamps': False})).timestamps == []
     with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
         await seg_model.transcribe(AUDIO, settings={'timestamps': 'segment'})
@@ -1147,7 +1156,8 @@ async def test_groq_whisper_vcr(groq_api_key: str, audio_content: BinaryContent)
     )
 
     assert result.text == snapshot(' Hello, my name is Marcelo.')
-    assert result.language == snapshot('English')
+    assert result.language == snapshot('en')
+    assert result.provider_details is not None and result.provider_details['language'] == snapshot('English')
     assert result.model_name == 'whisper-large-v3-turbo'
     assert result.provider_name == 'groq'
     assert result.timestamps == snapshot(
@@ -1173,7 +1183,8 @@ async def test_elevenlabs_scribe_vcr(elevenlabs_api_key: str, audio_content: Bin
     )
 
     assert result.text == snapshot('Hello, my name is Marcelo.')
-    assert result.language == snapshot('eng')
+    assert result.language == snapshot('en')
+    assert result.provider_details is not None and result.provider_details['language_code'] == snapshot('eng')
     assert result.model_name == 'scribe_v2'
     assert result.provider_name == 'elevenlabs'
     assert result.timestamps == snapshot(
@@ -1227,6 +1238,7 @@ async def test_cohere_transcribe_2_vcr(co_api_key: str, audio_content: BinaryCon
 
     assert result.text == snapshot('Hello, my name is Marcelo.')
     assert result.language == snapshot(None)
+    assert result.provider_details == snapshot({'duration': 4.488, 'language': 'auto'})
     assert result.model_name == 'cohere-transcribe-2.0'
     assert result.provider_name == 'cohere'
     assert result.timestamps == snapshot(
@@ -1419,7 +1431,7 @@ async def test_elevenlabs_features_vcr(
             ]
         )
         assert result.text == snapshot('Hello, my name is Marcelo.')
-        assert result.language == snapshot('eng')
+        assert result.language == snapshot('en')
         assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
         assert result.provider_details == snapshot({'language_code': 'eng', 'language_probability': 1.0})
     else:
@@ -1439,10 +1451,73 @@ async def test_elevenlabs_features_vcr(
 Hello, my name is Marcelo.
 Hello, my name is Marcelo.\
 """)
-        assert result.language == snapshot('eng')
+        assert result.language == snapshot('en')
         assert result.usage == snapshot(RequestUsage(audio_seconds=10.976))
         assert result.provider_details is not None
+        assert result.provider_details['language_code'] == snapshot('eng')
         assert [t['channel_index'] for t in result.provider_details['transcripts']] == [0, 1]
         assert [t['text'] for t in result.provider_details['transcripts']] == snapshot(
             ['Hello, my name is Marcelo.', 'Hello, my name is Marcelo.']
         )
+
+
+@requires_groq
+@requires_cohere
+async def test_provider_language_normalization_and_raw_provider_details():
+    """Not a VCR test: pins normalized `result.language` and raw `provider_details` across Groq, ElevenLabs, Deepgram, and Cohere."""
+    groq_model = _groq_model(
+        'whisper-large-v3-turbo',
+        lambda req: httpx.Response(200, json={'text': 'ok', 'language': 'Cantonese', 'duration': 1.0}),
+        [],
+    )
+    groq_res = await groq_model.transcribe(AUDIO)
+    assert groq_res.language == 'yue'
+    assert groq_res.provider_details == {'language': 'Cantonese', 'duration': 1.0}
+
+    el_model = ElevenLabsTranscriptionModel(
+        'scribe_v3',
+        provider=ElevenLabsProvider(
+            api_key='xi-test',
+            http_client=_httpx2_client(
+                lambda req: httpx2.Response(
+                    200, json={'text': 'ok', 'language_code': 'yue', 'language_probability': 0.9}
+                ),
+                [],
+            ),
+        ),
+    )
+    el_res = await el_model.transcribe(AUDIO)
+    assert el_res.language == 'yue'
+    assert el_res.provider_details == {'language_code': 'yue', 'language_probability': 0.9}
+
+    for raw_lang, expected_norm in [('en-US', 'en-US'), ('eng', 'en'), ('klingon', 'klingon')]:
+        dg_model = DeepgramTranscriptionModel(
+            'nova-3',
+            provider=DeepgramProvider(
+                api_key='dg-test',
+                http_client=_httpx2_client(
+                    lambda req, lang=raw_lang: httpx2.Response(
+                        200,
+                        json={
+                            'metadata': {'duration': 1.0},
+                            'results': {
+                                'channels': [{'detected_language': lang, 'alternatives': [{'transcript': 'ok'}]}]
+                            },
+                        },
+                    ),
+                    [],
+                ),
+            ),
+        )
+        dg_res = await dg_model.transcribe(AUDIO)
+        assert dg_res.language == expected_norm
+        assert dg_res.provider_details == {'duration': 1.0, 'detected_language': raw_lang}
+
+    co_model = _cohere_model(
+        'cohere-transcribe-2.0',
+        lambda req: httpx.Response(200, json={'text': 'Hola.', 'language': 'spanish', 'duration': 1.0}),
+        [],
+    )
+    co_res = await co_model.transcribe(AUDIO)
+    assert co_res.language == 'es'
+    assert co_res.provider_details == {'duration': 1.0, 'language': 'spanish'}

@@ -43,7 +43,13 @@ class TranscriptionResult:
     """The name of the provider (e.g. `'openai'`)."""
 
     language: str | None = None
-    """Primary detected or reported language as returned by the provider (e.g. `'en'`, `'en-US'`, `'eng'`, or `'english'`), if available."""
+    """Primary detected or reported language normalized to ISO-639-1 / BCP-47 when mappable (e.g. `'en'`, `'en-US'`, `'yue'`), if available.
+
+    Provider language names (like `'english'`) and three-letter ISO-639-3 codes with an ISO-639-1 equivalent
+    (like `'eng'`) are normalized to canonical lowercase ISO-639-1, `'auto'` maps to `None`, and
+    ISO-639-3-only or region-tagged values pass through unchanged. The raw provider value is preserved in
+    `provider_details` when returned by the provider.
+    """
 
     timestamps: list[SpeechTimestamp] = field(default_factory=list[SpeechTimestamp])
     """Timed spans of the transcript, if the provider returned them.

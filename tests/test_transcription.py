@@ -51,6 +51,7 @@ from pydantic_ai.transcription import (
     TranscriptionSettings,
     WrapperTranscriptionModel,
     _helpers as transcription_helpers,
+    _languages as transcription_languages,
     infer_transcription_model,
     instrument_transcription_model,
     merge_transcription_profile,
@@ -936,6 +937,7 @@ async def test_openai_verbose_json_segments():
             SpeechTimestamp(text=' For two, please.', start_ms=1600, duration_ms=2600, granularity='segment'),
         ]
     )
+    assert result.language == 'en'
     assert result.provider_details == snapshot({'language': 'english', 'duration': 4.2})
     assert result.usage == snapshot(RequestUsage(audio_seconds=5.0))
     assert result.cost().total_price == snapshot(Decimal('0.0005'))
@@ -1154,7 +1156,8 @@ async def test_openai_shared_timestamps_timeout_and_profile_override():
             AUDIO,
             settings={'timestamps': 'word', 'diarize': True, 'timeout': 45.0},
         )
-    assert result.language == 'english'
+    assert result.language == 'en'
+    assert result.provider_details is not None and result.provider_details['language'] == 'english'
     assert _form(requests[0])['response_format'] == 'verbose_json'
     assert _form(requests[0])['timestamp_granularities[]'] == 'word'
     assert requests[0].extensions['timeout'] == {'connect': 45.0, 'read': 45.0, 'write': 45.0, 'pool': 45.0}
@@ -1538,6 +1541,7 @@ async def test_openai_whisper_verbose_json_vcr(openai_api_key: str, audio_conten
     )
     assert result.usage == snapshot(RequestUsage(audio_seconds=5.0))
     assert result.cost().total_price == snapshot(Decimal('0.0005'))
+    assert result.language == 'en'
     assert result.provider_details == snapshot({'language': 'english', 'duration': 4.480000019073486})
 
 
@@ -1551,3 +1555,57 @@ async def test_openai_gpt_4o_mini_transcribe_vcr(openai_api_key: str, audio_cont
     assert result.text == 'Hello, my name is Marcelo.'
     assert result.usage == snapshot(RequestUsage(input_tokens=44, output_tokens=9, input_audio_tokens=44))
     assert result.cost().total_price == snapshot(Decimal('0.000177'))
+
+
+@pytest.mark.parametrize(
+    ('raw', 'expected'),
+    [
+        ('english', 'en'),
+        ('English', 'en'),
+        ('MYANMAR', 'my'),
+        ('greek', 'el'),
+        ('nynorsk', 'nn'),
+        ('cantonese', 'yue'),
+        ('hawaiian', 'haw'),
+        ('eng', 'en'),
+        ('fra', 'fr'),
+        ('fre', 'fr'),
+        ('EN', 'en'),
+        ('yue', 'yue'),
+        ('ast', 'ast'),
+        ('fil', 'fil'),
+        ('en-US', 'en-US'),
+        ('zh-Hans', 'zh-Hans'),
+        ('klingon', 'klingon'),
+        ('auto', None),
+        ('AUTO', None),
+        ('', None),
+        ('   ', None),
+        (None, None),
+    ],
+)
+def test_normalize_language(raw: str | None, expected: str | None):
+    """Not a VCR test: exercises pure language-tag normalization rules without I/O."""
+    assert transcription_languages.normalize_language(raw) == expected
+
+
+@requires_openai
+async def test_openai_language_normalization_and_raw_provider_details():
+    """Not a VCR test: verifies OpenAI `json` responses normalize `result.language` while preserving raw `provider_details`."""
+    model = _openai_model(
+        'gpt-transcribe',
+        _json_response({'text': 'Hello.', 'languages': [{'code': 'eng'}, {'code': 'en-US'}]}),
+        [],
+    )
+    res = await model.transcribe(AUDIO)
+    assert res.language == 'en'
+    assert res.provider_details == {'languages': ['eng', 'en-US']}
+
+    region_model = _openai_model(
+        'gpt-transcribe',
+        _json_response({'text': 'Hello.', 'languages': [{'code': 'en-US'}]}),
+        [],
+    )
+    region_res = await region_model.transcribe(AUDIO)
+    assert region_res.language == 'en-US'
+    assert region_res.provider_details == {'languages': ['en-US']}

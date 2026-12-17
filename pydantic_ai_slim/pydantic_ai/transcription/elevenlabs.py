@@ -26,6 +26,7 @@ from ._helpers import (
     validate_extra_body,
     warn_unsupported_common_settings,
 )
+from ._languages import normalize_language
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -234,7 +235,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         response_id = payload.get('transcription_id') or request_id
         return TranscriptionResult(
             text,
-            language=language_code or None,
+            language=normalize_language(language_code),
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,

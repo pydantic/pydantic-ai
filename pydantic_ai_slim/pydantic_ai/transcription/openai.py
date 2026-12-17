@@ -26,6 +26,7 @@ from ._helpers import (
     resolve_single_language,
     warn_unsupported_common_settings,
 )
+from ._languages import normalize_language
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -293,7 +294,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
         elif response.languages is not None:
             codes = [lang.code for lang in response.languages]
             provider_details['languages'] = codes
-            language = codes[0] if codes else None
+            language = normalize_language(codes[0]) if codes else None
 
         return TranscriptionResult(
             response.text,
@@ -321,7 +322,7 @@ def _map_verbose_response(
         words=words, segments=segments, timestamps_setting=timestamps_setting
     )
     provider_details: dict[str, Any] = {'language': response.language, 'duration': response.duration, **extra_details}
-    return timestamps, response.duration, response.language or None, provider_details
+    return timestamps, response.duration, normalize_language(response.language), provider_details
 
 
 def _language_params(

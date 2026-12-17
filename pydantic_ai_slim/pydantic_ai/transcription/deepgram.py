@@ -26,6 +26,7 @@ from ._helpers import (
     warn_unsupported_common_settings,
     warn_unsupported_setting,
 )
+from ._languages import normalize_language
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -310,7 +311,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         channels: list[_DeepgramChannel] = results.get('channels') or []
 
         text = _extract_text(channels)
-        language = _extract_language(channels)
+        language = normalize_language(_extract_language(channels))
         timestamps = _map_timestamps(results, channels, settings)
         usage = _map_usage(metadata)
         provider_details = _collect_provider_details(metadata, results, channels)
@@ -537,8 +538,13 @@ def _collect_provider_details(
         details['duration'] = duration
     if (channel_count := metadata.get('channels')) is not None:
         details['channels'] = channel_count
-    if channels and (lang_conf := channels[0].get('language_confidence')) is not None:
-        details['language_confidence'] = lang_conf
+    if channels:
+        if (detected := channels[0].get('detected_language')) is not None:
+            details['detected_language'] = detected
+        if (alts := channels[0].get('alternatives')) and (langs := alts[0].get('languages')) is not None:
+            details['languages'] = langs
+        if (lang_conf := channels[0].get('language_confidence')) is not None:
+            details['language_confidence'] = lang_conf
     if utterances := results.get('utterances'):
         details['utterances'] = utterances
     return details

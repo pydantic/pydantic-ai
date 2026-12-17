@@ -289,7 +289,9 @@ async def print_subtitles(audio: BinaryContent) -> None:
 ## Results and Usage
 
 [`TranscriptionResult`][pydantic_ai.transcription.TranscriptionResult] carries the transcript `text`, detected
-`language` (when reported by the provider), timed `timestamps`
+`language` (when reported by the provider, normalized to ISO-639-1 / BCP-47 when mappable — e.g. `'english'` or
+`'eng'` maps to `'en'`, `'auto'` maps to `None`, while ISO-639-3-only or region tags like `'yue'` and `'en-US'`
+pass through — with the raw provider string preserved in `provider_details`), timed `timestamps`
 ([`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in milliseconds, with optional `speaker_id` when
 diarization is enabled, matching realtime's [`SpeechPart.timestamps`][pydantic_ai.messages.SpeechPart.timestamps]),
 request `usage`, model and provider identity, and any `provider_details` returned by the backend. Call
