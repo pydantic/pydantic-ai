@@ -1929,13 +1929,14 @@ it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
 select text; releasing copies it to the clipboard without choosing an answer. Transcript
 text remains selectable too.
-`/plugins disable ask_user` takes the tool away, and a session without a terminal, such as
-`pax --web` or piped output, never gets it. Settings: `questions` (default `true`; `false` keeps the
-approval picker but offers no `ask_user_question`, for a session nobody watches) and
-`question_timeout_seconds` (default empty, wait for an answer; harness `AskUser.timeout`, per
-`ask_user_question` call, which never applies to approvals). They apply to this picker only: while
-`web` answers the questions, its own `ask_user` setting decides whether the model may ask. While the [`web` plugin](#web-this-session-in-your-browser)
-is loaded, it asks the questions instead, in the browser and this picker at once.
+`/plugins disable ask_user` takes the tool away and the approval picker with it, and a session
+without a terminal, such as `pax --web` or piped output, never gets the tool. Settings: `questions`
+(default `true`; `false` keeps the approval picker but offers no `ask_user_question`, for a session
+nobody watches) and `question_timeout_seconds` (default empty, wait for an answer; harness
+`AskUser.timeout`, per `ask_user_question` call, which never applies to approvals). They apply to
+this picker only: while the [`web` plugin](#web-this-session-in-your-browser) is loaded, it asks the
+questions instead, in the browser and this picker at once, and its own `ask_user` setting decides
+whether the model may ask.
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
 `runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
