@@ -1100,9 +1100,17 @@ async def test_an_authority_of_override_without_configured_roots_still_works(aut
             return 'user'
 
     (authority_root / 'AGENTS.md').write_text('ours')
-    loaded = await OldStyle(Workspace(LocalWorkspaceBackend(authority_root))).load_text('AGENTS.md')
+    workspace = OldStyle(Workspace(LocalWorkspaceBackend(authority_root)))
+    loaded = await workspace.load_text('AGENTS.md')
     assert isinstance(loaded, LoadedText)
     assert loaded.source.authority == 'user'
+    # With configured roots, the workspace's layers decide, as the `AuthorityWorkspace` view used to.
+    library = authority_root.parent / 'skills'
+    library.mkdir()
+    (library / 'SKILL.md').write_text('skill')
+    loaded = await workspace.load_text(str(library / 'SKILL.md'), configured_roots=[str(library)])
+    assert isinstance(loaded, LoadedText)
+    assert loaded.source.authority == 'operator'
 
 
 @posix_only

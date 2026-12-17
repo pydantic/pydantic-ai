@@ -5413,8 +5413,11 @@ async def _workspace_authority(workspace: Workspace, path: str, configured_roots
     the level stays with the text.
     """
     if configured_roots:
-        return await workspace.authority_of(path, configured_roots=configured_roots)
-    # An override of `authority_of` written before `configured_roots` existed keeps working.
+        from .workspaces import Workspace
+
+        # The workspace's layers decide, not an override of `authority_of`, as with the
+        # `AuthorityWorkspace(..., path_authority={root: 'operator'})` view callers built before this option.
+        return await Workspace.authority_of(workspace, path, configured_roots=configured_roots)
     return await workspace.authority_of(path)
 
 
