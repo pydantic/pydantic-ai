@@ -398,14 +398,10 @@ class _DetachedToolQueue:
         self._pending: dict[str, list[BackgroundCallCompletion]] = {}
         self._receivers: dict[str, list[_ToolReceiver]] = {}
         self._in_flight: dict[str, tuple[str, BackgroundCallCompletion, _ToolReceiver]] = {}
-        self._delivered: set[object] = set()
         self._suppress_wake = 0
 
     def record(self, completion: BackgroundCallCompletion) -> None:
-        if completion.part is None:
-            return
-        if completion.invocation in self._delivered:
-            return
+        assert completion.part is not None
         cid = completion.conversation_id or self._conversation_id()
         self._pending.setdefault(cid, []).append(completion)
         if not self._receivers.get(cid):
@@ -424,9 +420,8 @@ class _DetachedToolQueue:
         return list(self._pending.get(conversation_id, ()))
 
     def commit_pending(self, *, conversation_id: str, completions: Sequence[BackgroundCallCompletion]) -> None:
-        """Mark persisted completions delivered and drop them from `_pending`, preserving any newer arrivals."""
+        """Drop persisted completions from `_pending`, preserving any newer arrivals."""
         committed = {completion.invocation for completion in completions}
-        self._delivered.update(committed)
         remaining = [c for c in self._pending.get(conversation_id, ()) if c.invocation not in committed]
         if remaining:
             self._pending[conversation_id] = remaining
@@ -483,10 +478,7 @@ class _DetachedToolQueue:
             self._drain_pending(cid, stack[-1], priority='when_idle')
 
     def acknowledge(self, enqueue_id: str) -> None:
-        acked = self._in_flight.pop(enqueue_id, None)
-        if acked is not None:
-            _, completion, _ = acked
-            self._delivered.add(completion.invocation)
+        self._in_flight.pop(enqueue_id, None)
 
     def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
         queued = self._pending.pop(conversation_id, [])
@@ -676,7 +668,8 @@ class Tasks:
 
     def _on_tool_complete(self, completion: BackgroundCallCompletion) -> None:
         record_id = self._tool_keys.get(completion.invocation)
-        if record_id is not None and (record := self._tool_records.get(record_id)) is not None:
+        if record_id is not None:
+            record = self._tool_records[record_id]
             record.status = 'finished'
             record.outcome = completion.outcome
             record.finished_at = record.finished_at or time.time()
@@ -684,7 +677,7 @@ class Tasks:
 
     def _record_background_tool(self, call: RunningCall) -> BackgroundToolRecord:
         key = call.invocation
-        if (existing_id := self._tool_keys.get(key)) is not None and existing_id in self._tool_records:
+        if (existing_id := self._tool_keys.get(key)) is not None:
             return self._tool_records[existing_id]
         record_id, n = call.call_id, 0
         while record_id in self._tool_records:

@@ -1,4 +1,8 @@
-"""Ctrl+B tool backgrounding, mixed task/tool picker, and interactive-only `BackgroundTools` wiring."""
+"""Ctrl+B tool backgrounding, mixed task/tool picker, and interactive-only `BackgroundTools` wiring.
+
+Not VCR tests: they drive the local terminal UI, shell runtime, and `Tasks` with `FunctionModel` and make no provider
+request.
+"""
 
 import asyncio
 import io
@@ -16,7 +20,7 @@ from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import Capability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -24,14 +28,12 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
-    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai_harness.background_tools import (
-    BackgroundCallCompletion,
     BackgroundToolResultPart,
     BackgroundTools,
     RunningCall,
@@ -323,8 +325,17 @@ async def test_request_background_picker_returns_unavailable_outside_turn(tmp_pa
         workspace=tmp_path,
         load_plugins=False,
     )
-    # Without an active turn `_mid_turn_commands` is `None`, so the Ctrl+B chord cannot open the picker.
-    assert shell._request_background_picker() == 'unavailable'  # pyright: ignore[reportPrivateUsage]
+    assert shell.tasks.calls is not None
+    # Outside an active turn the picker cannot open, so `promote()` falls back to backgrounding both foreground tools.
+    async with live_tools(
+        ('c1', 'run_command'),
+        ('c2', 'run_code'),
+        calls=shell.tasks.calls,
+        conversation_id=shell.session.summary.id,
+    ):
+        assert shell.tasks.promote() == 'Moved `run_command`, `run_code` to background.'
+        assert all(call.backgrounded for call in shell.tasks.calls.live(conversation_id=shell.session.summary.id))
+    await shell.close('exit')
 
 
 @pytest.mark.parametrize('key', [Key.ENTER, Key.ESCAPE])
@@ -384,19 +395,23 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
         plugins=(),
         usage_limits=None,
         console=Console(file=surface, force_terminal=True, width=80, height=24),
-        settings=Settings(model=None, permissions='full'),
+        settings=Settings(model=None, permissions='full', code_mode=False),
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=(),
         project=ProjectSettings(),
         workspace=tmp_path,
         load_plugins=False,
+        signals=False,
     )
     assert shell.terminal is not None
     assert shell.tasks.calls is not None
 
     notices_painted: list[str] = []
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-        async with shell.process, agent, shell.terminal._opened(shell):  # pyright: ignore[reportPrivateUsage]
+        async with shell.process, agent:
+            drive_task = asyncio.create_task(shell.terminal.drive(shell))
+            shell.send_input('run both')
+            await asyncio.wait_for(asyncio.gather(a_started.wait(), b_started.wait()), timeout=READINESS_WAIT_TIMEOUT)
             editor = shell.terminal.editor
             assert editor is not None
             real_paint = editor.paint
@@ -408,8 +423,6 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
                     notice_painted.set()
 
             monkeypatch.setattr(editor, 'paint', spy_paint)
-            turn_task = asyncio.create_task(shell.run_turn(TurnStart(text='run both')))
-            await asyncio.wait_for(asyncio.gather(a_started.wait(), b_started.wait()), timeout=READINESS_WAIT_TIMEOUT)
 
             editor.feed('ctrl-b')
             await asyncio.wait_for(picker_returned.wait(), timeout=READINESS_WAIT_TIMEOUT)
@@ -427,11 +440,13 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
                 assert all(not call.backgrounded for call in shell.tasks.calls.live())
 
             release_tools.set()
-            outcome = await asyncio.wait_for(turn_task, timeout=READINESS_WAIT_TIMEOUT)
-            assert outcome.outcome == 'completed', outcome.error
+            await _wait_for_condition(shell, lambda: shell.idle)
             if key == Key.ESCAPE:
                 assert editor.notice == ''
                 assert all(not notice for notice in notices_painted)
+            shell.send_input('/exit')
+            assert await asyncio.wait_for(drive_task, timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+    await shell.close('exit')
 
 
 def _collect_turn_returns(messages: list[ModelMessage]) -> tuple[dict[str, object], bool]:
@@ -795,22 +810,24 @@ async def test_second_ctrl_b_while_picker_pending_is_noop_through_terminal_chord
         plugins=(),
         usage_limits=None,
         console=Console(file=surface, force_terminal=True, width=80, height=24),
-        settings=Settings(model=None, permissions='full'),
+        settings=Settings(model=None, permissions='full', code_mode=False),
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=(),
         project=ProjectSettings(),
         workspace=tmp_path,
         load_plugins=False,
+        signals=False,
     )
     assert shell.terminal is not None
     assert shell.tasks.calls is not None
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-        async with shell.process, agent, shell.terminal._opened(shell):  # pyright: ignore[reportPrivateUsage]
+        async with shell.process, agent:
+            drive_task = asyncio.create_task(shell.terminal.drive(shell))
+            shell.send_input('run both')
+            await asyncio.wait_for(both_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             editor = shell.terminal.editor
             assert editor is not None
-            turn_task = asyncio.create_task(shell.run_turn(TurnStart(text='run both')))
-            await asyncio.wait_for(both_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
             # Two Ctrl+B presses through the real terminal chord handler before the overlay opens.
             editor.feed('ctrl-b')
@@ -828,8 +845,10 @@ async def test_second_ctrl_b_while_picker_pending_is_noop_through_terminal_chord
 
             picker_release.set()
             release_tools.set()
-            outcome = await asyncio.wait_for(turn_task, timeout=READINESS_WAIT_TIMEOUT)
-            assert outcome.outcome == 'completed', outcome.error
+            await _wait_for_condition(shell, lambda: shell.idle)
+            shell.send_input('/exit')
+            assert await asyncio.wait_for(drive_task, timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+    await shell.close('exit')
 
 
 @pytest.mark.parametrize('choose', ['reused', 'all'])
@@ -1289,155 +1308,157 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
         for p in closed_parts
     )
 
-    # 4. Direct unit coverage for `_DetachedToolQueue` & `BackgroundToolReports` edge branches.
+
+async def test_detached_tool_reports_public_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise detached-tool delivery, requeue, wake, clear, nested-run, and drain edge cases via public APIs."""
     wakes: list[str] = []
+    can_wake_flag = [True]
     ui = Tasks(
         console=Console(file=io.StringIO()),
         conversation_id=lambda: 'c1',
         directory=None,
         detach_tools=True,
-        can_wake=lambda: True,
+        can_wake=lambda: can_wake_flag[0],
         wake_session=lambda: wakes.append('woke'),
     )
-    queue = ui._tool_queue  # pyright: ignore[reportPrivateUsage]
-    part = BackgroundToolResultPart(
-        content='ok',
-        source=ToolResultSource(tool_name='slow', tool_call_id='call-q'),
-        tool_name='slow',
-        tool_call_id='call-q',
-    )
-    comp = BackgroundCallCompletion(
-        call_id='call-q', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
-    )
-    # Closed-queue deliver returns None -> keeps item pending without waking.
-    queue.record(comp)
-    assert wakes == ['woke']
-    with queue.receiving(conversation_id='c1', deliver=lambda p, pr: None, dequeue=lambda eid: False):
-        pass
-    assert queue.waiting('c1') is True
-    assert len(wakes) == 1
+    assert ui.calls is not None
 
-    # Failed run re-queues unacknowledged in-flight item without waking.
-    dequeued: list[str] = []
-    with pytest.raises(RuntimeError, match='boom'):
-        with queue.receiving(
-            conversation_id='c1',
-            deliver=lambda p, pr: 'enq-1',
-            dequeue=lambda eid: (dequeued.append(eid), True)[1],
+    async def _finish_detached(call_id: str, *, conversation_id: str = 'c1') -> None:
+        assert ui.calls is not None
+        async with live_tools((call_id, 'slow'), calls=ui.calls, conversation_id=conversation_id, background=True) as (
+            _,
+            release,
         ):
-            raise RuntimeError('boom')
-    assert queue.waiting('c1') is True
-    assert len(wakes) == 1
-
-    # Successful run where completion arrived mid-turn but wasn't drained -> wakes on exit.
-    comp2 = BackgroundCallCompletion(
-        call_id='call-q2', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
-    )
-    with queue.receiving(conversation_id='c1', deliver=lambda p, pr: 'enq-2', dequeue=lambda eid: True):
-        queue.acknowledge('enq-2')
-        queue.acknowledge('unknown-enq')
-        # Duplicate of already-delivered completion is ignored.
-        queue.record(comp)
-        assert queue.waiting('c1') is False
-        queue.record(comp2)
-    assert wakes == ['woke', 'woke']
-    assert queue.waiting('c1') is True
-
-    # Clear with matching in-flight item dequeues it; clear(conversation_id=None) clears everything.
-    with queue.receiving(
-        conversation_id='c1',
-        deliver=lambda p, pr: 'enq-3',
-        dequeue=lambda eid: (dequeued.append(eid), True)[1],
-    ):
-        queue.clear(conversation_id='other')
-        assert dequeued == []
-        queue.clear(conversation_id='c1')
-        assert dequeued == ['enq-3']
-    # Nested receivers: inner exit leaves outer receiver and its in-flight entries intact.
-    queue.record(comp2)
-    with queue.receiving(conversation_id='c1', deliver=lambda p, pr: 'outer-enq', dequeue=lambda eid: True):
-        with queue.receiving(conversation_id='c1', deliver=lambda p, pr: 'inner-enq', dequeue=lambda eid: True):
-            pass
-        assert queue.waiting('c1') is False
-        queue.acknowledge('outer-enq')
-    queue.clear()
-    # `wake_if_waiting` wakes when pending and is a no-op when empty; `record` for another conversation does not wake.
-    ui.wake_if_waiting()
-    before_wakes = len(wakes)
-    comp_other = BackgroundCallCompletion(
-        call_id='call-other', tool_name='slow', run_id='r1', conversation_id='other', outcome='ok', part=part
-    )
-    queue.record(comp_other)
-    assert len(wakes) == before_wakes
-    with queue.suppress_wake():
-        queue.record(
-            BackgroundCallCompletion(
-                call_id='call-suppressed', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
-            )
-        )
-    assert len(wakes) == before_wakes
-    ui.wake_if_waiting()
-    assert len(wakes) == before_wakes + 1
-    queue.clear()
-    # `commit_pending` removes only committed completions and retains any newer arrivals in `_pending`.
-    comp_a = BackgroundCallCompletion(
-        call_id='call-a', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
-    )
-    comp_b = BackgroundCallCompletion(
-        call_id='call-b', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
-    )
-    queue.record(comp_a)
-    queue.record(comp_b)
-    queue.commit_pending(conversation_id='c1', completions=[comp_a])
-    assert [c.call_id for c in queue.peek_pending(conversation_id='c1')] == ['call-b']
-    queue.commit_pending(conversation_id='c1', completions=[comp_b])
-    assert queue.waiting('c1') is False
-    # `aclose_tools`/`clear_tools`/`draining_tools` when `calls` is None are no-ops.
-    ui_no_calls, _ = tasks_with(None)
-    async with ui_no_calls.draining_tools('closed') as drained:
-        assert drained == []
-    await ui_no_calls.aclose_tools()
-    await ui_no_calls.clear_tools(conversation_id='c1')
-
-    # `BackgroundToolReports` pause (`DeferredToolRequests`) and `UserError` on closed `ctx.enqueue`.
-    async def _pause_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-        yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
-
-    pause_agent = Agent(
-        FunctionModel(stream_function=_pause_stream),
-        output_type=[str, DeferredToolRequests],
-        capabilities=[ui.tool_reports()],
-    )
-
-    @pause_agent.tool_plain(requires_approval=True)
-    def need_approval() -> str:
-        return 'approved'  # pragma: no cover
-
-    comp_pause = BackgroundCallCompletion(
-        call_id='call-pause', tool_name='slow', run_id='r2', conversation_id='c1', outcome='ok', part=part
-    )
-    res_pause = await pause_agent.run('pause', conversation_id='c1')
-    assert isinstance(res_pause.output, DeferredToolRequests)
-
-    # A run whose queue raises `UserError` on `enqueue` keeps the completion pending without waking.
-    queue.record(comp_pause)
-
-    def _refuse_enqueue(self: RunContext[object], *args: object, **kwargs: object) -> str:
-        raise UserError('run ended')
+            release.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while ui.calls.live(conversation_id=conversation_id):
+                    await anyio.lowlevel.checkpoint()
 
     async def _ok_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'ok'
 
-    plain_agent = Agent(
-        FunctionModel(stream_function=_ok_stream),
-        capabilities=[ui.tool_reports()],
-    )
+    # 1. `wake_if_waiting` is a no-op when empty; completions for another conversation or while `can_wake` is False do
+    #    not wake, and `wake_if_waiting` wakes once `can_wake` turns back on.
+    ui.wake_if_waiting()
+    assert wakes == []
+    await _finish_detached('call-other', conversation_id='other')
+    assert wakes == []
+    can_wake_flag[0] = False
+    await _finish_detached('call-q1')
+    assert wakes == []
+    assert ui.waiting('c1') is True
+    can_wake_flag[0] = True
+    ui.wake_if_waiting()
+    assert wakes == ['woke']
+
+    # 2. A run whose `ctx.enqueue` raises `UserError` keeps the completion pending without waking.
+    def _refuse_enqueue(self: RunContext[object], *args: object, **kwargs: object) -> str:
+        raise UserError('run ended')
+
+    plain_agent = Agent(FunctionModel(stream_function=_ok_stream), capabilities=[ui.tool_reports()])
     with monkeypatch.context() as patch:
         patch.setattr(RunContext, 'enqueue', _refuse_enqueue)
-        res_closed = await plain_agent.run('hi', conversation_id='c1')
-        assert res_closed.output == 'ok'
-    assert queue.waiting('c1') is True
-    queue.clear()
+        assert (await plain_agent.run('hi', conversation_id='c1')).output == 'ok'
+    assert ui.waiting('c1') is True
+    assert len(wakes) == 1
+
+    # 3. A failed run re-queues its unacknowledged in-flight completion without waking.
+    async def _fail_before_run(ctx: RunContext[None]) -> None:
+        raise RuntimeError('boom')
+
+    failing_agent = Agent(
+        FunctionModel(stream_function=_ok_stream),
+        capabilities=[ui.tool_reports(), Hooks(before_run=_fail_before_run)],
+    )
+    with pytest.raises(RuntimeError, match='boom'):
+        await failing_agent.run('hi', conversation_id='c1')
+    assert ui.waiting('c1') is True
+    assert len(wakes) == 1
+
+    # 4. Nested runs sharing `ui.tool_reports()` on the same conversation keep outer in-flight items intact until outer
+    #    delivers, and unrelated `ctx.enqueue` events are ignored cleanly by `BackgroundToolReports.delivered`.
+    inner_agent = Agent(FunctionModel(stream_function=_ok_stream), capabilities=[ui.tool_reports()])
+
+    async def _run_nested_and_unrelated(ctx: RunContext[None]) -> None:
+        assert (await inner_agent.run('inner', conversation_id='c1')).output == 'ok'
+        assert ui.waiting('c1') is False
+        ctx.enqueue('unrelated-note')
+
+    nested_agent = Agent(
+        FunctionModel(stream_function=_ok_stream),
+        capabilities=[ui.tool_reports(), Hooks(before_run=_run_nested_and_unrelated)],
+    )
+    nested_res = await nested_agent.run('outer', conversation_id='c1')
+    assert nested_res.output == 'ok'
+    assert [p.tool_call_id for p in bg_result_parts(nested_res.all_messages())] == ['call-q1']
+    assert ui.waiting('c1') is False
+
+    # 5. Clearing an unrelated conversation keeps an active run's in-flight completion; clearing the active
+    #    conversation dequeues it before the model sees it.
+    await _finish_detached('call-clear')
+    assert ui.waiting('c1') is True
+
+    async def _clear_during_run(ctx: RunContext[None]) -> None:
+        await ui.clear_tools(conversation_id='other')
+        await ui.clear_tools(conversation_id='c1')
+
+    clearing_agent = Agent(
+        FunctionModel(stream_function=_ok_stream),
+        capabilities=[ui.tool_reports(), Hooks(before_run=_clear_during_run)],
+    )
+    cleared_res = await clearing_agent.run('hi', conversation_id='c1')
+    assert bg_result_parts(cleared_res.all_messages()) == []
+    assert ui.waiting('c1') is False
+
+    # 6. A detached tool finishing mid-turn while a run pauses for `DeferredToolRequests` is not drained into the
+    #    paused response and wakes once the paused run exits.
+    wakes_before_pause = len(wakes)
+    async with live_tools(('call-pause', 'slow'), calls=ui.calls, conversation_id='c1', background=True) as (
+        _,
+        pause_release,
+    ):
+
+        async def _pause_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            pause_release.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while not ui.waiting('c1'):
+                    await anyio.lowlevel.checkpoint()
+            # No wake fired while the paused run held the conversation's receiver.
+            assert len(wakes) == wakes_before_pause
+            yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
+
+        pause_agent = Agent(
+            FunctionModel(stream_function=_pause_stream),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[ui.tool_reports()],
+        )
+
+        @pause_agent.tool_plain(requires_approval=True)
+        def need_approval() -> str:
+            return 'approved'  # pragma: no cover
+
+        res_pause = await pause_agent.run('pause', conversation_id='c1')
+        assert isinstance(res_pause.output, DeferredToolRequests)
+
+    assert len(wakes) == wakes_before_pause + 1
+    assert ui.waiting('c1') is True
+
+    # 7. `draining_tools` commits only the completions it yielded, preserving any newer arrival recorded during yield.
+    async with ui.draining_tools('closed') as drained:
+        assert [p.tool_call_id for p in drained] == ['call-pause']
+        await _finish_detached('call-newer')
+    assert ui.waiting('c1') is True
+    async with ui.draining_tools('closed') as drained_newer:
+        assert [p.tool_call_id for p in drained_newer] == ['call-newer']
+    assert ui.waiting('c1') is False
+
+    await ui.aclose_tools()
+    # `aclose_tools`/`clear_tools`/`draining_tools` when `calls` is None are no-ops.
+    ui_no_calls, _ = tasks_with(None)
+    async with ui_no_calls.draining_tools('closed') as drained_empty:
+        assert drained_empty == []
+    await ui_no_calls.aclose_tools()
+    await ui_no_calls.clear_tools(conversation_id='c1')
 
 
 async def test_reused_call_id_in_same_run_delivers_both_results_and_creates_two_records(tmp_path: Path) -> None:

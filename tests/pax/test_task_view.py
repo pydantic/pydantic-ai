@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness.background_tools import BackgroundCallCompletion, RunningCalls
+from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, ParentMessagePart
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
@@ -764,12 +764,18 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
         ui.resolve_target('same_id')
     with pytest.raises(ValueError, match='unknown or ambiguous'):
         ui.resolve_target('missing')
-    # `_on_tool_complete` on an untracked completion still queues without failing.
-    ui._on_tool_complete(  # pyright: ignore[reportPrivateUsage]
-        BackgroundCallCompletion(
-            call_id='untracked', tool_name='x', run_id='r0', conversation_id='c1', outcome='cancelled', part=None
-        )
+    # A detached tool that completes without a prior `/tasks` record still queues its completion cleanly.
+    ui_untracked = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: 'c1',
+        directory=None,
+        detach_tools=True,
     )
+    assert ui_untracked.calls is not None
+    async with live_tools(('untracked', 'x'), calls=ui_untracked.calls, conversation_id='c1', background=True):
+        pass
+    assert ui_untracked.waiting('c1') is True
+    await ui_untracked.aclose_tools()
 
 
 async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector_refresh(tmp_path: Path) -> None:
@@ -777,6 +783,17 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     retry_started = asyncio.Event()
     boom_started = asyncio.Event()
     release = asyncio.Event()
+    mid_refresh: list[list[tuple[str, str, str | None]]] = []
+
+    def _schedule_mid_window_refresh() -> None:
+        loop = asyncio.get_running_loop()
+
+        def _refresh() -> None:
+            inspector_rows(shell.tasks)
+            mid_refresh.append([(r.id, r.status, r.outcome) for r in shell.tasks.tool_records()])
+
+        # Run right after the tool coroutine exits (when `calls.live()` drops it) and before `on_complete` settles.
+        loop.call_soon(loop.call_soon, _refresh)
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if any(
@@ -794,14 +811,20 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     @agent.tool_plain
     async def retry_tool() -> str:
         retry_started.set()
-        await release.wait()
-        raise ModelRetry('try again')
+        try:
+            await release.wait()
+            raise ModelRetry('try again')
+        finally:
+            _schedule_mid_window_refresh()
 
     @agent.tool_plain
     async def boom_tool() -> str:
         boom_started.set()
-        await release.wait()
-        raise RuntimeError('internal boom')
+        try:
+            await release.wait()
+            raise RuntimeError('internal boom')
+        finally:
+            _schedule_mid_window_refresh()
 
     shell = create_shell(
         agent,
@@ -832,18 +855,6 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
         outcome = await shell.run_turn(TurnStart(text='run both'))
         assert outcome.outcome == 'completed', outcome.error
         await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
-
-        # Refresh `/tasks` records at the exact instant each `scoped.task` finishes, BEFORE `_on_tool_complete` runs.
-        mid_refresh: list[list[tuple[str, str, str | None]]] = []
-        entries = list(shell.tasks.calls._registry.entries.values())  # pyright: ignore[reportPrivateUsage]
-        assert len(entries) == 2
-        for entry in entries:
-            entry.scoped.task.add_done_callback(
-                lambda _: (
-                    inspector_rows(shell.tasks),
-                    mid_refresh.append([(r.id, r.status, r.outcome) for r in shell.tasks.tool_records()]),
-                )
-            )
 
         release.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):

@@ -1,4 +1,7 @@
-"""Post-interrupt batching of consecutive plain composer follow-ups."""
+"""Post-interrupt batching of consecutive plain composer follow-ups.
+
+Not VCR tests: they drive local shell and session batching with `FunctionModel` and make no provider request.
+"""
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
