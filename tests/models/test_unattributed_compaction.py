@@ -1599,7 +1599,8 @@ _LOOKALIKE_NOTE_IN_LEADING_SYSTEM_BLOCK = pytest.mark.xfail(
         'role it is then a system message before any user turn, which these adapters send in the leading system block, '
         'ahead of the instructions: `lead` reads standing prompt, announcement, lookalike note, instructions, so the '
         'instructions move down and the system prefix misses the cache. Only the cache-prefix check fails. A lookalike '
-        "note precedes a user message's text the same way, and moving it is a placement change that needs a probe."
+        "note precedes a user message's text the same way, and moving it is a placement change that needs a probe. "
+        'Main does the same (https://github.com/pydantic/pydantic-ai/issues/18485).'
     ),
 )
 
