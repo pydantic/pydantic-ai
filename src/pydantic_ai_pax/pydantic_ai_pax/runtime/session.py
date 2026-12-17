@@ -2903,9 +2903,10 @@ class Session(Generic[DepsT, OutputT]):
                     self._accepting_steering = False
                     self._report_setup_errors(exc)
                     await self._checkpoint.clear()
-                    if messages:
-                        # Keep what the failed turn did, store or not, so a retry never re-runs its finished tools.
-                        self._messages = messages
+                    # Keep what the failed turn did, store or not, so a retry never re-runs its finished tools. A
+                    # stored session already holds the submitted prompt; without a store there may be nothing yet.
+                    if messages or self.conversations is not None:
+                        self._messages = messages or self._messages
                         self._mark_interrupted()
                     if self.conversations is not None:
                         await self._save_turn(outcome='failed')
