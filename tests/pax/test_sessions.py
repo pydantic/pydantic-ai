@@ -594,11 +594,9 @@ async def test_step_store_keeps_public_registration_overrides(
     read = store.get_run
     winner = RunRecord(run_id='shared')
 
-    async def overlapping_read(*, run_id: str) -> RunRecord | None:
-        record = await read(run_id=run_id)
-        if record is None:
-            await competing.register_run(winner)
-        return record
+    async def overlapping_read(*, run_id: str) -> None:
+        assert await read(run_id=run_id) is None
+        await competing.register_run(winner)
 
     if override == 'instance':
         register = store.register_run
