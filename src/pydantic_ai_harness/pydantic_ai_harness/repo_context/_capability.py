@@ -112,7 +112,13 @@ class ContextFilePart(
     """The directory the file applies to: one the traversal surfaced, or one the walk-up scanned. Never sent to the model."""
 
 
-class ContextFileState(StatePart, namespace='repo_context', name='context_file_state', tag='context_file'):
+class ContextFileState(
+    StatePart,
+    namespace='repo_context',
+    name='context_file_state',
+    tag='context_file',
+    description='An instruction file from the repository, loaded for this workspace.',
+):
     """An autoloaded instruction file below `'operator'` authority, stated as repository data.
 
     The walk-up sends an ancestor's file, and `extra_sources` an extra file, this way when it's below `'operator'`
