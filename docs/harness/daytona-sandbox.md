@@ -256,7 +256,7 @@ Add `TemporalDurability()` next to `DaytonaSandbox()` and install the `temporal`
 
 ## Telemetry
 
-`DaytonaSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](../logfire.md#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
+`DaytonaSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, just before the call that needed it ([workspace spans](../logfire.md#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
 
 ## API reference
 

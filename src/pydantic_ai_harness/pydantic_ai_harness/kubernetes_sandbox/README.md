@@ -318,7 +318,7 @@ Outside a run, each command opens and closes its own connection, a new `kubectl 
 
 ## Telemetry
 
-`KubernetesSandbox` records claiming its sandbox, or attaching to the claim `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
+`KubernetesSandbox` records claiming its sandbox, or attaching to the claim `ref` names, as a `workspace create` or `workspace attach` span, just before the call that needed it ([workspace spans](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
 
 ## API reference
 
