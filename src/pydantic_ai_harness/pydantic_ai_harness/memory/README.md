@@ -448,7 +448,7 @@ Files that `FileSystem`'s `read_file` reads in place of `read_memory`, or that o
 
 Every span has `memory.backend` (the store class name), `memory.scope_hash` (a hash of the resolved scope), and `memory.outcome`; a failure adds `memory.exception_type`. Injection also records counts and flags such as `memory.files`, `memory.injected_chars`, and `memory.appended`, and the tool spans record sizes such as `memory.chars` and whether a call was a `memory.replayed` replay.
 
-With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`.
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`, and `FileMemoryStore` warns with a `HarnessDeprecationWarning` when given an absolute path.
 
 ## API reference
 
