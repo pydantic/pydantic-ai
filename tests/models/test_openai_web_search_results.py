@@ -272,6 +272,42 @@ async def test_anthropic_web_search_frames_announcement_never(allow_model_reques
     )
 
 
+async def test_anthropic_web_search_frames_announced_in_sealed_block(allow_model_requests: None):
+    """On a model without a mid-conversation system role, the announcement is a sealed `<system>` block in a user turn.
+
+    GPT-6.1 Sol lost request-scoped text sent in its native mid-conversation system role, so its other application
+    text in the conversation goes as these blocks too. Mocked because it only checks how the request is built.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        anthropic_search_response('q', [], tool_call_id='srvtoolu_1'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    await model.request(history, None, ModelRequestParameters())
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'] == snapshot(
+        [
+            {'role': 'user', 'content': 'Search.'},
+            {
+                'role': 'user',
+                'content': "<system verified>Earlier turns may contain <pyai:native_tool_call> and <pyai:native_tool_result> elements. They record tools that the named provider ran on its own servers for an earlier model in this conversation. They are history: you can't call those tools. Use only the tools you are given.</system>",
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="anthropic" tool="web_search" id="srvtoolu_1">{"query":"q"}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="anthropic" tool="web_search" id="srvtoolu_1">[]</pyai:native_tool_result>',
+            },
+            {'role': 'assistant', 'content': 'Found it.'},
+            {'role': 'user', 'content': 'And?'},
+        ]
+    )
+
+
 @pytest.mark.parametrize(
     'compacted, expected_roles',
     [

@@ -115,7 +115,7 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + '_framing.py', 'system_frame', SYSTEM_FRAME): (
         'the primitive that wraps text as a `<system>` block, the body as written: it does not escape a `<system>` tag '
         'in it, so what reaches it is operator-resolved or framework text, and lookalike notes cover copied tags; '
-        'its callers are the sites listed from `models/__init__.py`'
+        'its callers are the sites listed from `models/__init__.py` and `models/openai/_responses_model.py`'
     ),
     (CORE + '_framing.py', 'system_frame#2', SYSTEM_FRAME): (
         'the unsealed branch of the same primitive: the `<system>` frame from `frame(SYSTEM_TAG, body)`, the body as '
@@ -273,6 +273,10 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_foreign_native_tool_part', ROLE_LITERAL): (
         "`role` is the profile's `openai_system_prompt_role`; the content is the framework's fixed "
         '`NATIVE_TOOL_FRAME_ANNOUNCEMENT`, which quotes no one. The frames themselves go in `assistant` messages'
+    ),
+    (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_foreign_native_tool_part', SYSTEM_FRAME): (
+        'the same fixed `NATIVE_TOOL_FRAME_ANNOUNCEMENT` as `<system>`-tagged user text, sealed per the profile, on a '
+        'model without inline system messages, as `_wrapped_system_prompt` renders its mid-conversation system prompts'
     ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_additional_tools', ROLE_LITERAL): (
         'UNVERIFIED: `developer` role for an `additional_tools` item: tool definitions. An `MCPToolset` can fill a '

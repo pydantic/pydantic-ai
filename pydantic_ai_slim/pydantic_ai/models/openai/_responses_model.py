@@ -57,7 +57,7 @@ from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
-from ..._framing import NATIVE_TOOL_FRAME_ANNOUNCEMENT
+from ..._framing import NATIVE_TOOL_FRAME_ANNOUNCEMENT, system_frame
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -3634,16 +3634,21 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         Only Anthropic's web search on OpenAI's own API for now (https://github.com/pydantic/pydantic-ai/issues/14793);
         any other such part is left out, as before. The first frame in the history gets the announcement of what the
         frames are, as a system message right before the response it's in, so it stays in the same place on every later
-        request and a history without frames is sent as before.
+        request and a history without frames is sent as before. On a model without a mid-conversation system role
+        (`supports_inline_system_prompts=False`), it's a `<system>` block in a user message there instead, like the
+        application's other mid-conversation text that `prepare_messages` renders.
         """
         if self.system != 'openai' or (text := anthropic_web_search_frame(item)) is None:
             return
-        if context.native_tool_frame_announcement is not None:
+        if (announcement := context.native_tool_frame_announcement) is not None:
             context.openai_messages.insert(
                 response_context.response_start,
                 responses.EasyInputMessageParam(
-                    role=self.profile.get('openai_system_prompt_role', None) or 'system',
-                    content=context.native_tool_frame_announcement,
+                    role=self.profile.get('openai_system_prompt_role', None) or 'system', content=announcement
+                )
+                if self.profile.get('supports_inline_system_prompts', False)
+                else responses.EasyInputMessageParam(
+                    role='user', content=system_frame(announcement, sealed=self._seals_system_blocks)
                 ),
             )
             context.native_tool_frame_announcement = None
