@@ -51,7 +51,7 @@ From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing ne
 | `ApprovalReviewer` | none | `review tool approval`, same helper | `approval_reviewer.*` | Heading is `## Observability`. #13585 |
 | `ArtifactScanning` | none | `artifact_scan flagged`, shared `record_flagged` helper | `artifact_scan.*` | #17186 |
 | `Memory` | none | `memory.inject`, `memory.write/read/delete/search`; artifact scan | `memory.*`, `artifact_scan.*` | |
-| `Skills` | none | Artifact scan only, recorded from `for_run` | `artifact_scan.*` | |
+| `Skills` | none | Artifact scan only, recorded from `for_run` | `artifact_scan.*` | Its library reads, also in `for_run`, run before the run context exists, so they open no `workspace {operation}` span |
 | `Compaction` | none | `compact_messages`, `select compaction steps` | `compaction.*`, `relevance_compaction.*` | Page heading is `## Tracing`. #13585 |
 | `Playwright` | none | `browser {action}` | `browser.*` | No heading. Tracer stored on the session; `browser.` is an OpenTelemetry-reserved prefix. #13585 |
 | `CDPBrowser` | none | `cdp_browser.drive` | `cdp_browser.drive.*` | |
@@ -95,7 +95,7 @@ Each documents its spans accurately except where noted.
 | `ManagedPrompt` | Remote prompt lookup | Logfire's `Resolve variable` span, run baggage |
 | `PydanticAIDocs` | HTTP fetch | Tool span |
 | `RefineOutput` | Extra model rounds | Model request spans |
-| `RepoContext` | Instruction loading | Instructions and context parts in history |
+| `RepoContext` | Instruction loading | `workspace {operation}` spans for its `before_run` reads; instructions and context parts in history. Its README still says the reads are not traced |
 | `ReportToolErrors` | Rewrites a failed result | `execute_tool` span |
 | `StepPersistence` | Checkpoint writes | Run spans, `SnapshotSavedEvent` |
 | `ConversationSearch`, `Peers`, `Timers`, `ToolBridge`, `WarnOnCacheBusts`, `WorkLog` | none | Tool or model request spans |
@@ -118,7 +118,7 @@ No `## Telemetry` requirement applies to `docs/capabilities/`. Apart from `Instr
 1. **Key renames.** Moving a (b) capability renames its keys to `pydantic_ai.<namespace>.*`. Old span names stay for dashboards; are key renames fine before V1 GA?
 2. **Shared helpers.** Does each caller of `judge_span` and `record_flagged` record under its own namespace (as #17186 proposes), or does the helper get one?
 3. **Internal models off the run's instrumentation.** The `ToolCallJudge`, `ApprovalReviewer`, `DetectLoops` and `RelevanceCompaction` judges are uninstrumented on purpose; the `ToolOutputLimits` summarizer is uninstrumented with no reason given. Should they follow #15569?
-4. **Setup outside tool calls.** `ComputerUse` display setup (it runs through the backend's own `run_command`, not a `Workspace` method) and `Skills`/`RepoContext` run-start reads have no span. `Workspace` calls made inside a run open `workspace {operation}` spans (#11598); calls made outside a run record nothing. Should setup that skips `Workspace` methods, or runs outside a run, get a span?
+4. **Setup outside tool calls.** `ComputerUse` display setup (it runs through the backend's own `run_command`, not a `Workspace` method) and `Skills`' library reads (in `for_run`, before the run context exists) have no span. `Workspace` calls made inside a run open `workspace {operation}` spans (#11598); calls made outside a run record nothing. Should setup that skips `Workspace` methods, or runs outside a run, get a span?
 5. **Events instead of spans.** Can typed events and callbacks stand in for spans? No rule says.
 6. **Instruction loading and steering.** Visible only in `chat` messages, so only with content on. Do they need a content-free decision?
 7. **Log level.** Decision spans have none, so level-based sampling drops them (#17716).
