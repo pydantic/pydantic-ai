@@ -18,7 +18,7 @@ and capability ids, so it runs workflow-side in a durable run.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
 from pydantic_ai._instructions import restated_lowered_instructions
@@ -251,6 +251,16 @@ def keep_capability_revocations(
     every one). A no-op when nothing was lost, including on its
     own result.
     """
+    revocations = _lost_revocations(original, compacted, deferred_ids=deferred_ids)
+    if not revocations:
+        return compacted
+    return [*compacted[:index], ModelRequest(parts=[*revocations]), *compacted[index:]]
+
+
+def _lost_revocations(
+    original: Sequence[ModelMessage], compacted: Sequence[ModelMessage], *, deferred_ids: Collection[str] | None
+) -> list[CapabilityLoadDeltaPart]:
+    """The records of each revocation *compacted* lost from *original*, one per capability."""
     after = code_unloaded_capability_ids(compacted)
     lost = [
         capability_id
@@ -260,19 +270,14 @@ def keep_capability_revocations(
         and (deferred_ids is None or capability_id in deferred_ids)
     ]
     if not lost:
-        return compacted
+        return []
     # One record per capability, carrying what the latest unload recorded of its tools, so the request keeps offering
     # them as it did, and the cached prefix holds.
     prepared = code_unloaded_prepared_tools(original)
-    revocation = ModelRequest(
-        parts=[
-            CapabilityLoadDeltaPart(
-                unloaded=[capability_id], reloadable=False, _prepared_tools=prepared.get(capability_id)
-            )
-            for capability_id in lost
-        ]
-    )
-    return [*compacted[:index], revocation, *compacted[index:]]
+    return [
+        CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=False, _prepared_tools=prepared.get(capability_id))
+        for capability_id in lost
+    ]
 
 
 def keep_revocations_after_processing(
@@ -281,13 +286,40 @@ def keep_revocations_after_processing(
     """Record again each revocation a history processor dropped from *original*, as compaction does.
 
     A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
-    it outlives a compaction, or the model could load the capability again. The record goes where compaction's
-    would: after the latest compaction part, or else at the start, so the newest message stays last. A no-op when
-    nothing was dropped, including on its own result, so a processor that keeps dropping it gets it back in the same
-    place on every request.
+    it outlives a compaction, or the model could load the capability again. The record goes after the latest
+    compaction part, or else at the start, and in any case after the last load of a revoked capability the processor
+    kept, so the history doesn't read as loading it again after the revocation. When that load is in the request being
+    sent, which stays last, the record joins that request, after the load. A no-op when nothing was dropped,
+    including on its own result, so a processor that keeps dropping it gets it back in the same place on every
+    request.
     """
-    index = max(_insert_index(processed, kept_from=0), 0)
-    return keep_capability_revocations(original, processed, index=index, deferred_ids=deferred_ids)
+    revocations = _lost_revocations(original, processed, deferred_ids=deferred_ids)
+    if not revocations:
+        return processed
+    revoked = {capability_id for part in revocations for capability_id in part.unloaded}
+    index = max(_insert_index(processed, kept_from=0), _after_last_load(processed, revoked))
+    if index == len(processed) and processed and isinstance(last := processed[-1], ModelRequest):
+        return [*processed[:-1], replace(last, parts=[*last.parts, *revocations])]
+    return [*processed[:index], ModelRequest(parts=[*revocations]), *processed[index:]]
+
+
+def _after_last_load(messages: Sequence[ModelMessage], capability_ids: set[str]) -> int:
+    """The index right after the last message recording a load of one of *capability_ids*, or `0` when none does.
+
+    A load is a `load_capability` return for a call naming one, or a `CapabilityLoadDeltaPart` loading one, counted
+    whether or not it loaded anything then: once a revocation goes ahead of it, it would.
+    """
+    calls: dict[str, str] = {}
+    after = 0
+    for index, message in enumerate(messages):
+        for part in message.parts:
+            if isinstance(part, LoadCapabilityCallPart) and part.capability_id is not None:
+                calls[part.tool_call_id] = part.capability_id
+            elif (isinstance(part, LoadCapabilityReturnPart) and calls.get(part.tool_call_id) in capability_ids) or (
+                isinstance(part, CapabilityLoadDeltaPart) and not capability_ids.isdisjoint(part.loaded)
+            ):
+                after = index + 1
+    return after
 
 
 def keep_lowered_instructions(

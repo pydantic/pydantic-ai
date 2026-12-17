@@ -7,7 +7,7 @@ and inspect the exact tools and history the agent offers on each step, before pr
 from __future__ import annotations
 
 import pickle
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Self, TypeVar
 
@@ -26,6 +26,7 @@ from pydantic_ai import (
     ToolOutput,
     _deferred_capabilities,
 )
+from pydantic_ai._capability_loads import keep_revocations_after_processing
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -987,6 +988,81 @@ async def test_a_non_reloadable_unload_survives_a_history_processor_that_drops_i
     assert parse_loaded_capabilities(second.all_messages()) == set()
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
     assert _records(second.all_messages()) == [_REVOKE]
+
+
+def _without_revocation_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that strips each revocation's record and keeps the rest, the request it was in included."""
+    return [
+        replace(
+            message,
+            parts=[part for part in message.parts if not (isinstance(part, CapabilityLoadDeltaPart) and part.unloaded)],
+        )
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
+def _without_revocation_requests(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that drops each request holding a revocation's record and keeps the rest."""
+    return [
+        message
+        for message in messages
+        if not any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for part in message.parts)
+    ]
+
+
+@pytest.mark.parametrize('processor', [_without_revocation_parts, _without_revocation_requests])
+async def test_a_revocation_a_history_processor_drops_is_recorded_after_the_load_it_kept(
+    processor: Callable[[list[ModelMessage]], list[ModelMessage]],
+) -> None:
+    """A processor that drops only the revocation keeps the load before it, and the revocation goes back after that load.
+
+    Recorded ahead of the load, the history would read revoked and then loaded, so the model could use the capability.
+    """
+    first = Script(['load_capability', 'close_for_good'])
+    agent = first.agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+
+    resumed = Script(['load_capability', 'refund_status'], skip=3)
+    second = await resumed.agent(ProcessHistory[object](processor=processor)).run('Again?', message_history=history)
+
+    returns = _tool_returns(second.new_messages())
+    assert returns['load_capability'] == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert returns['refund_status'] == _REFUSED_FOR_GOOD
+    assert resumed.catalogs == [[]] * 3
+    messages = second.all_messages()
+    assert parse_loaded_capabilities(messages) == set()
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert _records(messages) == [_REVOKE]
+    loaded_at = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, LoadCapabilityReturnPart) for part in message.parts)
+    )
+    assert messages[loaded_at + 1].parts == [_REVOKE]
+
+
+def test_a_revocation_a_history_processor_drops_joins_the_last_request_when_the_load_is_in_it() -> None:
+    """When the load the processor kept is in the request being sent, the revocation joins that request, after the load.
+
+    Not a VCR test: a run doesn't record a revocation next to a load in one request (the two cancel out), so this
+    calls the function the processing step calls on a hand-built history.
+    """
+    prompt = UserPromptPart('Again?')
+    load = CapabilityLoadDeltaPart(loaded=['refunds'])
+    revoke = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)
+    original: list[ModelMessage] = [ModelRequest(parts=[prompt, load, revoke])]
+    processed: list[ModelMessage] = [ModelRequest(parts=[prompt, load])]
+
+    kept = keep_revocations_after_processing(original, processed, deferred_ids={'refunds'})
+
+    assert [message.parts for message in kept] == [[prompt, load, revoke]]
+    assert code_unloaded_capability_ids(kept) == {'refunds': False}
+    assert keep_revocations_after_processing(original, kept, deferred_ids={'refunds'}) is kept
 
 
 async def test_compaction_ends_a_reloadable_unload_and_an_application_load_ends_a_revocation_before_it() -> None:
