@@ -21,7 +21,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
 )
-from .combined import CombinedCapability
+from .combined import CombinedCapability, deactivate_departed
 from .wrapper import WrapperCapability
 
 if TYPE_CHECKING:
@@ -483,6 +483,10 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
         for capability, state in zip(per_step, saved):
             capability._restore(state)  # pyright: ignore[reportPrivateUsage]
         raise
+    if refreshed:
+        # The step no longer has a capability a factory stopped returning: one that was active stops being active here,
+        # before the step's toolsets are prepared without it.
+        await deactivate_departed(ctx)
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:
