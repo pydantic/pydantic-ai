@@ -3461,8 +3461,26 @@ COOLDOWN_WORKFLOW = '.github/workflows/ci.yml'
         ("@@ -1,2 +1,3 @@\n+import re; text = re.sub(r'exclude-newer.*', '', text)", True),
         ('@@ -3,3 +3,4 @@\n # exclude-newer stays\n+run: uv lock', False),
         ('@@ -1 +1 @@\n-run: uv sync\n+run: uv sync --locked', False),
+        ('@@ -1 +1 @@\n+run: uv lock --no-config', True),
+        ('@@ -1,2 +1,3 @@\n env:\n+  UV_NO_CONFIG: 1', True),
+        ('@@ -1 +1 @@\n+run: uv sync --config-file /tmp/uv.toml', True),
+        ('@@ -1,2 +1,3 @@\n env:\n+  UV_CONFIG_FILE: /tmp/uv.toml', True),
+        ('@@ -1 +1 @@\n+run: uvx ruff check', False),
     ],
-    ids=['flag', 'env', 'removed-env', 'canary-rewrite', 'script-rewrite', 'context-line', 'unrelated'],
+    ids=[
+        'flag',
+        'env',
+        'removed-env',
+        'canary-rewrite',
+        'script-rewrite',
+        'context-line',
+        'unrelated',
+        'no-config-flag',
+        'no-config-env',
+        'config-file-flag',
+        'config-file-env',
+        'uvx',
+    ],
 )
 def test_the_cooldown_gate_triggers_on_a_changed_line_that_mentions_the_settings_under_dot_github(
     patch: str, triggers: bool
@@ -3472,7 +3490,7 @@ def test_the_cooldown_gate_triggers_on_a_changed_line_that_mentions_the_settings
     assert bool(result.failures) is triggers
     if triggers:
         assert result.failures[0].startswith(
-            f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions `exclude-newer`)'
+            f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions the cooldown settings)'
         )
 
 
@@ -3492,6 +3510,70 @@ def test_without_a_diff_the_cooldown_gate_compares_the_lines_that_mention_the_se
     assert bool(verdicts(github)['cooldown'].failures) is triggers
 
 
+def test_the_cooldown_gate_matches_the_text_of_the_makefile_that_ci_runs() -> None:
+    patch = '@@ -1 +1 @@\n+\tUV_NO_CONFIG=1 uv sync'
+    assert verdicts(cooldown_github('x', 'y', path='Makefile', patch=patch, reviews=[]))['cooldown'].failures
+    other = cooldown_github('x', 'y', path='docs/Makefile', patch=patch, reviews=[])
+    assert not verdicts(other)['cooldown'].failures
+
+
+def jobs_text(line_in: str, line: str = 'UV_NO_CONFIG: 1') -> str:
+    """A workflow with the same environment in two jobs, `line` in the one named `line_in`."""
+    body = ''.join(f'  {job}:\n    env:\n      {line if job == line_in else "OTHER: 1"}\n' for job in ('a', 'b'))
+    return 'jobs:\n' + body
+
+
+def test_a_line_moved_to_another_job_counts_as_a_change_without_a_diff() -> None:
+    assert verdicts(cooldown_github(jobs_text('a'), jobs_text('b'), path=COOLDOWN_WORKFLOW, reviews=[]))[
+        'cooldown'
+    ].failures
+    unchanged = cooldown_github(jobs_text('a'), jobs_text('a'), path=COOLDOWN_WORKFLOW, reviews=[])
+    assert not verdicts(unchanged)['cooldown'].failures
+
+
+def test_the_pusher_who_moved_a_line_to_another_job_cannot_approve_it() -> None:
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        jobs_text('a'),
+        jobs_text('b'),
+        path=COOLDOWN_WORKFLOW,
+        pushes=pushes,
+        pushed={BRANCHED: jobs_text('a')},
+        patch='@@ -1 +1 @@\n-      UV_NO_CONFIG: 1\n+      UV_NO_CONFIG: 1',
+    )
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+@pytest.mark.parametrize(('line', 'triggers'), [('UV_NO_CONFIG: 1', True), ('OTHER: 1', False)])
+def test_a_pure_rename_of_a_file_holding_a_matched_line_triggers_the_cooldown_gate(line: str, triggers: bool) -> None:
+    github = cooldown_github(None, jobs_text('a', line), path=COOLDOWN_WORKFLOW, reviews=[])
+    github.files = [ChangedFile(filename=COOLDOWN_WORKFLOW, previous_filename='docs/ci.yml', status='renamed')]
+    github.texts[('docs/ci.yml', OLD_HEAD)] = jobs_text('a', line)
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_push_to_a_workflow_that_a_later_push_renamed_still_excludes_its_pusher() -> None:
+    pushed_line = jobs_text('a')
+    pushes = [push(BRANCHED, HEAD, WRITER), push(PUSHED, BRANCHED, MAINTAINER), push(NO_COMMIT, PUSHED, WRITER)]
+    github = cooldown_github(
+        None, pushed_line, path=COOLDOWN_WORKFLOW, pushes=pushes, reviews=[review(user=MAINTAINER)]
+    )
+    github.files = [
+        ChangedFile(
+            filename=COOLDOWN_WORKFLOW,
+            previous_filename='docs/ci.yml',
+            status='renamed',
+            patch='@@ -1 +1 @@\n+      UV_NO_CONFIG: 1',
+        )
+    ]
+    github.texts |= {
+        ('docs/ci.yml', OLD_HEAD): jobs_text('a', 'OTHER: 1'),
+        ('docs/ci.yml', PUSHED): jobs_text('a', 'OTHER: 1'),
+        ('docs/ci.yml', BRANCHED): pushed_line,
+    }
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
 @pytest.mark.parametrize('path', sorted(review_gates.GATE_FILES))
 def test_the_cooldown_gate_does_not_judge_its_own_code_tests_or_documentation(path: str) -> None:
     github = cooldown_github('', '', path=path, patch='@@ -1 +1 @@\n+exclude-newer = 1', reviews=[])
@@ -3503,7 +3585,7 @@ def test_a_second_maintainer_approves_a_line_that_mentions_the_settings() -> Non
         'x', 'uv lock --exclude-newer 0', path=COOLDOWN_WORKFLOW, patch='@@ -1 +1 @@\n+--exclude-newer 0'
     )
     assert verdicts(github)['cooldown'].summary == [
-        f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions `exclude-newer`); approved by @maintainer.'
+        f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions the cooldown settings); approved by @maintainer.'
     ]
 
 

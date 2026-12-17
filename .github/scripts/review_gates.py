@@ -65,10 +65,13 @@ MAX_LISTED_ENTRIES = 1000
 # The lockfile of the runner script; its `[options]` table has the shape of a `uv.lock`'s.
 RUNNER_LOCK = '.github/scripts/pydantic-ai-runner.lock'
 COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
-# Any other file under `.github/` that mentions the cooldown settings, in any spelling of `exclude-newer`: a workflow
-# flag, a `UV_EXCLUDE_NEWER*` variable, a script that rewrites a pyproject. The text is matched, not parsed.
-COOLDOWN_TEXT = re.compile(r'exclude[-_]newer', re.IGNORECASE)
-TEXT_KEY = 'lines that mention exclude-newer'
+# Any other file under `.github/`, and the root `Makefile` that CI runs, that mentions the cooldown settings: any
+# spelling of `exclude-newer` (a workflow flag, a `UV_EXCLUDE_NEWER*` variable, a script that rewrites a pyproject),
+# and the flags and variables that make uv ignore its configuration files, `--no-config` and `--config-file`.
+# The text is matched, not parsed: a tripwire for the direct spellings, not a proof.
+COOLDOWN_TEXT = re.compile(r'exclude[-_]newer|no[-_]config|config[-_]file', re.IGNORECASE)
+TEXT_KEY = 'lines that mention the cooldown settings'
+TEXT_ROOT_FILES = frozenset({'Makefile'})
 # The gate's own code, tests and documentation name the settings throughout, so an edit to them would trigger itself.
 GATE_FILES = frozenset(
     {'.github/scripts/review_gates.py', '.github/scripts/test_pr_gates.py', '.github/workflows/AGENTS.md'}
@@ -852,9 +855,9 @@ def _is_cooldown_file(path: str) -> bool:
 
 
 def _text_judged(path: str) -> bool:
-    """Whether a changed `path` is judged by its mentions of the cooldown settings: a `.github/` file nothing parses."""
+    """Whether a changed `path` is judged by its mentions of the cooldown settings: a `.github/` file or the `Makefile`."""
     return (
-        path.startswith('.github/')
+        (path.startswith('.github/') or path in TEXT_ROOT_FILES)
         and path not in GATE_FILES
         and PurePosixPath(path).name not in COOLDOWN_FILES
         and path != RUNNER_LOCK
@@ -862,34 +865,50 @@ def _text_judged(path: str) -> bool:
 
 
 def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
-    """The lines of `path` at `ref` that mention the cooldown settings; a file that is not UTF-8 reads as its bytes' digest."""
+    """The lines of `path` at `ref` that mention the cooldown settings, in order, each with the lines that enclose it.
+
+    A line's enclosing lines are the less indented ones above it (its job and step in a workflow), so moving a line
+    to another step changes it. A file that is not UTF-8 reads as its bytes' digest.
+    """
     try:
         text = github.file_text(path, ref)
     except UnicodeDecodeError as error:
         return (f'unreadable {hashlib.sha256(error.object).hexdigest()}',)
-    return tuple(sorted(line for line in (text or '').splitlines() if COOLDOWN_TEXT.search(line)))
-
-
-def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]) -> list[str]:
-    """The changed `.github/` files whose diff adds, changes or removes a line that mentions the cooldown settings.
-
-    The diff decides. GitHub sends none for a binary file, a pure rename or a very large diff, so those are compared
-    by the lines that mention the settings at the merge base and at the head.
-    """
     found: list[str] = []
+    enclosing: list[tuple[int, str]] = []
+    for line in (text or '').splitlines():
+        if not (stripped := line.strip()):
+            continue
+        indent = len(line) - len(line.lstrip())
+        while enclosing and enclosing[-1][0] >= indent:
+            enclosing.pop()
+        if COOLDOWN_TEXT.search(line):
+            found.append(' > '.join([*(above for _, above in enclosing), stripped]))
+        enclosing.append((indent, stripped))
+    return tuple(found)
+
+
+def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]) -> dict[str, str]:
+    """The changed files whose diff adds, changes, removes or moves a line that mentions the cooldown settings.
+
+    Each maps to the path it had at the merge base. The diff decides. GitHub sends none for a binary file, a pure
+    rename or a very large diff, so those are compared by the lines that mention the settings at the merge base and at
+    the head. A renamed file holding such a line counts as changed: the line moves between paths.
+    """
+    found: dict[str, str] = {}
     for file in files:
         old_path = file.previous_filename or file.filename
         if not (_text_judged(file.filename) or _text_judged(old_path)):
             continue
-        if file.patch is not None:
-            hit = any(line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines())
-        else:
-            merge_base = github.merge_base(pull.base.sha, pull.head.sha)
-            hit = _mentions(github, old_path, merge_base) != (
-                () if file.status == 'removed' else _mentions(github, file.filename, pull.head.sha)
-            )
+        hit = file.patch is not None and any(
+            line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines()
+        )
+        if not hit and (file.patch is None or old_path != file.filename):
+            before = _mentions(github, old_path, github.merge_base(pull.base.sha, pull.head.sha))
+            after = () if file.status == 'removed' else _mentions(github, file.filename, pull.head.sha)
+            hit = before != after or (old_path != file.filename and bool(before))
         if hit:
-            found.append(file.filename)
+            found[file.filename] = old_path
     return found
 
 
@@ -1015,8 +1034,10 @@ def cooldown_exemption(
             for name in names:
                 cutoff = config.get(name)
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
-        for path in mentioning:
-            state[f'{path}:{TEXT_KEY}'] = json.dumps(_mentions(reads, path, sha))
+        for path, old_path in mentioning.items():
+            # Both paths: a push before a rename wrote the old one, and the rename itself moves the lines.
+            lines = [_mentions(reads, path, sha), _mentions(reads, old_path, sha) if old_path != path else None]
+            state[f'{path}:{TEXT_KEY}'] = json.dumps(lines)
         return state
 
     sources_read = {
@@ -1052,7 +1073,7 @@ def cooldown_exemption(
             f'{directory if _own_source(directory) else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
             for directory, names in sorted(widened.items())
         ]
-        + [f'{path}: a line that mentions `exclude-newer`' for path in mentioning]
+        + [f'{path}: a line that mentions the cooldown settings' for path in mentioning]
     )
     if pushed is None:
         return Verdict(
