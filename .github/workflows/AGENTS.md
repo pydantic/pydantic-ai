@@ -294,7 +294,7 @@ gate fails. It applies at every size.
 dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that
 window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
 
-- **Triggers.** The gate parses, never greps, the cutoffs uv applies in every directory with a changed
+- **Triggers.** The gate parses the cutoffs uv applies in every directory with a changed
   `pyproject.toml` or `uv.toml`, the `[options]` table of every changed `uv.lock` and of
   `.github/scripts/pydantic-ai-runner.lock`, and the inline `[tool.uv]` metadata of every changed script in
   `COOLDOWN_SCRIPTS`, at the merge base and at the head. A frozen install reads the lock
@@ -320,15 +320,17 @@ window. An exemption lets a release that is hours old into the lock, and from th
   `no-config` or `no_config` (`--no-config`, `UV_NO_CONFIG`) or `config-file` or `config_file` (`--config-file`,
   `UV_CONFIG_FILE`), in any case, triggers the approval, a comment edit included. The last two make uv ignore the
   files that hold the cutoffs. A rewrite that drops the cutoffs, such as the one in `latest-versions-canary.yml`, is
-  caught the same way. For every changed file the gate also compares the
-  matching lines, each with the less indented lines above it (its job and step), at the merge base and at the head,
-  so a line that a diff leaves as context but moves to another step counts. A renamed file that holds a matching line
-  counts as changed. The pusher walk reads each file at the path it had at that push, from the renames that git
-  reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git does not detect (a heavily edited file) is
-  not followed. A commit that git cannot compare with the head (a force push dropped it, or 100 files or more changed
+  caught the same way. For every changed file whose diff has no such line the gate also compares the matching lines,
+  each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
+  diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
+  `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
+  needs the approval, unread. A renamed file that holds a matching line counts as changed. The pusher walk reads each
+  file at the path it had at that push, from the renames that git reports between the push and the head, so a push
+  before a later rename keeps its pusher excluded. A rename git does not detect (a heavily edited file) is not
+  followed. A commit that git cannot compare with the head (a force push dropped it, or 100 files or more changed
   since, as after a merge of the base branch) has no known paths, so a push to or from it counts as a change to the
-  keys: its pusher is excluded and the approval must postdate it. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds)
-  are in the docstrings and tests of `cooldown_exemption`.
+  keys: its pusher is excluded and the approval must postdate it. Edge cases (renames, moves between directories,
+  non-UTF-8 text, durations no `timedelta` holds) are in the docstrings and tests of `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
   requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
@@ -353,14 +355,15 @@ window. An exemption lets a release that is hours old into the lock, and from th
   spend the repository's API budget at will. A retry of the evaluation reads again. In a merge group it is judged
   live, on the pull request's current base and head, and fails for a pull request that no longer targets `main`. The
   text rule is a tripwire for the direct spellings above and no more. It does not see `uvx` or `uv tool` (too common in
-  CI to match), a value set by indirection (`UV_EXCLUDE_NEWER: ${{ env.WINDOW }}` with `WINDOW` changed elsewhere), a change to a
-  line that decides whether an unchanged matched line runs (a step's `if:`, the workflow's triggers),
+  CI to match), a value set by indirection (`UV_EXCLUDE_NEWER: ${{ env.WINDOW }}` with `WINDOW` changed elsewhere), a
+  change to a line that decides whether an unchanged matched line runs (a step's `if:`, the workflow's triggers),
   other spellings that make uv ignore its configuration, a script or lockfile that is not yet in `COOLDOWN_SCRIPTS` or
   `RUNNER_LOCK` (main's copy of the lists decides, so adding one in the same pull request does not judge it there), or
   a file outside `.github/` and the `Makefile`. It skips `review_gates.py`, `test_pr_gates.py` and this file
   (`GATE_FILES`), which name the settings throughout, so an edit to the gate would otherwise trigger itself; those
-  files are guarded only by the `Gate: .github changes by a maintainer` one-maintainer rule, like every gate here. Main judges every pull request with main's copy of the gate, so a change
-  to the gate takes effect only after it merges.
+  files are guarded only by the `Gate: .github changes by a maintainer` one-maintainer rule, like every gate here.
+  Main judges every pull request with main's copy of the gate, so a change to the gate takes effect only after it
+  merges.
 - **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
   from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
   a status nothing posts.

@@ -59,6 +59,8 @@ COOLDOWN_LOCK = 'uv.lock'
 # Each read is a request on the repository's shared API budget, and a pull request chooses how many it causes.
 MAX_COOLDOWN_FILES = 50
 MAX_COOLDOWN_READS = 200
+# Files whose matching lines are compared at both ends (two reads each); a pull request with more needs the approval.
+MAX_TEXT_COMPARES = 40
 MAX_COOLDOWN_BYTES = 64 * 1024 * 1024
 # The contents API lists at most this many entries of a directory.
 MAX_LISTED_ENTRIES = 1000
@@ -70,6 +72,7 @@ COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
 # and the flags and variables that make uv ignore its configuration files, `--no-config` and `--config-file`.
 # The text is matched, not parsed: a tripwire for the direct spellings, not a proof.
 COOLDOWN_TEXT = re.compile(r'exclude[-_]newer|no[-_]config|config[-_]file', re.IGNORECASE)
+NOT_COMPARED_KEY = 'files whose lines were not compared'
 TEXT_KEY = 'lines that mention the cooldown settings'
 TEXT_ROOT_FILES = frozenset({'Makefile'})
 # The gate's own code, tests and documentation name the settings throughout, so an edit to them would trigger itself.
@@ -666,8 +669,11 @@ def _instant(cutoff: Cutoff, *, latest: bool = True) -> datetime | None:
 
 def _later(old: Cutoff, new: Cutoff) -> bool:
     """Whether cutoff `new` may admit a release that `old` held back. Cutoffs that cannot be ordered count as later."""
-    if new == old or old is False:
+    if new == old:
         return False
+    if old is False:
+        # Already exempt: only a value uv rejects (it then drops the whole table) widens it.
+        return new is not False and _instant(new) is None and _duration(new) is None
     if new is False:
         return True
     if (old_at := _instant(old, latest=False)) is not None and (new_at := _instant(new)) is not None:
@@ -685,23 +691,34 @@ class _UnreadableCooldown(GateError):
         self.digest = digest
 
 
-# The block that PEP 723 defines, with its comment prefix still on each line.
-_INLINE_METADATA = re.compile(r'(?m)^# /// (?P<type>[a-zA-Z0-9-]+)$\s(?P<content>(?:^#(?:| .*)$\s)+)^# ///$')
-
-
 def _script_metadata(text: str) -> str | None:
-    """The TOML of a script's inline metadata block; `None`: it has none. A second block is an error, as it is for uv."""
-    # uv reads a script with CRLF line endings, whose `$` this pattern would not match.
-    blocks = [
-        found['content'] for found in _INLINE_METADATA.finditer(text.replace('\r\n', '\n')) if found['type'] == 'script'
-    ]
+    """The TOML of a script's inline metadata block; `None`: it has none. A second block is an error, as it is for uv.
+
+    Like uv, find each `# /// script` line and read the comment lines that follow it up to the last `# ///` among them.
+    Another block type before it does not hide it. One pass, so a long text of repeated headers costs linear time.
+    """
+    # uv reads a script with CRLF line endings.
+    lines = text.replace('\r\n', '\n').split('\n')
+    blocks: list[list[str]] = []
+    at = 0
+    while at < len(lines):
+        if lines[at] != '# /// script':
+            at += 1
+            continue
+        closing = None
+        after = at + 1
+        while after < len(lines) and (lines[after] == '#' or lines[after].startswith('# ')):
+            if lines[after] == '# ///':
+                closing = after
+            after += 1
+        if closing is None:
+            at = after
+            continue
+        blocks.append(lines[at + 1 : closing])
+        at = closing + 1
     if len(blocks) > 1:
         raise ValueError('more than one inline script metadata block')
-    return (
-        ''.join(line[2:] if line.startswith('# ') else line[1:] for line in blocks[0].splitlines(True))
-        if blocks
-        else None
-    )
+    return ''.join((line[2:] if line.startswith('# ') else line[1:]) + '\n' for line in blocks[0]) if blocks else None
 
 
 def _uv_config(path: str, text: str) -> _Uv | None:
@@ -901,7 +918,9 @@ def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]) -> dict[str, str]:
+def _mentioning_paths(
+    github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]
+) -> tuple[dict[str, str], list[str]]:
     """The changed files whose diff adds, changes, removes or moves a line that mentions the cooldown settings.
 
     Each maps to the path it had at the merge base. A diff that adds or removes such a line decides. Otherwise the
@@ -909,8 +928,13 @@ def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: li
     the head: a diff can leave a moved line as context, or move the lines around it, and GitHub sends none for a
     binary file, a pure rename or a very large diff. A renamed file holding such a line counts as changed: the line
     moves between paths.
+
+    Reading both ends costs two reads a file, so only `MAX_TEXT_COMPARES` files are compared. The rest, returned
+    second, are not judged: the caller counts them as a change instead of failing the gate.
     """
     found: dict[str, str] = {}
+    skipped: list[str] = []
+    compared = 0
     for file in files:
         old_path = file.previous_filename or file.filename
         if not (_text_judged(file.filename) or _text_judged(old_path)):
@@ -918,13 +942,17 @@ def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: li
         hit = file.patch is not None and any(
             line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines()
         )
+        if not hit and compared >= MAX_TEXT_COMPARES:
+            skipped.append(file.filename)
+            continue
         if not hit:
+            compared += 1
             before = _mentions(github, old_path, github.merge_base(pull.base.sha, pull.head.sha))
             after = () if file.status == 'removed' else _mentions(github, file.filename, pull.head.sha)
             hit = before != after or (old_path != file.filename and bool(before))
         if hit:
             found[file.filename] = old_path
-    return found
+    return found, skipped
 
 
 def _earlier_paths(
@@ -1050,17 +1078,18 @@ def cooldown_exemption(
         if _is_cooldown_file(file.filename) or (file.previous_filename and _is_cooldown_file(file.previous_filename))
     ]
     reads = _CachedReads(github)
-    mentioning = _mentioning_paths(reads, pull, everything)
+    mentioning, not_compared = _mentioning_paths(reads, pull, everything)
     if len(files) > MAX_COOLDOWN_FILES or len(mentioning) > MAX_COOLDOWN_FILES:
         raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set or mention a dependency cooldown.')
     _reject_symlinks(github, reads, pull, files)
     widened, sources = _widened_directories(reads, pull, files)
-    if not widened and not mentioning:
+    if not widened and not mentioning and not not_compared:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
 
     keys = [
         *(f'{directory}:{name}' for directory, names in widened.items() for name in names),
         *(f'{path}:{TEXT_KEY}' for path in mentioning),
+        *([NOT_COMPARED_KEY] if not_compared else []),
     ]
 
     def keys_at(sha: str) -> dict[str, str]:
@@ -1071,6 +1100,9 @@ def cooldown_exemption(
             # Not comparable with the head (a force push dropped it, or 100 files or more changed since): no path the
             # keys had there is known, so this commit's state is its own and a push to or from it counts as a change.
             return dict.fromkeys(keys, f'unknown renames {sha}')
+        if not_compared:
+            # Never read, so no state is known: every commit has its own and every push counts as a change.
+            state[NOT_COMPARED_KEY] = 'not compared' if sha == pull.head.sha else f'not compared {sha}'
         for directory, names in widened.items():
             try:
                 config = _effective_cooldown(reads, directory, sha)
@@ -1129,6 +1161,13 @@ def cooldown_exemption(
             for directory, names in sorted(widened.items())
         ]
         + [f'{path}: a line that mentions the cooldown settings' for path in mentioning]
+        + (
+            [
+                f'{len(not_compared)} changed files with no matching diff line, over the {MAX_TEXT_COMPARES} that are compared'
+            ]
+            if not_compared
+            else []
+        )
     )
     if pushed is None:
         return Verdict(

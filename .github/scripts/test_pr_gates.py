@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -3417,6 +3418,7 @@ def script(inline: str = '') -> str:
         (script(), 'print(1)\n', False),
         ('print(1)\n', script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
         (script(), script('[tool.uv]\nfoo = 1'), True),
+        (script(), '# /// other\n' + script('[tool.uv]\nexclude-newer = "2099-01-01"'), True),
         (
             script().replace('\n', '\r\n'),
             script('[tool.uv]\nexclude-newer-package = { pyyaml = false }').replace('\n', '\r\n'),
@@ -3433,6 +3435,7 @@ def script(inline: str = '') -> str:
         'block-removed',
         'block-added',
         'unknown-key',
+        'after-another-block-type',
         'crlf',
     ],
 )
@@ -3454,6 +3457,22 @@ def test_a_script_with_two_metadata_blocks_is_unreadable() -> None:
     github = cooldown_github(script(), script() + script(), path=INLINE_SCRIPT, reviews=[])
     with pytest.raises(GateError, match='Cannot read the dependency cooldown keys'):
         verdicts(github)
+
+
+def test_repeated_script_headers_are_read_in_linear_time() -> None:
+    text = '# /// script\n# x\n' * 200_000
+    github = cooldown_github(text, text + 'print(2)\n', path=INLINE_SCRIPT, reviews=[])
+    started = time.perf_counter()
+    assert not verdicts(github)['cooldown'].failures
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize('cutoff', ['"not-a-cutoff"', 'true'])
+def test_an_exempt_package_given_a_value_uv_rejects_triggers(cutoff: str) -> None:
+    """uv drops the whole `[tool.uv]` table for the bad value, which lifts the global cutoff."""
+    base = '[exclude-newer-package]\nxx = false'
+    head = f'[exclude-newer-package]\nxx = {cutoff}'
+    assert verdicts(cooldown_github(base, head, path='uv.toml', reviews=[]))['cooldown'].failures
 
 
 COOLDOWN_WORKFLOW = '.github/workflows/ci.yml'
@@ -4120,6 +4139,21 @@ def test_a_pull_request_that_changes_too_many_cooldown_files_is_refused() -> Non
     github.files = [ChangedFile(filename=f'm{n}/pyproject.toml') for n in range(review_gates.MAX_COOLDOWN_FILES + 1)]
     with pytest.raises(GateError, match='More than 50 changed files'):
         verdicts(github)
+
+
+@pytest.mark.parametrize(
+    ('count', 'triggers'),
+    [(review_gates.MAX_TEXT_COMPARES, False), (review_gates.MAX_TEXT_COMPARES + 1, True), (150, True)],
+)
+def test_many_changed_workflow_files_need_the_approval_instead_of_failing_the_gate(count: int, triggers: bool) -> None:
+    """Comparing both ends of a file costs two reads, so a pull request past the budget is counted, not refused."""
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [
+        ChangedFile(filename=f'.github/workflows/w{n}.yml', status='modified', patch='@@ -1 +1 @@\n-a: 1\n+a: 2')
+        for n in range(count)
+    ]
+    verdict = verdicts(github)['cooldown']
+    assert bool(verdict.failures) is triggers
 
 
 def test_a_branch_with_too_many_files_to_read_is_refused() -> None:
