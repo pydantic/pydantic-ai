@@ -11,6 +11,7 @@ produces, none of which a cassette's request matcher checks.
 
 from __future__ import annotations as _annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -833,6 +834,35 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
     # A tool with no description lists only its name and schema.
     [entry] = [tool for catalog in catalogs.values() for tool in catalog['tools'] if tool['name'] == 'wiki_negate']
     assert list(entry) == ['name', 'input_schema']
+
+
+async def test_a_server_without_an_id_names_its_gate_tool_for_its_tool_prefix():
+    """Without an `id`, the gate tool is named for the hash of the `tool_prefix`, and the catalog names the server by it.
+
+    Not for the key the run derives for a capability without an `id`, so a second run offers the same gate tool.
+    """
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    capability = MCP[None](local=docs_server(), tool_prefix='wiki').with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability])
+    result = await agent.run('hi')
+
+    gate = f'call_mcp_{hashlib.sha256(b"wiki").hexdigest()[:8]}_tool'
+    assert [[tool.name for tool in tools] for tools in received.tools] == [[gate]]
+    [statement] = statements(result.all_messages())
+    catalog = json.loads(str(statement.content).split('\n\n')[-1])
+    assert (catalog['bridge_tool'], catalog['server'], [tool['name'] for tool in catalog['tools']]) == (
+        gate,
+        'wiki',
+        ['wiki_add'],
+    )
+
+    await agent.run('hi')
+    assert [[tool.name for tool in tools] for tools in received.tools] == [[gate], [gate]]
 
 
 @pytest.mark.parametrize('authority', ['user', 'none'])

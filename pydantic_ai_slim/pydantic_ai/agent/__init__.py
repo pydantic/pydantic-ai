@@ -6081,7 +6081,7 @@ async def _reject_realtime_gated_tools(
     """
     # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
     if catalogs := await gate_catalogs(toolset, run_context):
-        namespaces = ', '.join(repr(group.namespace) for group, _, _ in catalogs)
+        namespaces = ', '.join(repr(group.name) for group, _, _ in catalogs)
         raise exceptions.UserError(
             f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
             "can't offer: a standard run states their catalog as framed data in the message history, which a session "

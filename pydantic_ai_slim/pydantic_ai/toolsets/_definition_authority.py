@@ -35,6 +35,13 @@ class GateWording:
     leave_out: str = 'filter the tool out with `prepare_tools`'
     """How an operator leaves a tool out, for the error of a call nothing resolved: `leave the tool out with allowed_tools`."""
 
+    namespace: str | None = None
+    """What the gate tool's name is a hash of and the catalog names, in place of the capability's `id`.
+
+    For a capability with no `id`, whose key a run derives anew, so the gate tool keeps its name across runs and
+    restarts: an `MCP`'s `tool_prefix`.
+    """
+
 
 @dataclass
 class DefinitionAuthorityToolset(WrapperToolset[AgentDepsT]):
