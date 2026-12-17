@@ -237,16 +237,28 @@ def _passed_through(method: Callable[..., Any]) -> Callable[..., Any]:
 
 
 class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
+    audit: Workspace
+
     @_passed_through
     async def exists(self, path: str) -> bool:
+        # The same name looked up in another workspace first: that path is not the call's.
+        await self.audit.exists(path)
         return await self.wrapped.exists(path)
+
+    @staticmethod
+    async def realpath(path: str) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
+        """A static override is left as it is, and still works."""
+        return path
 
     async def read_bytes(self, path: str = 'status') -> bytes:
         return await self.wrapped.read_bytes(path)
 
 
 async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Path, instrumented: Instrumented) -> None:
-    """Overrides a mixin brings in, or a plain decorator wraps, are traced too, and a default argument records none."""
+    """Overrides a mixin brings in, or a plain decorator wraps, are traced too.
+
+    A command or path the span can't read without changing the call, an iterator or a default argument, records none.
+    """
     (tmp_path / 'status').write_text('ok')
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
@@ -255,14 +267,20 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
     async def use(ctx: RunContext[object]) -> str:
         workspace = cast(_MixedInWorkspace, ctx.workspace)
         await workspace.run(['true'])
+        await workspace.run(iter(['true']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
+        assert await workspace.realpath('status') == 'status'
         return (await workspace.read_bytes()).decode()
 
-    await agent.run('go', workspace=_MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+    (tmp_path / 'audit').mkdir()
+    workspace = _MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+    workspace.audit = Workspace(LocalWorkspaceBackend(tmp_path / 'audit'))
+    await agent.run('go', workspace=workspace)
 
     assert workspace_spans(exporter, tmp_path) == snapshot(
         [
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
+            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 0},
             {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/status'},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2},
         ]
@@ -308,7 +326,6 @@ async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, 
                 'name': 'workspace write_bytes',
                 'status': 'ERROR',
                 'file.path': '<root>/notes.txt',
-                'file.size': 4,
                 'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceReadOnlyError',
             },
             {

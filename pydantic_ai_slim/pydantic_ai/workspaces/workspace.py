@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import base64
 import functools
+import inspect
 import ntpath
 import posixpath
 import shlex
@@ -57,6 +58,7 @@ class _PendingPath:
     """A traced call's relative path, until the call's own `resolve` of it gives the span its `file.path`."""
 
     span: Span
+    workspace: Workspace
     path: str
     recorded: bool = False
 
@@ -69,11 +71,21 @@ _PENDING_PATH: ContextVar[_PendingPath | None] = ContextVar('_PENDING_PATH', def
 _TRACED_METHODS: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
 
 
-def _note_resolved(path: str, resolved: str) -> None:
+def _note_resolved(workspace: Workspace, path: str, resolved: str) -> None:
+    """Record `resolved` on the traced call's span if it's the call's path, resolved by the call's workspace.
+
+    That's the workspace traced, or a layer it wraps: a wrapper can also look the same name up in another workspace.
+    """
     pending = _PENDING_PATH.get()
-    if pending is not None and not pending.recorded and path == pending.path:
-        pending.span.set_attribute('file.path', resolved)
-        pending.recorded = True
+    if pending is None or pending.recorded or path != pending.path:
+        return
+    layer: object = pending.workspace
+    while isinstance(layer, Workspace):
+        if layer is workspace:
+            pending.span.set_attribute('file.path', resolved)
+            pending.recorded = True
+            return
+        layer = layer._backend  # pyright: ignore[reportPrivateUsage]
 
 
 _TRACED_OPERATIONS = (
@@ -112,7 +124,10 @@ def _command_content(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[s
     # `process.command_args`, never joined into a line just for telemetry.
     if isinstance(command, str):
         return {'process.command_line': command}
-    return {'process.command_args': tuple(command)}
+    if isinstance(command, Sequence):
+        return {'process.command_args': tuple(cast(Sequence[str], command))}
+    # Anything else, such as an iterator, is the call's to read: reading it here would use it up.
+    return {}
 
 
 def _call_content(
@@ -129,8 +144,13 @@ def _call_content(
     return {}, path
 
 
-def _record_result(span: Span, result: object) -> None:
-    if isinstance(result, CommandResult):
+def _record_result(
+    span: Span, result: object, operation: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> None:
+    """Record what a call that succeeded did: the size of the file it read or wrote, or the command's exit code."""
+    if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
+        span.set_attribute('file.size', len(data))
+    elif isinstance(result, CommandResult):
         span.set_attribute('process.exit.code', result.exit_code)
     elif isinstance(result, bytes):
         span.set_attribute('file.size', len(result))
@@ -155,13 +175,11 @@ async def _call_in_span(
     token = _IN_TRACED_CALL.set(True)
     try:
         with open_core_span(run, f'workspace {operation}', content=content) as span:
-            pending = None if relative_path is None else _PendingPath(span, relative_path)
+            pending = None if relative_path is None else _PendingPath(span, workspace, relative_path)
             pending_token = _PENDING_PATH.set(pending)
-            if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
-                span.set_attribute('file.size', len(data))
             try:
                 result = await call()
-                _record_result(span, result)
+                _record_result(span, result, operation, args, kwargs)
                 return result
             except FileNotFoundError as error:
                 # A missing file is an answer, often to a probe for a file that may not exist, not a failure: it
@@ -597,8 +615,9 @@ class Workspace(WorkspaceBackend):
         # their own.
         # Checked on the class as resolved, so an override a mixin brings in, or one a decorator wrapped, is covered.
         for operation in _TRACED_OPERATIONS:
-            method = getattr(cls, operation, None)
-            if callable(method) and method not in _TRACED_METHODS:
+            # Read without binding: a `staticmethod`, `classmethod` or callable object isn't a function, and is left as is.
+            method = inspect.getattr_static(cls, operation, None)
+            if inspect.isfunction(method) and method not in _TRACED_METHODS:
                 setattr(cls, operation, _traced(operation)(cast(Any, method)))
 
     @property
@@ -867,7 +886,7 @@ class Workspace(WorkspaceBackend):
             return paths.normpath(path)
         resolved = paths.normpath(paths.join(base or await self.working_dir(), path))
         if base is None:
-            _note_resolved(path, resolved)
+            _note_resolved(self, path, resolved)
         return resolved
 
     def _is_absolute(self, path: str) -> bool:
@@ -1230,7 +1249,7 @@ class Workspace(WorkspaceBackend):
         if not self._is_absolute(path):
             # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
             joined = paths.join(await self.working_dir(), path)
-            _note_resolved(path, joined)
+            _note_resolved(self, path, joined)
             path = joined
         backend = self._backend
         if isinstance(backend, SupportsRealpath):
