@@ -1515,7 +1515,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             priority=priority,
             placement=placement,
             _tool_call=None if self.tool_call_id is None else (self.tool_call_id, self.run_step),
-            _stated=self._caller()[0] is not None,
+            _stated=lambda: self._caller()[0] is not None,
         )
         if pending is None:
             return None

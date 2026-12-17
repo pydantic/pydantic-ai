@@ -117,7 +117,9 @@ respond to.
 """
 
 
-def _build_enqueue_messages(items: Sequence[EnqueueContent], *, stated: bool = False) -> list[ModelMessage]:
+def _build_enqueue_messages(
+    items: Sequence[EnqueueContent], *, stated: Callable[[], bool] = lambda: False
+) -> list[ModelMessage]:
     """Assemble enqueue items into a list of [`ModelMessage`][pydantic_ai.messages.ModelMessage]s.
 
     Adjacent [`UserContent`][pydantic_ai.messages.UserContent] items are gathered into one
@@ -177,7 +179,7 @@ def _build_enqueue_messages(items: Sequence[EnqueueContent], *, stated: bool = F
     return messages
 
 
-def _check_operator_voice(messages: Sequence[ModelMessage], *, stated: bool) -> None:
+def _check_operator_voice(messages: Sequence[ModelMessage], *, stated: Callable[[], bool]) -> None:
     """Raise if a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] would say something that looks like a framework frame in the application's voice.
 
     A `StatePart` a capability enqueues (`stated`) is checked once it's stamped with the capability's authority instead,
@@ -187,9 +189,9 @@ def _check_operator_voice(messages: Sequence[ModelMessage], *, stated: bool) -> 
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if stated and isinstance(part, StatePart):
-                continue
             if isinstance(part, CapabilityPart) and operator_voice_lookalike(part):
+                if isinstance(part, StatePart) and stated():
+                    continue
                 raise UserError(
                     f"Capability part {part.kind!r} speaks in the application's voice, but its content contains "
                     'something that looks like a framework frame (such as a `<system` tag), which is usually data '
@@ -386,14 +388,15 @@ class PendingMessage:
         priority: PendingMessagePriority = 'asap',
         placement: PendingMessagePlacement = 'append',
         _tool_call: tuple[str, int] | None = None,
-        _stated: bool = False,
+        _stated: Callable[[], bool] = lambda: False,
     ) -> PendingMessage | None:
         """Build a `PendingMessage` from `enqueue` arguments, or `None` when there's nothing to send.
 
         Returns `None` for an empty call (enqueueing nothing is a no-op rather than an error).
         `_tool_call` is the `tool_call_id` and run step of the tool call being executed, if any. It's kept
         only for content made of parts, which can go next to that call's result. `_stated` says a capability is
-        enqueueing it, so a `StatePart` without a `source` takes the capability's when it's stamped.
+        enqueueing it, so a `StatePart` without a `source` takes the capability's when it's stamped. It's only called
+        for a `StatePart` that needs it, as finding the caller reads fields a durable unit's context may not carry.
 
         Raises:
             UserError: If the assembled messages don't end in a
@@ -418,7 +421,7 @@ class PendingMessage:
         return cls(messages=messages, priority=priority, placement=placement, _tool_call=_tool_call)
 
 
-def _check_state_keys(messages: Sequence[ModelMessage], *, stated: bool) -> None:
+def _check_state_keys(messages: Sequence[ModelMessage], *, stated: Callable[[], bool]) -> None:
     """Raise if `messages` has a `StatePart` without a `key`, or without a `source` when no capability enqueues it.
 
     Only a `get_state()` value can leave out the key, and only a capability's part the source, which it then takes.
@@ -436,7 +439,7 @@ def _check_state_keys(messages: Sequence[ModelMessage], *, stated: bool) -> None
                 f'The enqueued `{type(part).__name__}` has no `key`: only a value returned from `get_state()` '
                 'can leave it out, as it takes the key it is returned under.'
             )
-        if not stated and _is_unsourced(part):
+        if _is_unsourced(part) and not stated():
             raise UserError(
                 f'The enqueued `{type(part).__name__}` for {part.key!r} has no `source`, and no capability is '
                 'enqueueing it to take the authority of: pass `source=`, such as `UserSource()` for a value '
