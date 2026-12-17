@@ -4103,6 +4103,8 @@ def test_cache_key_run_context_projection_is_exhaustive():
     )
     # A context that doesn't set them hashes as it did before they were projected.
     assert projected.isdisjoint(projected_only_when_set | projected_via_derived_key)
+    # Nor does the key `_run_state` is projected as, when there's no copied state.
+    assert '_capability_state' not in projected
 
     # Each field set to its own value, so a projection that reads, transforms or drops the wrong one shows here.
     populated = RunContext(
@@ -4207,6 +4209,8 @@ def test_cache_key_capability_state_ignores_set_order():
     That order depends on how the set was built, and for strings on `PYTHONHASHSEED`, so a flow retried on another
     worker would otherwise miss the cache. Two ints that land in the same hash slot iterate in insertion order, which
     shows the same thing in one process.
+
+    A unit test: the cache-key projection never reaches a provider, so no recorded exchange shows it.
     """
     first, second = {1, 9}, {9, 1}
     assert first == second and list(first) != list(second)
