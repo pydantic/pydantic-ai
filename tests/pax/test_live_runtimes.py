@@ -316,8 +316,15 @@ async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
             'waiting_for',
             'workspace',
         ]
-        assert entry['id'] == 'a' * 32 and entry['workspace'] == str(tmp_path)
-        assert isinstance(entry['status_since'], str) and entry['model'] == host.status.model
+        assert {key: entry[key] for key in ('id', 'name', 'conversation_id', 'title', 'workspace', 'model')} == {
+            'id': 'a' * 32,
+            'name': tmp_path.name,
+            'conversation_id': session.conversation.conversation_id,
+            'title': '',
+            'workspace': str(tmp_path),
+            'model': host.status.model,
+        }
+        assert datetime.fromisoformat(entry['status_since']).tzinfo is not None
         return {key: entry[key] for key in ('status', 'waiting_for', 'queued')}
 
     async with registry.serving(lambda callback: lambda: None):
