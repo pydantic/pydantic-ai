@@ -42,6 +42,8 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'tool_budgets'
+
     per_tool: Mapping[str, int] = field(default_factory=dict[str, int])
     """The most calls each named tool may run in one run. Tools not named here have no per-tool budget."""
 
@@ -129,9 +131,14 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
     def _refuse(
         self, ctx: RunContext[AgentDepsT], call: ToolCallPart, reason: ToolBudgetReason, message: str
     ) -> NoReturn:
-        ctx.tracer.start_span(
-            'tool call refused', attributes={'tool_budgets.reason': reason, 'tool_budgets.tool_name': call.tool_name}
-        ).end()
+        ctx.instrumentation.record_decision(
+            'tool call refused',
+            attributes={
+                'pydantic_ai.tool_budgets.reason': reason,
+                'gen_ai.tool.name': call.tool_name,
+                'gen_ai.tool.call.id': call.tool_call_id,
+            },
+        )
         raise SkipToolExecution(
             ToolReturn(return_value=message, metadata={'origin': _REFUSAL_ORIGIN, 'reason': reason})
         )

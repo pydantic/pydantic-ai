@@ -145,6 +145,7 @@ from ._deferred_capabilities import (
     unloaded_reveals,
 )
 from ._durable_replay import in_replay_scope, replaying
+from ._enqueue import held_part
 from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
@@ -161,9 +162,11 @@ from ._instructions import (
 from ._request_settings import merge_request_settings, resolve_request_settings, warn_recorded_credential_headers
 from ._run_context import (
     AnchoredEvidence,
+    ContextValues,
     EventStreamBuffer,
     dispatch_event_stream,
     recorded_workspace_ref,
+    run_step_scope,
     set_current_request_attempt,
     set_current_run_context,
 )
@@ -1475,16 +1478,20 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
     return (context_tokens(latest) or None) if latest is not None else None
 
 
-async def _user_bound_events(
-    events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None
+async def _step_bound_events(
+    events: AsyncIterator[_messages.AgentStreamEvent],
+    user_id: str | None,
+    run_context: RunContext[Any],
+    context_values: ContextValues,
 ) -> AsyncGenerator[_messages.AgentStreamEvent]:
-    """A node's event stream whose every step runs with the run's `user_id` bound.
+    """A node's event stream whose every step runs with the run's `user_id` bound, as a step of the run.
 
-    The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user
-    however the consumer's own context is bound, and nothing stays bound across the consumer's own code.
+    The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user, and see the
+    run's context and `context_values` (see `run_step_scope`), however the consumer's own context is bound, and nothing
+    stays bound across the consumer's own code.
     """
     while True:
-        with _run_user.bind_user_id(user_id):
+        with _run_user.bind_user_id(user_id), run_step_scope(run_context, context_values):
             try:
                 event = await anext(events)
             except StopAsyncIteration:
@@ -1805,6 +1812,11 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     deadline: datetime | None = None
     """The run's deadline, from `timeout=` or inherited from an enclosing run; exposed as `RunContext.deadline`."""
+
+    step_context_values: ContextValues = ()
+    """The context variable values the run's `wrap_run` and `before_run` set, applied again around each of its steps.
+
+    Captured once its `wrap_run` handler is called. Runtime-only."""
 
     enclosing_runs: tuple[RunContext[Any], ...] = ()
     """The contexts of the agent runs this run was started in, outermost first; see `RunContext._enclosing_runs`."""
@@ -3932,8 +3944,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         try:
             async with AsyncExitStack() as open_stack:
                 # The model request task `_stream` starts copies the context it's created in, so binding while
-                # it opens, and not across the yield to the caller, has it start nested runs as this run's user.
-                with _run_user.bind_user_id(ctx.state.user_id):
+                # it opens, and not across the yield to the caller, has it start nested runs as this run's user,
+                # as a step of this run.
+                with (
+                    _run_user.bind_user_id(ctx.state.user_id),
+                    run_step_scope(build_run_context(ctx), ctx.deps.step_context_values),
+                ):
                     agent_stream = await open_stack.enter_async_context(self._stream(ctx))
                 yield agent_stream
         except BaseException:
@@ -4480,6 +4496,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _event_stream_buffer_getter=lambda: ctx.state.event_stream_buffer,
             _max_tokens_getter=lambda: ctx.state.last_max_tokens,
             _attempt=attempt,
+            _step_context_values=ctx.deps.step_context_values,
         )
 
     def _record_interrupted_stream(
@@ -6676,7 +6693,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # A retry without a response gives up on this step, so its request-scoped parts go with it. When the
         # response was kept in history it answers them, and this is a no-op.
         _drop_unanswered_request_scoped_prompts(ctx.state)
-        retry_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[m]))
+        part: _messages.ModelRequestPart = m
+        if (held := error._pydantic_ai_held_to) is not None:  # pyright: ignore[reportPrivateUsage]
+            # A capability below operator authority raised it from a model request hook: what it says reaches the
+            # model as the capability's own text, as if it had enqueued it, not as the application's validation.
+            part = held_part(m, *held)
+        retry_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[part]))
         self._result = retry_node
         return retry_node
 
@@ -6775,6 +6797,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     _wrapped_events_iterator: AsyncIterator[_messages.AgentStreamEvent] | None = field(
         default=None, init=False, repr=False
     )
+    _wrapped_events_run_context: RunContext[DepsT] | None = field(default=None, init=False, repr=False)
+    """The run context `_wrapped_events_iterator` was wrapped with, current while it's advanced or closed."""
     _next_node: ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]] | None = field(
         default=None, init=False, repr=False
     )
@@ -6811,13 +6835,15 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 'A `compact_history()` run reached tool execution, as a node hook replaced its model request step: '
                 'it can only compact the history.'
             )
-        stream = self._wrapped_stream(ctx)
+        stream, run_context = self._wrapped_stream(ctx)
         try:
-            yield _user_bound_events(stream, ctx.state.user_id)
+            yield _step_bound_events(stream, ctx.state.user_id, run_context, ctx.deps.step_context_values)
 
             # Run the stream to completion if it was not finished, still as the run's user: a consumer that stopped
             # early leaves the rest of the step to run here, in its own context.
-            async for _event in _user_bound_events(stream, ctx.state.user_id):
+            async for _event in _step_bound_events(
+                stream, ctx.state.user_id, run_context, ctx.deps.step_context_values
+            ):
                 pass
         finally:
             # The capability-wrapped stream is memoized on the node, so a consumer that bails out
@@ -6828,22 +6854,25 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             try:
                 if aclose is not None:  # pragma: no branch
                     # Closing runs the wrappers' cleanup, after an error or cancellation too, as the run's user.
-                    with _run_user.bind_user_id(ctx.state.user_id):
+                    with (
+                        _run_user.bind_user_id(ctx.state.user_id),
+                        run_step_scope(run_context, ctx.deps.step_context_values),
+                    ):
                         await aclose()
             finally:
                 self.model_response.workspace_ref = ctx.deps.workspace_ref
 
     def _wrapped_stream(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
-    ) -> AsyncIterator[_messages.AgentStreamEvent]:
-        """This node's events, wrapped in the capability chain exactly once.
+    ) -> tuple[AsyncIterator[_messages.AgentStreamEvent], RunContext[DepsT]]:
+        """This node's events, wrapped in the capability chain exactly once, and the run context it was wrapped with.
 
         `run()` enters `stream()` itself, so a caller that already streamed this node under
         `agent.iter()` makes that the second entry. The wrapper has to be built once and reused:
         rebuilding it would run every capability's `wrap_run_event_stream` again over an exhausted
         stream, duplicating whatever setup or teardown it does outside its own iteration.
         """
-        if self._wrapped_events_iterator is None:
+        if self._wrapped_events_iterator is None or self._wrapped_events_run_context is None:
             run_context = build_run_context(ctx)
             inner = dispatch_event_stream(
                 run_context, _with_event_stream_buffer(self._run_stream(ctx), ctx.state.event_stream_buffer)
@@ -6851,7 +6880,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             self._wrapped_events_iterator = aiter(
                 ctx.deps.root_capability.wrap_run_event_stream(run_context, stream=inner)
             )
-        return self._wrapped_events_iterator
+            self._wrapped_events_run_context = run_context
+        return self._wrapped_events_iterator, self._wrapped_events_run_context
 
     async def _run_stream(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
