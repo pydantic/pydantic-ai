@@ -385,7 +385,8 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         instances can still be passed to `MCP(...)` directly — they just can't roundtrip through
         a spec file.
 
-        `url=` must be an `http(s)://` URL, as a string `local=` must.
+        `url` and a string `local` must both be `http(s)://` URLs. To run a server from a script,
+        pass `local=MCPToolset(...)` in Python instead.
         """
         _require_url(url, argument='url')
         return cls(
