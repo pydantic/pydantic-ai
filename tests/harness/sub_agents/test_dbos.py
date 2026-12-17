@@ -369,6 +369,15 @@ async def test_a_run_recorded_before_the_patch_keeps_its_plain_delegation_in_the
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == ['subagents_plain_old__model.request'] * 2
 
+    # Recovered on the new code, DBOS finds a recorded request where the marker would go, so the run keeps its path.
+    monkeypatch.undo()
+    calls.clear()
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker'
+    assert calls == ['worker'], 'the recorded requests replay and the delegation runs in the workflow again'
+    steps = await dbos.list_workflow_steps_async(handle.workflow_id)
+    assert [step['function_name'] for step in steps] == ['subagents_plain_old__model.request'] * 2
+
 
 async def test_the_parents_managed_permissions_reach_a_durable_child_in_the_workflow(dbos: DBOS) -> None:
     """A delegate bound to `DBOSDurability` is held to the parent's managed rules without `shared_capabilities`."""

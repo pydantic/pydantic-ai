@@ -528,7 +528,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         if patch_id == PLAIN_DELEGATION_PATCH:
             # Only an engine that runs function tools in workflow code runs a plain delegation there.
-            return ctx.durability.runs_function_tools_inline and self._has_delegates() and not self._records_every()
+            # Asked for a roster read from agent folders too, which only gets its delegates in `before_run`.
+            return (
+                ctx.durability.runs_function_tools_inline
+                and (self._has_delegates() or self.agent_folders is not None)
+                and not self._records_every()
+            )
         if patch_id != _REFUSAL_PATCH:
             return super()._needs_replay_patch(ctx, patch_id)
         owner = DelegationTasks.current()
