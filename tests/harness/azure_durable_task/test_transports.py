@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
-from typing import Annotated, Any, Self, cast
+from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
@@ -876,8 +876,14 @@ async def test_capability_operation_activity_input_from_2_82_decodes_without_the
     ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
     async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
-        activity_input = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
-        context = cast(dict[str, Any], activity_input)['parameters']['context']['context']
+        activity_input: JsonValue = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+        assert isinstance(activity_input, dict)
+        parameters = activity_input['parameters']
+        assert isinstance(parameters, dict)
+        wrapper = parameters['context']
+        assert isinstance(wrapper, dict)
+        context = wrapper['context']
+        assert isinstance(context, dict)
         assert '_history_processed' not in context
         context['_history_processed'] = True
 

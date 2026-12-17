@@ -2653,7 +2653,8 @@ async def test_adapter_server_mode_replaces_server_context_in_standing_prompt():
 async def test_adapter_server_mode_replaces_a_rewritten_standing_prompt_and_spares_a_part_sharing_its_timestamp():
     """A history processor's copy of the stale standing prompt is replaced, by the timestamp it keeps.
 
-    A server system prompt further on that has the same timestamp, as under a coarse clock, is still kept.
+    A server system prompt further on that has the same timestamp, as under a coarse clock, is still kept. Not a VCR
+    test: the history rewriting and prompt reinjection it checks happen locally, with no provider response involved.
     """
     stale = SystemPromptPart('  Stale prompt  ')
     history: list[ModelMessage] = [
