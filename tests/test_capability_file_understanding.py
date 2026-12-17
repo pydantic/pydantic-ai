@@ -749,7 +749,7 @@ async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypa
         return ModelResponse(parts=[TextPart('A description.')])
 
     text_only = FunctionModel(
-        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),  # pragma: no cover
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
         profile=ModelProfile(supports_image_input=False),
     )
     agent = Agent(
