@@ -1070,12 +1070,15 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(37)),
+            # `shell`'s count varies with how long its command runs, as its output is polled beside it: see the DBOS
+            # cell, linked to #18452.
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(57)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 30,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
+                'toolset__shell__call_tool',
             ),
             prefect=(
                 *('Capability: workspace.call',) * 9,
@@ -1085,6 +1088,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: read_file',
                 *('Capability: workspace.call',) * 4,
+                'Call Tool: shell',
             ),
             aws_lambda=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
@@ -1095,6 +1099,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 4,
+                'function_toolset__shell.call_tool:shell',
             ),
             absurd=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
@@ -1105,6 +1110,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 4,
+                'function_toolset__shell.call_tool:shell',
             ),
         ),
     ),
