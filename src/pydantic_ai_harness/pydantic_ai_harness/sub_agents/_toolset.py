@@ -1110,7 +1110,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return exhausted
         # A durable run without an in-flight registry runs a background delegation in the foreground, which isn't
         # refused below.
-        background, in_flight = _in_flight(ctx, background) if owner is not None else (background, None)
+        background, in_flight = _in_flight(ctx, background)
         # Refused before the child starts, as `_delegate_controlled` does, so the call keeps no `max_calls` slot.
         _check_backgroundable(background, workspace)
         _mark_started()
