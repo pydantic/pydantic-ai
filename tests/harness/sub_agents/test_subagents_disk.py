@@ -1076,7 +1076,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         assert [str(warning.message) for warning in _user_warnings(record)] == snapshot(
             [
-                "Ignoring the tools named by disk sub-agent 'helper': its definition is at `'user'` authority, and `tool_resolver` gives tools only to definitions at `operator` authority."
+                "Ignoring the tools named by disk sub-agent 'helper': its definition is at `'user'` authority, and `tool_resolver` gives tools only to definitions at `'operator'` authority."
             ]
         )
         assert _delegate_returns(result) == ['found it']

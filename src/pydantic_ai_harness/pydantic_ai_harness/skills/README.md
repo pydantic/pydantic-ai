@@ -217,7 +217,10 @@ out of the catalog, the instructions and every tool definition, but:
 `list_skills` lists these skills as well, and `read_skill_file` returns their
 files as tool output, as for any skill below `'operator'`. Like all framing, this
 is best-effort hardening: the model still
-reads the text. Find the parts in a conversation's history by their types.
+reads the text. Find the parts in a conversation's history by their
+[`kind`](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts): `'skills.listing'`
+(namespace `skills`, name `listing`) for a listing, and `'skills.skill'` for a
+skill's instructions.
 
 ## Choose which skills to expose
 

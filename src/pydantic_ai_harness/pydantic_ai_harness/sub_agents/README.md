@@ -666,7 +666,7 @@ A definition file at `'user'` authority, such as one in the user's own workspace
 - Its name is only the name it's delegated by, not the `name` of the agent it builds, since tracing records an agent's `name` even without content. Telemetry records it only as content, like a created agent's.
 - Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any triggers a warning when a resolver is configured.
 
-A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text.
+A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text. Find the parts in a conversation's history by their [`kind`](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts): `'sub_agents.listing'` (namespace `sub_agents`, name `listing`) for a listing in the parent's conversation, and `'sub_agents.definition'` for a definition's body in the sub-agent's.
 
 `agent_folders` controls which folders are read:
 

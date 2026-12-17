@@ -421,11 +421,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     roster, so every run gets the instance durable execution registered when the agent was built."""
 
     _per_run: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this instance is a per-run copy made by `for_run` to read the workspace's definitions."""
 
     _user_listings: KeptParts[SubAgentListingPart] | None = field(default=None, init=False, repr=False, compare=False)
     """On a per-run copy, the listing of each disk sub-agent at `'user'` authority in the roster, kept in the
     conversation rather than in the instructions."""
-    """Whether this instance is a per-run copy made by `for_run` to read the workspace's definitions."""
 
     _menu: dict[str, ModelOption] = field(default_factory=dict[str, ModelOption], init=False, repr=False, compare=False)
     """`models` normalized to `ModelOption` entries, built in `__post_init__`.
@@ -611,7 +611,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             if tool_names:
                 warnings.warn(
                     f"Ignoring the tools named by disk sub-agent {name!r}: its definition is at `'user'` authority, "
-                    'and `tool_resolver` gives tools only to definitions at `operator` authority.',
+                    "and `tool_resolver` gives tools only to definitions at `'operator'` authority.",
                     stacklevel=2,
                 )
             return None
