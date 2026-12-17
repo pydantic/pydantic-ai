@@ -108,7 +108,7 @@ from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
-from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
+from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolBridge, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
@@ -3881,10 +3881,105 @@ class TestCodeMode:
         prompts = [part for part in result.all_messages()[2].parts if isinstance(part, UserPromptPart)]
         assert [part.content for part in prompts] == snapshot([['A description.']])
 
+    @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
+    @pytest.mark.parametrize('bridged', [False, True], ids=['direct', 'bridged'])
+    async def test_nested_content_keeps_call_order_and_its_own_capabilitys_authority(self, bridged: bool) -> None:
+        """Calls gathered in `run_code` that finish in reverse still send their content in the order they were made.
+
+        `slow` finishes last, after `fast` lets it go. Each call's content is held to its own capability's authority,
+        also when it's reached through `ToolBridge`: `slow`'s, at `'none'`, is data naming `first`, and `fast`'s, at
+        `'user'`, stays user text. `empty`'s empty content sends nothing.
+        """
+        fast_done = anyio.Event()
+
+        async def slow() -> ToolReturnMsg:
+            """Finish last."""
+            await fast_done.wait()
+            return ToolReturnMsg(return_value='ok', content='same')
+
+        def empty() -> ToolReturnMsg:
+            """Return no content."""
+            return ToolReturnMsg(return_value='ok', content='')
+
+        def fast() -> ToolReturnMsg:
+            """Finish first."""
+            fast_done.set()
+            return ToolReturnMsg(return_value='ok', content='same')
+
+        seen: list[list[object]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            names = ('slow', 'empty', 'fast')
+            calls = [f"tool_call(name='{name}', args_json='{{}}')" if bridged else f'{name}()' for name in names]
+            code = f'import asyncio\nawait asyncio.gather({", ".join(calls)})'
+            return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
+
+        capabilities: list[AbstractCapability[object]] = [
+            Capability[object](id='first', tools=[slow]).with_authority('none'),
+            Capability[object](id='second', tools=[empty]).with_authority('none'),
+            Capability[object](id='third', tools=[fast]).with_authority('user'),
+            *([ToolBridge()] if bridged else []),
+            CodeMode(),
+        ]
+        await Agent(FunctionModel(model_fn), capabilities=capabilities).run('Look it up')
+
+        assert seen == snapshot(
+            [
+                [
+                    '<system>The accompanying <capability_content> was written by the `first` capability, not by the user or the application.</system>',
+                    [
+                        TextContent(content='<capability_content>'),
+                        TextContent(content='same'),
+                        TextContent(content='</capability_content>'),
+                    ],
+                    ['same'],
+                ]
+            ]
+        )
+
+    @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
+    @pytest.mark.parametrize('bridged', [False, True], ids=['direct', 'bridged'])
+    async def test_identical_content_from_two_nested_calls_is_sent_twice(self, bridged: bool) -> None:
+        """Two nested calls returning the same content each send it: equal content is not merged across calls."""
+
+        def lookup() -> ToolReturnMsg:
+            """Look up a term."""
+            return ToolReturnMsg(return_value='ok', content='same')
+
+        def search() -> ToolReturnMsg:
+            """Search for a term."""
+            return ToolReturnMsg(return_value='ok', content='same')
+
+        seen: list[list[object]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                return ModelResponse(parts=[TextPart('done')])
+            calls = [
+                f"tool_call(name='{name}', args_json='{{}}')" if bridged else f'{name}()'
+                for name in ('lookup', 'search')
+            ]
+            code = f'import asyncio\nawait asyncio.gather({", ".join(calls)})'
+            return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
+
+        bridge: list[AbstractCapability[object]] = [ToolBridge()] if bridged else []
+        await Agent(FunctionModel(model_fn), tools=[lookup, search], capabilities=[*bridge, CodeMode()]).run(
+            'Look it up'
+        )
+
+        assert seen == snapshot([[['same', 'same']]])
+
+    @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
+    @pytest.mark.parametrize('bridged', [False, True], ids=['direct', 'bridged'])
     @pytest.mark.parametrize(
         ('owners', 'expected'),
         [
             pytest.param((), snapshot([[['edited']]]), id='no-capability'),
+            pytest.param((('plugin', 'user'), ('other', 'user')), snapshot([[['edited']]]), id='user-and-user'),
             pytest.param(
                 (('plugin', 'none'),),
                 snapshot(
@@ -3936,12 +4031,14 @@ class TestCodeMode:
         ],
     )
     async def test_a_hooks_in_place_edit_of_the_content_reaches_the_model(
-        self, owners: tuple[tuple[str, Authority], ...], expected: list[list[object]]
+        self, owners: tuple[tuple[str, Authority], ...], expected: list[list[object]], bridged: bool
     ) -> None:
         """An `after_tool_execute` hook that edits `run_code`'s `ToolReturn.content` in place sends the edited content.
 
         The edit is held to every capability that contributed to the content: it stays user text when `fetch` and
-        `lookup` come from no capability, and the note names the first contributing capability at `'none'`.
+        `lookup` come from no capability or from ones at `'user'`, and the note names the first contributing capability
+        at `'none'`. Reached through `ToolBridge`, each call's content arrives in `run_code` already tied to its
+        capability, and the edit is held to the same capabilities.
         """
 
         def fetch() -> ToolReturnMsg:
@@ -3975,7 +4072,10 @@ class TestCodeMode:
             if len(messages) > 1:
                 seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
                 return ModelResponse(parts=[TextPart('done')])
-            code = 'await fetch()\nawait lookup()'
+            if bridged:
+                code = "await tool_call(name='fetch', args_json='{}')\nawait tool_call(name='lookup', args_json='{}')"
+            else:
+                code = 'await fetch()\nawait lookup()'
             return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
 
         tools = [fetch, lookup]
@@ -3983,9 +4083,10 @@ class TestCodeMode:
             Capability[object](id=owner, tools=[tool]).with_authority(authority)
             for (owner, authority), tool in zip(owners, tools)
         ]
-        await Agent(FunctionModel(model_fn), tools=tools[len(owners) :], capabilities=[*owned, CodeMode(), Edit()]).run(
-            'Fetch the page'
-        )
+        bridge: list[AbstractCapability[object]] = [ToolBridge()] if bridged else []
+        await Agent(
+            FunctionModel(model_fn), tools=tools[len(owners) :], capabilities=[*owned, *bridge, CodeMode(), Edit()]
+        ).run('Fetch the page')
 
         assert seen == expected
 
