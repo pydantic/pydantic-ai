@@ -124,6 +124,12 @@ async def test_a_failed_turn_keeps_its_tool_results_without_a_store() -> None:
     session = Session(agent, deps=None)
     with pytest.raises(ModelHTTPError):
         await session.prompt('push it')
+    assert [(type(m).__name__, m.state, [type(p).__name__ for p in m.parts]) for m in session.messages] == [
+        ('ModelRequest', 'complete', ['UserPromptPart']),
+        ('ModelResponse', 'complete', ['ToolCallPart']),
+        ('ModelRequest', 'complete', ['ToolReturnPart']),
+        ('ModelResponse', 'interrupted', []),
+    ]
     result = await session.prompt('continue')
     assert result.output == 'done'
     assert calls == ['push']

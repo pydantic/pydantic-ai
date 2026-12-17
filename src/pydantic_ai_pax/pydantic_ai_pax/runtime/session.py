@@ -2907,7 +2907,8 @@ class Session(Generic[DepsT, OutputT]):
                     # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
                     # not resent with the next prompt.
                     if self.conversations is not None or any(
-                        isinstance(message, ModelResponse) and message.parts for message in messages[len(previous) :]
+                        isinstance(message, ModelResponse) and message.parts and message.run_id == run_id
+                        for message in messages
                     ):
                         self._messages = messages or self._messages
                         self._mark_interrupted()
