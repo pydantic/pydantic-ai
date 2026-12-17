@@ -113,7 +113,13 @@ class TestIncrementalSnapshots:
         for snapshot in snapshots:
             # `save_snapshot` serializes the whole history.
             await full.save_snapshot(snapshot)
-        assert _rows(tmp_path / 'incremental.db') == _rows(tmp_path / 'full.db')
+        assert await full.list_snapshots(run_id='r1') == snapshots
+        incremental_refs, incremental_stored = _rows(tmp_path / 'incremental.db')
+        full_refs, full_stored = _rows(tmp_path / 'full.db')
+        assert incremental_stored == full_stored
+        # Of 3, 5 and 6 messages. The first two are stored as deltas of the next, keeping only the pending
+        # request each doesn't share; saves that serialize everything know no parent to build on.
+        assert (len(incremental_refs), len(full_refs)) == (6 + 1 + 1, 3 + 5 + 6)
 
     async def test_incremental_saves_deduplicate_long_instructions_outside_media_store(self, tmp_path: Path) -> None:
         instructions = 'Follow the rules. ' * 500
@@ -141,7 +147,7 @@ class TestIncrementalSnapshots:
         full = SqliteStepStore(database=full_db, media_store=counting.media, media_threshold_bytes=1)
         for snapshot in snapshots:
             await full.save_snapshot(snapshot)
-        assert _rows(inc_db) == _rows(full_db)
+        assert _rows(inc_db)[1] == _rows(full_db)[1]
         with closing(sqlite3.connect(inc_db)) as conn:
             assert conn.execute('SELECT COUNT(*) FROM snapshot_instructions').fetchone()[0] == 1
             inc_inst = conn.execute('SELECT * FROM snapshot_instructions ORDER BY sha256').fetchall()

@@ -575,6 +575,20 @@ return the same messages. Deleting a snapshot, by pruning or
 `SqliteSessionStore.delete`, also deletes messages no remaining snapshot
 references.
 
+The references would still grow with snapshot count times history length, so
+when `StepPersistence` saves a snapshot that extends the run's previous one,
+`SqliteStepStore` stores the previous one as a delta: it keeps references only
+for the messages the new snapshot doesn't share, and `base_seq` and
+`prefix_len` on its `snapshots` row point at the rest. A run's references then
+grow with its history. Reads follow those links, so every retained snapshot,
+including one from before a compaction, still returns its full history.
+Deleting a snapshot that others take messages from first gives them its
+references, by trigger, so pruning and deleting from another process keep the
+remaining snapshots whole. The newest snapshot and the newest `complete` one
+always keep all their references. An older version of `SqliteStepStore`
+sharing the database still reads them through `latest_snapshot`, but its
+`list_snapshots` skips, and logs, the snapshots stored as deltas.
+
 Every `ModelRequest` also repeats the run's `instructions`, so
 `SqliteStepStore`, `FileStepStore`, `PostgresStepStore`, and `MongoStepStore`
 store each distinct `instructions` string of 1 KiB or more once by SHA-256
