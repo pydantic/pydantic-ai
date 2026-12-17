@@ -6350,8 +6350,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
             # Framed in a tag of its own name, so a kind reads as itself rather than as the framework's `state`.
             tag = _capability_part_kind(cls, namespace, name).rsplit('.', 1)[-1]
         if description is not None:
-            note = f'{description} The accompanying {_FRAME_PLACEHOLDER} is its latest value, which replaces any earlier one.'
-        super().__init_subclass__(namespace=namespace, name=name, tag=tag, note=note, _register=_register, **kwargs)
+            cls._kind_description = description
+        super().__init_subclass__(namespace=namespace, name=name, tag=tag, _register=_register, **kwargs)
         if _register and '__dataclass_fields__' not in cls.__dict__:
             _make_state_dataclass(cls)
 
@@ -6403,6 +6403,18 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     A withdrawal has the `content` `''`, such as `StatePart(key='cart', content='', withdrawn=True)`.
     """
 
+    description: str | None = None
+    """What the value is, such as `'The items in the user's cart.'`, which the model is told with each full statement.
+
+    Written by the code that states the value, so it's sent in the application's voice: in the note that goes with the
+    value below `'operator'`, and on the line before it at `'operator'`. It's never part of the value, so a change to
+    the description alone isn't recorded. Left out, it's the kind's `description=`, if any. `description=` on
+    `@agent.state` and `@capability.state` sets it.
+    """
+
+    _kind_description: ClassVar[str | None] = None
+    """The `description=` the kind was declared with, which a statement without its own `description` takes."""
+
     # A factory rather than a default, so `__init__` sets it: on a kind whose `@dataclass(slots=True)` processed it
     # after `_make_state_dataclass` had, the slot would hide a class-level default.
     base_kind: Literal['pydantic_ai.state'] = field(default_factory=lambda: 'pydantic_ai.state', init=False)
@@ -6414,6 +6426,9 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     """
 
     def __post_init__(self) -> None:
+        if self.description is None:
+            # Stored on the statement, so a process that hasn't imported the kind still tells the model what it is.
+            self.description = self._kind_description
         content = self.content
         if _is_unsourced(self) and isinstance(content, OperatorText) and content._source is not None:  # pyright: ignore[reportPrivateUsage]
             # Text read from a workspace never has more authority than the workspace, whoever states it.
@@ -6552,6 +6567,7 @@ class _RenderedStatePart(StatePart, _register=False):
             change=part.change,
             on_change=part.on_change,
             withdrawn=part.withdrawn,
+            description=part.description,
             source=part.source,
             scope=part.scope,
             capability_id=part.capability_id,

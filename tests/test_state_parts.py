@@ -1554,15 +1554,45 @@ async def test_a_description_says_what_the_state_is():
     def mode() -> str:
         return 'Shopping.'
 
-    await agent.run('Hi', deps=Deps(['milk']))
-    assert received.texts(0)[2:] == snapshot(
-        [
-            """\
-<state key="cart">
-The items in the user's cart.
-["milk"]
-</state>\
+    # A `render=` that gives the value its own description keeps it as part of the value.
+    @agent.state(
+        authority='user',
+        description='The form the user is filling in.',
+        render=lambda value: StructuredContent(value=value, description='Field values.'),
+    )
+    def form() -> dict[str, str]:
+        return {'name': 'Alice'}
+
+    # A `StatePart` the function returns keeps a description of its own, and takes the decorator's otherwise.
+    @agent.state(authority='user', description='Unused.')
+    def page() -> StatePart:
+        return StatePart(content='checkout', description='The page the user is on.')
+
+    @agent.state(authority='user', description='The step of the checkout.')
+    def step() -> StatePart:
+        return StatePart(content='payment')
+
+    result = await agent.run('Hi', deps=Deps(['milk']))
+    # In the application's voice either way, and never part of the stored value.
+    assert {part.key: (part.description, part.text) for part in records(result.all_messages())} == snapshot(
+        {
+            'cart': ("The items in the user's cart.", '["milk"]'),
+            'mode': ('What the user is doing.', 'Shopping.'),
+            'form': (
+                'The form the user is filling in.',
+                """\
+Field values.
+{"name":"Alice"}\
 """,
+            ),
+            'page': ('The page the user is on.', 'checkout'),
+            'step': ('The step of the checkout.', 'payment'),
+        }
+    )
+    assert received.texts(0)[1:] == snapshot(
+        [
+            "The items in the user's cart. The accompanying <state key=\"cart\"> is the latest value of the `cart` state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            '<state key="cart">["milk"]</state>',
             """\
 <pyai:context id="state:mode">
 What the user is doing.
@@ -1570,19 +1600,28 @@ Shopping.
 </pyai:context>
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """,
+            "The form the user is filling in. The accompanying <state key=\"form\"> is the latest value of the `form` state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            """\
+<state key="form">
+Field values.
+{"name":"Alice"}
+</state>\
+""",
+            "The page the user is on. The accompanying <state key=\"page\"> is the latest value of the `page` state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            '<state key="page">checkout</state>',
+            "The step of the checkout. The accompanying <state key=\"step\"> is the latest value of the `step` state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            '<state key="step">payment</state>',
         ]
     )
 
-    # A kind's description is written into its note; its tag defaults to its name.
+    # A kind's description is each statement's unless it has its own; its tag defaults to its name.
     class CheckoutStep(StatePart, namespace='shop', description='The step of the checkout the user is on.'):
         pass
 
     part = CheckoutStep(key='step', content='payment', source=UserSource())
     assert part.rendering.tag == 'checkout_step'
-    assert part.rendering.note == (
-        'The step of the checkout the user is on. The accompanying {frame} is its latest value, which replaces any '
-        'earlier one.'
-    )
+    assert part.description == 'The step of the checkout the user is on.'
+    assert CheckoutStep(key='step', content='payment', description='Own.').description == 'Own.'
     with pytest.raises(TypeError, match='pass `description=`'):
 
         class Noted(StatePart, namespace='shop', note='The accompanying {frame} is a note.'):  # pyright: ignore[reportUnusedClass]
@@ -1703,7 +1742,7 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     deps = Deps(CartPart(key='cart', content=StructuredContent(value=cart()), source=UserSource()))
     first = await agent.run('One', deps=deps)
     assert received.texts(0)[1].startswith(
-        'The shopper\'s cart. The accompanying <cart_state key="cart"> is its latest value, which replaces any earlier '
+        'The shopper\'s cart. The accompanying <cart_state key="cart"> is the latest value of the `cart` state, which replaces any earlier '
         "one. It's from the user"
     )
     assert received.texts(0)[2].startswith('<cart_state key="cart">{"items"')
@@ -1905,7 +1944,7 @@ async def test_a_kind_this_process_has_not_imported_is_sent_as_the_kind_itself_w
 
     unknown = await sent(loaded)
     assert [text for text in unknown if '<cart_state' in text] == [
-        'The shopper\'s cart. The accompanying <cart_state key="cart"> is its latest value, which replaces any earlier '
+        'The shopper\'s cart. The accompanying <cart_state key="cart"> is the latest value of the `cart` state, which replaces any earlier '
         "one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
         '<cart_state key="cart">new</cart_state>',
     ]
@@ -1934,7 +1973,7 @@ async def test_a_withdrawal_of_a_kind_this_process_has_not_imported_loads_and_is
             'rendering': {
                 'voice': 'data',
                 'tag': 'cart_state',
-                'note': "The shopper's cart. The accompanying {frame} is its latest value, which replaces any earlier one.",
+                'note': None,
                 'attributes': [],
             },
             'kind': 'shop.cart',
@@ -1945,6 +1984,7 @@ async def test_a_withdrawal_of_a_kind_this_process_has_not_imported_loads_and_is
             'change': None,
             'on_change': 'append',
             'withdrawn': True,
+            'description': "The shopper's cart.",
             'base_kind': 'pydantic_ai.state',
         }
     )

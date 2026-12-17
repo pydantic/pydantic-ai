@@ -1968,11 +1968,10 @@ first = agent.run_sync('What is in my cart?', deps={'milk': 1})
 second = agent.run_sync('I added eggs.', deps={'milk': 1, 'eggs': 12}, message_history=first.all_messages())
 current = StatePart.current(second.all_messages(), 'cart')  # (2)!
 assert current is not None
+print(current.description)
+#> The items in the user's cart.
 print(current.text)
-"""
-The items in the user's cart.
-{"milk":1,"eggs":12}
-"""
+#> {"milk":1,"eggs":12}
 ```
 
 1. `authority` says whose value it is: the user's cart is the user's. The key is the function's name.

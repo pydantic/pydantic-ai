@@ -599,7 +599,7 @@ Put values like this in state, not in [instructions](#providing-instructions), e
 
 ### Saying what the value is
 
-Pass `description=` to tell the model what it's reading. Any value Pydantic can serialize to JSON works, and is sent as compact JSON:
+Pass `description=` to tell the model what it's reading. Your code wrote it, so it's sent in the application's voice: in the note that goes with each full value, or on the line before the value at `'operator'`. It's stored on the statement rather than in the value. A `StatePart` the function returns keeps a `description` of its own, and a `StructuredContent` from `render=` with its own `description` keeps that as part of the value. Any value Pydantic can serialize to JSON works, and is sent as compact JSON:
 
 ```python {title="agent_state_description.py"}
 from pydantic_ai import Agent, RunContext, StatePart
@@ -618,11 +618,10 @@ third = agent.run_sync('And now?', deps={'milk': 1, 'eggs': 12}, message_history
 
 current = StatePart.current(third.all_messages(), 'cart')
 assert current is not None
+print(current.description)
+#> The items in the user's cart.
 print(current.text)
-"""
-The items in the user's cart.
-{"milk":1,"eggs":12}
-"""
+#> {"milk":1,"eggs":12}
 ```
 
 1. Nothing changed, so nothing is added to the history.

@@ -872,6 +872,7 @@ def _revived(part: ModelRequestPart) -> ModelRequestPart:
         change=part.data['change'],
         on_change=part.data['on_change'],
         withdrawn=part.data['withdrawn'],
+        description=part.data.get('description'),
         source=part.source,
         scope=part.scope,
         capability_id=part.capability_id,

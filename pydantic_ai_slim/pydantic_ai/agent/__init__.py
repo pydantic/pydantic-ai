@@ -3373,9 +3373,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 block in the user turn with system authority. Required: who the state comes from is the one thing the
                 framework can't tell.
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
-            description: What the value is, for the model: written on a line before the value, as a
-                [`StructuredContent`][pydantic_ai.messages.StructuredContent]'s `description` is, so the model knows what
-                it's reading, such as `'The items in the user's cart.'`.
+            description: What the value is, such as `'The items in the user's cart.'`, which the model is told in
+                the application's voice with each full value. Stored as the statement's
+                [`description`][pydantic_ai.messages.StatePart.description], not in the value; a `StatePart` the
+                function returns keeps a description of its own.
             render: How to render the value as text, in place of compact JSON: a function from the value to a
                 [`StructuredContent`][pydantic_ai.messages.StructuredContent], such as one with `format='xml'`, a
                 `tag` or a `description`. A change to a value rendered this way is sent as a unified diff of its text
