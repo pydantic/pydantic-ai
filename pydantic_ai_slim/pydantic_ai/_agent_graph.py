@@ -227,7 +227,7 @@ from .tools import (
     ToolDefinition,
     ToolUIVisibility,
 )
-from .toolsets._capability_owned import lists_only_once_entered
+from .toolsets._capability_owned import stored_tool_members
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
@@ -4774,7 +4774,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             target.parts = [*target.parts, *parts]
         self._capability_load_records.extend(unloads)
         self._emit_capability_load_records(ctx)
-        await self._resolve_settings_without_unloaded(ctx, run_context, request_context, unloads)
+        await self._deactivate_and_refresh_settings(ctx, run_context, request_context, unloads)
         # Captured from the before-chain's own parameters rather than an attempt's copies of them, like the step's
         # first baseline, so each native tool factory still finds the tool it resolved to.
         request_context.model_request_parameters = baseline.model_request_parameters
@@ -5335,14 +5335,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             parameters, native_tools=[tool for tool in parameters.native_tools if not any(tool is d for d in dropped)]
         )
 
-    async def _resolve_settings_without_unloaded(
+    async def _deactivate_and_refresh_settings(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         run_context: RunContext[DepsT],
         request_context: ModelRequestContext,
         records: Sequence[_enqueue.CapabilityLoadRecord],
     ) -> None:
-        """Resolve the step's model settings again when `records` unload a capability, keeping what the hooks changed.
+        """Deactivate unloaded capabilities and resolve settings again, keeping what the hooks changed.
 
         The step merged them while the capability was still loaded, ahead of the hook that unloaded it, so they still
         carry what it contributed, such as an `extra_headers` entry with its credentials. What a hook set or removed
@@ -5404,7 +5404,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             request_context.model_request_parameters = self._without_unloaded_native_tools(
                 request_context.model_request_parameters, loads
             )
-            await self._resolve_settings_without_unloaded(ctx, run_context, request_context, loads)
+            await self._deactivate_and_refresh_settings(ctx, run_context, request_context, loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —
         # and record newcomers where both this request and the persisted history will carry them.
@@ -8201,9 +8201,11 @@ async def _record_prepared_tools_of_unloads(
                 unloaded,
             )
         )
-        record._prepared_tools = prepared_tools_record(  # pyright: ignore[reportPrivateUsage]
-            raw, prepared, store_definitions=lists_only_once_entered(toolset, run_context, unloaded)
-        )
+        members = stored_tool_members(toolset, run_context, unloaded)
+        snapshot = prepared_tools_record(raw, prepared, store_definitions=bool(members))
+        if snapshot is not None and len(members) > 1:
+            snapshot.member_tools = members
+        record._prepared_tools = snapshot  # pyright: ignore[reportPrivateUsage]
 
 
 async def _capability_tool_defs(

@@ -27,6 +27,7 @@ class _ActivationGate(Generic[AgentDepsT]):
     never loses track of what was entered.
     """
 
+    tool_names: list[str] = field(default_factory=list[str])
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     entered: AbstractToolset[AgentDepsT] | None = None
     """The toolset that was entered, which is what exits."""
@@ -49,6 +50,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     _telemetry_internal = True
 
     capability: AbstractCapability[AgentDepsT]
+    member_index: int = field(default=0, repr=False)
 
     _gate: _ActivationGate[AgentDepsT] | None = field(default=None, repr=False, compare=False)
     """The run's state for a deferred capability's toolset, set by `for_run`."""
@@ -146,7 +148,12 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         from .._deferred_capabilities import code_unloaded_prepared_tools, stored_tool_definitions
 
         record = code_unloaded_prepared_tools(ctx.messages).get(resolve_capability_id(ctx, self.capability))
-        tool_defs = stored_tool_definitions(record) if record is not None else None
+        if record is None:
+            return {}
+        tool_defs = stored_tool_definitions(record)
+        if record.member_tools:
+            names = record.member_tools[self.member_index : self.member_index + 1]
+            tool_defs = [tool for tool in tool_defs or () if names and tool.name in names[0]]
         return {
             tool_def.name: ToolsetTool(
                 toolset=self,
@@ -226,6 +233,8 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         tools = await self.live.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
+        if self._gate is not None:
+            self._gate.tool_names = list(tools)
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in tools.items():
             tool_def = tool.tool_def
@@ -278,14 +287,15 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     )
 
 
-def lists_only_once_entered(
+def stored_tool_members(
     toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT], capability_ids: Collection[str]
-) -> bool:
-    """Whether a toolset of a deferred capability in `capability_ids` has to be entered to list its tools.
+) -> list[list[str]]:
+    """Names by toolset, or an empty list if none needs to be entered to list its tools.
 
     The unload of one stores the definitions the model was last given, which a later run offers without entering it.
     """
     found = False
+    members: list[list[str]] = []
 
     def visit(owned: AbstractToolset[AgentDepsT]) -> None:
         nonlocal found
@@ -293,12 +303,13 @@ def lists_only_once_entered(
             isinstance(owned, CapabilityOwnedToolset)
             and owned._gate is not None  # pyright: ignore[reportPrivateUsage]
             and resolve_capability_id(ctx, owned.capability) in capability_ids
-            and not owned._lists_without_entering_any()  # pyright: ignore[reportPrivateUsage]
         ):
-            found = True
+            members.append(owned._gate.tool_names)  # pyright: ignore[reportPrivateUsage]
+            if not owned._lists_without_entering_any():  # pyright: ignore[reportPrivateUsage]
+                found = True
 
     toolset.apply(visit)
-    return found
+    return members if found else []
 
 
 def is_gated_by_deferred_capability(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:

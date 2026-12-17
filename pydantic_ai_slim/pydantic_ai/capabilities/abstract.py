@@ -1556,8 +1556,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         activated.
 
         If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
-        all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
-        raised from that step, so it ends the run as an error from any other hook would. When the run is cancelled, the
+        all of them were: several are raised together in an `ExceptionGroup`. If an explicit unload or a per-step drop
+        triggers the hook, the error propagates from that step. Cleanup isn't retried at run end. When the run is cancelled, the
         cancellation is what the run raises, not the exception from this hook.
 
         Like `on_activate`, this runs in workflow code in a durable run, so it runs again when the run replays, at the

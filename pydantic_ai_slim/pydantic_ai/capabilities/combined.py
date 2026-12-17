@@ -600,18 +600,22 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         toolsets: list[AbstractToolset[AgentDepsT]] = []
+        member_counts: dict[int, int] = {}
         for capability in self._dispatch:
             toolset = capability.get_toolset()
             # A deferred group's member contributes on the group's behalf, so loading the group reveals its tools.
             owner = capability.group if isinstance(capability, _GroupMember) else capability
             if toolset is None:
                 continue
-            elif isinstance(toolset, AbstractToolset):
+            member_index = member_counts.get(id(owner), 0)
+            member_counts[id(owner)] = member_index + 1
+            if isinstance(toolset, AbstractToolset):
                 # Pyright can't narrow Callable type aliases out of unions after isinstance check
                 toolsets.append(
                     CapabilityOwnedToolset(
                         wrapped=toolset,  # pyright: ignore[reportUnknownArgumentType]
                         capability=owner,
+                        member_index=member_index,
                     )
                 )
             else:
@@ -619,6 +623,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     CapabilityOwnedToolset(
                         wrapped=DynamicToolset[AgentDepsT](toolset_func=toolset),
                         capability=owner,
+                        member_index=member_index,
                     )
                 )
         return CombinedToolset(toolsets) if toolsets else None

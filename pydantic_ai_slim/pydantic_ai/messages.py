@@ -4185,6 +4185,11 @@ class _PreparedToolsRecord:
     ] = field(default_factory=lambda: [])
     """The definitions the model was last given, as JSON without their `metadata`, for a capability whose toolset has to be entered to list its tools; `changed` and `hidden` are then empty. Left out of the serialized record while empty."""
 
+    member_tools: Annotated[list[list[str]], pydantic.Field(exclude_if=lambda members: not members)] = field(
+        default_factory=lambda: []
+    )
+    """Names by contributing toolset, only for a group with stored definitions and multiple toolsets."""
+
     hash: str
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
 

@@ -346,6 +346,57 @@ async def test_cold_revocation_prepares_the_frozen_tool_once() -> None:
 
 
 @pytest.mark.parametrize('reloadable', [False, True])
+@pytest.mark.parametrize('both_need_entry', [False, True])
+async def test_group_cold_unload(reloadable: bool, both_need_entry: bool) -> None:
+    entries: list[str] = []
+
+    class NeedsEntry(FunctionToolset[object]):
+        async def __aenter__(self) -> Self:
+            entries.append('enter')
+            return await super().__aenter__()
+
+    def agent(script: Script) -> Agent[object, str]:
+        first = NeedsEntry() if both_need_entry else FunctionToolset[object]()
+        second = NeedsEntry()
+
+        @first.tool_plain
+        def refund_status(order_id: str) -> str:
+            raise AssertionError('unloaded tool executed')  # pragma: no cover
+
+        @second.tool_plain
+        def issue_refund() -> str:
+            raise AssertionError('unloaded tool executed')  # pragma: no cover
+
+        group = CombinedCapability[object](
+            [Capability[object](toolsets=[first]), Capability[object](toolsets=[second])],
+            id='refunds',
+            description='Refund tools.',
+            defer_loading=True,
+        )
+        result = Agent[object, str](FunctionModel(script), capabilities=[group])
+        _with_unloading_tool(result)
+        return result
+
+    warm = Script(['load_capability', 'close_case' if reloadable else 'close_for_good'])
+    run = await agent(warm).run('Was I refunded?')
+    history = ModelMessagesTypeAdapter.validate_json(run.all_messages_json())
+    assert len(entries) == (2 if both_need_entry else 1)
+    entries.clear()
+    cold = Script(['refund_status'], skip=3)
+    result = await agent(cold).run('Again?', message_history=history)
+    assert entries == []
+    assert cold.tools[0][-2:] == ['refund_status', 'issue_refund']
+    assert pydantic_core.to_json(cold.definitions[0]) == pydantic_core.to_json(warm.definitions[-1])
+    assert [
+        part.content
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'refund_status'
+    ] == [_REFUSED if reloadable else _REFUSED_FOR_GOOD]
+
+
+@pytest.mark.parametrize('reloadable', [False, True])
 @pytest.mark.parametrize('wrapper', [False, True])
 async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: bool) -> None:
     """A toolset that has to be entered to list its tools isn't entered on a cold run after the unload.
@@ -1037,6 +1088,47 @@ async def test_unload_ends_one_activation_and_reload_starts_another(close: str, 
     _with_unloading_tool(agent)
     await agent.run('Was I refunded?')
     assert events == [('activate', 1), ('deactivate', 2), ('activate', 3), ('deactivate', 4)]
+
+
+@pytest.mark.parametrize('when', ['before', 'retry', 'raises'])
+async def test_hook_unload_deactivates_once(when: str) -> None:
+    script = Script(['load_capability'])
+    events: list[tuple[str, int]] = []
+    hooks = Hooks[object]()
+
+    class Refunds(_Hooked):
+        async def on_activate(self, ctx: RunContext[object]) -> None:
+            events.append(('activate', len(script.seen)))
+
+        async def on_deactivate(self, ctx: RunContext[object]) -> None:
+            events.append(('deactivate', len(script.seen)))
+            if when == 'raises':
+                raise ValueError('cleanup failed')
+
+    @hooks.on.before_model_request
+    async def before(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        if when != 'retry' and ctx.run_step == 2:
+            ctx.unload_capability('refunds')
+        return request_context
+
+    @hooks.on.after_model_request
+    async def after(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if when == 'retry' and len(script.seen) == 2:
+            ctx.unload_capability('refunds')
+            raise RetryModelRequest()
+        return response
+
+    agent = Agent[object, str](FunctionModel(script), capabilities=[Refunds(id='refunds'), hooks])
+    if when == 'raises':
+        with pytest.raises(ValueError, match='cleanup failed'):
+            await agent.run('hi')
+        assert len(script.seen) == 1
+    else:
+        await agent.run('hi')
+        assert len(script.seen) == (3 if when == 'retry' else 2)
+    assert events == [('activate', 1), ('deactivate', 2 if when == 'retry' else 1)]
 
 
 async def test_hooks_and_model_settings_stop_applying_with_the_unload() -> None:
