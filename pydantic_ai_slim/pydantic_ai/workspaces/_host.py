@@ -148,6 +148,8 @@ def host_realpath(path: str | PathLike[str]) -> str:
     """`os.path.realpath`, except that on Windows a symlink from a local drive to a network share stops at its target.
 
     Following such a link would make Windows connect to the share, which can send the user's credentials to its host.
+    The result is then the share path joined with the rest of `path`, unresolved, so that part may still hold links.
+    Raises `OSError` past 40 links on the way, where `os.path.realpath` would not. Elsewhere it is `os.path.realpath`.
     """
     raw = fspath(path)
     return (os.name == 'nt' and _share_target(raw)) or os.path.realpath(raw)
