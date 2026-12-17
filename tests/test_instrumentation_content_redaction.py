@@ -1329,7 +1329,8 @@ async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_mas
     """A statement in history from a capability the run doesn't have is exported with its id masked.
 
     Nothing says whether that id was derived from an MCP server's URL, so the run span withholds it. An id the run's
-    own capabilities state under, and a class-name id, which is never a URL, are kept.
+    own capabilities state under, and a class-name id, which is never a URL, are kept. A `chat` span records the
+    messages the model was sent, where statements are rendered as text, so no id reaches it.
     """
 
     class SupportsMCP(FunctionModel):
@@ -1358,6 +1359,15 @@ async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_mas
     assert agent_span.attributes is not None
     all_messages = str(agent_span.attributes['pydantic_ai.all_messages'])
     assert 'state-tenant' not in all_messages
+    chat = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'chat'
+    )
+    assert chat.attributes is not None
+    chat_messages = str(chat.attributes['gen_ai.input.messages'])
+    assert 'state-tenant' not in chat_messages
+    assert 'capability_id' not in chat_messages
     exported = [
         (part['capability_id'], part['state_statement'])
         for message in json.loads(all_messages)

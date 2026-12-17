@@ -38,7 +38,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from pydantic_ai import Agent
 from pydantic_ai._instrumentation import provider_attributes
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import HandleDeferredToolCalls, Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -55,6 +55,7 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     SpeechPart,
+    StatePart,
     TextPart,
     ToolCallPart,
     ToolResultSource,
@@ -485,6 +486,59 @@ async def test_seeded_capability_parts_honor_include_content(include_content: bo
     assert 'pydantic_ai.all_messages' in exported
     for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data'):
         assert (sentinel in exported) is include_content
+
+
+@dataclass
+class _Kept(AbstractCapability[Any]):
+    pass
+
+
+async def test_seeded_state_from_a_capability_the_session_lacks_is_masked() -> None:
+    """A seeded statement from a capability the session doesn't have is exported with its id masked.
+
+    Nothing says whether that id was derived from an MCP server's URL, so the session span and the `chat` span withhold
+    it, as the classic run span does. An id of the session's own capability, and a class-name id, which is never a URL,
+    are kept.
+    """
+    settings, exporter = _settings(include_content=False)
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Check the status.'),
+                StatePart(
+                    key='status_mcp', content='ok', source=OperatorSource(), capability_id='state-tenant.example'
+                ),
+                StatePart(key='status_kept', content='ok', source=OperatorSource(), capability_id='kept'),
+                StatePart(key='status_cls', content='ok', source=OperatorSource(), capability_id=':_status'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    agent: Agent[None, str] = Agent(capabilities=[_Kept(id='kept')])
+    agent.instrument = settings
+    async with agent.realtime(
+        _Model(_Connection([OutputTranscript(text='done', is_final=True), ResponseDone()])), message_history=history
+    ).session() as session:
+        _ = [e async for e in session]
+
+    exported = {
+        span.name: [
+            part.get('capability_id')
+            for message in json.loads(str(span.attributes[key]))
+            for part in message['parts']
+            if 'capability_kind' in part
+        ]
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+    }
+    assert exported == snapshot(
+        {
+            'chat gpt-realtime': ['[REDACTED]', 'kept', ':_status'],
+            'invoke_agent agent': ['[REDACTED]', 'kept', ':_status'],
+        }
+    )
 
 
 async def test_nested_agent_run_nests_under_session_span() -> None:
