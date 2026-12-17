@@ -3127,6 +3127,13 @@ class TestTelemetryAndComposition:
                 return ModelResponse(
                     parts=[ToolCallPart('write_memory', {'content': 'content-secret'}, tool_call_id='secret-call')]
                 )
+            if calls == 2:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('search_memory', {'query': 'content-secret'}, tool_call_id='search-call'),
+                        ToolCallPart('delete_memory', {'file': 'notes-secret.md'}, tool_call_id='delete-call'),
+                    ]
+                )
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(
@@ -3137,11 +3144,17 @@ class TestTelemetryAndComposition:
         await agent.run('go')
 
         spans = [span for span in exporter.get_finished_spans() if span.name.startswith('memory.')]
-        assert {'memory.inject', 'memory.write'} <= {span.name for span in spans}
+        assert {'memory.inject', 'memory.write', 'memory.search', 'memory.delete'} <= {span.name for span in spans}
+        assert all(
+            {'pydantic_ai.memory.backend', 'pydantic_ai.memory.scope_hash', 'pydantic_ai.memory.outcome'}
+            <= set(span.attributes or {})
+            for span in spans
+        )
         rendered = repr([(span.name, span.attributes, span.events) for span in spans])
         assert 'tenant-secret' not in rendered
         assert 'content-secret' not in rendered
         assert 'MEMORY.md' not in rendered
+        assert 'notes-secret' not in rendered
         assert all(not span.events for span in spans)
         assert {
             (span.attributes['pydantic_ai.capability.id'], span.attributes['pydantic_ai.capability.namespace'])

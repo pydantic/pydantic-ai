@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Literal, NoReturn, TypeVar
 
 from opentelemetry.trace import Span
+from opentelemetry.util.types import AttributeValue
 from typing_extensions import TypedDict
 
 from pydantic_ai import ModelRetry
@@ -459,8 +460,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         path = f'{scope}/{name}'
         operation = _operation(ctx, scope, 'write', path, {'content': content, 'file': file, 'old_text': old_text})
         scope_hash = _scope_hash(scope)
-        with recording_ctx(ctx, self._capability).instrumentation.open_span('memory.write') as span:
-            _set_span_base(span, store, scope_hash)
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.write', attributes=_base_attributes(store, scope_hash)
+        ) as span:
             try:
                 previous_mutation = await store.get_operation(operation)
                 if previous_mutation is not None:
@@ -562,8 +564,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
     async def _read_memory(self, ctx: RunContext[AgentDepsT], file: str) -> str:
         name = normalize_filename(file)
         store, scope = self._resolve_scope(ctx)
-        with recording_ctx(ctx, self._capability).instrumentation.open_span('memory.read') as span:
-            _set_span_base(span, store, _scope_hash(scope))
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.read', attributes=_base_attributes(store, _scope_hash(scope))
+        ) as span:
             try:
                 memory_file = await store.read(f'{scope}/{name}', max_chars=self._capability.max_memory_size)
                 if memory_file is None:
@@ -601,8 +604,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         store, scope = self._resolve_scope(ctx)
         path = f'{scope}/{name}'
         operation = _operation(ctx, scope, 'delete', path, {'file': file})
-        with recording_ctx(ctx, self._capability).instrumentation.open_span('memory.delete') as span:
-            _set_span_base(span, store, _scope_hash(scope))
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.delete', attributes=_base_attributes(store, _scope_hash(scope))
+        ) as span:
             try:
                 previous_mutation = await store.get_operation(operation)
                 if previous_mutation is not None:
@@ -666,8 +670,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         capability = self._capability
         store, scope = self._resolve_scope(ctx)
         prefix = f'{scope}/'
-        with recording_ctx(ctx, self._capability).instrumentation.open_span('memory.search') as span:
-            _set_span_base(span, store, _scope_hash(scope))
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.search', attributes=_base_attributes(store, _scope_hash(scope))
+        ) as span:
             try:
                 if isinstance(store, SearchableMemoryStore):
                     result = await store.search(
@@ -861,11 +866,8 @@ def _scope_hash(scope: str) -> str:
     return hashlib.sha256(scope.encode()).hexdigest()[:16]
 
 
-def _set_span_base(span: Span, store: MemoryStore, scope_hash: str) -> None:
-    if span.is_recording():
-        span.set_attributes(
-            {'pydantic_ai.memory.backend': type(store).__name__, 'pydantic_ai.memory.scope_hash': scope_hash}
-        )
+def _base_attributes(store: MemoryStore, scope_hash: str) -> dict[str, AttributeValue]:
+    return {'pydantic_ai.memory.backend': type(store).__name__, 'pydantic_ai.memory.scope_hash': scope_hash}
 
 
 def _set_span_result(span: Span, outcome: str, **attributes: str | int | bool) -> None:
