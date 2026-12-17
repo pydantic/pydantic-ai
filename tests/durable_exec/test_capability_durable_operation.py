@@ -2911,7 +2911,8 @@ async def test_temporal_container_before_model_request_activity_does_not_process
     )
     if dispatch == 'deprecated_flag':
         with pytest.warns(
-            PydanticAIDeprecationWarning, match='`CapabilityOperationParams.history_processed` is deprecated'
+            PydanticAIDeprecationWarning,
+            match=r'`CapabilityOperationParams\.history_processed` is deprecated and has no effect: every capability',
         ):
             params = CapabilityOperationParams(ctx, arguments={'request_context': projection}, history_processed=True)
     else:
