@@ -99,6 +99,10 @@ async def test_only_allowed_files_are_seen(root: Path) -> None:
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.stat('src/notes.txt')
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.stat('src/missing.md')
+    with pytest.raises(FileNotFoundError):
+        await workspace.stat('src/pkg/missing.py')
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.write_bytes('src/notes.md', b'x')
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.read_bytes(str(root.parent / 'outside.py'))
@@ -149,6 +153,16 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
     assert (root / 'src' / 'pkg' / 'app.py').exists()
     assert not (root / 'moved').exists()
     assert not (root / 'copied').exists()
+
+    (root / 'docs').mkdir()
+    (root / 'docs' / 'key-link').symlink_to(root / 'secrets' / 'key.pem')
+    hides_secrets = _policy(root, denied=('secrets',))
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await hides_secrets.copy('docs', 'docs2')
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await hides_secrets.move('docs', 'docs2')
+    assert not (root / 'docs2').exists()
+    await hides_secrets.remove('docs')
 
     read_only_target = _policy(root, read_only=('backup/pkg/*.py',))
     with pytest.raises(WorkspaceReadOnlyError, match='read-only'):

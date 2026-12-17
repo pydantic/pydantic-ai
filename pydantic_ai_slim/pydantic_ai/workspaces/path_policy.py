@@ -24,9 +24,10 @@ class PathPolicyWorkspace(WrapperWorkspace):
     `read_only`, a pattern that matches a directory covers everything below it, and a leading `**/` also matches
     at the root. A path is checked both as written and as it resolves, so a symlink can't reach a denied path. A
     path outside the working directory is checked as its absolute path without the leading `/`, so `**/.env`
-    covers it and `src/**` doesn't.
+    covers `/etc/app/.env`. `allowed` doesn't keep reads inside the working directory: `**/*.py` also allows
+    `/opt/tool/x.py`, so anchor allowed patterns to directories you name, like `src/**`.
 
-    - `denied`: listing leaves matching paths out, [`exists`][pydantic_ai.workspaces.Workspace.exists] says
+    - `denied`: listing leaves out entries whose names match, [`exists`][pydantic_ai.workspaces.Workspace.exists] says
       `False`, and every other file method raises `PermissionError`, whether or not the path exists.
     - `allowed`: when given, a file that matches none of them is treated as denied. Directories aren't checked
       against it, so the directories on the way to an allowed file stay listable.
@@ -79,7 +80,12 @@ class PathPolicyWorkspace(WrapperWorkspace):
         resolved = await self.resolve(path)
         locations = await self._locations(resolved)
         self._check(locations, is_dir=True)
-        entry = await self.wrapped.stat(resolved)
+        try:
+            entry = await self.wrapped.stat(resolved)
+        except FileNotFoundError:
+            # Answer a missing file the policy would refuse as a refusal, so `stat` doesn't tell which exist.
+            self._check(locations)
+            raise
         if not entry.is_dir:
             self._check(locations)
         return entry
@@ -118,7 +124,7 @@ class PathPolicyWorkspace(WrapperWorkspace):
         resolved = await self.resolve(path)
         locations = await self._locations(resolved)
         self._check(locations, write=True, is_dir=True)
-        for suffix, is_dir in await self._tree(resolved):
+        for suffix, is_dir, _ in await self._tree(resolved):
             self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
         await self.wrapped.remove(resolved)
 
@@ -154,10 +160,12 @@ class PathPolicyWorkspace(WrapperWorkspace):
         self._check(source_locations, write=write_source, is_dir=source_is_dir)
         self._check(destination_locations, write=True, is_dir=source_is_dir)
         if source_is_dir:
-            for suffix, is_dir in await self._tree(source):
+            for suffix, is_dir, target in await self._tree(source):
                 self._check(
                     [_child(location, suffix) for location in source_locations], write=write_source, is_dir=is_dir
                 )
+                # A backend without its own copy reads what a symlink leads to, so the target must be readable too.
+                self._check([target], is_dir=is_dir)
                 self._check([_child(location, suffix) for location in destination_locations], write=True, is_dir=is_dir)
         return source, destination
 
@@ -187,25 +195,27 @@ class PathPolicyWorkspace(WrapperWorkspace):
             relative = paths.splitdrive(location)[1].lstrip(paths.sep)
         return relative.replace(paths.sep, '/')
 
-    async def _tree(self, directory: str) -> list[tuple[str, bool]]:
-        """Every path under `directory` that isn't a file, relative to it, with whether it is a directory.
+    async def _tree(self, directory: str) -> list[tuple[str, bool, str]]:
+        """Every path under `directory`: relative to it, whether it is a directory, and where it leads.
 
-        Symlinks to directories are listed but not followed, as removing, moving or copying the tree treats them
-        as links. Reads the wrapped workspace, so paths this policy hides are included.
+        Where it leads is relative to the working directory, as `_locations` gives it. Symlinks to directories are
+        listed but not followed, as removing, moving or copying the tree treats them as links. Reads the wrapped
+        workspace, so paths this policy hides are included.
         """
         if not (await self.wrapped.stat(directory)).is_dir:
             return []
         paths = self.paths
-        found: list[tuple[str, bool]] = []
+        real_root = await self.wrapped.realpath(await self.working_dir())
+        found: list[tuple[str, bool, str]] = []
         pending = [(directory, await self.wrapped.realpath(directory), '')]
         while pending:
             current, real_current, prefix = pending.pop()
             for entry in await self.wrapped.list_dir(current):
                 suffix = f'{prefix}{entry.name}'
-                found.append((suffix, entry.is_dir))
                 child = paths.join(current, entry.name)
-                real_child = paths.join(real_current, entry.name)
-                if entry.is_dir and await self.wrapped.realpath(child) == real_child:
+                real_child = await self.wrapped.realpath(child)
+                found.append((suffix, entry.is_dir, self._relative(real_child, real_root)))
+                if entry.is_dir and real_child == paths.join(real_current, entry.name):
                     pending.append((child, real_child, f'{suffix}/'))
         return found
 

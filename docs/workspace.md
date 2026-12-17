@@ -456,14 +456,15 @@ Pass it to a run with `agent.run(..., workspace=workspace)`, as the
 - `denied` paths are left out of listings, `exists` says `False` for them, and every other file method
   raises `PermissionError`.
 - With `allowed`, a file that matches none of them is treated as denied. Directories are not checked against
-  it, so the way to an allowed file stays listable.
+  it, so the way to an allowed file stays listable. A path outside the working directory is matched as its
+  absolute path, so `**/*.py` also allows Python files elsewhere: name the directories, like `src/**/*.py`.
 - `read_only` paths can be read, but changing them raises
   [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
 The patterns work like the harness [`FileSystem`](harness/filesystem.md)'s `denied_patterns`,
 `allowed_patterns` and `read_only_patterns`, and they apply to every tool and capability that goes through
 `ctx.workspace`, not only to one toolset. A path is checked as written and as it resolves, so a symlink
-can't reach a denied file. While any pattern is set, commands are refused, since a command can read any
+can't reach a denied file, though a listing can still show a link's own name. While any pattern is set, commands are refused, since a command can read any
 file: tools that run commands, such as the harness `Shell`, are left out. This limits what tools can do
 through the workspace; it is not a sandbox.
 
