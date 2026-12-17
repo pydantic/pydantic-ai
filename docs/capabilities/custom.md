@@ -1963,7 +1963,9 @@ print(events)
 #> ['model request', 'opened', 'model request', 'closed']
 ```
 
-Build the toolset once and return the same instance each time `get_toolset()` is called. The toolset opens at the load, between the two model requests, and closes when the run ends. A run in which the model never loads `ledger` doesn't open it at all.
+In this run the toolset opens when the model loads `ledger`, between the two requests, and closes when the run ends. A run that never loads `ledger` doesn't enter the toolset.
+
+Return the same toolset from `get_toolset()` so the tools use the instance the agent entered. Overlapping runs can enter it at the same time. Don't overwrite a connection on each entry or close it while another run still needs it. For a connection that supports sharing, protect the entry count and connection changes with a lock: open on the first entry and close on the last exit. Keep run-specific data off the shared toolset.
 
 Which hook to use for what:
 
