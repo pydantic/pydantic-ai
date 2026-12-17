@@ -1045,15 +1045,15 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
     await agent.run('go')
 
     attrs = [
-        {key: value for key, value in (span.attributes or {}).items() if key.startswith('plan_mode.')}
+        {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.plan_mode.')}
         for span in exporter.get_finished_spans()
     ]
     recorded = [item for item in attrs if item]
     assert recorded == [
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
-        {'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
+        {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'write'},
+        {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'command'},
+        {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'delegate'},
+        {'pydantic_ai.plan_mode.decision': 'approve', 'pydantic_ai.plan_mode.action': 'exit'},
     ]
 
 

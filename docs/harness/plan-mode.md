@@ -89,12 +89,12 @@ When combining static `PlanMode()` with [compaction](compaction.md) that drops o
 
 ## Telemetry
 
-On the open `execute_tool` span, `PlanMode` records:
+`PlanMode` emits no spans or decisions of its own. When it denies a call or approves leaving plan mode, it records attributes on core's `execute_tool` span for that call. A run that is not instrumented records nothing:
 
 | Attribute | Values |
 |---|---|
-| `plan_mode.decision` | `'deny'` or `'approve'` |
-| `plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |
+| `pydantic_ai.plan_mode.decision` | `'deny'` or `'approve'` |
+| `pydantic_ai.plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |
 
 ## Agent spec (YAML/JSON)
 
