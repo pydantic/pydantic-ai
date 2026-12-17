@@ -39,8 +39,9 @@ SUPPORT: Mapping[str, Support] = {
         'broken',
         "its `shell` call streams the command's output by polling the workspace beside the launcher, so how many "
         'workspace steps it records depends on timing, and a replay makes other steps than the run recorded',
-        # A replay finds another step where it expected one, or no recorded result for a workspace call.
-        match=r'^recovery returned (DBOSUnexpectedStepError: .* was recorded when \S+ was expected|AssertionError\b)',
+        # A replay finds another step where it expected one, or no recorded result for a workspace call (the bare
+        # `assert result is not None` in `durable_exec/_workspace.py`, which has no message).
+        match=r'^recovery returned (DBOSUnexpectedStepError: .* was recorded when \S+ was expected|AssertionError: , not )',
         issue=18452,
     ),
     'IPythonCodeMode': Support(
