@@ -1626,12 +1626,12 @@ class SqliteStepStore:
                 conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE', allow_trigger_rollback=True
             ):
                 # Select no row on a conflict so SQLite never invokes the INSERT triggers for it.
-                cursor = conn.execute(
-                    f'{insert} SELECT {values} WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id = ?)',
+                # The result belongs to this statement even if another thread writes on the same connection.
+                inserted = conn.execute(
+                    f'{insert} SELECT {values} WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id = ?) RETURNING 1',
                     (*params, record.run_id),
-                )
-                cursor.fetchall()  # Finalize rowcount even when `PRAGMA count_changes` is on.
-                existing = _sqlite_run(conn, record.run_id) if cursor.rowcount == 0 else None
+                ).fetchall()
+                existing = None if inserted else _sqlite_run(conn, record.run_id)
             # Release normally so a duplicate never rolls back another write on the caller's connection.
             if existing is not None:
                 raise RunAlreadyRegistered(record.run_id, existing)
