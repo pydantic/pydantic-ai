@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
+from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -178,6 +179,8 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_output_process',
     'wrap_output_process',
     'on_output_process_error',
+    # A session doesn't collect state yet: https://github.com/pydantic/pydantic-ai/issues/18593
+    'get_state',
 )
 """Hooks a realtime session never calls: it has no graph nodes, no per-request boundary, and no output stage.
 
@@ -355,6 +358,49 @@ def _state_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[A
     return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 
 
+_ModelRequestHook: TypeAlias = Literal[
+    'process_history',
+    'before_model_request',
+    'prepare_model_request',
+    'wrap_model_request',
+    'after_model_request',
+    'on_model_request_error',
+]
+
+
+def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple[str, Authority] | None:
+    """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
+
+    `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
+    functions are the application's own, unless a wrapper around it overrides `hook` with code of its own.
+    """
+    capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
+    if capability is None or capability._runs_app_callbacks(hook):  # pyright: ignore[reportPrivateUsage]
+        return None
+    ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+    if ceiling == 'operator':
+        return None
+    capability_id = cap_ctx._calling_capability_id() or type(capability).__name__  # pyright: ignore[reportPrivateUsage]
+    return capability_id, ceiling
+
+
+async def _process_history_held(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], messages: list[ModelMessage]
+) -> list[ModelMessage]:
+    """`capability`'s `process_history`, with what it adds held to its authority below `'operator'`.
+
+    The result replaces the run's history, so it's held, as what `before_model_request` adds to the request is, before
+    it's written back.
+    """
+    held = _held_to_ceiling(ctx, 'process_history')
+    if held is None:
+        return await capability.process_history(ctx, messages)
+    snapshot = snapshot_messages(messages)
+    processed = await capability.process_history(ctx, messages)
+    hold_added_messages(processed, snapshot, *held)
+    return processed
+
+
 _warned_replaced_instructions: set[str] = set()
 """The overriding capabilities and lowered capabilities whose replaced instructions were warned about, as their ids."""
 
@@ -379,8 +425,9 @@ class _CapabilityAuthority:
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]. The ceiling covers what the
     capability sends mid-conversation, including its tools' `ToolReturn.content`, and its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
-    instructions. It doesn't cap its tool names and descriptions or its tools' return values: review or leave those
-    out yourself.
+    instructions. Below `'operator'` its model request hooks can't write the model's turn either: a response they make
+    up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It doesn't
+    cap its tool names and descriptions or its tools' return values: review or leave those out yourself.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. A file another capability reads through a workspace carries the
@@ -443,6 +490,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     and would only mistake for one of their own.
     """
 
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        """Whether this run can use a declared patch. Checked before concurrent `for_run` hooks.
+
+        Internal, in-tree only. The agent asks it before `for_run` to decide which declared patches to ask the engine,
+        and a capability may ask it again in its own `for_run`, so both calls must give the same answer: the first
+        ask for a patch has to come at the same point on every execution. Base it on configuration, not on state
+        that changes during the run.
+        """
+        return True
+
     def durable_traits(self) -> DurableTraits:
         """What durable execution engines need to know about this capability before any run.
 
@@ -470,6 +527,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A property rather than a flag so wrappers can derive it from the capability they wrap.
         """
         return False
+
+    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
+        """Whether this capability's model request `hook` runs only the application's own functions, as `Hooks` does.
+
+        Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
+        """
+        return self._emits_app_events
 
     telemetry_namespace: ClassVar[str | None] = None
     """The capability's stable telemetry namespace: snake_case, dotted if it needs levels, such as `acme.no_deletes`.
@@ -778,6 +842,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._realtime_uncalled_hooks_overriding(AbstractCapability)
 
+    @property
+    def _realtime_name(self) -> str:
+        """How a realtime session's warning about this capability names it."""
+        return f'`{type(self).__name__}`' + (f' (id={self.id!r})' if self.id else '')
+
     def _realtime_uncalled_hooks_overriding(self, base: type[AbstractCapability[Any]]) -> tuple[str, ...]:
         """The realtime-uncalled hooks this capability's class overrides relative to `base`."""
         return tuple(hook for hook in _REALTIME_UNCALLED_HOOKS if getattr(type(self), hook) is not getattr(base, hook))
@@ -1048,7 +1117,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
         I/O directly. A capability that
         [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
-        When two capabilities state the same key, the later one's value is the one recorded.
+        Capabilities are asked first to last, so when two state the same key, the later one's value is the one
+        recorded.
 
         It may be `async def`, for state it has to await, such as from a durable operation. An override that relays
         `super().get_state(ctx)` then gets an awaitable whenever what it relays is async (a `Capability` with an async
@@ -1725,7 +1795,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         if self._has_process_history:
             previous = request_context.messages
-            messages = await self.process_history(ctx, list(previous))
+            messages = await _process_history_held(self, ctx, list(previous))
             request_context.messages = messages.copy()
             ctx.messages[:] = messages
             # This capability's own `before_model_request` may still append to history the deprecated way.

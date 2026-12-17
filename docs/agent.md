@@ -301,7 +301,7 @@ _(This example is complete, it can be run "as is")_
 
 A streamed response can turn out not to be the answer after you've received its events: an [output validator](output.md#output-validator-functions) rejects its text or an `after_model_request` [hook](hooks.md) rejects it by raising [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], the response has no usable output, a hook makes [another attempt](capabilities/custom.md#model-request-attempts) instead, like [`ModelFallback`](capabilities/model-fallback.md#streaming) moving on to its next model, or a capability replaces it mid-stream, like a parallel [input guardrail](harness/guardrails.md) that blocks the prompt. The response that takes its place then streams as usual, so a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] comes between the two, right after the rejected response's own events. Use it to set the rejected output apart, for example by striking it through or replacing it in your UI.
 
-The event carries the rejected `response` as far as it was streamed, the `run_step` and `attempt` that produced it, which are those of the [`origin`](#replaced-responses) its own events carry, and the `reason`: the [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] the model is asked again with, or a [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] when another attempt or a capability answered instead. Another attempt's events follow in the same request step's stream, and the attempt also shows in the answering response's [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts]. It's also sent when the rejection uses up the [output retry budget](#how-output-retries-are-enforced), before the run fails with [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], or leaves no model to fall back to, before the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]. When a `wrap_model_request` hook rejected the response after its handler returned, the step's stream has closed by then, so the event is reported to `@on_event` listeners and the run's event stream. If you stream nodes yourself with [`iter()`][pydantic_ai.agent.AbstractAgent.iter], you don't get it. Runs whose responses are all accepted see no such event. A retry that answers a tool call, including an [output tool](output.md#tool-output) whose output a validator rejected, isn't reported this way: its tool result event already carries the retry.
+The event carries the rejected `response` as far as it was streamed, the `run_step` and `attempt` that produced it, which are those of the [`origin`](#replaced-responses) its own events carry, and the `reason`: the [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] the model is asked again with (the retry's message and cause; when a capability below `'operator'` authority raised the retry from a [model request hook](capabilities/custom.md#model-request-hooks), the next request sends it [within that capability's ceiling](capabilities/custom.md#where-the-content-came-from) as the capability's own text), or a [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] when another attempt or a capability answered instead. Another attempt's events follow in the same request step's stream, and the attempt also shows in the answering response's [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts]. It's also sent when the rejection uses up the [output retry budget](#how-output-retries-are-enforced), before the run fails with [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], or leaves no model to fall back to, before the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]. When a `wrap_model_request` hook rejected the response after its handler returned, the step's stream has closed by then, so the event is reported to `@on_event` listeners and the run's event stream. If you stream nodes yourself with [`iter()`][pydantic_ai.agent.AbstractAgent.iter], you don't get it. Runs whose responses are all accepted see no such event. A retry that answers a tool call, including an [output tool](output.md#tool-output) whose output a validator rejected, isn't reported this way: its tool result event already carries the retry.
 
 ```python {title="rejected_response_events.py"}
 import asyncio
@@ -1949,8 +1949,37 @@ Note that returning an empty string will result in no instruction message added.
 
 Instructions can also come from [capabilities](capabilities/overview.md) via [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [toolsets](toolsets.md#building-a-custom-toolset) via [`get_instructions()`][pydantic_ai.toolsets.AbstractToolset.get_instructions], or from [template strings](agent-spec.md#template-strings) rendered against the agent's dependencies.
 
-!!! tip "Values go in state, not instructions"
-    A value your code reads at run time rather than writes itself, such as the user's name, the state of a UI or a document's contents, belongs in [state](capabilities/custom.md#state), even when it doesn't change. Register it with [`@agent.state`][pydantic_ai.agent.Agent.state] (`@agent.state(authority='user') def current_user(ctx) -> str: ...`) rather than writing it into an instructions function. Instructions say how the agent should behave; state reaches the model in the conversation, at the authority you give it, and is recorded as a change when it changes. Anything the user wrote or controls, such as their name, is `'user'`.
+### State the model sees {#state}
+
+A value your code reads at run time, such as the user's name, what's in their cart or the document they have open, goes in state rather than in instructions, even when it doesn't change. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state]:
+
+```python {title="agent_state_intro.py"}
+from pydantic_ai import Agent, RunContext, StatePart
+
+agent = Agent('test', deps_type=dict[str, int], instructions='Help the user shop.')
+
+
+@agent.state(authority='user', description="The items in the user's cart.")  # (1)!
+def cart(ctx: RunContext[dict[str, int]]) -> dict[str, int]:
+    return ctx.deps
+
+
+first = agent.run_sync('What is in my cart?', deps={'milk': 1})
+second = agent.run_sync('I added eggs.', deps={'milk': 1, 'eggs': 12}, message_history=first.all_messages())
+current = StatePart.current(second.all_messages(), 'cart')  # (2)!
+assert current is not None
+print(current.description)
+#> The items in the user's cart.
+print(current.text)
+#> {"milk":1,"eggs":12}
+```
+
+1. `authority` says whose value it is: the user's cart is the user's. The key is the function's name.
+2. The model is sent the value before each request, and only what changed after that.
+
+_(This example is complete, it can be run "as is")_
+
+Instructions say how the agent should behave; state says what things currently are, in the voice of whoever they came from. See [State the model sees](capabilities/custom.md#state) for descriptions, rendering, state from capabilities and tools, and how it's recorded.
 
 !!! tip "Instructions that change during a conversation"
     By default, an instruction whose text changes rewrites the instruction prefix, so the provider can't reuse the cached conversation behind it. For operator-controlled state that changes as the conversation goes on, such as a todo list, memory, or the app section a user is in, opt into `on_change='append'` so each change is appended to the history instead. See [Appending instruction changes](#appending-instruction-changes), and [keep untrusted text out of instructions](#untrusted-instruction-text).
