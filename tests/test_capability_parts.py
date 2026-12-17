@@ -13,7 +13,6 @@ import asyncio
 import json
 import re
 import typing
-import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -2287,8 +2286,8 @@ def test_a_tool_whose_capability_cant_be_found_is_held_to_no_authority(
         agent = Agent(FunctionModel(respond), toolsets=[_OwnedByAbsentCapability(_enqueuing_toolset())])
     else:
         agent = Agent(FunctionModel(respond), capabilities=[_EnqueuingTool(id='plugin').with_authority(ceiling)])
-    with warnings.catch_warnings(record=True) as warned:
-        warnings.simplefilter('always')
+    # Named by the id its tool is stamped with, as the capability's own hand-built speech.
+    with pytest.warns(UserWarning, match="Capability 'plugin' enqueued a bare `SystemPromptPart`"):
         history = agent.run_sync('Run the tests.').all_messages()
     [*_, enqueued] = [message for message in history if isinstance(message, ModelRequest)]
     held_to_none = [
@@ -2308,12 +2307,6 @@ def test_a_tool_whose_capability_cant_be_found_is_held_to_no_authority(
         'none': held_to_none,
         'unresolved': held_to_none,
     }[ceiling]
-    # Named by the id its tool is stamped with, as the capability's own hand-built speech.
-    assert [str(warning.message) for warning in warned if 'enqueued a bare' in str(warning.message)] == [
-        "Capability 'plugin' enqueued a bare `SystemPromptPart`. Define a `CapabilityPart` subclass for what it says, "
-        'so the framework renders it in the right voice and your code can find it again by type: '
-        'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts'
-    ]
 
 
 def test_a_capability_ceiling_never_raises_authority() -> None:
