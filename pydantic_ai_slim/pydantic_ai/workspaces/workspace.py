@@ -9,7 +9,7 @@ import ntpath
 import posixpath
 import shlex
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from typing import Any, ClassVar, Concatenate, Literal, ParamSpec, Protocol, TypeVar, cast
@@ -139,7 +139,9 @@ async def _call_in_span(
 
 def _traced(
     operation: str,
-) -> Callable[[Callable[Concatenate[_W, _P], Awaitable[_R]]], Callable[Concatenate[_W, _P], Awaitable[_R]]]:
+) -> Callable[
+    [Callable[Concatenate[_W, _P], Coroutine[Any, Any, _R]]], Callable[Concatenate[_W, _P], Coroutine[Any, Any, _R]]
+]:
     """Trace each call to a `Workspace` operation as `workspace {operation}`, on the tracer of the run making it.
 
     Only the call a tool or hook makes opens one: the calls it makes in turn add none, whichever layer of wrappers
@@ -147,7 +149,9 @@ def _traced(
     runs share the workspace. A call outside a run, such as on `result.workspace` after it, records nothing.
     """
 
-    def decorate(method: Callable[Concatenate[_W, _P], Awaitable[_R]]) -> Callable[Concatenate[_W, _P], Awaitable[_R]]:
+    def decorate(
+        method: Callable[Concatenate[_W, _P], Coroutine[Any, Any, _R]],
+    ) -> Callable[Concatenate[_W, _P], Coroutine[Any, Any, _R]]:
         @functools.wraps(method)
         async def traced(self: _W, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
             run = get_current_run_context()
