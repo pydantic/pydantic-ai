@@ -348,10 +348,11 @@ class LogfireHistorySource:
 
         Args:
             client: A Logfire query client, such as `logfire.query_client.AsyncLogfireQueryClient(read_token=...)`
-                from `logfire>=5.0.0`. The source uses it for every query and never closes it, so one connection is
-                reused. By default the source builds a client with the project API key the Logfire instance was
-                configured with (`LOGFIRE_API_KEY` or `logfire.configure(api_key=...)`) for each query and closes it
-                afterwards, so `logfire.configure()` can run after the agent is created; that needs `logfire>=5.0.0`.
+                from `logfire>=5.0.0`. The source uses it for every query and never closes it, so queries share its
+                connection pool; whether one reuses an open connection is up to the client. By default the source
+                builds a client with the project API key the Logfire instance was configured with (`LOGFIRE_API_KEY`
+                or `logfire.configure(api_key=...)`) for each query and closes it afterwards, so `logfire.configure()`
+                can run after the agent is created; that needs `logfire>=5.0.0`.
             logfire_instance: The Logfire instance whose configuration supplies the API key, service and environment.
                 Defaults to the one `logfire.configure()` sets up.
             service_name: Only runs from this service (`service_name` in Logfire) are searched. Defaults to the

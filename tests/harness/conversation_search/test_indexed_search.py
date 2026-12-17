@@ -1,4 +1,4 @@
-"""Tests for `ConversationSearch` over a `SearchableHistorySource`.
+"""Tests for `ConversationSearch` over a `SearchableHistorySource`, and for the `RunScopedHistorySource` hook.
 
 Not VCR tests: the behavior is how the tool calls a source and renders what it returns, which no provider affects.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+import anyio
 import pytest
 from inline_snapshot import snapshot
 
@@ -30,6 +31,8 @@ from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
     HistoryMatch,
+    RunScope,
+    RunScopedHistorySource,
     SearchScope,
 )
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -292,3 +295,51 @@ User: unlabeled\
         assert str(exc_info.value) == (
             f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
         )
+
+
+class TenantSource:
+    """A custom `RunScopedHistorySource` whose `for_run` awaits a lookup, as a per-tenant scope would."""
+
+    def __init__(self, tenant: str | None = None) -> None:
+        self.tenant = tenant
+        self.searched: list[str | None] = []
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        await anyio.sleep(0)
+        return RunScope(TenantSource(f'tenant-of-{ctx.conversation_id}'), notice='Searching your workspace only.')
+
+    async def search(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        return [
+            HistoryMatch(
+                messages=[ModelRequest(parts=[UserPromptPart(content=f'{query} in {self.tenant}')])],
+                conversation_id=None,
+            )
+        ]
+
+
+class SyncScopedSource(TenantSource):
+    def for_run(self, ctx: RunContext[None]) -> RunScope:  # type: ignore[override]
+        return RunScope(self)  # pragma: no cover
+
+
+class TestRunScopedHistorySource:
+    async def test_an_async_for_run_scopes_each_search(self) -> None:
+        source = TenantSource()
+        assert isinstance(source, RunScopedHistorySource)
+        toolset = ConversationSearchToolset(
+            source, tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        )
+        rendered = await toolset.search_conversation_history(
+            RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1'), 'courier'
+        )
+        first, rest = rendered.split('\n\n', 1)
+        assert first == 'Searching your workspace only.'
+        assert 'courier in tenant-of-c1' in rest
+
+    def test_a_sync_for_run_is_refused(self) -> None:
+        with pytest.raises(UserError, match=r'SyncScopedSource\.for_run must be an `async def`'):
+            ConversationSearchToolset(
+                SyncScopedSource(), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+            )
