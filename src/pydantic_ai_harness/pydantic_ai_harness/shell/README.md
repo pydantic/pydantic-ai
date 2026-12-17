@@ -518,7 +518,7 @@ workspace capability in Python).
 
 `Shell` emits no spans of its own. Each of its tool calls (`shell`, `run_command`, `start_command`, `check_command`, `stop_command`) is recorded in core's tool spans, and a command's duration, output limits, and failures are in its result. A command the policy denies reaches the model as a retry. A background command outlives the call that started it, and its progress after the call ends is not traced. `ShellJobReports` emits none either: the notices it enqueues and the automated turns they start are in core's run spans, so an operator sees why a run was extended or a turn started.
 
-Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). The events carry command text and command output.
+Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). Under DBOS, which runs the `shell` tool in the workflow and records each workspace call as a step, a foreground call emits the output once the command ends or the wait does, so recovery replays the same steps. The events carry command text and command output.
 
 ## Further reading
 
