@@ -11,6 +11,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import TypeGuard
 
 import pytest
 from dirty_equals import IsStr
@@ -945,6 +946,11 @@ async def test_lowering_a_wrapper_or_a_container_gates_the_tools_it_holds(
     assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(DOCS_GATE, 'found x')]
 
 
+def is_combined(toolset: object) -> TypeGuard[CombinedToolset[None]]:
+    """Whether `toolset` is a `CombinedToolset`, typed over `None` deps as `isinstance` can't narrow it."""
+    return isinstance(toolset, CombinedToolset)
+
+
 @pytest.mark.parametrize('authority', [None, 'operator'])
 async def test_an_operator_capabilitys_toolset_is_collected_unchanged(authority: Authority | None) -> None:
     """At `'operator'`, lowered to it or not, the capability's toolset is collected as it is, with no wrapper."""
@@ -955,7 +961,7 @@ async def test_an_operator_capabilitys_toolset_is_collected_unchanged(authority:
 
     collected = CombinedCapability[None]([capability]).get_toolset()
 
-    assert isinstance(collected, CombinedToolset)
+    assert is_combined(collected)
     [owned] = collected.toolsets
     assert isinstance(owned, CapabilityOwnedToolset)
     assert owned.wrapped is toolset

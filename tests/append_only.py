@@ -1188,7 +1188,7 @@ def _request_texts(messages: list[ModelMessage]) -> Iterator[str]:
             content = getattr(part, 'content', None)
             if isinstance(content, str):
                 yield content
-            elif isinstance(content, list):
+            elif _is_list(content):
                 yield from (item if isinstance(item, str) else getattr(item, 'content', '') for item in content)
 
 
