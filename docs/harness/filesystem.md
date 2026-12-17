@@ -282,7 +282,7 @@ directory.
 
 ## Telemetry
 
-`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Each workspace call a tool makes, such as a read or a write, is a [`workspace {operation}` span](../logfire.md#workspace-spans) under the tool span.
 
 ### Events
 
@@ -336,9 +336,8 @@ very large change is not diffed at all, and its `diff` holds only the two file
 headers. A final line without a newline is marked the way `git diff` marks it,
 so a change to the final newline alone is visible. A `FilesSearchedEvent` counts
 the matches the model received; `truncated` says the search stopped at
-`max_search_results` or `max_find_results`. `search` is the deprecated name of
-`search_kind`: it still reads, with a warning, and a payload saved under it
-still loads.
+`max_search_results` or `max_find_results`. A payload saved under the earlier
+`search` key still loads into `search_kind`.
 
 `path` is the normalized location relative to `root_dir`, never an absolute
 path, so it is safe to echo to the model or a UI. `root_dir` is the emitting
@@ -495,7 +494,6 @@ A directory pattern also applies to descendants: `denied_patterns=['private']` d
 readable; add a path to `denied_patterns` to make it unreadable. Harness capabilities keep their own files,
 such as spilled tool output and background job status, under `.pydantic-ai-harness/`. Pass an empty list to
 make every path writable.
-`protected_patterns` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent
@@ -596,7 +594,7 @@ or a workspace capability in Python).
 
 ## Durable execution
 
-`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
+`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](temporal.md#harness-workspace-capabilities).
 
 On Azure Durable Task and Render, `write_file`, `edit_file` and `create_directory` run in the orchestrator or parent task, so file-change requests and write events reach listeners live. On Azure, events from the other tools are dropped, and listeners run in orchestrator code: they re-run on every replay, so keep them deterministic and idempotent, and they can't do I/O, so interactive approval of file changes through a UI or external service isn't supported on Azure yet. On Render, listeners run in the parent task, and events from the other tools are carried back to the run.
 
