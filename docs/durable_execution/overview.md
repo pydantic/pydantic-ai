@@ -140,6 +140,26 @@ An engine's own metadata key wins when a tool sets it, so a tool with `durable=F
 
 Restate and Apache Airflow ship their own integrations; see their pages for how they wrap tools.
 
+## Credentials
+
+A durable engine records each model request's input in its history, settings included, so a credential passed as a static setting, such as an `Authorization` header in `extra_headers` given to `run(model_settings=...)` or `Agent(model_settings=...)`, is stored there in plaintext. Anything that reaches a durable unit is recorded the same way, `deps` included, so a secret can't be passed in `deps` either: pass what the worker needs to look the secret up, like a tenant name, and keep the secret itself in the worker's environment or a secret store.
+
+Return the credential from a capability's [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] instead. It runs where the request is sent, inside the durable unit on the worker, once the unit's recorded input is fixed, and its result is merged over the request's settings without being recorded: not in the unit's input or output, not in [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], and not on spans. A request that replays from the history doesn't call it, and a retried one calls it again. On Prefect, it's called in the flow just before the request's task, cached or not, as the task's [cache key](../harness/prefect.md#caching-and-idempotency) depends on what it returns: a request it adds a credential-shaped header to runs without a cache, so a retried flow sends it again. The token-counting request [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] sends and native compaction's request don't get its settings yet ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)), so a credential they need goes on the provider's HTTP client. It works the same on every engine in Pydantic AI and Pydantic AI Harness, and outside durable execution. See [Adding settings where a request is sent](../capabilities/custom.md#adding-settings-where-a-request-is-sent) for an example.
+
+Any agent run started inside the run is asked about too, so a capability's own model request, such as a [`SummarizingCompaction`](../harness/compaction.md) summary or an [`ApprovalReviewer`](../harness/approval-reviewer.md) review, gets the same settings with no extra code. A run a tool or an output function starts, such as a sub-agent it delegates or hands off to, isn't, as it may send its requests to another model or provider: a sub-agent that should get the same settings is passed them explicitly, with its own capability or `model_settings`. Check the `model` the hook is given before adding a credential that only one provider should see. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent to each of its models it tries, until one serves the request. A capability with `defer_loading=True` isn't asked, loaded or not, as with [`resolve_model_id()`](../capabilities/custom.md#resolving-model-ids).
+
+Headers that are the same for every run can also be set on the HTTP client of the provider the worker builds, or the provider a [`resolve_model_id()`](../capabilities/custom.md#resolving-model-ids) capability builds worker-side.
+
+When a durable run records `extra_headers` whose name looks like a credential (`Authorization`, `Proxy-Authorization`, `Cookie`, or a name ending in `-key`, `-token` or `-secret`, in any case), a [`PydanticAIDeprecationWarning`][pydantic_ai.PydanticAIDeprecationWarning] names the header. The header is still sent and recorded as before. To refuse such a run instead, turn the warning into an error:
+
+```python {title="refuse_recorded_credentials.py"}
+import warnings
+
+from pydantic_ai import PydanticAIDeprecationWarning
+
+warnings.filterwarnings('error', message=r"The '.*' header in `extra_headers`", category=PydanticAIDeprecationWarning)
+```
+
 ## Waiting inside a run
 
 A run can wait for an approval or an answer without ending, through a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token or [`AskUser`](../harness/ask-user.md), and it can keep work running in the background with [`BackgroundTools`](../harness/background-tools.md) or [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight]. What a wait does depends on the engine, and a capability reads it from [`ctx.durability`][pydantic_ai.tools.RunContext.durability] instead of the engine's name: [`waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events] says whether the engine records a wait for an approval or answer, and [`keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] whether work the run has running keeps running while it waits, for an answer or for a durable sleep. Outside durable execution, both are `True`: the run waits in its own process.
@@ -149,7 +169,7 @@ A run can wait for an approval or an answer without ending, through a [`HandleDe
 | [Temporal](../harness/temporal.md) | Yes, until a signal resolves it | Yes |
 | [DBOS](../harness/dbos.md) | Yes, until a DBOS message resolves it | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
 | [Prefect](../harness/prefect.md#waiting-for-approvals-and-answers) | Yes, until a flow run input resolves it, while the flow's process polls for it | Yes |
-| [Hatchet](./hatchet.md) | No: refused with a `UserError` ([#12975](https://github.com/pydantic/pydantic-ai/issues/12975)) | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
+| [Hatchet](./hatchet.md#waiting-for-approvals-and-answers) | Yes, until a Hatchet event resolves it | No: Hatchet evicts a durable task that waits, which ends its code and the work the run has running |
 | [AWS Lambda](../harness/aws-lambda.md) | Yes, until a callback resolves it | No: waiting ends the invocation |
 | [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | Yes, until an Absurd event resolves it | No: waiting ends the run |
 | [pgtask](../harness/pgtask.md#waiting-for-approvals-and-answers) | Yes, until a pgtask signal resolves it | No: waiting ends the run |
@@ -160,7 +180,7 @@ Where the wait is refused, end the run with [`DeferredToolRequests`](../deferred
 
 On AWS Lambda, Absurd and pgtask, a wait can't be combined with background work. AWS Lambda and, by default, Absurd and pgtask run tool calls one at a time, so `BackgroundTools` runs them in the foreground. On all three, `ctx.in_flight` raises a [`UserError`][pydantic_ai.exceptions.UserError] ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), and on Absurd and pgtask `BackgroundTools` refuses `parallel_execution_mode='parallel_ordered_events'` with one. Once `ctx.in_flight` is available on Absurd and pgtask ([#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), work the run waits for will finish before the run parks, each within its tool's timeout, as parking ends the run.
 
-While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] once the wait ends, outside durable execution, on Temporal and on Azure Durable Task. On DBOS, Prefect, AWS Lambda, Absurd and pgtask, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
+While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] once the wait ends, outside durable execution, on Temporal, on Azure Durable Task and on Hatchet. On DBOS, Prefect, AWS Lambda, Absurd and pgtask, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
 
 ## Secrets in tool arguments
 
