@@ -603,6 +603,11 @@ async def test_creating_and_attaching_are_traced_before_the_call_that_needed_the
     fake_e2b.create_error = SandboxException('template sensitive-template-name not found')
     with pytest.raises(WorkspaceError):
         await agent.run('go', workspace=E2BSandboxBackend())
+    # Startup that fails once the sandbox exists still names it, so the billed sandbox can be found.
+    fake_e2b.create_error = None
+    fake_e2b.fs_error = SandboxException('mkdir refused')
+    with pytest.raises(WorkspaceError):
+        await agent.run('go', workspace=E2BSandboxBackend(working_dir='/work'))
 
     spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
     names: dict[int, str] = {}
@@ -652,6 +657,18 @@ async def test_creating_and_attaching_are_traced_before_the_call_that_needed_the
                 'ERROR',
                 {
                     'pydantic_ai.workspace.provider': 'e2b',
+                    'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceError',
+                },
+                None,
+                False,
+            ),
+            (
+                'workspace create',
+                'execute_tool run_command',
+                'ERROR',
+                {
+                    'pydantic_ai.workspace.provider': 'e2b',
+                    'pydantic_ai.workspace.id': 'sbx-2',
                     'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceError',
                 },
                 None,

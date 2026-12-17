@@ -29,6 +29,8 @@ async def _stop(backend: WorkspaceBackend) -> None:
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 class TestFakeBedrockAgentCoreSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
+    attaching_is_traced = False  # A ref names a running session: nothing is started.
+
     @pytest.fixture
     def backend(self, fake_agentcore: FakeAgentCore) -> BedrockAgentCoreSandboxBackend:
         return BedrockAgentCoreSandboxBackend()
