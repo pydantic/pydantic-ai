@@ -39,6 +39,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 from pydantic_ai_harness._run_capability import recording_context
+from pydantic_ai_harness._usage import claimed_request
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -283,7 +284,8 @@ async def ask_claimed(
     try:
         claim_request(ctx)
         try:
-            answer, confidence = await ask()
+            with claimed_request(ctx.usage):
+                answer, confidence = await ask()
         finally:
             ctx.usage.requests -= 1
     except Exception as error:
