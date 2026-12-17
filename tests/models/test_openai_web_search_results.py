@@ -36,6 +36,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -301,6 +302,32 @@ async def test_other_native_tool_parts_still_left_out(allow_model_requests: None
         [
             {'role': 'user', 'content': 'Search.'},
             {'role': 'assistant', 'content': 'Done.'},
+            {'role': 'user', 'content': 'And?'},
+        ]
+    )
+
+
+async def test_anthropic_web_search_left_out_on_other_responses_providers(allow_model_requests: None):
+    """Another provider's Responses API gets an Anthropic web search left out as before: no frame and no announcement.
+
+    Mocked because it pins the request bytes for a provider this change doesn't render frames on, which a recording
+    adds nothing to.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('openai/gpt-5.6-sol', provider=OpenRouterProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        anthropic_search_response(
+            'q', [{'type': 'web_search_result', 'title': 'T', 'url': 'https://example.org'}], tool_call_id='srvtoolu_1'
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    await model.request(history, None, ModelRequestParameters())
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'] == snapshot(
+        [
+            {'role': 'user', 'content': 'Search.'},
+            {'role': 'assistant', 'content': 'Found it.'},
             {'role': 'user', 'content': 'And?'},
         ]
     )
