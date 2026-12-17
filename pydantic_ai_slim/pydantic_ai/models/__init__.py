@@ -5818,7 +5818,7 @@ def _rendered_capability_part(
         # A compaction summary is the first part after compaction, so a note ahead of it would be the first system
         # item and, on providers that read the leading system items as the system prompt, shift the agent's
         # instructions down, missing the cache for the whole system prefix. Behind its body it can't.
-        if isinstance(part, _ConversationSummaryPart):
+        if part.rendering is _CONVERSATION_SUMMARY_RENDERING:
             rendered.append((note, [], note))
         else:
             rendered.insert(0, (note, [], note))
