@@ -569,7 +569,6 @@ class TestCodeModeInputGuardrail:
         """
         waiting = asyncio.Event()
         watch_verdict_wait(monkeypatch, waiting)
-        snippet_done = asyncio.Event()
         snippet: list[asyncio.Task[ModelRetry]] = []
 
         # The blocked prompt must never reach these.
@@ -601,12 +600,9 @@ class TestCodeModeInputGuardrail:
                 tools = await toolset.get_tools(ctx)
 
                 async def run() -> ModelRetry:
-                    try:
-                        with pytest.raises(ModelRetry) as exc_info:
-                            await toolset.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
-                        return exc_info.value
-                    finally:
-                        snippet_done.set()
+                    with pytest.raises(ModelRetry) as exc_info:
+                        await toolset.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
+                    return exc_info.value
 
                 snippet.append(asyncio.create_task(run()))
             return event
@@ -617,9 +613,8 @@ class TestCodeModeInputGuardrail:
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'thinking'
-            # A blocking verdict abandons the stream here.
-            await asyncio.wait_for(snippet_done.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            yield ' done'  # pragma: no cover
+            # The blocking verdict ends the stream here.
+            await asyncio.Event().wait()
 
         hosted = ExternalModule({'ping': hosted_ping}, stubs='def ping(n: int) -> int: ...')
         agent = Agent(
