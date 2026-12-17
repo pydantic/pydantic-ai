@@ -7,6 +7,7 @@ change appended to the conversation, not spliced into the prompt.
 import asyncio
 import io
 import json
+import re
 import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -184,6 +185,8 @@ class Greeter""",
         'from pydantic_ai.capabilities import Capability, on_event\nfrom pydantic_ai.messages import PartStartEvent',
     )
 )
+
+_GATE_TOOL = re.compile(r'call_toolset_[0-9a-f]{8}_tool')
 
 TOOLSET_INSTRUCTIONS = GREETER.replace(
     "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
@@ -518,11 +521,17 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
     assert 'greet' not in script.tools[2]
+    assert not any(_GATE_TOOL.fullmatch(name) for name in script.tools[2])
     assert returns(script.requests[2]) == [
         'Loaded greeter. Its tools, instructions and hooks apply from the next prompt.'
     ]
-    # From the next prompt it binds like any plugin: a deferred one through `load_capability`.
-    assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
+    # From the next prompt it binds like any plugin: a deferred one through `load_capability`, and a lowered one
+    # through the gate tool a capability below `'operator'` offers its tools through, rather than by name.
+    if source in (LOWERED, INSTANCE_LOWERED, NESTED):
+        assert 'greet' not in script.tools[3]
+        assert len([name for name in script.tools[3] if _GATE_TOOL.fullmatch(name)]) == 1
+    else:
+        assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
     # Bound unguarded, as any plugin's own capability is, so a failing setup still fails closed.
     assert not any(isinstance(capability, PluginGuard) for capability in drop_ins(loader))
     # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
