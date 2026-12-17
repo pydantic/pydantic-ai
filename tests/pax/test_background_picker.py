@@ -6,9 +6,9 @@ request.
 
 import asyncio
 import io
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal, Self, cast
 
 import anyio.lowlevel
 import pytest
@@ -20,7 +20,7 @@ from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
-from pydantic_ai.capabilities import Capability, Hooks
+from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -72,6 +72,14 @@ def _feed(monkeypatch: pytest.MonkeyPatch, *keys: str) -> io.StringIO:
     return output
 
 
+def _walk(capabilities: Iterable[object]) -> Iterator[object]:
+    """Every capability under `capabilities`, descending into combined groups (an agent's root is always one)."""
+    for capability in capabilities:
+        yield capability
+        if isinstance(capability, CombinedCapability):
+            yield from _walk(cast('CombinedCapability[None]', capability).capabilities)
+
+
 async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tmp_path: Path) -> None:
     # `CoderPlugin` never binds `BackgroundTools` onto `StockAgent` (Pax attaches it per interactive run instead).
     standalone_host = PluginHost[None](
@@ -82,12 +90,11 @@ async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tm
         can_wake=lambda: True,
     )
     loaded = await prepare_plugin(CoderPlugin, standalone_host)
-    assert not any(isinstance(cap, BackgroundTools) for cap in loaded.capabilities)
+    assert not any(isinstance(cap, BackgroundTools) for cap in _walk(loaded.capabilities))
 
     # `open_stock_agent` (used by programmatic callers and `pax acp`): no `BackgroundTools`.
     async with open_stock_agent(workspace=tmp_path) as stock_agent:
-        caps = agent_capabilities(stock_agent) or ()
-        assert not any(isinstance(cap, BackgroundTools) for cap in caps)
+        assert not any(isinstance(cap, BackgroundTools) for cap in _walk(agent_capabilities(stock_agent) or ()))
 
 
 async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -4547,7 +4547,13 @@ class TestRunningCalls:
 
     async def test_detached_work_id_collision_and_in_flight_cancel(self) -> None:
         completions: list[BackgroundCallCompletion] = []
-        calls = RunningCalls(on_complete=completions.append)
+        first_settled = asyncio.Event()
+
+        def record(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            first_settled.set()
+
+        calls = RunningCalls(on_complete=record)
         started_1 = asyncio.Event()
         started_2 = asyncio.Event()
         step = 0
@@ -4588,6 +4594,10 @@ class TestRunningCalls:
             assert calls.background(live_fg[0]) is True
             # Cancel step 1's registered in-flight work directly through its `cancel` callback (`cancel_detached`).
             captured_work[0].cancel()
+            # Only the in-flight cancel can settle `w1` here: `aclose()` has not run, and the other call is still live.
+            await asyncio.wait_for(first_settled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert [(c.outcome, c.part.tool_call_id) for c in completions] == [('cancelled', 'w1')]
+            assert len([c for c in calls.live() if c.backgrounded]) == 1
 
             result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
             assert result.output == 'done'
