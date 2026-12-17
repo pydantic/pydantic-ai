@@ -46,7 +46,7 @@ from pydantic_ai.tools import (
     ToolSelector,
     matches_tool_selector,
 )
-from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
+from pydantic_ai.toolsets import AbstractToolset, PreparedToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
 
 if TYPE_CHECKING:
@@ -535,6 +535,7 @@ class _TrackedCall:
     conversation_id: str | None = None
     invocation: object = field(default_factory=object)
     request: anyio.Event = field(default_factory=anyio.Event)
+    ready: bool = False
     backgrounded: bool = False
     host_cancelled: bool = False
     cancel_work: Callable[[], None] | None = None
@@ -576,6 +577,12 @@ class _CallRegistry:
         scoped.task.add_done_callback(lambda _: self.discard(entry))
         return entry
 
+    def mark_ready(self, run_id: str | None, call_id: str | None) -> None:
+        for entry in self.entries.values():
+            if entry.run_id == run_id and entry.call_id == call_id and not entry.ready and not entry.backgrounded:
+                entry.ready = True
+                return
+
     def discard(self, entry: _TrackedCall) -> None:
         self.entries.pop(entry.invocation, None)
 
@@ -605,6 +612,23 @@ def _track_call(
 
 def _untrack_call(calls: RunningCalls, entry: _TrackedCall) -> None:
     _registry(calls).discard(entry)
+
+
+def _mark_call_ready(calls: RunningCalls, run_id: str | None, call_id: str | None) -> None:
+    _registry(calls).mark_ready(run_id, call_id)
+
+
+@dataclass
+class _ReadyMarkingToolset(WrapperToolset[AgentDepsT]):
+    """Mark a tracked foreground call ready just before the wrapped toolset runs its body."""
+
+    calls: RunningCalls
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        _mark_call_ready(self.calls, ctx.run_id, ctx.tool_call_id)
+        return await super().call_tool(name, tool_args, ctx, tool)
 
 
 class RunningCalls:
@@ -646,11 +670,16 @@ class RunningCalls:
         self._detached: dict[asyncio.Task[_DetachedOutcome], _TrackedCall] = {}
 
     def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
-        """Return a snapshot of each currently running eligible call, optionally filtered by `conversation_id`."""
+        """Return a snapshot of each currently running eligible call, optionally filtered by `conversation_id`.
+
+        A call is listed once its approval checks and `before_tool_execute` hooks have passed and the
+        tool is about to run.
+        """
         return tuple(
             entry.snapshot()
             for entry in self._registry.entries.values()
-            if not entry.scoped.task.done()
+            if (entry.ready or entry.backgrounded)
+            and not entry.scoped.task.done()
             and (conversation_id is None or entry.conversation_id is None or entry.conversation_id == conversation_id)
         )
 
@@ -658,11 +687,11 @@ class RunningCalls:
         """Request that `call` move to the background; return `True` only on the first accepted request.
 
         Must be called from the event loop thread running the agent (not thread-safe). Returns `False` if
-        `call` is unknown, from another `RunningCalls` handle, already backgrounded, finished, or from a
-        superseded invocation.
+        `call` is unknown, from another `RunningCalls` handle, not yet ready, already backgrounded,
+        finished, or from a superseded invocation.
         """
         entry = self._registry.entries.get(call.invocation)
-        if entry is None or entry.backgrounded or entry.scoped.task.done():
+        if entry is None or not entry.ready or entry.backgrounded or entry.scoped.task.done():
             return False
         entry.backgrounded = True
         entry.request.set()
@@ -672,12 +701,12 @@ class RunningCalls:
         """Cancel a backgrounded `call` while it is still running; return `True` if cancellation was requested.
 
         Must be called from the event loop thread running the agent (not thread-safe). Returns `False` if
-        `call` is still running in the foreground, unknown, from another `RunningCalls` handle, already
-        finished, or from a superseded invocation. In both drain and detach modes, cancelling a backgrounded
-        call delivers a failed cancellation `BackgroundToolResultPart` for the model.
+        `call` is not ready, still running in the foreground, unknown, from another `RunningCalls` handle,
+        already finished, or from a superseded invocation. In both drain and detach modes, cancelling a
+        backgrounded call delivers a failed cancellation `BackgroundToolResultPart` for the model.
         """
         entry = self._registry.entries.get(call.invocation)
-        if entry is None or not entry.backgrounded or entry.scoped.task.done():
+        if entry is None or not entry.ready or not entry.backgrounded or entry.scoped.task.done():
             return False
         self._registry.discard(entry)
         entry.host_cancelled = True
@@ -883,7 +912,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(wraps=[SetToolMetadata])
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
-        return PreparedToolset(toolset, self._prepare_tools)
+        wrapped: AbstractToolset[AgentDepsT] = PreparedToolset(toolset, self._prepare_tools)
+        if self.calls is not None:
+            return _ReadyMarkingToolset(wrapped, calls=self.calls)
+        return wrapped
 
     async def _prepare_tools(
         self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]

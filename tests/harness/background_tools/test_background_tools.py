@@ -5132,3 +5132,175 @@ class TestRunningCalls:
         assert completion.part.tool_name == 'query_resource'
         assert completion.part.tool_call_id == 'c_scoped'
         assert completion.part.content == 'Tool failed with RuntimeError.'
+
+    async def test_call_not_listed_while_before_tool_execute_awaits_and_defers_on_approval_required(self) -> None:
+        """Calls stay invisible to `RunningCalls` until `before_tool_execute` hooks pass and the tool body runs."""
+        # Case 1: `before_tool_execute` awaits then raises `ApprovalRequired` -> never listed, defers cleanly.
+        completions: list[BackgroundCallCompletion] = []
+        calls = RunningCalls(on_complete=completions.append)
+        hook_entered = asyncio.Event()
+        hook_release = asyncio.Event()
+        tool_ran = False
+
+        class _ApprovalGate(AbstractCapability[Any]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[Any],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+            ) -> dict[str, Any]:
+                hook_entered.set()
+                await hook_release.wait()
+                raise ApprovalRequired()
+
+        agent = Agent(
+            _model_calling('guarded', tool_call_id='call_app'),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[_ApprovalGate(), BackgroundTools(tools=[], calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def guarded() -> str:
+            nonlocal tool_ran  # pragma: no cover
+            tool_ran = True  # pragma: no cover
+            return 'should-not-run'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', conversation_id='conv-approval'))
+            await asyncio.wait_for(hook_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert calls.live() == ()
+            assert calls.live(conversation_id='conv-approval') == ()
+            assert calls.background(RunningCall('call_app', 'guarded', False)) is False
+            hook_release.set()
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['call_app']
+        assert tool_ran is False
+        assert completions == []
+        assert calls.live() == ()
+        await calls.aclose()
+
+        # Case 2: `before_tool_execute` awaits then returns normally -> listed only once the tool body starts.
+        calls2 = RunningCalls()
+        hook_entered2 = asyncio.Event()
+        hook_release2 = asyncio.Event()
+        tool_started = asyncio.Event()
+        tool_release = asyncio.Event()
+        ack_seen = asyncio.Event()
+
+        class _SlowAllowGate(AbstractCapability[Any]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[Any],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+            ) -> dict[str, Any]:
+                hook_entered2.set()
+                await hook_release2.wait()
+                return args
+
+        agent2 = Agent(
+            _model_calling('slow_ok', ack_callback=ack_seen.set, tool_call_id='call_ok'),
+            capabilities=[_SlowAllowGate(), BackgroundTools(tools=[], calls=calls2)],
+        )
+
+        @agent2.tool_plain
+        async def slow_ok() -> str:
+            tool_started.set()
+            await tool_release.wait()
+            return 'slow-ok-result'
+
+        with no_leaked_tasks():
+            run_task2 = asyncio.create_task(agent2.run('go', conversation_id='conv-allow'))
+            await asyncio.wait_for(hook_entered2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert calls2.live() == ()
+            assert calls2.live(conversation_id='conv-allow') == ()
+            assert not tool_started.is_set()
+
+            hook_release2.set()
+            await asyncio.wait_for(tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls2.live(conversation_id='conv-allow')
+            assert snap.call_id == 'call_ok'
+            assert snap.tool_name == 'slow_ok'
+            assert snap.backgrounded is False
+            assert calls2.background(snap) is True
+            await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            tool_release.set()
+            result2 = await asyncio.wait_for(run_task2, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result2.output == 'done'
+        [delivered] = _results(result2.all_messages())
+        assert delivered.tool_call_id == 'call_ok'
+        assert delivered.content == 'slow-ok-result'
+        assert calls2.live() == ()
+
+    async def test_requires_approval_tool_not_listed_until_approved(self) -> None:
+        """A declarative `requires_approval=True` tool is never listed before approval, and works once approved."""
+        calls = RunningCalls()
+        observed_during_validate: list[tuple[RunningCall, ...]] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+        ack_seen = asyncio.Event()
+        runs = 0
+
+        class _ValidateObserver(AbstractCapability[Any]):
+            async def after_tool_validate(
+                self,
+                ctx: RunContext[Any],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+            ) -> dict[str, Any]:
+                observed_during_validate.append(calls.live())
+                return args
+
+        agent = Agent(
+            _model_calling('restricted', ack_callback=ack_seen.set, tool_call_id='call_req'),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[_ValidateObserver(), BackgroundTools(tools=[], calls=calls)],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        async def restricted() -> str:
+            nonlocal runs
+            runs += 1
+            started.set()
+            await release.wait()
+            return 'approved-value'
+
+        paused = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+        assert isinstance(paused.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in paused.output.approvals] == ['call_req']
+        assert observed_during_validate == [()]
+        assert runs == 0
+        assert calls.live() == ()
+
+        with no_leaked_tasks():
+            resumed_task = asyncio.create_task(
+                agent.run(
+                    message_history=paused.all_messages(),
+                    deferred_tool_results=DeferredToolResults(approvals={'call_req': ToolApproved()}),
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live()
+            assert snap.call_id == 'call_req'
+            assert snap.tool_name == 'restricted'
+            assert calls.background(snap) is True
+            await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            release.set()
+            resumed = await asyncio.wait_for(resumed_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert resumed.output == 'done'
+        assert runs == 1
+        [delivered] = _results(resumed.all_messages())
+        assert delivered.tool_call_id == 'call_req'
+        assert delivered.content == 'approved-value'
+        assert calls.live() == ()

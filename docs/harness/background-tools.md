@@ -169,6 +169,7 @@ for call in calls.live():
 `calls.live()` returns a [`RunningCall`][pydantic_ai_harness.background_tools.RunningCall] snapshot
 (`call_id`, `tool_name`, `backgrounded`, `run_id`) for each running eligible foreground call and
 each call moved to the background that has not finished yet; pass `conversation_id=...` to filter by conversation.
+A call is listed once its approval checks and `before_tool_execute` hooks have passed and the tool is about to run.
 Each tracked call gets an opaque `invocation` identity on `RunningCall` and `BackgroundCallCompletion`, so concurrent
 runs and repeated call IDs within one run stay isolated, and `calls.background(call)` and `calls.cancel(call)` reject
 foreign handles and superseded invocations. `calls.background(call)` returns `True` only on the first accepted

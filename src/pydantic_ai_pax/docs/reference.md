@@ -3465,9 +3465,11 @@ you cancel waits for your next prompt.
   conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
   backgrounds them directly; when a single tool call qualifies, it backgrounds
   that call directly; when multiple eligible tasks or tool calls are running,
-  Ctrl+B opens a picker to move one or all of them. The foreground-tool hint
-  appears once a call has been visible for 1.5 seconds so fast calls do not
-  flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
+  its approval checks and `before_tool_execute` hooks have passed and the tool is
+  about to run, so pending approvals are never shown or backgrounded. The
+  foreground-tool hint appears once a call has been visible for 1.5 seconds so
+  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
   tool call is detached when the turn finishes, tools that rely on run-scoped
   resources (such as an MCP session entered only for that turn, a per-run
   toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn

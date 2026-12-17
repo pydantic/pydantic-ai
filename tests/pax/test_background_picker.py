@@ -21,7 +21,7 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, Hooks
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -1964,3 +1964,122 @@ async def test_ctrl_b_detached_call_on_run_entered_toolset_delivers_failure_afte
     assert bg_part.outcome == 'failed'
     assert bg_part.content == 'Tool failed with RuntimeError.'
     assert shell.tasks.waiting(cid) is False
+
+
+async def test_pax_tasks_hides_hint_and_candidates_while_before_tool_execute_awaits() -> None:
+    """Pax `Tasks.rows()` / `background_candidates()` / `promote()` ignore calls still in `before_tool_execute`."""
+    # Case 1: hook awaits longer than `TOOL_HINT_DELAY`, then allows execution -> hint and candidate appear only after.
+    calls = RunningCalls()
+    now = 0.0
+    ui, _ = tasks_with(calls, clock=lambda: now)
+    hook_entered = asyncio.Event()
+    hook_release = asyncio.Event()
+    tool_started = asyncio.Event()
+    tool_release = asyncio.Event()
+
+    class _AllowGate(AbstractCapability[None]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, object],
+        ) -> dict[str, object]:
+            hook_entered.set()
+            await hook_release.wait()
+            return args
+
+    def model_allow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(
+            isinstance(part, ToolReturnPart) for msg in messages if isinstance(msg, ModelRequest) for part in msg.parts
+        ):
+            return ModelResponse(parts=[TextPart(content='done')])
+        return ModelResponse(parts=[ToolCallPart(tool_name='guarded_tool', args='{}', tool_call_id='c_pax_allow')])
+
+    agent = Agent(
+        FunctionModel(model_allow),
+        deps_type=type(None),
+        capabilities=[_AllowGate(), BackgroundTools(tools=[], model_facing=False, calls=calls)],
+    )
+
+    @agent.tool_plain
+    async def guarded_tool() -> str:
+        tool_started.set()
+        await tool_release.wait()
+        return 'ok'
+
+    run_task = asyncio.create_task(agent.run('go', conversation_id='root'))
+    await asyncio.wait_for(hook_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    # Even past `TOOL_HINT_DELAY`, no hint or candidate appears while `before_tool_execute` awaits.
+    assert ui.rows('⠋') == ()
+    now = TOOL_HINT_DELAY + 1.0
+    assert ui.rows('⠋') == ()
+    assert ui.background_candidates() == ()
+    assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+    hook_release.set()
+    await asyncio.wait_for(tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    assert [candidate.name for candidate in ui.background_candidates()] == ['guarded_tool']
+    # Hint timer begins once the tool body is actually running.
+    now = 10.0
+    assert ui.rows('⠋') == ()
+    now = 10.0 + TOOL_HINT_DELAY
+    hint_rows = ui.rows('⠋')
+    assert len(hint_rows) == 1 and 'Ctrl+B' in hint_rows[0]
+    assert ui.promote() == 'Moved `guarded_tool` to background.'
+
+    tool_release.set()
+    result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+    assert result.output == 'done'
+    assert ui.rows('⠋') == ()
+    assert ui.background_candidates() == ()
+
+    # Case 2: hook awaits then raises `ApprovalRequired` -> never shown, defers cleanly.
+    calls2 = RunningCalls()
+    now2 = 0.0
+    ui2, _ = tasks_with(calls2, clock=lambda: now2)
+    hook_entered2 = asyncio.Event()
+    hook_release2 = asyncio.Event()
+
+    class _DeferGate(AbstractCapability[None]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, object],
+        ) -> dict[str, object]:
+            hook_entered2.set()
+            await hook_release2.wait()
+            raise ApprovalRequired()
+
+    def model_defer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool_name='needs_approval', args='{}', tool_call_id='c_pax_app')])
+
+    agent2 = Agent(
+        FunctionModel(model_defer),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[_DeferGate(), BackgroundTools(tools=[], model_facing=False, calls=calls2)],
+    )
+
+    @agent2.tool_plain
+    async def needs_approval() -> str:
+        return 'unreachable'  # pragma: no cover
+
+    run_task2 = asyncio.create_task(agent2.run('go', conversation_id='root'))
+    await asyncio.wait_for(hook_entered2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    assert ui2.rows('⠋') == ()
+    now2 = TOOL_HINT_DELAY + 1.0
+    assert ui2.rows('⠋') == ()
+    assert ui2.background_candidates() == ()
+    assert ui2.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+    hook_release2.set()
+    result2 = await asyncio.wait_for(run_task2, timeout=READINESS_WAIT_TIMEOUT)
+    assert isinstance(result2.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in result2.output.approvals] == ['c_pax_app']
+    assert ui2.rows('⠋') == ()
+    assert ui2.background_candidates() == ()
