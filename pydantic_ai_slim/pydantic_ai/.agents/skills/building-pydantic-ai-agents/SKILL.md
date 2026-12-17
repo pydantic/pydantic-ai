@@ -248,6 +248,8 @@ from pydantic_ai import Agent
 agent = Agent.from_file('agent.yaml')
 ```
 
+A spec has the authority of the code that loads it. For a spec that came from someone else, pass `authority='user'` or `authority='none'` to `Agent.from_file` / `Agent.from_spec` (or `spec_authority=` with `spec=` on `run()` and `override()`): its instructions, and its capabilities' instructions, then reach the model as framed data at that authority instead of in the application's voice. This is best-effort and refuses only a spec that names `Instrumentation` (`UserError`) and does not yet refuse a spec's side effects, so keep checking its capabilities and their arguments.
+
 To configure the model's provider, such as an OpenAI-compatible service's `base_url`, `model` can be `{name: 'openai-chat:<model>', provider: {OpenAICompatible: {...}}}`; the provider is a class-style name (`OpenAICompatible`, `Azure`) or a provider name (`azure`, `gateway/openai`), and secret arguments like `api_key` only take an environment variable reference, `{env: VAR_NAME}`.
 
 A spec names a capability by bare class name; only the built-ins resolve by default. For others, pass

@@ -110,6 +110,27 @@ A spec has the same authority as the code that builds the agent. It chooses the 
 
 Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`), and the `provider` of a [model spec](#models-with-a-configured-provider) (such as its `base_url`, and the environment variables its `{env: ...}` arguments name), against what that user may use before passing it to `Agent.from_spec`.
 
+#### Loading a spec below operator authority
+
+`Agent.from_file` and `Agent.from_spec` take an `authority=` argument that says where the spec came from, as an [`Authority`][pydantic_ai.messages.Authority]. It defaults to `'operator'`, which leaves everything above as it is. A spec's file can't set it: only the code that loads the spec does. It doesn't replace the checks above, so an uploaded spec is still checked before it's loaded:
+
+```python {title="spec_authority.py" test="skip - loads uploaded_agent.yaml from disk"}
+from pydantic_ai import Agent, AgentSpec
+
+
+def check_spec(spec: AgentSpec) -> None:
+    """Your application's checks, as above: each capability and its arguments, and the model's provider."""
+
+
+spec = AgentSpec.from_file('uploaded_agent.yaml')
+check_spec(spec)
+agent = Agent.from_spec(spec, authority='none')
+```
+
+Below `'operator'`, the text a spec supplies is capped at that authority, the way [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] caps a capability: the spec's `instructions` and the instructions of its capabilities reach the model as [framed data](capabilities/custom.md#lowered-instructions) at that authority (as the user's own words at `'user'`, with no authority at `'none'`), never in the application's voice. A [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] the spec names gets the same cap on its files' [authority][pydantic_ai.capabilities.LocalWorkspace.authority], and on any `path_authority` it sets. A [template string](#template-strings) in such text is sent as written, never rendered against your dependencies, so `{{name}}` reaches the model as `{{name}}`. Instructions you pass as an argument to `from_spec` or `from_file` stay yours. The same goes for a spec passed to `run()`, `iter()` and the other run methods, or to `override()`, with `spec_authority=`, as in `agent.run('Hi', spec=spec, spec_authority='none')`.
+
+This is a best-effort limit on what the model treats as instructions, not a security boundary. The one capability it refuses is [`Instrumentation`][pydantic_ai.capabilities.Instrumentation]: a spec below `'operator'` that names it raises [`UserError`][pydantic_ai.exceptions.UserError], because it could override the application's `include_content=False` and export prompt content, so configure instrumentation in the application. It refuses nothing else a spec asks for: the spec's capabilities, tool definitions and arguments (an `MCP` `url`, a `LocalWorkspace` directory), `model_settings`, `output_schema` and `description` are built as before, and the text of a tool definition still reaches the model as written. Refusing a below-operator spec's host side effects and endpoints to non-public addresses, by default and with a policy you can widen, is coming in a follow-up; until then, keep checking each entry as described above.
+
 ## Template strings
 
 [`TemplateStr`][pydantic_ai.template.TemplateStr] provides Handlebars-style templates (`{{variable}}`) that are rendered against the agent's [dependencies](dependencies.md) at runtime. In spec files, strings containing `{{` are automatically converted to template strings:
