@@ -2236,9 +2236,12 @@ With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
 
 When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
-`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
-rather than run it here, where the agent's commands don't. A workspace that only a capability function
-returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+`SSHWorkspace` or `DaytonaSandbox`, a `!` line runs there. Pax asks the agent for the workspace its next run
+would continue in, from the conversation and the agent's capabilities, calling its capability functions but
+none of a run's hooks. A line never creates an environment: a sandbox that your first prompt sets up refuses
+`!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
+of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
+capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
 another workspace capability is registered after the function.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines

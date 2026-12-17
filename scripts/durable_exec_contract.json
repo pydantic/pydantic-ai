@@ -443,6 +443,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::_validating_function_schema"
       ]
     },
+    "FunctionSchema.without_rejected_computed_fields": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::without_rejected_computed_fields"
+      ]
+    },
     "extract_return_schema_type": {
       "engines": [
         "durable_exec"
