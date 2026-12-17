@@ -232,7 +232,7 @@ class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
     audit: Workspace
 
     async def exists(self, path: str) -> bool:
-        # The same name looked up in another workspace first: that path is not the call's.
+        # The same name looked up in another workspace first: the call sends two paths, so its span records neither.
         await self.audit.exists(path)
         return await self.wrapped.exists(path)
 
@@ -243,7 +243,8 @@ class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
 async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Path, instrumented: Instrumented) -> None:
     """An `async def` override a mixin brings in is traced too.
 
-    A command or path the span can't read without changing the call, an iterator or a default argument, records none.
+    A command the span can't read without using it up, an iterator, records none. A path is the one the backend got,
+    so a default argument's is recorded.
     """
     (tmp_path / 'status').write_text('ok')
     instrumentation, exporter = instrumented(True)
@@ -266,8 +267,47 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
         [
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
             {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 0},
-            {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/status'},
-            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2},
+            {'name': 'workspace exists', 'status': 'UNSET'},
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2, 'file.path': '<root>/status'},
+        ]
+    )
+
+
+class _MappedWorkspace(WrapperWorkspace):
+    """Maps `a/` to `b/` in `resolve`, the policy hook a wrapper can override."""
+
+    async def resolve(self, path: str, *, base: str | None = None) -> str:
+        return (await super().resolve(path, base=base)).replace('/a/', '/b/')
+
+    async def read_bytes(self, path: str) -> bytes:
+        # A `realpath` on the way is its own operation: its path is not the read's.
+        await self.realpath(f'a/../{path}')
+        return await super().read_bytes(path)
+
+
+async def test_file_path_is_the_path_the_backend_got(tmp_path: Path, instrumented: Instrumented) -> None:
+    """`file.path` is the path the backend was asked for, after a `resolve` override, relative or absolute."""
+    for name in ('a', 'b'):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'f.txt').write_text(name)
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['read']), capabilities=[instrumentation])
+    contents: list[bytes] = []
+
+    @agent.tool
+    async def read(ctx: RunContext[object]) -> str:
+        contents.extend(
+            [await ctx.workspace.read_bytes('a/f.txt'), await ctx.workspace.read_bytes(f'{tmp_path}/a/f.txt')]
+        )
+        return 'read'
+
+    await agent.run('go', workspace=_MappedWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    assert contents == [b'b', b'b']
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 1, 'file.path': '<root>/b/f.txt'},
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 1, 'file.path': '<root>/b/f.txt'},
         ]
     )
 
@@ -402,7 +442,6 @@ async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, 
             {
                 'name': 'workspace write_bytes',
                 'status': 'ERROR',
-                'file.path': '<root>/notes.txt',
                 'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceReadOnlyError',
             },
             {
