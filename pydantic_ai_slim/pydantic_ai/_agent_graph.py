@@ -144,6 +144,7 @@ from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
+    unloaded_reveals,
 )
 from ._durable_replay import in_replay_scope, replaying
 from ._genai_prices import best_effort_price, fill_response_cost
@@ -170,6 +171,7 @@ from ._run_context import (
 from ._telemetry import current_run_span
 from ._token_estimate import estimate_token_count
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from ._usage_reservations import RequestReservation
 from .conversation import Conversation
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
@@ -1843,6 +1845,11 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     See `RunContext._run_state`.
     """
+
+    capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = dataclasses.field(
+        default_factory=lambda: {}, repr=False
+    )
+    """What binding and `for_run` replaced each configured capability with, for the agent run span."""
 
     output_submissions: dict[str, _output.OutputSubmission] = dataclasses.field(
         default_factory=dict[str, _output.OutputSubmission], repr=False
@@ -3768,6 +3775,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The native tool factories this request step resolved for its model, and what each resolved to."""
     _serving_model: models.Model | None = field(default=None, init=False, repr=False)
     """The model the latest attempt was sent to, with the capabilities' model wrappers."""
+    _request_reservation: RequestReservation | None = field(default=None, init=False, repr=False)
+    """The request this step reserved against the run's `RunUsage` while it's in flight, see `_usage_reservations`."""
     _serving_attempt: int = field(default=1, init=False, repr=False)
     """Which attempt at the request step the latest attempt is, as `ModelRequestContext.attempt` counts it."""
     _serving_model_id: str | None = field(default=None, init=False, repr=False)
@@ -3842,6 +3851,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         except BaseException:
             _drop_unanswered_request_scoped_prompts(ctx.state)
             raise
+        finally:
+            self._release_request()
 
     @asynccontextmanager
     async def stream(
@@ -3860,6 +3871,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # answers the request, so this only drops anything when the step never got a response.
             _drop_unanswered_request_scoped_prompts(ctx.state)
             raise
+        finally:
+            self._release_request()
 
     @asynccontextmanager
     async def _stream(  # noqa: C901
@@ -4310,6 +4323,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # The agent acted on what was streamed before the interruption, so the step counts;
             # a stream that failed before producing anything doesn't.
             _usage_attribution.record_request(ctx.state.usage)
+            self._release_request()
         ctx.state.appended_messages.append(ctx.state.message_history, recorded)
 
     def _commit_primed_stream(
@@ -4989,9 +5003,19 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self.last_request_context = request_context
         # At the start of the step, before `wrap_model_request`: a step a wrapper answers from a
         # cache still counts in `usage.requests`, so it must not get past `request_limit` either.
-        ctx.deps.usage_limits.check_before_request(ctx.state.usage)
+        self._reserve_request(ctx)
         _warn_near_default_request_limit(ctx.deps, ctx.state.usage)
         return request_context, run_context
+
+    def _reserve_request(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]) -> None:
+        """Check the step's request against the limits, counting those other runs sharing the usage have in flight, and reserve it."""
+        if self._request_reservation is None:
+            self._request_reservation = RequestReservation(ctx.state.usage)
+        self._request_reservation.reserve(ctx.deps.usage_limits)
+
+    def _release_request(self) -> None:
+        if self._request_reservation is not None:
+            self._request_reservation.release()
 
     async def _resolve_step_instructions(
         self,
@@ -5106,7 +5130,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # run was given is the one without it.
         ctx.state.appended_messages.start(ctx.state.message_history)
         # At the start of the step, before `wrap_model_request`, as in `_prepare_request`.
-        ctx.deps.usage_limits.check_before_request(ctx.state.usage)
+        self._reserve_request(ctx)
         _warn_near_default_request_limit(ctx.deps, ctx.state.usage)
         return request_context, run_context
 
@@ -5777,7 +5801,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         usage.incr(counted_usage)  # usage-attribution: a deepcopy, to check a limit before the request
         ctx.deps.usage_limits.check_per_request_input_tokens(counted_usage.input_tokens)
         # The step-start check in `_prepare_request` ran before this request's tokens were counted.
-        ctx.deps.usage_limits.check_before_request(usage)
+        assert self._request_reservation is not None
+        self._request_reservation.check(ctx.deps.usage_limits, usage)
 
     async def _compact_attempt(
         self,
@@ -6341,6 +6366,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         response.model_id = response.model_id or self._serving_model_id
         response.workspace_ref = ctx.deps.workspace_ref
         _usage_attribution.record_request(ctx.state.usage)
+        # With no `await` since the count, so no other run sees the request both reserved and counted.
+        self._release_request()
         if record_usage:
             ModelRequestNode._record_response_usage(ctx, response, described=described)
             ModelRequestNode._enforce_usage_limits(ctx, [response])
@@ -7348,6 +7375,7 @@ def build_run_context(
         _in_flight=ctx.deps.in_flight,
         _durable_operations=ctx.deps.durable_operations,
         _run_capabilities_by_id=ctx.deps.run_capabilities_by_id,
+        _capability_resolutions=ctx.deps.capability_resolutions,
         _event_stream_buffer=ctx.state.event_stream_buffer,
         _pending_immediate_dispatches=ctx.deps.pending_immediate_dispatches,
         _event_stream_replacements=ctx.deps.event_stream_replacements,
@@ -7609,6 +7637,23 @@ def _revealed_tool_names(
     return {name for name in discovered if name in owner_by_name and owner_by_name[name] not in inactive_capability_ids}
 
 
+def _announced_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
+    """Tool names announced by a `ToolAvailabilityDeltaPart` in the post-compaction window.
+
+    Leaves out the reveals a capability's unload has ended, as `parse_discovered_tools` does.
+    """
+    window = _messages.post_compaction_window(messages)
+    ended = unloaded_reveals(window)
+    return {
+        name
+        for message in window
+        if isinstance(message, _messages.ModelRequest)
+        for part in message.parts
+        if isinstance(part, _messages.ToolAvailabilityDeltaPart) and id(part) not in ended
+        for name in part.tools_added
+    }
+
+
 def _record_tool_population_changes(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     parameters: models.ModelRequestParameters,
@@ -7656,10 +7701,11 @@ def _record_tool_population_changes(
     without a delta.
     """
     immediate = [tool.name for tool in parameters.function_tools if not tool.defer_loading]
-    discovered = parse_discovered_tools(messages)
     established = ctx.deps.established_tool_names
     if established is None:
-        established = ctx.deps.established_tool_names = {name for name in immediate if name not in discovered}
+        # Only a delta makes a newcomer: a tool search hit can also name a tool that was never deferred.
+        announced_before = _announced_tool_names(messages)
+        established = ctx.deps.established_tool_names = {name for name in immediate if name not in announced_before}
     if established.isdisjoint(immediate) and not parameters.output_tools and not parameters.native_tools:
         # Nothing plainly visible is declared — none yet, or every established tool has since left — so
         # there is no `tools` section to protect, and a request whose only tools are deferred is one
@@ -7669,6 +7715,7 @@ def _record_tool_population_changes(
     if not introduced:
         return parameters
 
+    discovered = parse_discovered_tools(messages)
     announced = [name for name in introduced if name not in discovered]
     if announced and requests:
         _record_tool_availability_delta(ctx, announced, messages, requests)

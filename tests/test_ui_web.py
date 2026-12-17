@@ -519,7 +519,7 @@ def test_chat_app_index_caching(isolated_ui_cache: None):
 
 
 async def test_post_chat_endpoint():
-    """Test the POST /api/chat endpoint."""
+    """Test the POST /api/chat endpoint, which leaves the served agent unnamed rather than naming it after a local. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
     agent = Agent(TestModel(custom_output_text='Hello from test!'))
     app = create_web_app(agent)
 
@@ -542,6 +542,8 @@ async def test_post_chat_endpoint():
         )
 
         assert response.status_code == 200
+
+    assert agent.name is None
 
 
 def _parse_sse_chunk_types(body: str) -> list[str]:
