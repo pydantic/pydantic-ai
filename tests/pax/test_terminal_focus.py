@@ -368,7 +368,11 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
 
 
 async def test_a_hidden_session_reports_its_unread_steering_in_the_terminal(tmp_path: Path) -> None:
-    """Steering a hidden session's run never read is reported on the terminal shown, naming the session."""
+    """Steering a hidden session's run never read is reported on the terminal shown, naming the session.
+
+    Not a VCR test: it checks in-process session and terminal state with a blocked fake agent, and makes no provider
+    request.
+    """
     started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
     desk = Desk(tmp_path)
     desk.agents = {'b': blocked('b', started, release, calls)}
