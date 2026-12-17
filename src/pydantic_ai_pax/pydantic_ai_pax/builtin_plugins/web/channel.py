@@ -6,8 +6,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from anyio import to_thread
+
 from pydantic_ai import AgentStreamEvent
 from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ModelMessage, UserContent, UserPromptPart
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -130,7 +133,7 @@ class SessionChannel:
         sessions = self.session.sessions
         return Snapshot(
             session=SessionInfo(
-                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.workspace)
+                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.directory)
             ),
             items=items,
             running=self.running,
@@ -156,7 +159,7 @@ class SessionChannel:
         status = self.session.status
         return StatusInfo(
             model=status.model,
-            activity=(status.subagent() or status).agent_activity if self.running else 'ready',
+            activity=(status.sub_agent() or status).agent_activity if self.running else 'ready',
             context_tokens=status.context_tokens,
             context_window=status.window,
             cost=None if status.cost is None else str(status.cost),
@@ -198,6 +201,9 @@ class SessionChannel:
             self._queue_sent = queue
             self.publish(QueueChanged(queue=queue))
 
+    def publish_snapshot(self) -> None:
+        self.service.hub.publish_session(self.snapshot(), session=self.id)
+
     def publish_status(self) -> None:
         self._status_sent = time.monotonic()
         self.publish(StatusChanged(status=self.status()))
@@ -233,7 +239,8 @@ class SessionChannel:
             self._show(ItemAdded(item=user_item(part, id=f'steer{self._steered}', image_ids=self._image_ids)))
 
     def _show(self, message: ItemMessage) -> None:
-        self._turn.apply(message)
+        if self.running:  # Only a turn's items are kept, for a browser that connects mid-turn.
+            self._turn.apply(message)
         self.publish(message)
 
     def run_started(self, prompt: str | Sequence[UserContent] | None, *, run_id: str | None = None) -> None:
@@ -262,7 +269,7 @@ class SessionChannel:
         self.publish(
             TurnEnded(
                 outcome=outcome,
-                error=None if error is None else str(error) or type(error).__name__,
+                error=None if error is None else redact_echoed_header_value(str(error)) or type(error).__name__,
                 usage=None if usage is None else usage_info(usage),
             )
         )
@@ -288,7 +295,7 @@ class SessionChannel:
 
     def command_ended(self, event: CommandEnd) -> None:
         if event.error is not None:
-            self.publish(Notice(text=str(event.error), level='error', command=event.text))
+            self.publish(Notice(text=redact_echoed_header_value(str(event.error)), level='error', command=event.text))
         elif event.output:
             command = event.text.split(maxsplit=1)[0]
             usage = (
@@ -310,23 +317,23 @@ class SessionChannel:
 
     # What the browser does.
 
-    def send(self, text: str, *, images: Sequence[BinaryContent] = ()) -> str | None:
+    async def send(self, text: str, *, images: Sequence[BinaryContent] = ()) -> str | None:
         """Enter a prompt or `/command` as if typed at the prompt, unless it is a bare command that declares a menu.
 
         That menu opens in the page instead of the terminal: the name of its command is returned, and
         nothing is entered. Otherwise the result is `None`. `images` go with a prompt, which may then be blank.
         """
         text = _entered(text, images=images)
-        if not images and (menu := self._menu(text)) is not None:
+        if not images and (menu := await self._menu(text)) is not None:
             return menu
         self.session.send_input(text, images=images)
         return None
 
-    def _menu(self, text: str) -> str | None:
-        """The command whose menu bare `text` opens in the page, if it is one."""
-        if is_command_input(text) and len(text.split()) == 1 and self.service.host.command_menu(text[1:]) is not None:
-            return text[1:]
-        return None
+    async def _menu(self, text: str) -> str | None:
+        """The command whose menu bare `text` opens in the page, if this session declares one; built off the loop."""
+        if not is_command_input(text) or len(text.split()) != 1:
+            return None
+        return text[1:] if await to_thread.run_sync(self.session.command_menu, text[1:]) is not None else None
 
     def steer(self, text: str) -> bool:
         """Send a prompt to the running turn now, as steering at the prompt does; `False` when nothing takes it.
@@ -335,10 +342,10 @@ class SessionChannel:
         """
         return self.session.steer(_entered(text))
 
-    def edit_queued(self, input_id: str, text: str) -> None:
+    async def edit_queued(self, input_id: str, text: str) -> None:
         """Rewrite a queued input in place, as Enter on a recalled queued prompt does."""
         text = _entered(text)
-        if self._menu(text) is not None:
+        if await self._menu(text) is not None:
             raise ValueError(f'{text} opens its menu in the page; send it instead of queueing it.')
         self.session.edit_queued(input_id, text)
 
@@ -385,8 +392,6 @@ class SessionChannel:
         except (ValueError, RuntimeError):
             await conversation.commit_messages(messages)
             raise
-        finally:
-            self.service.hub.publish_session(self.snapshot(), session=self.id)
 
     def switch(self, key: Switch, on: bool) -> None:
         """Flip a run switch as `/set` typed at the prompt does; a running turn keeps the tools it started with."""
@@ -405,7 +410,7 @@ class SessionChannel:
 
     async def files(self, query: str) -> list[CompletionInfo]:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
-        return await self.service.files.find(self.session.workspace, query)
+        return await self.service.files.find(self.session.directory, query)
 
     def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
         """Answer one of the session's open questions, or decline it with `None`."""

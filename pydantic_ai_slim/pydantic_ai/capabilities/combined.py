@@ -100,6 +100,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.id is not None:
             validate_instruction_id_segment(self.id, kind='Capability id')
+        # The children as configured, before flattening merged nested containers in. Flattening loses a
+        # `CombinedCapability` subclass the user configured as one, like Harness `Coder`, so the agent run span reads
+        # this to record it. Set once and carried unchanged by `_rebound`: the span maps each configured child to what
+        # binding and `for_run` replaced it with (see `_resolutions`), so nothing is rebuilt on the run path.
+        # An attribute rather than a dataclass field: engines that walk a task's inputs, like Prefect, descend into
+        # dataclass fields, and these configured instances never ran the hooks that set their per-run state.
+        self._configured: Sequence[AbstractCapability[AgentDepsT]] = list(self.capabilities)
         instruction_sources: list[AbstractCapability[AgentDepsT]] = []
         for capability in self.capabilities:
             if (
@@ -375,7 +382,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         is set on every child as well as on the container.
         """
         lowered = super().with_authority(authority)
-        return lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        children = [child.with_authority(authority) for child in self.capabilities]
+        result = lowered._rebound(children)
+        result._configured = _configured_view(self._configured, dict(zip(map(id, self.capabilities), children)))
+        return result
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> CombinedCapability[AgentDepsT]:
         new_caps = [capability._keep_authority(capability.for_agent(agent)) for capability in self.capabilities]
@@ -1293,6 +1303,25 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return accumulated if any_handled else None
 
 
+def _configured_view(
+    configured: Sequence[AbstractCapability[AgentDepsT]],
+    replaced: Mapping[int, AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`configured` with each flattened child swapped for its replacement in `replaced`, nested containers included.
+
+    A nested container's copy holds the replacements as its configured children, for the agent run span to read.
+    """
+    view: list[AbstractCapability[AgentDepsT]] = []
+    for capability in configured:
+        if isinstance(capability, CombinedCapability) and id(capability) not in replaced:
+            copied = replace_no_init(capability)
+            copied._configured = _configured_view(capability._configured, replaced)  # pyright: ignore[reportPrivateUsage]
+            view.append(copied)
+        else:
+            view.append(replaced.get(id(capability), capability))
+    return view
+
+
 def _take_decision(
     capability: AbstractCapability[AgentDepsT],
     pending: dict[int, list[AbstractCapability[AgentDepsT] | None]],
@@ -1517,11 +1546,12 @@ def _ctx_for_active_cap(
 async def _prepare_unloaded_capability_tools(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
 ) -> list[ToolDefinition]:
-    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+    """Run an unloaded deferred capability's `prepare_tools` over the tools listed before the load that claim it.
 
-    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
-    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
-    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    Its own toolsets aren't listed until it's active, so these are tools listed outside it whose `capability_id` is
+    the capability's. They're offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once
+    loaded: a tool it hides isn't offered and a description it rewrites is the one sent. It sees only those tools,
+    inactive: it governs the others only once it's loaded.
     """
     own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
     if own_position is None:

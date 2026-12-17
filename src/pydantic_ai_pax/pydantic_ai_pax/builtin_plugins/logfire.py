@@ -14,6 +14,7 @@ With `variables_key` naming one holding a Logfire API key, the same instance can
 loads the plugin again afterwards, so the next run uses it. Its first row runs the project setup in `logfire_setup`.
 """
 
+import asyncio
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -38,9 +39,12 @@ from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing, git_
 from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup, run_setup
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
+    LiveSession,
+    LiveSessions,
     PanelView,
     Plugin,
     PluginHost,
@@ -146,7 +150,10 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 
     def __init__(self, host: PluginHost[None], settings: LogfireSettings) -> None:
         super().__init__(host, settings)
-        self._unsubscribe: Callable[[], None] | None = None
+        self._unsubscribe: list[Callable[[], None]] = []
+        self._emails: dict[Path, str | None] = {}
+        """With `git-email`, each live session workspace's email, `None` until Git answers: repositories can differ."""
+        self._identifying: set[asyncio.Task[None]] = set()
         self._httpx_instrumentors: list[HTTPXClientInstrumentor | HTTPX2ClientInstrumentor] = []
         token, send_to_logfire = _destination(settings, host)
         self._sending = send_to_logfire is not False
@@ -198,7 +205,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         except BaseException:
             _shutdown(self.instance)
             raise
-        self._session_tracing = SessionTracing(instance=self.instance, session_id=lambda: self.host.session_id)
+        managed = load_managed_settings()
+        self._session_tracing = SessionTracing(
+            instance=self.instance,
+            session_id=lambda: self.host.session_id,
+            email=self._email,
+            attributes={} if managed is None else managed.span_attributes(),
+        )
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
 
@@ -239,7 +252,9 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
-        self._session_tracing.start(await _user_email(self.settings, workspace=self.host.workspace))
+        if self.settings.user_tag == 'git-email':
+            await self._identify(self.host.directory)
+        self._session_tracing.start()
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
             # Joined before instrumenting, so a session starting meanwhile doesn't instrument too.
@@ -249,12 +264,16 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 await to_thread.run_sync(self._instrument_httpx)
         # Subscribed even without `ui_events`, so handled errors are recorded and the root is bound as soon as
         # startup selects the conversation.
-        self._unsubscribe = telemetry.subscribe(
-            self._pax,
-            root=self._session_tracing.root,
-            include_content=self.settings.include_content,
-            ui_events=self.settings.ui_events,
+        self._unsubscribe.append(
+            telemetry.subscribe(
+                self._pax,
+                root=self._session_tracing.root,
+                include_content=self.settings.include_content,
+                ui_events=self.settings.ui_events,
+            )
         )
+        if self.host.live is not None:
+            self._unsubscribe.append(self.host.live.subscribe(partial(self._live_changed, self.host.live)))
         if self.settings.ui_events:
             model: JsonValue = None
             with suppress(KeyError):
@@ -270,7 +289,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         available = [
             instrumentor for instrumentor in instrumentors if not instrumentor.is_instrumented_by_opentelemetry
         ]
-        self.instance.instrument_httpx(capture_all=self.settings.include_content)
+        provider = self.instance.config.get_tracer_provider()
+        self.instance.instrument_httpx(
+            capture_all=self.settings.include_content,
+            tracer_provider=provider
+            if self.settings.include_content
+            else telemetry.ContentFreeTracerProvider(provider),
+        )
         self._httpx_instrumentors = [
             instrumentor for instrumentor in available if instrumentor.is_instrumented_by_opentelemetry
         ]
@@ -294,9 +319,39 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             if self.settings.ui_events:
                 self._pax.log('info', 'turn {outcome}', attributes={'outcome': event.outcome})
 
+    def _email(self) -> str | None:
+        """The email `user_tag` names for the current session: its workspace's Git email only with `git-email`."""
+        if self.settings.user_tag == 'git-email':
+            return self._emails.get(self.host.directory)
+        account = self.settings.account
+        if self.settings.user_tag == 'logfire-account' and account is not None and account.token == self.settings.token:
+            return account.email
+        return None
+
+    async def _identify(self, workspace: Path) -> None:
+        email = await git_email(cwd=workspace)
+        self._emails[workspace] = email
+        if email and self.host.live is not None:
+            live = [session for session in self.host.live.listing() if session.directory == workspace]
+            self._session_tracing.identify(_held(live), email)
+
+    def _live_changed(self, sessions: LiveSessions) -> None:
+        """End the roots of sessions that closed, and with `git-email` look up each new workspace's email."""
+        live = sessions.listing()
+        # The last session left: `on_session_end` ends its root with the reason.
+        if not live:
+            return
+        self._session_tracing.switch(_held(live))
+        if self.settings.user_tag != 'git-email':
+            return
+        for workspace in {session.directory for session in live} - self._emails.keys():
+            self._emails[workspace] = None
+            identifying = asyncio.get_running_loop().create_task(self._identify(workspace))
+            self._identifying.add(identifying)
+            identifying.add_done_callback(self._identifying.discard)
+
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
-        live = self.host.live.listing() if self.host.live is not None else []
-        self._session_tracing.switch({session.session_id for session in live if session.session_id is not None})
+        self._session_tracing.switch(_held(self.host.live.listing() if self.host.live is not None else []))
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         self._session_tracing.forget(event.conversation_id)
@@ -312,9 +367,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             if self._active_httpx:
                 with CancelScope(shield=True):
                     await to_thread.run_sync(self._active_httpx[-1]._instrument_httpx)
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
+        for unsubscribe in self._unsubscribe:
+            unsubscribe()
+        self._unsubscribe.clear()
+        for identifying in tuple(self._identifying):
+            identifying.cancel()
         agent_instrumentation.release(self.instrumentation.settings)
         self._session_tracing.end(event.reason)
         with CancelScope(shield=True):
@@ -323,14 +380,9 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 self.host.warn('Logfire shutdown timed out; some telemetry may not have been sent.')
 
 
-async def _user_email(settings: LogfireSettings, *, workspace: Path) -> str | None:
-    """The email `user_tag` names; Git is queried in `workspace` only when chosen."""
-    if settings.user_tag == 'git-email':
-        return await git_email(cwd=workspace)
-    account = settings.account
-    if settings.user_tag == 'logfire-account' and account is not None and account.token == settings.token:
-        return account.email
-    return None
+def _held(live: Sequence[LiveSession]) -> set[str]:
+    """The conversations `live` sessions hold."""
+    return {session.session_id for session in live if session.session_id is not None}
 
 
 NOT_SENDING = (
@@ -536,29 +588,28 @@ def _destination(
     """
     if config.token is None or config.send_to_logfire is False:
         return None, config.send_to_logfire
-    keys = load_keys()
-    if config.token.name not in keys:
-        host.warn(
-            f'Logfire is not sending telemetry: {config.token.name} is not in /keys. Save it there, then run '
-            '/plugins reload observability.'
-        )
+    problem = f'Logfire is not sending telemetry: {config.token.name} is not in /keys.'
+    if (token := _resolve_optional_key(config.token, host, problem)) is None:
         return None, False
-    return keys[config.token.name].get_secret_value(), config.send_to_logfire
+    return token, config.send_to_logfire
 
 
 def _variables_key(config: LogfireSettings, host: PluginHost[None]) -> str | None:
     """The API key to read managed variables with: the chosen `/keys` entry, else none, so the SDK reads `LOGFIRE_API_KEY`."""
     if config.variables_key is None:
         return None
-    keys = load_keys()
     name = config.variables_key.name
-    if name not in keys:
-        host.warn(
-            f'Logfire cannot read managed variables with {name}: it is not in /keys. Save it there, then run '
-            '/plugins reload observability.'
-        )
+    return _resolve_optional_key(
+        config.variables_key, host, f'Logfire cannot read managed variables with {name}: it is not in /keys.'
+    )
+
+
+def _resolve_optional_key(reference: KeyReference, host: PluginHost[None], problem: str) -> str | None:
+    """The `/keys` value `reference` names, or `None` after warning `problem` when it is not saved there."""
+    if (key := load_keys().get(reference.name)) is None:
+        host.warn(f'{problem} Save it there, then run /plugins reload observability.')
         return None
-    return keys[name].get_secret_value()
+    return key.get_secret_value()
 
 
 def _shutdown(instance: logfire.Logfire) -> bool:

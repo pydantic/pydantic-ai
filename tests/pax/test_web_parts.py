@@ -226,6 +226,24 @@ def test_tool_calls_results_shell_output_and_diffs() -> None:
     assert translate(edit_request) == []
 
 
+def test_a_write_diff_follows_its_root_dir() -> None:
+    """One call writing the same relative path under two roots shows each root's diff.
+
+    Not a VCR test: event translation is in-process with no model request.
+    """
+    translate = EventTranslator().translate
+    for root in ('/a', '/b'):
+        request = FileChangeRequestedEvent(
+            tool_call_id='w', path='n.py', root_dir=root, operation='write', diff=f'+{root}', truncated=False
+        )
+        assert translate(request) == []
+    for root in ('/a', '/b'):
+        assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir=root, content_hash='h')) == [
+            DiffAdded(id='w', diff=Diff(path='n.py', diff=f'+{root}'))
+        ]
+    assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir='/c', content_hash='h')) == []
+
+
 def test_a_run_code_cell_streams_with_its_sandbox_calls() -> None:
     """Code mode runs a cell's calls while the model still writes it, so the cell shows from its first token."""
     translate = EventTranslator().translate
@@ -380,8 +398,17 @@ def test_history_items() -> None:
     freed = weakref.ref(image)
     del image, image_only, listed
     assert freed() is None, 'not kept alive by its ID'
-    note = MontyCell(code='x = 1', returned='{}').note()
-    assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
+    cell = MontyCell(code='x = 1', returned='{}').part()
+    assert [item.text for item in history_items([ModelRequest(parts=[cell, UserPromptPart('what is x?')])])] == [
+        'what is x?'
+    ], 'the Monty panel shows the cell'
+    typed = 'Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in: x'
+    assert (
+        history_items([ModelRequest(parts=[UserPromptPart([typed, BinaryContent(b'png', media_type='image/png')])])])[
+            0
+        ].text
+        == f'{typed}\n[image]'
+    )
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
 
 
@@ -391,7 +418,6 @@ def test_shell_output_is_a_history_item() -> None:
         [
             ModelRequest(
                 parts=[
-                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
                     ShellOutputPart(
                         command='git status',
                         exit_code=1,
@@ -403,11 +429,10 @@ def test_shell_output_is_a_history_item() -> None:
         ]
     )
     assert [(item.kind, item.name, item.text) for item in items] == [
-        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
         ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
     ]
-    assert json.loads(items[1].args) == {'command': 'git status'}
-    assert items[1].exit_code == 1
+    assert json.loads(items[0].args) == {'command': 'git status'}
+    assert items[0].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:
@@ -799,6 +824,24 @@ async def test_forks_that_failed_or_were_cancelled() -> None:
     ]
 
 
+async def test_a_failed_command_shows_a_rejected_header_value_redacted() -> None:
+    """The browser's notice for a failed command hides a rejected header value, as the terminal's line does.
+
+    Not a VCR test: it fires `on_command_end` on a local web plugin and makes no model request.
+    """
+    host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
+    plugin = WebPlugin.from_host(host)
+    error = RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+    with plugin.service.hub.subscribe() as client:
+        await plugin.on_command_end(CommandEnd(text='/mcp tools web', error=error))
+        messages = [WIRE.validate_json(client.queue.get_nowait()) for _ in range(client.queue.qsize())]
+    assert [message for message in messages if isinstance(message, Notice)] == [
+        Notice(
+            text="Client failed to connect: Illegal header value '[redacted]'", level='error', command='/mcp tools web'
+        )
+    ]
+
+
 def test_the_browser_status_shows_the_known_window_before_a_request_measures_one() -> None:
     status = Status(context_tokens=0, model_window=200_000)
     host = PluginHost[None](
@@ -813,7 +856,7 @@ def test_the_browser_status_shows_the_known_window_before_a_request_measures_one
 def test_the_browser_activity_names_the_subagent_it_belongs_to() -> None:
     child = Status(agent='Explore [abcd1234]', activity='running: run_code')
     shown: list[Status] = [child]
-    status = Status(activity='running: delegate_task', subagent=lambda: shown[0] if shown else None)
+    status = Status(activity='running: delegate_task', sub_agent=lambda: shown[0] if shown else None)
     host = PluginHost[None](
         name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript(), status=status
     )
@@ -1122,7 +1165,7 @@ def test_web_flag_reads_a_private_token_file(
 
     def enter_worktree(*, name: str, headless: bool, store: object) -> Worktree:
         os.chdir(elsewhere)
-        return Worktree(path=elsewhere, branch='clai-x', head='0', created=False)
+        return Worktree(path=elsewhere, branch='pax-x', head='0', created=False)
 
     monkeypatch.setattr(cli, '_enter_worktree', enter_worktree)
     argv = ['pax', '--web', '--database', 'c.db', '--port', '4567', '--token-file', 'token', '--worktree', 'x']
@@ -1303,7 +1346,7 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                 assert (await snapshot()).status.model == 'test'
             # A session opened from the browser is built by `live.build`, here driven in-process.
             [main] = shells
-            opened_session = await main.process.live.new(workspace=tmp_path)
+            opened_session = await main.process.live.new(directory=tmp_path)
             assert len(shells) == 2 and shells[1].agent is agent
             opened_session.send_input('Shout hello')
             await answered.wait()
@@ -1555,5 +1598,5 @@ def test_dump_names_the_session_of_a_per_session_message() -> None:
     live = LiveChanged(sessions=[LiveEntry(id='c1', state='queued', busy=True, title=None, workspace='/w')])
     assert json.loads(dump(live)) == {
         'type': 'live',
-        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w'}],
+        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w', 'kept': False}],
     }

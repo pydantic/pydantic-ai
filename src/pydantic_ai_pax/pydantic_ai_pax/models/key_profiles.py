@@ -9,7 +9,6 @@ named `/keys` entry instead of the environment's.
 """
 
 import inspect
-import json
 import re
 from functools import partial
 from typing import Annotated, Protocol, TypeGuard
@@ -17,21 +16,23 @@ from urllib.parse import urlsplit
 
 from anyio import to_thread
 from prompt_toolkit import PromptSession
-from pydantic import BaseModel, Field, SecretStr, ValidationError
+from pydantic import Field, SecretStr
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.providers import Provider, infer_provider_class
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key
+from pydantic_ai_pax.config.credential_store import credentials_path
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
+from pydantic_ai_pax.models.connections import TokenConnection, load_connection, save_token_connection
 from pydantic_ai_pax.models.profiles import account, parse_model
+from pydantic_ai_pax.models.resolver import no_endpoint
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs
 
 
-class KeyConnection(BaseModel):
+class KeyConnection(TokenConnection):
     """A profile's key: a `/keys` reference, or a key typed at sign-in."""
 
     token: Annotated[SecretStr, Field(min_length=1)] | KeyReference
@@ -65,6 +66,7 @@ KEY_VARIABLES = {
     'litellm': (),  # LiteLLM reads the key of the provider it routes to.
     'heroku': ('HEROKU_INFERENCE_KEY',),
     'huggingface': ('HF_TOKEN',),
+    'openrouter-decisions': ('OPENROUTER_API_KEY',),
     'vercel': ('VERCEL_AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN'),
     'voyageai': ('VOYAGE_API_KEY',),
 }
@@ -142,14 +144,14 @@ async def _connect(*, provider: str, name: str, console: Console) -> bool:
         connection = await openrouter.prompt_connection(console=console)
         if connection is None:
             return False
-        await to_thread.run_sync(partial(openrouter.save_connection, connection, account=name))
+        await to_thread.run_sync(partial(save_token_connection, connection, account=name))
         return True
     from pydantic_ai_pax.models import compatible
 
     server = await compatible.prompt_connection(DEPRECATED_CONNECTIONS.get(provider, provider))
     if server is None:
         return False
-    await to_thread.run_sync(partial(compatible.save_connection, server, account=name))
+    await to_thread.run_sync(partial(save_token_connection, server, account=name))
     return True
 
 
@@ -174,12 +176,7 @@ async def _save_token(*, provider: str, name: str, token: SecretStr | KeyReferen
     connection = KeyConnection(token=token)
     # Build it now, so a provider that also needs an endpoint or region fails here, not on the next turn.
     await to_thread.run_sync(partial(_checked_provider, provider=provider, name=name, token=connection.token))
-    value = connection.model_dump(mode='json')
-    if isinstance(connection.token, SecretStr):
-        value['token'] = connection.token.get_secret_value()
-    await to_thread.run_sync(
-        partial(save_key_connection, account=name, token=connection.token, value=json.dumps(value))
-    )
+    await to_thread.run_sync(partial(save_token_connection, connection, account=name))
     return True
 
 
@@ -197,15 +194,12 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     if key is not None:
         provider = build_provider(ref.provider, key=key, base_url=base_url)
         return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
-    raw = load_codex_credentials(account=ref.account)
-    if raw is None:
+    invalid = f'Stored {ref.account} credentials are invalid. Run /login {ref.account}.'
+    connection = load_connection(KeyConnection, account=ref.account, invalid=invalid)
+    if connection is None:
         if ref.profile is None and ref.provider in hosted.ENDPOINTS:
             return hosted.model(name, provider_factory=partial(build_provider, base_url=base_url))
         raise UserError(f'{ref.account} is not connected. Run /login {ref.account}.')
-    try:
-        connection = KeyConnection.model_validate_json(raw)
-    except ValidationError:
-        raise UserError(f'Stored {ref.account} credentials are invalid. Run /login {ref.account}.') from None
     provider = build_provider(ref.provider, key=resolve_key(token=connection.token), base_url=base_url)
     return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
 
@@ -274,11 +268,6 @@ def key_variables(provider: str) -> tuple[str, ...]:
     return KEY_VARIABLES.get(provider, (f'{provider.upper().replace("-", "_")}_API_KEY',))
 
 
-def no_api_key(provider: str) -> UserError:
-    """The error for an `api_key` saved for a provider that takes its key some other way."""
-    return UserError(f'{provider} takes no API key from /model settings. Reset api_key in /model settings.')
-
-
 def _grpc_host(base_url: str) -> str:
     """The `host:port` of an `https://` URL, for xAI's `api_host`, as its SDK connects over gRPC with TLS."""
     url = urlsplit(base_url)
@@ -291,11 +280,6 @@ def _grpc_host(base_url: str) -> str:
 
 def _url_argument(provider: str) -> str:
     return URL_ARGUMENTS.get(provider, 'base_url')
-
-
-def no_endpoint(provider: str) -> UserError:
-    """The error for a `base_url` saved for a provider, or a chain, that cannot take one."""
-    return UserError(f'{provider} has no endpoint to override. Reset base_url in /model settings.')
 
 
 def _no_profiles(provider: str) -> UserError:

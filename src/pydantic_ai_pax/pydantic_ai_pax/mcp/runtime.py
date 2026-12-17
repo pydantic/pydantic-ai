@@ -3,15 +3,18 @@
 Enabled servers are offered to every run, by default as the on-demand capability `mcp_NAME`: the model
 sees one catalog line until it loads it, and only then does a run connect the server and list its tools.
 A server with `"defer_loading": false` is eager instead: the first prompt (or `/mcp start`) connects it.
+A server has the `authority` it sets, capped by where it is configured: a project file's servers never have more than
+the session's folder trust gives the folder, so in an untrusted folder the capability is `'none'`, eager or on demand
+(see `MCPServers.authority`).
 A connected server holds the connection open between prompts, which the dashboard reports as `running`.
-A server that fails to connect is marked `error` and left out, so it cannot fail the prompt.
+A server that fails to connect is marked `error` and cannot fail the prompt: an eager one is left out, an
+on-demand one keeps its catalog line, so the catalog stays the same for the conversation.
 `stop` releases the connection and disables the server.
 
 An OAuth server connects with its stored sign-in only; `/mcp auth NAME` is the one place that opens the browser.
 Signed out, it is marked `error` with that hint instead of holding the prompt up for a sign-in.
 """
 
-import textwrap
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
@@ -25,6 +28,8 @@ from anyio import to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.messages import Authority
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai_pax.mcp.settings import (
     RemoteServer,
@@ -35,7 +40,7 @@ from pydantic_ai_pax.mcp.settings import (
     missing,
     resolve,
 )
-from pydantic_ai_pax.mcp.store import MCPStore
+from pydantic_ai_pax.mcp.store import MCPStore, project_root
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
 
@@ -44,9 +49,6 @@ if TYPE_CHECKING:
 
 Source = Literal['user', 'plugin', 'project']
 State = Literal['running', 'ready', 'stopped', 'error']
-
-ABOUT_LIMIT = 200
-"""The most characters of a server's own instructions an on-demand catalog line shows."""
 
 
 def capability_id(name: str) -> str:
@@ -80,21 +82,29 @@ class _Connection:
     started: float | None = None
     error: str | None = None
     tools: tuple[str, ...] = field(default_factory=tuple[str, ...])
-    about: str | None = None
-    """What the server said about itself when it last connected, for an on-demand catalog line."""
+
+
+_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
 
 
 def _shape(server: Server) -> Server:
-    """The configuration a connection depends on; `enabled`, `defer_loading`, and `description` keep it."""
-    return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None})
+    """The configuration a connection depends on; `enabled`, `defer_loading`, `description` and `authority` keep it."""
+    return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None, 'authority': None})
 
 
 class MCPServers:
     """Merge the configured sources and own every held connection."""
 
-    def __init__(self, store: MCPStore, plugin_servers: Servers | None = None) -> None:
-        """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations."""
+    def __init__(
+        self, store: MCPStore, plugin_servers: Servers | None = None, *, notify: Callable[[str], None] | None = None
+    ) -> None:
+        """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations.
+
+        `notify` is told when a server's `authority` setting is capped by where it is configured.
+        """
         self.store = store
+        self._notify = notify
+        self._capped: set[tuple[tuple[Source, Path | None, str], Authority | None, Authority]] = set()
         self._plugin_servers = plugin_servers or {}
         self._overrides: dict[tuple[Source, Path | None, str], bool] = {}
         """Session-only enable state for servers whose file `/mcp` does not write."""
@@ -156,10 +166,8 @@ class MCPServers:
         return connection.tools if connection is not None else ()
 
     def description(self, entry: ServerEntry) -> str:
-        """The catalog line: the configured one, else what the server said about itself, else its name."""
-        connection = self._connections.get(entry.name)
-        about = connection.about if connection is not None else None
-        return entry.server.description or about or f'Tools from the {entry.name} MCP server.'
+        """The catalog line: the configured one, else its name; never the server's own text, which is untrusted."""
+        return entry.server.description or f'Tools from the {entry.name} MCP server.'
 
     async def start(self, name: str) -> str:
         """Enable the server and hold a connection open."""
@@ -182,6 +190,7 @@ class MCPServers:
             connection.error = signed_out
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
+        await self._rotate_log(name, connection)
         stack = AsyncExitStack()
         try:
             await stack.enter_async_context(connection.toolset)
@@ -189,12 +198,13 @@ class MCPServers:
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
             required = _sign_in_required(exc)
-            connection.error = str(required) if required else f'{type(exc).__name__}: {exc}'
+            connection.error = (
+                str(required) if required else f'{type(exc).__name__}: {redact_echoed_header_value(str(exc))}'
+            )
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
         connection.stack, connection.started, connection.error = stack, time.monotonic(), None
         connection.tools = tuple(f'{name}_{tool.name}' for tool in listed)
-        connection.about = _about(connection.toolset)
         await to_thread.run_sync(self.log, name, f'started with {len(listed)} tools')
         return None
 
@@ -224,6 +234,7 @@ class MCPServers:
             raise ValueError(reason)
         await self.disconnect(name)
         self.store.delete(name)
+        await to_thread.run_sync(self.store.forget_log, name)
         await to_thread.run_sync(TokenStore(name).forget)
 
     async def sync(self) -> None:
@@ -235,16 +246,66 @@ class MCPServers:
                 del self._connections[name]
 
     async def close(self) -> None:
-        """Release every held connection."""
+        """Release every held connection, then raise the first failure."""
+        failure: Exception | None = None
         for name in list(self._connections):
-            await self._release(name)
+            try:
+                await self._release(name)
+            except Exception as exc:  # noqa: BLE001 -- one server failing to stop must not keep the rest open.
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    async def ceiling(self, entry: ServerEntry) -> Authority:
+        """The most authority the file that configures the server allows.
+
+        Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
+        capped at the authority the session gives its folder's files (`workspace_authority`), which folder trust sets,
+        as for the instruction files Pax reads from the folder and the folders above it, and at `'none'` if the folder
+        no longer resolves to the session's, say after it was replaced by a symlink. A file found in a folder above
+        the session's that has a trust decision of its own, outside a Git repository, is also capped at that
+        folder's (`scope_authority`). Accepting the file with `/mcp trust` lets its servers run; it doesn't raise the
+        ceiling.
+        """
+        if entry.source != 'project' or entry.path is None:
+            return 'operator'
+        # Imported here: `runtime.session` reaches this package through `runtime.workspace_trust`.
+        from pydantic_ai_pax.runtime.session import scope_authority, workspace_authority
+
+        workspace = await to_thread.run_sync(self.store.workspace.resolve)
+        # The folder that held the file when it was found, which must still be the session's folder or one above it.
+        # A folder that no longer is (one redirected since) gives the file nothing, never a shared ancestor's trust.
+        owner = project_root(entry.path)
+        if owner != workspace and owner not in workspace.parents:
+            return 'none'
+        return min(await workspace_authority(workspace), await scope_authority(owner), key=_RANK.__getitem__)
+
+    async def authority(self, entry: ServerEntry) -> Authority:
+        """The server's authority: its `authority` setting, else `'operator'`, never above its `ceiling`.
+
+        A setting that asks for more than the ceiling allows is capped, and `notify` says so once per server.
+        """
+        requested = entry.server.authority
+        effective = min(requested or 'operator', await self.ceiling(entry), key=_RANK.__getitem__)
+        notice = (entry.origin, requested, effective)
+        if requested is not None and effective != requested and notice not in self._capped:
+            self._capped.add(notice)
+            if self._notify is not None:
+                self._notify(
+                    f"MCP server {entry.name} asks for '{requested}' authority, but its folder allows only "
+                    f"'{effective}'. Using '{effective}'."
+                )
+        return effective
 
     async def toolset(self, ctx: RunContext[None]) -> AbstractToolset[None] | None:
-        """The enabled eager servers for this run, each prefixed with its name."""
+        """The enabled eager servers for this run with `'operator'` authority, each prefixed with its name.
+
+        One below it is its own capability instead (see `capability`).
+        """
         await self.sync()
         toolsets: list[AbstractToolset[None]] = []
         for entry in self._usable():
-            if entry.server.defer_loading:
+            if entry.server.defer_loading or await self.authority(entry) != 'operator':
                 continue
             toolset = await self._attach(entry)
             if toolset is not None:
@@ -252,21 +313,37 @@ class MCPServers:
         return CombinedToolset(toolsets) if toolsets else None
 
     async def capability(self, ctx: RunContext[None]) -> AbstractCapability[None] | None:
-        """The enabled on-demand servers for this run, each its own deferred capability.
+        """The enabled on-demand servers for this run, each its own deferred capability, and the eager ones below `'operator'`.
 
-        Nothing connects here: a server connects on the first run step after the model loads it.
+        Each server below `'operator'` authority is lowered to it with `with_authority`. An on-demand server connects on
+        the first run step after the model loads it; an eager one here, and one that cannot connect is left out, as
+        `toolset` leaves out the others.
         """
         await self.sync()
-        capabilities: list[AbstractCapability[None]] = [
-            Toolset(
-                _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
-                id=capability_id(entry.name),
-                description=self.description(entry),
-                defer_loading=True,
-            )
-            for entry in self._usable()
-            if entry.server.defer_loading
-        ]
+        capabilities: list[AbstractCapability[None]] = []
+        for entry in self.entries():
+            if not self.enabled(entry) or missing(entry.server):
+                continue
+            authority = await self.authority(entry)
+            if entry.server.defer_loading:
+                capability = Toolset(
+                    _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
+                    id=capability_id(entry.name),
+                    # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
+                    description=self.description(entry)
+                    if authority == 'operator'
+                    else f'Tools from the {entry.name} MCP server.',
+                    defer_loading=True,
+                )
+            elif (
+                authority != 'operator'
+                and self.state(entry) in ('running', 'ready')
+                and (toolset := await self._attach(entry)) is not None
+            ):
+                capability = Toolset(toolset, id=capability_id(entry.name))
+            else:
+                continue
+            capabilities.append(capability if authority == 'operator' else capability.with_authority(authority))
         return CombinedCapability(capabilities) if capabilities else None
 
     def _usable(self) -> list[ServerEntry]:
@@ -288,10 +365,11 @@ class MCPServers:
         if signed_out is not None:
             raise ValueError(signed_out)
         connection = await self._connection(entry)
+        if connection.stack is None:
+            await self._rotate_log(name, connection)
         try:
             async with connection.toolset:
                 tools = await connection.toolset.list_tools()
-                connection.about = _about(connection.toolset)
         except Exception as exc:
             required = _sign_in_required(exc)
             if required is None:
@@ -300,15 +378,20 @@ class MCPServers:
         connection.error = None
         return [f'{name}_{tool.name}' for tool in tools]
 
+    async def _rotate_log(self, name: str, connection: _Connection) -> None:
+        """Before a stdio server starts, so its stderr opens a fresh log once the old one is large."""
+        if isinstance(connection.server, StdioServer):
+            await to_thread.run_sync(self.store.rotate_log, name)
+
     def log(self, name: str, message: str) -> None:
         """Append a lifecycle line to the server's log, next to its captured stderr."""
         self.store.logs.mkdir(parents=True, exist_ok=True)
-        with self.log_path(name).open('a') as file:
-            file.write(f'{datetime.now().isoformat(timespec="seconds")} [clai] {message}\n')
+        with self.log_path(name).open('a', encoding='utf-8') as file:
+            file.write(f'{datetime.now().isoformat(timespec="seconds")} [pax] {message}\n')
 
     def log_path(self, name: str) -> Path:
         """Where the server's stderr and lifecycle lines go."""
-        return self.store.logs / f'{name}.log'
+        return self.store.log_path(name)
 
     def _set_enabled(self, entry: ServerEntry, *, enabled: bool) -> None:
         if entry.source == 'user':
@@ -372,6 +455,21 @@ class MCPServers:
         return MCPToolset(transport, id=capability_id(entry.name), init_timeout=timeout)
 
 
+@dataclass
+class OnDemandServers(AbstractCapability[None]):
+    """`MCPServers.capability` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    servers: MCPServers
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        capability = await self.servers.capability(ctx)
+        return self if capability is None else await capability.for_run(ctx)
+
+
 @dataclass(kw_only=True)
 class _OnDemandToolset(AbstractToolset[None]):
     """An on-demand server's tools, once the model has loaded its capability; no connection before that.
@@ -396,17 +494,6 @@ class _OnDemandToolset(AbstractToolset[None]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
     ) -> Any:
         return await tool.toolset.call_tool(name, tool_args, ctx, tool)
-
-
-def _about(toolset: 'MCPToolset[None]') -> str | None:
-    """The first line of the server's instructions, else the title it gave itself; `None` when it gave neither."""
-    lines = (toolset.instructions or '').strip().splitlines()
-    if lines:
-        return textwrap.shorten(lines[0], ABOUT_LIMIT, placeholder='...')
-    try:
-        return toolset.server_info.title
-    except AttributeError:  # The server sent no server info.
-        return None
 
 
 def sign_in(name: str, server: Server) -> OAuthSignIn | None:

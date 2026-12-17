@@ -24,6 +24,8 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import REPEAT_INTERVAL, MouseRep
 from pydantic_ai_pax.ui.prompt.prompt_surface import (
     ENTER,
     FRAME_INTERVAL,
+    INLINE_OFF,
+    KEYS_ON,
     LEAVE,
     MAX_HELD_OSC,
     MODES_OFF,
@@ -35,7 +37,16 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
+from pydantic_ai_pax.ui.terminal_osc import (
+    RESTORE_TITLE,
+    SAVE_TITLE,
+    ProgressState,
+    osc_notification,
+    osc_progress,
+    osc_title,
+    scan_terminal_controls,
+    tmux_passthrough,
+)
 from tests._regex_steps import GROWTH_LIMIT
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -1523,6 +1534,55 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
     assert screen.lines()[0] == 'streamed'
 
 
+def test_releasing_an_inline_widget_under_its_hold_erases_its_rows_once_the_hold_ends() -> None:
+    """`ask_user` releases the panel inside the hold that kept it on screen."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.surface.paint(ROWS)
+    screen.surface.release()
+    with screen.surface.held(leave_screen=False):
+        screen.surface.paint(('Question?', '> answer'))
+        screen.surface.release()
+    assert not any(row in screen.lines() for row in ('Question?', '> answer'))
+    assert screen.terminal.getvalue().endswith(INLINE_OFF), 'the cursor shows and lines wrap again'
+
+
+@pytest.mark.parametrize('inline', [True, False])
+def test_a_two_row_terminal_keeps_the_last_pinned_row(inline: bool) -> None:
+    screen = Screen(width=40, height=2, inline=inline)
+    screen.surface.paint(ROWS)
+    assert 'FOOTER' in screen.lines()
+    assert KEYS_ON in screen.terminal.getvalue()
+    start = len(screen.terminal.getvalue())
+    screen.surface.paint(ROWS)
+    assert screen.terminal.getvalue()[start:] == '', 'an unchanged panel is not painted again'
+
+
+def test_a_shorter_terminal_moves_the_inline_panel_without_erasing_earlier_output() -> None:
+    """Rows pushed off the top are not where a count would erase from."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.terminal.write(''.join(f'shell {index}\r\n' for index in range(5)))
+    screen.surface.paint(ROWS)
+    assert screen.lines()[:5] == [f'shell {index}' for index in range(5)]
+    screen.terminal.resize(width=40, height=8)
+    screen.surface.paint(ROWS)
+    assert screen.terminal.main is not None
+    assert [''.join(row).rstrip() for row in screen.terminal.main[0]][:5] == [f'shell {index}' for index in range(5)]
+
+
+def test_clearing_the_inline_panel_clears_earlier_output_on_screen() -> None:
+    """Ctrl+L and `/clear` leave a clean screen, as on the alternate one."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.terminal.write('$ clai2\r\n')
+    screen.surface.paint(ROWS)
+    screen.write('answer\n')
+    screen.surface.clear()
+    screen.surface.paint(ROWS)
+    assert not screen.terminal.alternate
+    assert screen.lines() == ['', *ROWS, *[''] * 5]
+    screen.write('after\n')
+    assert screen.lines()[:3] == ['after', '', 'TOP']
+
+
 def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
     assert TranscriptView(TranscriptBuffer()).joins() == (False,)
 
@@ -1569,3 +1629,34 @@ def test_markdown_changes_hold_the_lock_that_paints_take(
     surface.transcript.changed = changed
     change(block)
     assert free and not any(free), 'a paint on another thread could run mid-change'
+
+
+@pytest.mark.parametrize(
+    'control',
+    [
+        osc_title('Auth refactor'),
+        '\x1b]1;icon\x07',
+        '\x1b]2;window\x07',
+        SAVE_TITLE,
+        RESTORE_TITLE,
+        osc_progress(ProgressState.INDETERMINATE, env={}),
+        osc_progress(ProgressState.INDETERMINATE, env={'TMUX': '1'}),
+        osc_notification('Task finished.', env={'TMUX': '1'}),
+    ],
+)
+def test_title_and_progress_controls_do_not_force_a_full_repaint(control: str) -> None:
+    """Not a VCR test: control parsing and repaint state are local, with no model request."""
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    screen.write(control)
+    assert screen.surface._previous is not None  # pyright: ignore[reportPrivateUsage]
+    screen.write('\x1b]11;#000000\x07')
+    assert screen.surface._previous is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_tmux_wrapped_palette_change_forces_a_full_repaint() -> None:
+    """Not a VCR test: palette-control parsing is local, with no model request."""
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    screen.write(tmux_passthrough('\x1b]11;#000000\x07'))
+    assert screen.surface._previous is None  # pyright: ignore[reportPrivateUsage]

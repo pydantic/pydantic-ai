@@ -16,7 +16,7 @@ try:
     from temporalio import workflow
     from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
     from temporalio.common import RetryPolicy
-    from temporalio.exceptions import ChildWorkflowError
+    from temporalio.exceptions import ActivityError, ChildWorkflowError
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -26,10 +26,14 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import SetToolMetadata
+from pydantic_ai import Agent, Tool
+from pydantic_ai.capabilities import DynamicCapability, SetToolMetadata
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
 from tests.harness.sub_agents._background import (
     WORKER_CALLS,
@@ -38,7 +42,7 @@ from tests.harness.sub_agents._background import (
     background_worker,
     reset_worker,
 )
-from tests.harness.sub_agents._delegation import delegate_each
+from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_each, delegate_in_parallel
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -383,6 +387,120 @@ async def test_delegation_to_self_alongside_other_agents_survives_replay(client:
     assert replay.replay_failure is None
 
 
+BUDGETED_WORKS: list[str] = []
+budgeted_children_agent = Agent(
+    delegate_in_parallel('worker', 2),
+    name='budgeted_children_agent',
+    deps_type=type(None),
+    capabilities=[budgeted_children(BUDGETED_WORKS), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class BudgetedChildrenWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await budgeted_children_agent.run(prompt, usage_limits=PARENT_LIMITS)).output
+
+
+async def test_parallel_children_stay_within_their_tool_call_budgets(client: Client) -> None:
+    """Parallel managed children each make their call within their budget, and the run replays.
+
+    A Temporal delegation reads none of the parent's reservations at launch, so this doesn't pin the starting point.
+    """
+    BUDGETED_WORKS.clear()
+    workflow_id = 'test_subagents_temporal_budgeted_children'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BudgetedChildrenWorkflow],
+        plugins=[AgentPlugin(budgeted_children_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            BudgetedChildrenWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output.count('worked') == 2
+    assert BUDGETED_WORKS == ['work', 'work']
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[BudgetedChildrenWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert BUDGETED_WORKS == ['work', 'work']
+
+
+UNBOUNDED_WORKS: list[str] = []
+
+
+def _unbounded_children() -> SubAgents[None]:
+    """Managed `SubAgents` whose `worker` calls `work` until a limit stops it, appending `'work'` per call."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        return ModelResponse(parts=[ToolCallPart('work', tool_call_id=f'work_{calls}')])
+
+    child = Agent(FunctionModel(respond), name='worker')
+
+    @child.tool_plain
+    def work() -> str:
+        UNBOUNDED_WORKS.append('work')
+        return 'done'
+
+    return SubAgents[None](agents=[SubAgent(child)], task_control=TaskControl(), agent_folders=None)
+
+
+unbounded_children_agent = Agent(
+    delegate_in_parallel('worker', 2),
+    name='unbounded_children_agent',
+    deps_type=type(None),
+    capabilities=[_unbounded_children(), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UnboundedChildrenWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> int:
+        usage = RunUsage()
+        await unbounded_children_agent.run(prompt, usage=usage, usage_limits=UsageLimits(tool_calls_limit=4))
+        return usage.tool_calls
+
+
+async def test_parallel_children_each_spend_the_shared_limit_from_their_own_start(client: Client) -> None:
+    """Today's bound on Temporal, documented in the sub-agents docs and tracked in #18168.
+
+    Each managed child runs in its own durable unit on a copy of the parent's usage, so it sees none of the parent's
+    reservations and checks the shared `tool_calls_limit` from its own start: two children under a limit of 4 run 4
+    calls each, and a child stopped by the limit returns none of its calls to the parent.
+    """
+    UNBOUNDED_WORKS.clear()
+    workflow_id = 'test_subagents_temporal_unbounded_children'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnboundedChildrenWorkflow],
+        plugins=[AgentPlugin(unbounded_children_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        parent_tool_calls = await client.execute_workflow(
+            UnboundedChildrenWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert UNBOUNDED_WORKS == ['work'] * 8
+    assert parent_tool_calls == 2
+
+
 dynamic_agent = Agent(
     FunctionModel(creator),
     name='dynamic_delegating_agent',
@@ -501,6 +619,176 @@ async def test_durable_delegate_runs_as_a_child_workflow(client: Client) -> None
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+def _remove_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[0].model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
+def run_command(command: str) -> str:
+    raise AssertionError('the denied command must not run')  # pragma: no cover
+
+
+managed_worker = Agent(
+    FunctionModel(_remove_once),
+    name='managed_worker',
+    tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+    capabilities=[TemporalDurability(activity_config=ACTIVITY_CONFIG)],
+)
+managed_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='managed_child_workflow_agent',
+    deps_type=type(None),
+    capabilities=[
+        Permissions[None](managed_rules=[PermissionRule('deny', command='rm')]),
+        SubAgents[None](agents=[SubAgent(managed_worker)]),
+        SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}}),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class ManagedChildWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await managed_agent.run(prompt)).output
+
+
+async def test_the_managed_layer_reaches_a_child_workflow_delegate(client: Client) -> None:
+    """The delegate tool's arguments carry the layer into the child workflow, which holds the delegate to it."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ManagedChildWorkflowWorkflow],
+        plugins=[AgentPlugin(managed_agent), AgentPlugin(managed_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            ManagedChildWorkflowWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_managed_child_workflow',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'A managed permission rule denied this command' in output
+
+
+dynamic_managed_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='dynamic_managed_agent',
+    deps_type=type(None),
+    capabilities=[
+        DynamicCapability[None](lambda ctx: SubAgents[None](agents=[SubAgent(managed_worker)]), id='team'),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DynamicManagedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        managed = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
+        return (await dynamic_managed_agent.run(prompt, capabilities=[managed])).output
+
+
+async def test_the_managed_layer_reaches_a_delegate_a_dynamic_capability_builds(client: Client) -> None:
+    """The delegate tool comes from a factory resolved only inside the activity, so it can't be recognized at dispatch:
+    the layer, added per run so the activity can't read it from the agent, is carried anyway."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DynamicManagedWorkflow],
+        plugins=[AgentPlugin(dynamic_managed_agent), AgentPlugin(managed_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            DynamicManagedWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_dynamic_managed',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'A managed permission rule denied this command' in output
+
+
+def _shell_tools(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return tool_def.name == 'run_command'
+
+
+def _check_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[0].model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('check', {})])
+
+
+def check() -> str:
+    return 'checked'
+
+
+predicate_rule_agent = Agent(
+    FunctionModel(_check_once),
+    name='predicate_rule_agent',
+    deps_type=type(None),
+    toolsets=[DynamicToolset[None](lambda ctx: FunctionToolset[None]([check]), id='checks')],
+    capabilities=[TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+predicate_delegating_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='predicate_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        DynamicCapability[None](lambda ctx: SubAgents[None](agents=[SubAgent(managed_worker)]), id='team'),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class PredicateRuleWorkflow:
+    @workflow.run
+    async def run(self, delegating: bool) -> str:
+        managed = Permissions[None](managed_rules=[PermissionRule('deny', tools=_shell_tools)])
+        agent = predicate_delegating_agent if delegating else predicate_rule_agent
+        return (await agent.run('Delegate it' if delegating else 'go', capabilities=[managed])).output
+
+
+@pytest.mark.parametrize('delegating', [False, True], ids=['plain_tool', 'delegation'])
+async def test_a_predicate_managed_rule_refuses_only_a_dynamic_tool_that_delegates(
+    client: Client, delegating: bool
+) -> None:
+    """A rule picking tools by predicate can't be carried into a unit, so only a delegation built there refuses."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PredicateRuleWorkflow],
+        plugins=[
+            AgentPlugin(predicate_rule_agent),
+            AgentPlugin(predicate_delegating_agent),
+            AgentPlugin(managed_worker),
+        ],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        run = client.execute_workflow(
+            PredicateRuleWorkflow.run,
+            delegating,
+            id=f'test_subagents_temporal_predicate_rule_{delegating}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        if delegating:
+            with pytest.raises(WorkflowFailureError) as failure:
+                await run
+            activity = failure.value.cause
+            assert isinstance(activity, ActivityError)
+            assert 'whose `tools` is a predicate' in str(activity.cause)
+        else:
+            assert await run == 'checked'
 
 
 budgeted_agent = Agent(

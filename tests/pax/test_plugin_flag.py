@@ -37,7 +37,7 @@ from pydantic_ai_pax.plugins import (
     SessionStartReason,
     loader,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
@@ -115,7 +115,7 @@ def _shell(
     store: SettingsStore,
     *,
     project: ProjectSettings | None = None,
-    process: ClaiProcess[None] | None = None,
+    process: PaxProcess[None] | None = None,
     builtin: PluginSettings = PROBE,
 ) -> SessionRuntime[None, str]:
     return create_shell(
@@ -210,7 +210,7 @@ async def test_reload_keeps_the_launch(
     def rebuild(build: Callable[[], object]) -> object:
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, [*commands, '/exit'])
     store = SettingsStore(tmp_path / 'config.db')
     await app.chat(
@@ -322,7 +322,7 @@ def test_unknown_plugin_lists_the_available_ones(tmp_path: Path, run_cli: CliRun
     result = run_cli('--database', str(tmp_path / 'config.db'), '-x', 'sandbox', '-x', 'nope', cwd=tmp_path)
     assert result.returncode == 2
     assert 'Unknown plugin nope; available: ' in result.stderr
-    assert 'sandbox' in result.stderr.split('available: ')[1]
+    assert 'workspace' in result.stderr.split('available: ')[1].strip().split(', ')
 
 
 def test_plugins_reach_the_session(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -586,7 +586,7 @@ async def test_reload_under_agent_keeps_launch_and_enabled_plugins(
         reloads += 1
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, list[str | BaseException](commands))
     store = SettingsStore(tmp_path / 'config.db')
     store.save_plugin(PROBE)

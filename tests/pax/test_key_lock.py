@@ -9,12 +9,14 @@ import pytest
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 
 
 @pytest.mark.parametrize('action', ['save', 'rename', 'delete'])
-def test_serialized_updates(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+def test_serialized_updates(monkeypatch: pytest.MonkeyPatch, action: str, store: SettingsStore) -> None:
     api_keys.save_key(name='EXISTING', value='existing-secret')
     original = sqlite3.connect
     first_started, second_started = Event(), Event()
@@ -29,7 +31,7 @@ def test_serialized_updates(monkeypatch: pytest.MonkeyPatch, action: str) -> Non
 
     def mutate() -> str:
         if action == 'rename':
-            return api_keys.rename_key(name='EXISTING', new_name='RENAMED')
+            return api_keys.rename_key(name='EXISTING', new_name='RENAMED', store=store)
         if action == 'delete':
             return api_keys.delete_key(name='EXISTING')
         return api_keys.save_key(name='FIRST', value='first-secret')
@@ -67,7 +69,9 @@ def test_lock_error_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize('provider', ['openai-compatible', 'openrouter'])
-def test_connection_save_and_rename_share_lock(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+def test_connection_save_and_rename_share_lock(
+    monkeypatch: pytest.MonkeyPatch, provider: str, store: SettingsStore
+) -> None:
     api_keys.save_key(name='KEY', value='secret')
     reference = api_keys.KeyReference(name='KEY')
     started = Event()
@@ -80,9 +84,11 @@ def test_connection_save_and_rename_share_lock(monkeypatch: pytest.MonkeyPatch, 
 
     def save() -> None:
         if provider == 'openai-compatible':
-            compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=reference))
+            save_token_connection(
+                compatible.Connection(url='http://localhost:8000', token=reference), account='openai-compatible'
+            )
         else:
-            openrouter.save_connection(openrouter.Connection(token=reference))
+            save_token_connection(openrouter.Connection(token=reference), account='openrouter')
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with api_keys.key_transaction():
@@ -92,9 +98,9 @@ def test_connection_save_and_rename_share_lock(monkeypatch: pytest.MonkeyPatch, 
             assert not saving.done()
         saving.result(timeout=5)
     with pytest.raises(ValueError, match='used by'):
-        api_keys.rename_key(name='KEY', new_name='NEW')
-    previous = load_codex_credentials(account=provider)
+        api_keys.rename_key(name='KEY', new_name='NEW', store=store)
+    previous = load_credentials(account=provider)
     api_keys.delete_key(name='KEY')
     with pytest.raises(UserError, match='no longer exists'):
         save()
-    assert load_codex_credentials(account=provider) == previous
+    assert load_credentials(account=provider) == previous

@@ -24,8 +24,8 @@ from pydantic_ai_pax.config.credential_store import (
     credentials_path,
     delete_credentials,
     has_credentials,
-    load_codex_credentials,
-    save_codex_credentials,
+    load_credentials,
+    save_credentials,
 )
 from tests.pax.conftest import stored_accounts
 
@@ -85,24 +85,24 @@ def test_a_session_reads_one_keyring_entry(vault: Vault, reads: list[tuple[str, 
     """Marcelo's startup read `api-keys` once per plugin plus each plugin's own entry: 4 prompts, not 1."""
     accounts = ('api-keys', 'linear', 'posthog', 'mcp-day_ai')
     for account in accounts:
-        save_codex_credentials(account=account, value=f'{account}-secret')
+        save_credentials(account=account, value=f'{account}-secret')
     assert list(vault) == [KEY]
     assert stored_accounts() == set(accounts)
     new_session()
     reads.clear()
     for _ in range(3):
-        assert [load_codex_credentials(account=account) for account in accounts] == [
+        assert [load_credentials(account=account) for account in accounts] == [
             f'{account}-secret' for account in accounts
         ]
-    save_codex_credentials(account='linear', value='refreshed')
-    assert load_codex_credentials(account='linear') == 'refreshed'
+    save_credentials(account='linear', value='refreshed')
+    assert load_credentials(account='linear') == 'refreshed'
     assert reads == [KEY]
 
 
 @pytest.mark.parametrize('value', ['small', 'x' * 12000, '\U0001f511' * 2000])
 def test_round_trip_is_encrypted_at_rest(vault: Vault, fallback: Path, value: str) -> None:
-    assert load_codex_credentials(fallback=fallback) is None
-    save_codex_credentials(fallback=fallback, value=value)
+    assert load_credentials(fallback=fallback) is None
+    save_credentials(fallback=fallback, value=value)
     encrypted = fallback.with_suffix('.enc')
     assert value.encode() not in encrypted.read_bytes()
     if sys.platform != 'win32':  # pragma: no branch
@@ -110,7 +110,7 @@ def test_round_trip_is_encrypted_at_rest(vault: Vault, fallback: Path, value: st
     assert not fallback.exists()
     assert list(vault) == [KEY]
     new_session()
-    assert load_codex_credentials(fallback=fallback) == value
+    assert load_credentials(fallback=fallback) == value
 
 
 async def test_large_codex_credentials(vault: Vault) -> None:
@@ -130,20 +130,20 @@ async def test_large_codex_credentials(vault: Vault) -> None:
 
 def test_legacy_login_moves_into_an_encrypted_file(vault: Vault, reads: list[tuple[str, str]], fallback: Path) -> None:
     vault[LEGACY] = '{"access_token":"legacy"}'
-    assert load_codex_credentials(fallback=fallback) == '{"access_token":"legacy"}'
+    assert load_credentials(fallback=fallback) == '{"access_token":"legacy"}'
     assert reads.count(LEGACY) == 1, 'moving it reads the older entry once'
     assert list(vault) == [KEY]
     new_session()
     reads.clear()
-    assert load_codex_credentials(fallback=fallback) == '{"access_token":"legacy"}'
+    assert load_credentials(fallback=fallback) == '{"access_token":"legacy"}'
     assert reads == [KEY]
 
 
 def test_legacy_chunked_login_moves_into_an_encrypted_file(vault: Vault, fallback: Path) -> None:
     legacy_chunks(vault, 'x' * 5000)
-    assert load_codex_credentials(fallback=fallback) == 'x' * 5000
+    assert load_credentials(fallback=fallback) == 'x' * 5000
     assert list(vault) == [KEY]
-    assert load_codex_credentials(fallback=fallback) == 'x' * 5000
+    assert load_credentials(fallback=fallback) == 'x' * 5000
 
 
 def test_newer_login_wins_a_migration_race(vault: Vault, monkeypatch: pytest.MonkeyPatch, fallback: Path) -> None:
@@ -155,12 +155,12 @@ def test_newer_login_wins_a_migration_race(vault: Vault, monkeypatch: pytest.Mon
         """The first read is the older entry; the other process saves right after it."""
         value = original_get(service, account)
         monkeypatch.setattr(keyring, 'get_password', original_get)
-        save_codex_credentials(fallback=fallback, value='newer')
+        save_credentials(fallback=fallback, value='newer')
         return value
 
     monkeypatch.setattr(keyring, 'get_password', get)
-    assert load_codex_credentials(fallback=fallback) == 'newer'
-    assert load_codex_credentials(fallback=fallback) == 'newer'
+    assert load_credentials(fallback=fallback) == 'newer'
+    assert load_credentials(fallback=fallback) == 'newer'
 
 
 def test_swept_staging_file_leaves_the_move_to_the_other_process(
@@ -173,7 +173,7 @@ def test_swept_staging_file_leaves_the_move_to_the_other_process(
         raise FileNotFoundError(source)
 
     monkeypatch.setattr('pydantic_ai_pax.config.private_files.os.link', swept)
-    assert load_codex_credentials(fallback=fallback) == 'older'
+    assert load_credentials(fallback=fallback) == 'older'
     assert vault[LEGACY] == 'older', 'the entry stays until a move succeeds'
 
 
@@ -189,15 +189,15 @@ def test_key_created_by_another_process_is_used(vault: Vault, monkeypatch: pytes
         return value
 
     monkeypatch.setattr(keyring, 'get_password', get)
-    save_codex_credentials(value='mine')
+    save_credentials(value='mine')
     assert vault == {KEY: other}
     new_session()
-    assert load_codex_credentials() == 'mine'
+    assert load_credentials() == 'mine'
 
 
 @pytest.mark.parametrize('damage', ['lost key', 'malformed key', 'corrupt file'])
 def test_undecryptable_login_asks_to_reconnect(vault: Vault, fallback: Path, damage: str) -> None:
-    save_codex_credentials(fallback=fallback, value='secret')
+    save_credentials(fallback=fallback, value='secret')
     new_session()
     if damage == 'lost key':
         del vault[KEY]
@@ -206,18 +206,18 @@ def test_undecryptable_login_asks_to_reconnect(vault: Vault, fallback: Path, dam
     else:
         fallback.with_suffix('.enc').write_text('not a token')
     with pytest.raises(UserError, match='cannot be decrypted'):
-        load_codex_credentials(fallback=fallback)
-    save_codex_credentials(fallback=fallback, value='reconnected')
-    assert load_codex_credentials(fallback=fallback) == 'reconnected'
+        load_credentials(fallback=fallback)
+    save_credentials(fallback=fallback, value='reconnected')
+    assert load_credentials(fallback=fallback) == 'reconnected'
 
 
 @pytest.mark.parametrize('manifest', ['clai-chunks-v1:bad', 'clai-chunks-v1:' + 'a' * 32 + ':0'])
 def test_corrupt_manifest_can_be_replaced(vault: Vault, fallback: Path, manifest: str) -> None:
     vault[LEGACY] = manifest
     with pytest.raises(UserError, match='invalid'):
-        load_codex_credentials(fallback=fallback)
-    save_codex_credentials(fallback=fallback, value='replacement')
-    assert load_codex_credentials(fallback=fallback) == 'replacement'
+        load_credentials(fallback=fallback)
+    save_credentials(fallback=fallback, value='replacement')
+    assert load_credentials(fallback=fallback) == 'replacement'
     assert list(vault) == [KEY]
 
 
@@ -225,39 +225,39 @@ def test_missing_chunk(vault: Vault, fallback: Path) -> None:
     legacy_chunks(vault, 'x' * 5000)
     del vault[f'pydantic-clai2.openai-codex.{"a" * 32}.1', 'openai-codex']
     with pytest.raises(UserError, match='incomplete'):
-        load_codex_credentials(fallback=fallback)
+        load_credentials(fallback=fallback)
 
 
 def test_a_key_saved_under_the_old_service_is_copied_and_kept(
     vault: Vault, reads: list[tuple[str, str]], fallback: Path
 ) -> None:
     """An older Pax shares the credential files through the folder link, so it still needs its key."""
-    save_codex_credentials(fallback=fallback, value='secret')
+    save_credentials(fallback=fallback, value='secret')
     vault[OLD_KEY] = vault.pop(KEY)
     new_session()
     reads.clear()
-    assert load_codex_credentials(fallback=fallback) == 'secret'
+    assert load_credentials(fallback=fallback) == 'secret'
     assert vault == {KEY: vault[OLD_KEY], OLD_KEY: vault[OLD_KEY]}
     assert reads == [OLD_KEY]
     new_session()
     reads.clear()
-    assert load_codex_credentials(fallback=fallback) == 'secret'
+    assert load_credentials(fallback=fallback) == 'secret'
     assert reads == [KEY], 'the next session reads only the new entry'
 
 
 def test_the_new_key_wins_over_the_old_one(vault: Vault, reads: list[tuple[str, str]], fallback: Path) -> None:
-    save_codex_credentials(fallback=fallback, value='secret')
+    save_credentials(fallback=fallback, value='secret')
     vault[OLD_KEY] = Fernet.generate_key().decode()
     new_session()
     reads.clear()
-    assert load_codex_credentials(fallback=fallback) == 'secret'
+    assert load_credentials(fallback=fallback) == 'secret'
     assert reads == [KEY]
     assert vault[KEY] != vault[OLD_KEY]
 
 
 def test_without_any_key_a_new_one_is_saved_under_the_new_service(vault: Vault, fallback: Path) -> None:
-    assert load_codex_credentials(fallback=fallback) is None
-    save_codex_credentials(fallback=fallback, value='secret')
+    assert load_credentials(fallback=fallback) is None
+    save_credentials(fallback=fallback, value='secret')
     assert list(vault) == [KEY]
 
 
@@ -265,7 +265,7 @@ def test_without_any_key_a_new_one_is_saved_under_the_new_service(vault: Vault, 
 def test_a_failed_copy_still_decrypts_and_is_tried_again(
     vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
-    save_codex_credentials(fallback=fallback, value='secret')
+    save_credentials(fallback=fallback, value='secret')
     vault[OLD_KEY] = vault.pop(KEY)
     stored = keyring.set_password
 
@@ -274,11 +274,11 @@ def test_a_failed_copy_still_decrypts_and_is_tried_again(
 
     monkeypatch.setattr(keyring, 'set_password', fail_set)
     new_session()
-    assert load_codex_credentials(fallback=fallback) == 'secret'
+    assert load_credentials(fallback=fallback) == 'secret'
     assert list(vault) == [OLD_KEY]
     monkeypatch.setattr(keyring, 'set_password', stored)
     new_session()
-    assert load_codex_credentials(fallback=fallback) == 'secret'
+    assert load_credentials(fallback=fallback) == 'secret'
     assert vault[KEY] == vault[OLD_KEY]
 
 
@@ -293,7 +293,7 @@ def test_a_locked_old_entry_is_not_a_fallback(vault: Vault, fallback: Path, monk
 
     monkeypatch.setattr(keyring, 'get_password', get)
     with pytest.raises(KeyringLocked):
-        save_codex_credentials(fallback=fallback, value='secret')
+        save_credentials(fallback=fallback, value='secret')
     assert vault == {}
     assert not fallback.exists()
 
@@ -327,17 +327,17 @@ def assert_plaintext_fallback_round_trip(
     """`saved` is the warning when the first save falls back, `read` (by default the same) when a new session reads it."""
     read = saved if read is None else read
     with caplog.at_level('WARNING', logger=credential_store.__name__):
-        assert load_codex_credentials(fallback=fallback) is None
+        assert load_credentials(fallback=fallback) is None
         assert caplog.records == []
-        save_codex_credentials(fallback=fallback, value='{"access_token":"first"}')
+        save_credentials(fallback=fallback, value='{"access_token":"first"}')
         assert caplog.messages == [saved]
-        assert load_codex_credentials(fallback=fallback) == '{"access_token":"first"}'
+        assert load_credentials(fallback=fallback) == '{"access_token":"first"}'
         assert caplog.messages == [saved]
         new_session()
-        assert load_codex_credentials(fallback=fallback) == '{"access_token":"first"}'
+        assert load_credentials(fallback=fallback) == '{"access_token":"first"}'
         assert caplog.messages == [saved, read]
-        save_codex_credentials(fallback=fallback, value='{"access_token":"refreshed"}')
-        assert load_codex_credentials(fallback=fallback) == '{"access_token":"refreshed"}'
+        save_credentials(fallback=fallback, value='{"access_token":"refreshed"}')
+        assert load_credentials(fallback=fallback) == '{"access_token":"refreshed"}'
     assert caplog.messages == [saved, read]
     assert list(fallback.parent.glob('credentials.*')) == [fallback]
     if sys.platform != 'win32':  # pragma: no branch
@@ -370,7 +370,7 @@ def test_file_fallback_when_set_password_has_no_keyring(
     new_session()
     vault[LEGACY] = '{"access_token":"migrated"}'
     with caplog.at_level('WARNING', logger=credential_store.__name__):
-        assert load_codex_credentials(fallback=fallback) == '{"access_token":"migrated"}'
+        assert load_credentials(fallback=fallback) == '{"access_token":"migrated"}'
     assert LEGACY not in vault
     assert list(fallback.parent.glob('credentials.*')) == [fallback]
 
@@ -446,7 +446,7 @@ def test_file_fallback_with_kwallet_like_backend(
         keyring.core, '_keyring_backend', ChainedBackend([OtherLockedBackend(), UnopenableKWalletBackend()])
     )
     with pytest.raises(KeyringLocked):
-        save_codex_credentials(fallback=fallback, value='{"access_token":"secret"}')
+        save_credentials(fallback=fallback, value='{"access_token":"secret"}')
 
 
 SECRET_SERVICE_LOCKED = warning(KeyringLocked, 'Failed to unlock the collection!')
@@ -494,25 +494,25 @@ def test_a_save_while_secret_service_is_locked_replaces_the_encrypted_copy(
     vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A refresh saved over SSH wins over the older encrypted login once the desktop session unlocks the keyring."""
-    save_codex_credentials(fallback=fallback, value='old')
+    save_credentials(fallback=fallback, value='old')
     unlocked = keyring.get_password, keyring.set_password
     locked_secret_service(monkeypatch)
     new_session()
     with caplog.at_level('WARNING', logger=credential_store.__name__):
-        assert load_codex_credentials(fallback=fallback) is None
+        assert load_credentials(fallback=fallback) is None
     assert caplog.messages == [
         'Saved logins are encrypted with a key in the OS keyring, which cannot be read; they read as signed out '
         'until it can. (`KeyringLocked`: Failed to unlock the collection!)'
     ]
-    save_codex_credentials(fallback=fallback, value='refreshed')
+    save_credentials(fallback=fallback, value='refreshed')
     assert list(fallback.parent.glob('credentials.*')) == [fallback]
     monkeypatch.setattr(keyring, 'get_password', unlocked[0])
     monkeypatch.setattr(keyring, 'set_password', unlocked[1])
     new_session()
-    assert load_codex_credentials(fallback=fallback) == 'refreshed'
-    save_codex_credentials(fallback=fallback, value='encrypted again')
+    assert load_credentials(fallback=fallback) == 'refreshed'
+    save_credentials(fallback=fallback, value='encrypted again')
     assert list(fallback.parent.glob('credentials.*')) == [fallback.with_suffix('.enc')]
-    assert load_codex_credentials(fallback=fallback) == 'encrypted again'
+    assert load_credentials(fallback=fallback) == 'encrypted again'
 
 
 def test_planted_staging_symlink_is_not_followed(
@@ -525,7 +525,7 @@ def test_planted_staging_symlink_is_not_followed(
     staging = fallback.with_name(f'credentials.json.{"0" * 32}.tmp')
     staging.symlink_to(target)
     monkeypatch.setattr('pydantic_ai_pax.config.private_files.uuid4', lambda: UUID(int=0))
-    save_codex_credentials(fallback=fallback, value='{"access_token":"secret"}')
+    save_credentials(fallback=fallback, value='{"access_token":"secret"}')
     assert target.read_text() == 'untouched'
     assert not staging.is_symlink()
     assert fallback.read_text(encoding='utf-8') == '{"access_token":"secret"}'
@@ -542,7 +542,7 @@ def test_staging_race_is_refused(fallback: Path, no_keyring: type[Exception], mo
 
     monkeypatch.setattr('pydantic_ai_pax.config.private_files.os.open', planting_open)
     with pytest.raises(FileExistsError):
-        save_codex_credentials(fallback=fallback, value='{"access_token":"secret"}')
+        save_credentials(fallback=fallback, value='{"access_token":"secret"}')
     assert not fallback.exists()
 
 
@@ -552,7 +552,7 @@ def test_stale_staging_files_are_cleared(fallback: Path, no_keyring: type[Except
     stale.write_text('{"access_token":"leaked-after-a-crash"}')
     unrelated = fallback.parent / 'other.tmp'
     unrelated.write_text('mine')
-    save_codex_credentials(fallback=fallback, value='{"access_token":"fresh"}')
+    save_credentials(fallback=fallback, value='{"access_token":"fresh"}')
     assert not stale.exists()
     assert unrelated.read_text() == 'mine'
 
@@ -563,19 +563,19 @@ def test_locked_keyring_is_not_a_fallback(fallback: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr(keyring, 'get_password', locked)
     with pytest.raises(KeyringLocked):
-        save_codex_credentials(fallback=fallback, value='secret')
+        save_credentials(fallback=fallback, value='secret')
     assert not fallback.exists()
     with pytest.raises(KeyringLocked):
-        load_codex_credentials(fallback=fallback)
+        load_credentials(fallback=fallback)
 
 
 def test_keyring_save_removes_plaintext_copy(vault: Vault, fallback: Path) -> None:
     fallback.parent.mkdir()
     fallback.write_text('{"access_token":"from-file"}', encoding='utf-8')
-    assert load_codex_credentials(fallback=fallback) == '{"access_token":"from-file"}'
-    save_codex_credentials(fallback=fallback, value='{"access_token":"in-keyring"}')
+    assert load_credentials(fallback=fallback) == '{"access_token":"from-file"}'
+    save_credentials(fallback=fallback, value='{"access_token":"in-keyring"}')
     assert not fallback.exists()
-    assert load_codex_credentials(fallback=fallback) == '{"access_token":"in-keyring"}'
+    assert load_credentials(fallback=fallback) == '{"access_token":"in-keyring"}'
 
 
 async def test_login_reports_plaintext_location(no_keyring: type[Exception], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -604,15 +604,15 @@ def test_fallback_paths_are_per_account(
     vllm = credentials_path(account='vllm')
     assert codex.parent == vllm.parent == tmp_path / 'pydantic-ai-pax'
     assert codex.name != vllm.name
-    save_codex_credentials(value='codex-tokens', account='openai-codex')
-    save_codex_credentials(value='vllm-token', account='vllm')
-    assert load_codex_credentials(fallback=codex) == 'codex-tokens'
-    assert load_codex_credentials(account='vllm', fallback=vllm) == 'vllm-token'
+    save_credentials(value='codex-tokens', account='openai-codex')
+    save_credentials(value='vllm-token', account='vllm')
+    assert load_credentials(fallback=codex) == 'codex-tokens'
+    assert load_credentials(account='vllm', fallback=vllm) == 'vllm-token'
 
 
 @pytest.mark.parametrize('legacy', [None, 'small', 'x' * 5000])
 def test_delete_removes_every_copy(vault: Vault, fallback: Path, legacy: str | None) -> None:
-    save_codex_credentials(fallback=fallback, value='current')
+    save_credentials(fallback=fallback, value='current')
     if legacy == 'small':
         vault[LEGACY] = legacy
     elif legacy is not None:
@@ -622,7 +622,7 @@ def test_delete_removes_every_copy(vault: Vault, fallback: Path, legacy: str | N
     assert list(vault) == [KEY]
     assert list(fallback.parent.glob('credentials.*')) == []
     delete_credentials(fallback=fallback)
-    assert load_codex_credentials(fallback=fallback) is None
+    assert load_credentials(fallback=fallback) is None
 
 
 def test_delete_clears_a_corrupt_manifest(vault: Vault, fallback: Path) -> None:
@@ -634,11 +634,11 @@ def test_delete_clears_a_corrupt_manifest(vault: Vault, fallback: Path) -> None:
 def test_delete_skips_chunks_that_are_already_gone(fallback: Path) -> None:
     keyring.set_password(*LEGACY, f'clai-chunks-v1:{"0" * 32}:2')
     delete_credentials(fallback=fallback)
-    assert load_codex_credentials(fallback=fallback) is None
+    assert load_credentials(fallback=fallback) is None
 
 
 def test_delete_without_keyring_removes_the_file(no_keyring: type[Exception], fallback: Path) -> None:
-    save_codex_credentials(fallback=fallback, value='plain')
+    save_credentials(fallback=fallback, value='plain')
     delete_credentials(fallback=fallback)
     assert not fallback.exists()
 

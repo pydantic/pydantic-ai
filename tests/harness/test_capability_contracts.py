@@ -102,8 +102,11 @@ def test_every_exemption_names_a_case_the_contract_applies_to() -> None:
     assert not problems, '\n'.join(problems)
 
 
-_GENERATED_ID = re.compile(r'\b[0-9a-f]{8}\b')
-"""An ID a tool generates at random, such as a `Planning` step's, which no two runs share."""
+_GENERATED_ID = re.compile(r'\b[0-9a-f]{8}(?:[0-9a-f]{24})?\b')
+"""An ID a tool generates at random, such as a `Planning` step's or a `shell` job's, which no two runs share."""
+
+_PROCESS_ID = re.compile(r'(?:(?<=PID: )|(?<=kill -- -)|(?<="pid": ))\d+')
+"""The process ID a `shell` call reports for its job."""
 
 
 _PREFIX = 'p'
@@ -111,10 +114,10 @@ _PREFIX = 'p'
 
 
 def _comparable(content: object, directory: Path) -> object:
-    """`content` with the run's directory written as `<dir>` and each generated ID as `<id>`."""
+    """`content` with the run's directory written as `<dir>`, each generated ID as `<id>` and each PID as `<pid>`."""
     if not isinstance(content, str):
         return content
-    return _GENERATED_ID.sub('<id>', content.replace(str(directory), '<dir>'))
+    return _PROCESS_ID.sub('<pid>', _GENERATED_ID.sub('<id>', content.replace(str(directory), '<dir>')))
 
 
 async def _run_calls(

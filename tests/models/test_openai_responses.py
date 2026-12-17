@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 import httpx2
@@ -75,7 +76,10 @@ from pydantic_ai.capabilities import (
     NativeTool,
     ProcessHistory,
 )
-from pydantic_ai.direct import model_request as direct_model_request
+from pydantic_ai.direct import (
+    model_request as direct_model_request,
+    model_request_stream as direct_model_request_stream,
+)
 from pydantic_ai.exceptions import (
     ContentFilterError,
     IncompleteToolCall,
@@ -171,6 +175,7 @@ with try_import() as imports_successful:
     from openai.types.responses.response_refusal_done_event import ResponseRefusalDoneEvent
     from openai.types.responses.response_status import ResponseStatus
     from openai.types.responses.response_usage import ResponseUsage
+    from openai.types.responses.tool_param import Mcp
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import (
@@ -368,6 +373,36 @@ def test_openai_citations_kept_with_logprobs():
     assert isinstance(part, TextPart)
     assert part.provider_details is not None
     assert part.provider_details.keys() == {'citations', 'logprobs'}
+
+
+@pytest.mark.parametrize('stream', [False, True], ids=['non-streaming', 'streaming'])
+async def test_openai_responses_unsupported_output_item_warns(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """An `mcp_approval_request` warns the same way with and without streaming, instead of being dropped silently."""
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
+    # The setting's type lists only some tools, but any Responses tool sent through it reaches the API.
+    settings = OpenAIResponsesModelSettings(
+        openai_native_tools=[
+            Mcp(  # pyright: ignore[reportArgumentType]
+                type='mcp',
+                server_label='deepwiki',
+                server_url='https://mcp.deepwiki.com/mcp',
+                require_approval='always',
+            )
+        ]
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Use deepwiki to say what the pydantic/pydantic-ai repo is about.')
+    ]
+
+    with pytest.warns(UserWarning, match=r'Handling of this item type is not yet implemented.*mcp_approval_request'):
+        if stream:
+            async with direct_model_request_stream(model, messages, model_settings=settings) as streamed:
+                async for _ in streamed:
+                    pass
+        else:
+            await direct_model_request(model, messages, model_settings=settings)
 
 
 async def test_openai_response_with_null_text_and_citation(allow_model_requests: None):
@@ -1744,7 +1779,7 @@ async def test_openai_responses_audio_as_binary_content_input(
     m = OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(UserError, match=r"OpenAI Responses model 'gpt-4o' cannot read audio files\."):
         await agent.run(['Whose name is mentioned in the audio?', audio_content])
 
 
@@ -15952,6 +15987,54 @@ async def test_responses_count_tokens_with_tools(allow_model_requests: None, ope
     assert result.input_tokens == snapshot(51)
 
 
+async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(allow_model_requests: None) -> None:
+    """The user's `extra_body`, of any mapping type, wins over the `input` and `tools` the count call carries in the body.
+    A partial `extra_body` leaves the keys it does not name in place.
+
+    Not a VCR test: a recording can't show which value won without a re-record.
+    """
+    mock_client = MockOpenAIResponses.create_mock([])
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(
+        extra_body=MappingProxyType({'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1})
+    )
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object', 'properties': {}})
+
+    await model.count_tokens(
+        [ModelRequest.user_text_prompt('hi')],
+        settings,
+        ModelRequestParameters(function_tools=[tool_def], allow_text_output=False),
+    )
+
+    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body'] == snapshot(
+        {'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1}
+    )
+
+    await model.count_tokens(
+        [ModelRequest.user_text_prompt('hi')],
+        OpenAIResponsesModelSettings(extra_body={'other': 1}),
+        ModelRequestParameters(function_tools=[tool_def], allow_text_output=False),
+    )
+
+    kept = cast(MockOpenAIResponses, mock_client).count_kwargs[1]['extra_body']
+    assert kept['other'] == 1
+    assert kept['input'] == [{'role': 'user', 'content': 'hi'}]
+    assert [tool['name'] for tool in kept['tools']] == ['get_weather']
+
+
+async def test_responses_count_tokens_rejects_extra_body_without_string_keys(allow_model_requests: None) -> None:
+    """A non-mapping or non-string-keyed `extra_body` raises, as the WebSocket request does, instead of being dropped.
+
+    Not a VCR test: the guard raises before any request is sent, so there is no exchange to record.
+    """
+    mock_client = MockOpenAIResponses.create_mock([])
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(extra_body={1: 'x'})
+
+    with pytest.raises(UserError, match='`extra_body` must have string keys'):
+        await model.count_tokens([ModelRequest.user_text_prompt('hi')], settings, ModelRequestParameters())
+
+
 async def test_responses_usage_limit_exceeded(allow_model_requests: None, openai_api_key: str) -> None:
     model = OpenAIResponsesModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model)
@@ -17288,7 +17371,7 @@ async def test_openai_responses_trims_before_latest_compaction(allow_model_reque
     )
 
     await model.count_tokens(messages, None, ModelRequestParameters())
-    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['input'] == mapped
+    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body']['input'] == mapped
 
 
 async def test_openai_responses_unstamped_compaction_reinserts_standing_prompt(allow_model_requests: None):

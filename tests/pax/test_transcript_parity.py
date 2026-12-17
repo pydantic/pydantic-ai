@@ -55,6 +55,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnSummary,
     history_entries,
 )
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.manifests import assert_classified, union_members
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, make_web as make_web, receive_until
@@ -141,8 +142,9 @@ CELL = "await lookup(query='y')\nawait shell(command='echo sub')\n"
 async def turns(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls | BuiltinToolCallsReturns]:
-    last = messages[-1].parts[-1]
-    if isinstance(last, UserPromptPart) and last.content == TOOLS:
+    # Instruction baselines can follow the prompt in its request, so look the prompt up rather than take the last part.
+    prompt = next((part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)), None)
+    if prompt == TOOLS:
         yield {0: DeltaThinkingPart(content='Planning')}
         yield {0: DeltaThinkingPart(content=' the edits.')}
         yield {
@@ -164,7 +166,7 @@ async def turns(
             index: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=f'call{index}')
             for index, (name, args) in enumerate(calls, start=1)
         }
-    elif isinstance(last, UserPromptPart) and last.content == CODE:
+    elif prompt == CODE:
         yield {0: DeltaToolCall(name='run_code', json_args='{"code": "', tool_call_id='cell')}
         for line in CELL.splitlines(keepends=True):
             yield {0: DeltaToolCall(json_args=json.dumps(line)[1:-1])}
@@ -252,6 +254,8 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         return ToolReturn('1 failed', metadata={'exit_code': 2})
 
     web_ = make_web(agent)
+    # The scripted model can't review commands for `auto`, and no one answers the approvals that leaves.
+    web_.shell.context.set_setting([PERMISSIONS_SETTING, 'full'])
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
     with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
         socket.receive_text()
