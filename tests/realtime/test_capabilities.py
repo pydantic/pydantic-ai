@@ -43,6 +43,7 @@ from pydantic_ai.capabilities import (
     WebSearch,
     WrapperCapability,
 )
+from pydantic_ai.capabilities._deferred_capability_loader import LOWERED_CATALOG_ENTRIES_LINE
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
@@ -471,6 +472,8 @@ async def test_lowered_deferred_capability_is_left_out_of_the_catalog_but_loads_
     assert model.instructions is not None
     assert 'pirate' not in model.instructions
     assert 'Talk like a pirate.' not in model.instructions
+    # Nor does the catalog point the model at entries stated as data, which a session doesn't send.
+    assert LOWERED_CATALOG_ENTRIES_LINE not in model.instructions
     assert model.tools is not None
     assert any(tool.name == 'load_capability' for tool in model.tools)
     result_event = next(e for e in events if isinstance(e, FunctionToolResultEvent))

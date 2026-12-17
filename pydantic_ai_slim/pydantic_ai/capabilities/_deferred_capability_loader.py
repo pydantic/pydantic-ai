@@ -129,11 +129,12 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         if not (catalog := await self.catalog(ctx)):
             return None
         # Entries below `'operator'` authority are stated as data instead. With all of them lowered, the catalog still
-        # renders, without entries, so the operator's guidance on loading capabilities stays in the prefix.
+        # renders, without entries, so the operator's guidance on loading capabilities stays in the prefix. A realtime
+        # session has no channel for that data yet (#14458), so there the catalog doesn't point the model at it.
         return await _render_deferred_capability_catalog(
             ctx,
             [entry for entry in catalog if entry.id not in self.lowered_entries],
-            has_lowered_entries=bool(self.lowered_entries),
+            has_lowered_entries=bool(self.lowered_entries) and not ctx.realtime,
         )
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
