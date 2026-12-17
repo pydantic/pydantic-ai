@@ -20,7 +20,7 @@ from pydantic_ai import AgentInstructions, SourcedInstruction, _agent_graph
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._utils import Some
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.agent import Agent, AgentInstructions as AgentModuleAgentInstructions
+from pydantic_ai.agent import Agent, AgentInstructions as AgentModuleAgentInstructions, WrapperAgent
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import (
     AgentInstructions as CapabilitiesAgentInstructions,
@@ -5043,7 +5043,12 @@ async def test_override_capabilities_take_precedence_over_spec_capabilities() ->
 
 
 async def test_override_capabilities_binds_only_the_capabilities_it_adds() -> None:
-    """Capabilities the agent already bound pass through `override(capabilities=...)` without a second `for_agent`."""
+    """Capabilities the agent already bound pass through `override(capabilities=...)` without a second `for_agent`.
+
+    So do an enclosing override's, in a nested override built from `effective_root_capability.capabilities`, which
+    is the innermost override's tree while `root_capability` stays the agent's own. A `WrapperAgent` reports its
+    wrapped agent's tree.
+    """
     bound_for: list[str] = []
 
     @dataclass
@@ -5058,16 +5063,43 @@ async def test_override_capabilities_binds_only_the_capabilities_it_adds() -> No
             return self.label
 
     agent = Agent(TestModel(), capabilities=[Binds(label='configured', id='configured')])
+    wrapper = WrapperAgent(agent)
     assert bound_for == ['configured']
-    configured = agent.root_capability.capabilities
+    root = agent.root_capability
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
 
-    with agent.override(capabilities=[*configured, Binds(label='added', id='added')]):
+    with agent.override(capabilities=[*root.capabilities, Binds(label='added', id='added')]):
         assert bound_for == ['configured', 'added']
         result = await agent.run('Hello')
+        outer_tree = agent.effective_root_capability
+        assert outer_tree is not root
+        assert agent.root_capability is root
+        assert wrapper.effective_root_capability is outer_tree
 
-    request = result.all_messages()[0]
-    assert isinstance(request, ModelRequest)
-    assert request.instructions == 'configured\n\nadded'
+        with agent.override(capabilities=[*outer_tree.capabilities, Binds(label='nested', id='nested')]):
+            assert bound_for == ['configured', 'added', 'nested']
+            nested_result = await agent.run('Hello')
+            assert agent.effective_root_capability is not outer_tree
+            assert agent.root_capability is root
+            assert wrapper.effective_root_capability is agent.effective_root_capability
+
+        assert agent.effective_root_capability is outer_tree
+
+        # A nested list that adds nothing binds nothing.
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
+            await agent.run('Hello')
+        assert bound_for == ['configured', 'added', 'nested']
+
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
+
+    instructions: list[str | None] = []
+    for run_result in (result, nested_result):
+        request = run_result.all_messages()[0]
+        assert isinstance(request, ModelRequest)
+        instructions.append(request.instructions)
+    assert instructions == snapshot(['configured\n\nadded', 'configured\n\nadded\n\nnested'])
 
 
 async def test_an_answer_given_during_the_run_passes_the_tools_result_hooks() -> None:

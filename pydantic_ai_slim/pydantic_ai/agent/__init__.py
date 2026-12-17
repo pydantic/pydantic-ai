@@ -4610,7 +4610,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
     @property
     def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
-        """The root capability in force now: the innermost active `override(capabilities=...)` tree, else `root_capability`."""
+        """The root capability a run started here would use.
+
+        This is the tree of the innermost [`override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override]
+        active in this context, or [`root_capability`][pydantic_ai.agent.AbstractAgent.root_capability] when none is.
+        It doesn't include capabilities passed to a single run, which are read from its
+        [`RunContext`][pydantic_ai.tools.RunContext].
+        """
         return self._effective_root_capability()
 
     def _overridden(self) -> bool:
