@@ -174,8 +174,10 @@ for each running eligible foreground call and each call moved to the background 
 and `calls.background(call)` and `calls.cancel(call)` reject foreign handles and superseded invocations.
 `calls.background(call)` returns `True` only on the first accepted request; unknown, foreign, completed,
 already-backgrounded, superseded, or ineligible calls (output tools, sequential tools or sequential runs, realtime
-sessions, durable runs, and nested tool dispatches) return `False`. `calls.cancel(call)` cancels a live foreground
-or backgrounded call tracked by the handle and returns `True` when cancellation was requested.
+sessions, durable runs, and nested tool dispatches) return `False`. `calls.cancel(call)` cancels a live backgrounded
+call tracked by the handle and returns `True` when cancellation was requested (returning `False` for foreground,
+unknown, foreign, finished, or superseded calls); in both drain and detach modes, the cancelled call delivers a failed
+cancellation `BackgroundToolResultPart` for the model.
 
 By default, backgrounded calls stay attached to the originating run (`on_end='drain'`): the run stays open, the same
 task transfers to `ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives

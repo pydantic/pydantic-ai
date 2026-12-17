@@ -644,8 +644,9 @@ or `run_in_background` schema arguments; `tools` still governs automatic backgro
 non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`call_id`, `tool_name`,
 `backgrounded`, `run_id`) with a per-invocation `invocation` identity across concurrent runs and
 reused call IDs, `calls.background(call)` returns `True` only on the first accepted request, and
-`calls.cancel(call)` cancels a live foreground or backgrounded call (`False` for stale, foreign-handle,
-finished, or ineligible calls). Omit `on_complete` (drain mode, `on_end='drain'`) to keep the run open until
+`calls.cancel(call)` cancels a live backgrounded call (`False` for foreground, stale, foreign-handle,
+finished, or ineligible calls) and delivers a failed cancellation `BackgroundToolResultPart` in both drain and detach
+modes. Omit `on_complete` (drain mode, `on_end='drain'`) to keep the run open until
 backgrounded calls finish. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
 the originating run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete`
 receives a `BackgroundCallCompletion` when it settles (including a failed `BackgroundToolResultPart`

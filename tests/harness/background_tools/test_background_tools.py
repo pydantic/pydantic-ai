@@ -4433,7 +4433,6 @@ class TestRunningCalls:
             assert completion.outcome == 'ok'
             assert completion.invocation is snap.invocation
             assert completion.invocation is not None
-            assert completion.part is not None
             assert completion.part.outcome is None
             assert 'detached-result' in str(completion.part.content)
 
@@ -4509,10 +4508,10 @@ class TestRunningCalls:
                     settled.clear()
             by_id = {c.call_id: c for c in completions}
             assert by_id['c_retry'].outcome == 'failed'
-            assert by_id['c_retry'].part is not None and by_id['c_retry'].part.outcome == 'failed'
+            assert by_id['c_retry'].part.outcome == 'failed'
             assert 'retry-detail' in str(by_id['c_retry'].part.content)
             assert by_id['c_boom'].outcome == 'error'
-            assert by_id['c_boom'].part is not None and by_id['c_boom'].part.outcome == 'failed'
+            assert by_id['c_boom'].part.outcome == 'failed'
             assert 'RuntimeError' in str(by_id['c_boom'].part.content)
             assert 'secret-should-not-leak' not in str(by_id['c_boom'].part.content)
 
@@ -4534,7 +4533,6 @@ class TestRunningCalls:
             assert cleaned_up == ['hang_a']
             assert len(calls.live(conversation_id='conv-2')) == 1
             assert completions[-1].outcome == 'cancelled'
-            assert completions[-1].part is not None
             assert completions[-1].part.outcome == 'failed'
             assert 'cancelled' in str(completions[-1].part.content)
 
@@ -4542,7 +4540,6 @@ class TestRunningCalls:
             assert cleaned_up == ['hang_a', 'hang_b']
             assert calls.live() == ()
             assert completions[-1].outcome == 'cancelled'
-            assert completions[-1].part is not None
             assert completions[-1].part.outcome == 'failed'
             assert 'cancelled because the session closed' in str(completions[-1].part.content)
             # Idempotent when nothing remains.
@@ -4584,8 +4581,8 @@ class TestRunningCalls:
             assert calls.background(snap_1) is True
 
             await asyncio.wait_for(started_2.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            assert [work.id for work in captured_work] == ['w1']
-            # Background step 2 while step 1's detached `'w1'` is still live -> `_next_work_id` suffixes to `'w1#1'`.
+            assert [work.id for work in captured_work] == ['background_tools:w1']
+            # Background step 2 while step 1's detached `'background_tools:w1'` is live -> suffixes to `'#1'`.
             live_fg = [c for c in calls.live() if not c.backgrounded]
             assert len(live_fg) == 1
             assert calls.background(live_fg[0]) is True
@@ -4595,50 +4592,52 @@ class TestRunningCalls:
             result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
             assert result.output == 'done'
             await calls.aclose()
-            assert all(
-                c.outcome == 'cancelled' and c.part is not None and c.part.outcome == 'failed' for c in completions
-            )
+            assert all(c.outcome == 'cancelled' and c.part.outcome == 'failed' for c in completions)
             assert len(completions) == 2
 
     async def test_running_calls_cancel_foreground_in_run_detached_and_stale(self) -> None:
-        # `invocation` is an internal token, never settable through the public constructors.
+        # `invocation` is a read-only property, never a public constructor parameter.
         assert 'invocation' not in inspect.signature(RunningCall.__init__).parameters
         assert 'invocation' not in inspect.signature(BackgroundCallCompletion.__init__).parameters
 
-        # 1. Foreground cancel: cancels the running tool call and rejects stale/foreign/unknown snapshots.
+        # 1. Foreground cancel: `cancel()` returns `False` for foreground/stale/foreign calls and run completes normally.
         fg_calls = RunningCalls()
         other_calls = RunningCalls()
         fg_started = asyncio.Event()
-        fg_cleaned = asyncio.Event()
+        fg_release = asyncio.Event()
 
-        fg_agent = Agent(
-            _model_calling('wait_fg', tool_call_id='fg_1'),
-            capabilities=[BackgroundTools(tools=[], calls=fg_calls)],
-        )
+        def fg_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(
+                isinstance(part, ToolReturnPart) and part.content == 'fg-ok'
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+            ):
+                return ModelResponse(parts=[TextPart(content='fg-done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='wait_fg', args='{}', tool_call_id='fg_1')])
+
+        fg_agent = Agent(FunctionModel(fg_model), capabilities=[BackgroundTools(tools=[], calls=fg_calls)])
 
         @fg_agent.tool_plain
         async def wait_fg() -> str:
             fg_started.set()
-            try:
-                await asyncio.Event().wait()
-                return 'unreachable'  # pragma: no cover
-            finally:
-                fg_cleaned.set()
+            await fg_release.wait()
+            return 'fg-ok'
 
         with no_leaked_tasks():
             fg_run = asyncio.create_task(fg_agent.run('go'))
             await asyncio.wait_for(fg_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             [fg_snap] = fg_calls.live()
+            assert fg_snap.backgrounded is False
             assert other_calls.cancel(fg_snap) is False
-            assert fg_calls.cancel(RunningCall('fg_1', 'wait_fg', False, run_id=fg_snap.run_id)) is False
-            assert fg_calls.cancel(fg_snap) is True
+            assert fg_calls.cancel(RunningCall('fg_1', 'wait_fg', True, run_id=fg_snap.run_id)) is False
             assert fg_calls.cancel(fg_snap) is False
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(fg_run, timeout=READINESS_WAIT_TIMEOUT)
-            assert fg_cleaned.is_set()
+            fg_release.set()
+            fg_res = await asyncio.wait_for(fg_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert fg_res.output == 'fg-done'
             assert fg_calls.live() == ()
 
-        # 2. In-run (`on_end='drain'`) adopted cancel: cancels background work cleanly so run ends.
+        # 2. In-run (`on_end='drain'`) adopted cancel: stops the call and delivers a cancelled result to the model.
         drain_calls = RunningCalls()
         drain_started = asyncio.Event()
         drain_cleaned = asyncio.Event()
@@ -4669,7 +4668,12 @@ class TestRunningCalls:
             assert drain_calls.cancel(bg_snap) is True
             assert drain_calls.cancel(bg_snap) is False
             res = await asyncio.wait_for(drain_run, timeout=READINESS_WAIT_TIMEOUT)
-            assert res.output == 'waiting'
+            assert res.output == 'done'
+            [cancelled_part] = _results(res.all_messages())
+            assert cancelled_part.tool_name == 'wait_drain'
+            assert cancelled_part.tool_call_id == 'dr_1'
+            assert cancelled_part.outcome == 'failed'
+            assert 'cancelled' in str(cancelled_part.content)
             assert drain_cleaned.is_set()
             assert drain_calls.live() == ()
 
@@ -4714,9 +4718,43 @@ class TestRunningCalls:
             assert len(completions) == 1
             assert completions[0].outcome == 'cancelled'
             assert completions[0].invocation is dt_snap.invocation
-            assert completions[0].part is not None
             assert completions[0].part.outcome == 'failed'
             assert 'cancelled' in str(completions[0].part.content)
+
+    async def test_run_level_cancel_of_promoted_drain_call_aborts_without_delivering(self) -> None:
+        """Run-level cancellation (`CancellationToken.cancel()`) on a promoted drain call still raises `RunCancelled`."""
+        calls = RunningCalls()
+        started = asyncio.Event()
+        ack = asyncio.Event()
+        cleaned = asyncio.Event()
+        token = CancellationToken()
+
+        agent = Agent(
+            _model_calling('wait_run_cancel', ack_callback=ack.set, tool_call_id='rc_1'),
+            capabilities=[BackgroundTools(tools=[], calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def wait_run_cancel() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                cleaned.set()
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live()
+            assert calls.background(snap) is True
+            await asyncio.wait_for(ack.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            token.cancel()
+            with pytest.raises(RunCancelled) as exc_info:
+                await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert _results(exc_info.value.all_messages()) == []
+            assert cleaned.is_set()
+            assert calls.live() == ()
 
     async def test_detached_reused_call_id_in_same_run_gets_distinct_invocations(self) -> None:
         completions: list[BackgroundCallCompletion] = []
@@ -4769,7 +4807,7 @@ class TestRunningCalls:
                     settled.clear()
 
         assert {c.invocation for c in completions} == {snap_0.invocation, snap_1.invocation}
-        assert {str(c.part.content) for c in completions if c.part is not None} == {'val-0', 'val-1'}
+        assert {str(c.part.content) for c in completions} == {'val-0', 'val-1'}
 
     async def test_many_parallel_calls_do_not_scan_in_flight_live_and_reuse_stays_unique(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4864,10 +4902,47 @@ class TestRunningCalls:
         assert observed_work_ids == ['a#1', 'a', 'a#2']
         assert live_calls == 0
 
+    @pytest.mark.parametrize('cap_id', ['background_tools', 'foo', None])
+    async def test_ordinary_background_tools_keep_plain_work_ids_for_any_capability_id(
+        self, cap_id: str | None
+    ) -> None:
+        """Non-adopted calls keep plain `task_id` work IDs in `ctx.in_flight.live()` regardless of capability `id`."""
+        observed_live_ids: list[str] = []
+        release = asyncio.Event()
+        step = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='slow_bg', args='{}', tool_call_id='plain_1')])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart(tool_name='observe_live', args='{}', tool_call_id='obs_1')])
+            if _follow_up_seen(messages, '<tool_result tool_name="slow_bg"'):
+                return ModelResponse(parts=[TextPart(content='done')])
+            release.set()
+            return ModelResponse(parts=[TextPart(content='waiting')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=['slow_bg'], id=cap_id)])
+
+        @agent.tool_plain
+        async def slow_bg() -> str:
+            await release.wait()
+            return 'bg-ok'
+
+        @agent.tool
+        async def observe_live(ctx: RunContext[object]) -> str:
+            observed_live_ids.extend(work.id for work in ctx.in_flight.live())
+            return 'observed'
+
+        res = await agent.run('go')
+        assert res.output == 'done'
+        assert observed_live_ids == ['plain_1']
+
     async def test_multiple_background_tools_instances_namespace_work_ids_without_collision(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Multiple `BackgroundTools` instances (default, named, and `id=None`) share `tool_call_id`s without colliding."""
+        """Ordinary calls stay unprefixed while adopted calls get deterministic prefixes, so shared call IDs work."""
         real_live = InFlightRegistry.live
         live_calls = 0
 
@@ -4897,10 +4972,12 @@ class TestRunningCalls:
         monkeypatch.setattr(InFlightRegistry, 'start', record_start)
 
         multi_release = asyncio.Event()
-        ctrl_b_started = asyncio.Event()
-        ctrl_b_calls = RunningCalls()
+        pax_started = asyncio.Event()
+        custom_started = asyncio.Event()
+        pax_calls = RunningCalls()
+        custom_calls = RunningCalls()
         multi_step = 0
-        multi_tools = ('bg_default', 'bg_named', 'bg_anon', 'bg_ctrl_b')
+        multi_tools = ('bg_agent', 'bg_pax', 'bg_custom')
 
         def multi_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal multi_step
@@ -4922,48 +4999,41 @@ class TestRunningCalls:
         multi_agent = Agent(
             FunctionModel(multi_model),
             capabilities=[
-                BackgroundTools(tools=['bg_default']),
-                BackgroundTools(tools=['bg_named'], id='custom'),
-                BackgroundTools(tools=['bg_anon'], id=None),
-                BackgroundTools(tools=[], model_facing=False, calls=ctrl_b_calls, id=None),
+                BackgroundTools(tools=['bg_agent']),
+                BackgroundTools(tools=[], model_facing=False, calls=pax_calls, id=None),
+                BackgroundTools(tools=[], model_facing=False, calls=custom_calls, id='custom'),
             ],
         )
 
         @multi_agent.tool_plain
-        async def bg_default() -> str:
+        async def bg_agent() -> str:
             await multi_release.wait()
-            return 'val-default'
+            return 'val-agent'
 
         @multi_agent.tool_plain
-        async def bg_named() -> str:
+        async def bg_pax() -> str:
+            pax_started.set()
             await multi_release.wait()
-            return 'val-named'
+            return 'val-pax'
 
         @multi_agent.tool_plain
-        async def bg_anon() -> str:
+        async def bg_custom() -> str:
+            custom_started.set()
             await multi_release.wait()
-            return 'val-anon'
-
-        @multi_agent.tool_plain
-        async def bg_ctrl_b() -> str:
-            ctrl_b_started.set()
-            await multi_release.wait()
-            return 'val-ctrl-b'
+            return 'val-custom'
 
         with no_leaked_tasks():
             multi_run = asyncio.create_task(multi_agent.run('multi'))
-            await asyncio.wait_for(ctrl_b_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            [ctrl_b_snap] = ctrl_b_calls.live()
-            assert ctrl_b_calls.background(ctrl_b_snap) is True
+            await asyncio.wait_for(pax_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pax_snap] = [c for c in pax_calls.live() if c.tool_name == 'bg_pax']
+            assert pax_calls.background(pax_snap) is True
+            await asyncio.wait_for(custom_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [custom_snap] = [c for c in custom_calls.live() if c.tool_name == 'bg_custom']
+            assert custom_calls.background(custom_snap) is True
             multi_res = await asyncio.wait_for(multi_run, timeout=READINESS_WAIT_TIMEOUT)
 
         assert multi_res.output == 'multi-done'
-        assert len(observed_work_ids) == 4
-        assert len(set(observed_work_ids)) == 4
-        assert observed_work_ids[0] == 'shared'
-        assert observed_work_ids[1] == 'custom:shared'
-        assert re.fullmatch(r'background_tool:\d+:shared', observed_work_ids[2])
-        assert re.fullmatch(r'background_tool:\d+:shared', observed_work_ids[3])
+        assert observed_work_ids == ['shared', 'background_tools:shared', 'custom:shared']
         receipts = [
             str(part.content)
             for msg in multi_res.all_messages()
@@ -4971,13 +5041,13 @@ class TestRunningCalls:
             for part in msg.parts
             if isinstance(part, ToolReturnPart)
         ]
-        assert len(receipts) == 4
+        assert len(receipts) == 3
         assert all('(task shared)' in receipt for receipt in receipts)
-        assert all('custom:' not in receipt and 'background_tool:' not in receipt for receipt in receipts)
+        assert all('custom:' not in receipt and 'background_tools:' not in receipt for receipt in receipts)
         delivered = _results(multi_res.all_messages())
-        assert len(delivered) == 4
+        assert len(delivered) == 3
         assert all(part.tool_call_id == 'shared' for part in delivered)
-        assert {str(part.content) for part in delivered} == {'val-default', 'val-named', 'val-anon', 'val-ctrl-b'}
+        assert {str(part.content) for part in delivered} == {'val-agent', 'val-pax', 'val-custom'}
         assert live_calls == 0
 
     async def test_detached_call_fails_cleanly_when_run_entered_toolset_exits(self) -> None:
@@ -5047,7 +5117,6 @@ class TestRunningCalls:
         assert completion.conversation_id == 'c-scoped'
         assert completion.invocation is snap.invocation
         assert completion.outcome == 'error'
-        assert completion.part is not None
         assert completion.part.outcome == 'failed'
         assert completion.part.tool_name == 'query_resource'
         assert completion.part.tool_call_id == 'c_scoped'

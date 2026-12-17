@@ -401,7 +401,6 @@ class _DetachedToolQueue:
         self._suppress_wake = 0
 
     def record(self, completion: BackgroundCallCompletion) -> None:
-        assert completion.part is not None
         cid = completion.conversation_id or self._conversation_id()
         self._pending.setdefault(cid, []).append(completion)
         if not self._receivers.get(cid):
@@ -483,7 +482,6 @@ class _DetachedToolQueue:
     def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
         queued = self._pending.pop(conversation_id, [])
         for index, completion in enumerate(queued):
-            assert completion.part is not None
             enqueue_id = receiver.deliver(completion.part, priority)
             if enqueue_id is None:
                 self._pending[conversation_id] = [*queued[index:], *self._pending.get(conversation_id, [])]
@@ -758,10 +756,7 @@ class Tasks:
             if self.calls is not None:
                 await self.calls.aclose(conversation_id=cid, reason=reason)
         pending = self._tool_queue.peek_pending(conversation_id=cid)
-        parts: list[BackgroundToolResultPart] = []
-        for completion in pending:
-            assert completion.part is not None
-            parts.append(completion.part)
+        parts = [completion.part for completion in pending]
         yield parts
         if pending:
             self._tool_queue.commit_pending(conversation_id=cid, completions=pending)
