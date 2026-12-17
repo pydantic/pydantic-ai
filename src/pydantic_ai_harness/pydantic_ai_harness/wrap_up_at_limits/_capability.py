@@ -88,6 +88,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'wrap_up_at_limits'
+
     prompt: str = DEFAULT_WRAP_UP_PROMPT
     """What the model is told on the final request."""
 
@@ -184,7 +186,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         limit = self._wrap_up_reason(ctx, messages)
         if limit is None:
             return request_context
-        ctx.tracer.start_span('run wrapped up', attributes={'wrap_up_at_limits.limit': limit}).end()
+        ctx.instrumentation.record_decision('run wrapped up', attributes={'pydantic_ai.wrap_up_at_limits.limit': limit})
         ctx.enqueue(
             WrapUpPart(content=OperatorText(self.prompt), source=OperatorSource(), scope='request', limit=limit)
         )
