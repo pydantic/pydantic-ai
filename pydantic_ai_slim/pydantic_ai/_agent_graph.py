@@ -152,6 +152,7 @@ from ._instructions import (
     instruction_window,
     loaded_part_capability_id,
     lowered_block_id,
+    normalize_append_parts,
     recorded_prefix,
     restate_loaded_instructions,
     update_instruction_history,
@@ -807,6 +808,8 @@ class _StepRecording:
     """The ids of the blocks the instructions currently recorded remove (see `update_instruction_history`)."""
     sent: list[_messages.InstructionPart] | None
     """The instruction parts currently sent."""
+    prefix_parts: list[_messages.InstructionPart] | None
+    """The current values of the prefix blocks, before a continuing window substitutes its baseline values."""
     effort: ThinkingEffort | None
     """The thinking effort currently recorded, as `_record_model_settings_changes` resolves it."""
     rewrites_outside_prefix: bool
@@ -894,9 +897,10 @@ class _StepRecording:
         prefix_parts, _ = _split_loaded_instruction_parts(
             parameters, self.resolved_loaded_parts, self.loaded_capability_ids
         )
+        self.prefix_parts = normalize_append_parts(prefix_parts)
         sent = update_instruction_history(
             self.messages,
-            prefix_parts,
+            self.prefix_parts,
             self.targets,
             removed=self.removed,
             rewrites_outside_prefix=self.rewrites_outside_prefix,
@@ -1110,6 +1114,8 @@ class _AttemptCompaction:
     """The history to commit: the compacted one, with the persistent originals of what it kept."""
     sent: list[_messages.ModelMessage] | None = None
     """The messages to send: the compacted history, with this request's own edits to what it kept."""
+    instruction_parts: list[_messages.InstructionPart] | None = None
+    """The new prefix when the compaction ended the step's instruction window."""
     record: _messages.CompactionRecord | None = None
     """What the run result reports about the compaction once it's kept."""
     error: exceptions.ModelAPIError | None = None
@@ -1131,6 +1137,10 @@ class _AttemptCompaction:
         # `after_model_request` hook's `ctx.messages.append(...)`, is kept after the compacted history.
         compacted = len(self.record.replaced)
         removed = compacted - len(self.committed)
+        if self.instruction_parts is not None and self.record.kept_from < len(self.committed):
+            # Only the accepted attempt records its new baseline on the kept request.
+            ctx.state.appended_messages.replace(self.record.replaced[-1], self.committed[-1])
+            self.record.replaced[-1] = self.committed[-1]
         # In place: `capture_run_messages` and every `RunContext` of the run hold this list.
         history[:] = [*self.committed, *history[compacted:]]
         # Located again where the part now is in the run's history, so the record can't disagree with it.
@@ -1158,14 +1168,54 @@ class _AttemptCompaction:
         if self.size is not None:
             unmark_compacted_size(self.size[0])
         self.result = self.committed = self.sent = self.record = self.billed = self.error = self.size = None
+        self.instruction_parts = None
 
     def restore(self, request_context: ModelRequestContext, prepared: _PreparedAttempt) -> None:
         """Reset `request_context` to the request the `prepare_model_request` hooks left, with this compaction."""
         prepared.restore(request_context)
+        if self.instruction_parts is not None:
+            request_context.model_request_parameters = replace(
+                prepared.model_request_parameters, instruction_parts=self.instruction_parts
+            )
         if self.sent is not None:
             request_context.messages = list(self.sent)
             # A reader of the hooked request, like a trajectory judge, sees the request this compaction sends.
             request_context._hooked_messages = list(self.sent)  # pyright: ignore[reportPrivateUsage]
+
+    def rebaseline(
+        self, recording: _StepRecording | None, parameters: models.ModelRequestParameters, *, sends: bool
+    ) -> None:
+        """Open the new instruction window on the compacted request, after any changes the summary kept."""
+        assert self.committed is not None and self.sent is not None
+        if (
+            not sends
+            or recording is None
+            or recording.prefix_parts is None
+            or parameters.instruction_parts != recording.sent
+            or instruction_window(recording.messages) is None
+            or instruction_window(self.committed) is not None
+        ):
+            return
+
+        # A retry can discard this compaction. Leave the step's own request alone until commit.
+        original = self.committed[-1]
+        assert isinstance(original, _messages.ModelRequest)
+        target = replace(original)
+        self.committed[-1] = target
+        targets = [target]
+        for index, message in enumerate(self.sent):
+            if message is original:
+                self.sent[index] = target
+                break
+        else:
+            outgoing = self.sent[-1]
+            assert isinstance(outgoing, _messages.ModelRequest)
+            sent = replace(outgoing)
+            self.sent[-1] = sent
+            targets.append(sent)
+        self.instruction_parts = update_instruction_history(
+            self.committed, recording.prefix_parts, targets, after_compaction=True
+        )
 
     def raise_error(self) -> None:
         """Fail the attempt with the error compacting failed with, if it did."""
@@ -1195,6 +1245,7 @@ class _AttemptCompaction:
         self.result = other.result
         self.committed = other.committed
         self.sent = other.sent
+        self.instruction_parts = other.instruction_parts
         self.record = other.record
         self.error = other.error
         self.billed = other.billed
@@ -5432,12 +5483,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         rewrites_outside_prefix = (
             hook_kept_parts and request_context.model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
         )
+        normalized = normalize_append_parts(prefix_parts)
         request_context.model_request_parameters = withhold_unowned_toolset_ids(
             replace(
                 hook_parameters,
                 instruction_parts=update_instruction_history(
                     messages,
-                    prefix_parts,
+                    normalized,
                     recording_targets,
                     removed=self._step_removed_instruction_ids,
                     rewrites_outside_prefix=rewrites_outside_prefix,
@@ -5496,6 +5548,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             resolved=self._step_instruction_parts,
             removed=self._step_removed_instruction_ids,
             sent=request_context.model_request_parameters.instruction_parts,
+            prefix_parts=normalized,
             effort=effort,
             rewrites_outside_prefix=rewrites_outside_prefix,
         )
@@ -5853,6 +5906,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         compaction.result = result
         compaction.committed = committed
         compaction.sent = sent
+        if isinstance(holder, _messages.ModelRequest):
+            compaction.rebaseline(
+                self._step_recording, prepared.model_request_parameters, sends=not ctx.deps.compaction_only
+            )
         # Where the part is in what's committed: the end event reports it before the commit, which writes this history
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)

@@ -341,12 +341,14 @@ def normalize_toolset_instruction_parts(
     return parts
 
 
-def _normalize_append_parts(current: list[InstructionPart]) -> list[InstructionPart]:
+def normalize_append_parts(current: list[InstructionPart] | None) -> list[InstructionPart] | None:
     """Downgrade append-mode blocks without a unique identity to `'rewrite'`, and strip the others.
 
     Append-mode blocks are kept when empty so a withdrawal can be recorded; a downgraded one is dropped then,
     like any rewrite-mode block with no content.
     """
+    if current is None:
+        return None
     counts = Counter(part.id for part in current)
     normalized: list[InstructionPart] = []
     for part in current:
@@ -1019,11 +1021,12 @@ def _policy_changed(baseline: InstructionBaselinePart, current: Sequence[Instruc
 
 def update_instruction_history(
     messages: Sequence[ModelMessage],
-    instructions: list[InstructionPart] | None,
+    normalized: list[InstructionPart] | None,
     targets: Sequence[ModelRequest],
     *,
     removed: Collection[InstructionId] = (),
     rewrites_outside_prefix: bool = False,
+    after_compaction: bool = False,
 ) -> list[InstructionPart] | None:
     """Preserve the instruction prefix and append changed instruction blocks to the outgoing request.
 
@@ -1042,11 +1045,10 @@ def update_instruction_history(
     than the block's earlier text and a withdrawal. `ModelInstructions` removes its block for a model it has no text
     for. A block that's left out without being removed is withdrawn instead.
     """
-    normalized = _normalize_append_parts(instructions or [])
-    baseline = instruction_window(messages)
+    baseline = None if after_compaction else instruction_window(messages)
 
     recorded = _recorded_instruction_values(messages, baseline) if baseline is not None else None
-    if instructions is None:
+    if normalized is None:
         # Unset parts preserve the recorded request text and end the window, so its old changes stop applying. A
         # window with no blocks and no changes has nothing to end.
         if baseline is not None and (baseline.instructions or recorded != {}):
@@ -1066,7 +1068,9 @@ def update_instruction_history(
         )
     ):
         _record_window_changes(targets, recorded, normalized)
-    elif any(part.on_change == 'append' for part in normalized):
+    elif after_compaction or any(part.on_change == 'append' for part in normalized):
+        # A compaction can keep the withdrawal of the last appending block. Even an empty baseline
+        # supersedes that change and clears the old instructions from the request.
         baseline = _open_window(targets, normalized, loaded)
     else:
         if baseline is not None:

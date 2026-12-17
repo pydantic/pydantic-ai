@@ -51,6 +51,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DynamicCapability,
     Hooks,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -73,7 +74,9 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CapabilitySource,
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
@@ -2136,6 +2139,99 @@ async def test_capability_loads_after_a_provider_compaction_end_the_kept_message
     assert 'get_forecast' in offered[-1]
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_compaction_rebaselines_a_withdrawn_catalog_on_the_request_it_sends():
+    """The next request, even from reloaded history, extends the prefix the compaction paid for."""
+    seen: list[tuple[list[ModelMessage], AgentInfo]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    def refunds(ctx: RunContext[bool]) -> Capability[bool] | None:
+        return Capability(id='refunds', description='Refund tools.', defer_loading=True) if ctx.deps else None
+
+    agent = Agent(FunctionModel(model), deps_type=bool, capabilities=[DynamicCapability(refunds, per_run_step=True)])
+    first = await agent.run('Hello', deps=True)
+    compacted = await agent.run(
+        'Continue',
+        deps=False,
+        message_history=first.all_messages(),
+        capabilities=[RequestOnce(), Returns(_summary_keeping(0))],
+    )
+    history = ModelMessagesTypeAdapter.validate_json(compacted.all_messages_json())
+    following = await agent.run('Again', deps=False, message_history=history)
+
+    (_, initial), (messages, current), (later, next_info) = seen
+    assert initial.instructions and 'refunds' in initial.instructions
+    assert current.instructions is None
+    assert texts(messages) == ['summary', 'Continue']
+    assert next_info.instructions == current.instructions
+    assert next_info.function_tools == current.function_tools
+    assert ModelMessagesTypeAdapter.dump_json(later[: len(messages)]) == ModelMessagesTypeAdapter.dump_json(messages)
+
+    # The compaction kept the withdrawal. Its new baseline supersedes it on the same request.
+    request = history[-2]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions is None
+    assert [(str(p.id), p.content) for p in request.parts if isinstance(p, InstructionDeltaPart)] == [
+        ('capability:deferred_capabilities', None)
+    ]
+    assert isinstance(request.parts[-1], InstructionBaselinePart)
+    assert not any(isinstance(part, InstructionBaselinePart) for part in following.new_messages()[0].parts)
+
+
+@pytest.mark.parametrize('initial', ['', 'Old rule.'])
+async def test_compaction_absorbs_appended_instructions(initial: str):
+    """The same change appends on a normal turn and goes into the prefix when that turn compacts."""
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(seen_by(seen), deps_type=str)
+
+    @agent.instructions(name='rule', on_change='append')
+    def rule(ctx: RunContext[str]) -> str:
+        return ctx.deps
+
+    def summarize(request: CompactionRequest) -> CompactionResult:
+        last = request.messages[-1]
+        assert isinstance(last, ModelRequest)
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[replace(last, parts=[part, *last.parts])], part=part, handler='h')
+
+    first = await agent.run('Hi', deps=initial)
+    normal = await agent.run('Continue', deps='New rule.', message_history=first.all_messages())
+    request = normal.new_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == (initial or None)
+    assert isinstance(request.parts[-1], InstructionDeltaPart)
+    assert request.parts[-1].content == 'New rule.'
+
+    compacted = await agent.run(
+        'Continue',
+        deps='New rule.',
+        message_history=first.all_messages(),
+        capabilities=[RequestOnce(), Returns(summarize)],
+    )
+    request = compacted.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == 'New rule.'
+    assert isinstance(request.parts[-1], InstructionBaselinePart)
+    assert texts(seen[-1]) == ['summary', 'Continue']
+
+
+async def test_compaction_withdraws_the_last_appending_source():
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(seen_by(seen))
+    first = await agent.run('Hi', instructions=InstructionPart(content='Old rule.', name='rule', on_change='append'))
+    compacted = await agent.run(
+        'Continue', message_history=first.all_messages(), capabilities=[RequestOnce(), Returns(_summary_keeping(0))]
+    )
+    request = compacted.all_messages()[-2]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions is None
+    assert request.parts[-1] == InstructionBaselinePart(instructions=[])
+    assert texts(seen[-1]) == ['summary', 'Continue']
+
+
 async def test_capability_loads_recorded_again_state_their_instructions_on_the_compacted_request():
     """The request a compaction re-records a load for carries the capability's instructions along with its tools.
 
@@ -2819,6 +2915,10 @@ async def test_prepare_model_request_redactions_of_kept_messages_are_sent_not_co
     summarize = Summarize()
     agent = Agent(FunctionModel(model), capabilities=[Hooks(prepare_model_request=redact), summarize])
 
+    @agent.instructions(name='rule', on_change='append')
+    def rule(ctx: RunContext[object]) -> str:
+        return f'Rule {ctx.run_step}'
+
     @agent.tool
     def secret(ctx: RunContext[Any]) -> str:
         ctx.request_compaction()
@@ -2828,6 +2928,11 @@ async def test_prepare_model_request_redactions_of_kept_messages_are_sent_not_co
     [request] = summarize.calls
     assert 'the password' not in texts(request.messages)
     assert texts(seen[1]) == ['summarize for function:model:', '[redacted]']
+    # The request-only copy and the kept tool return share the new instruction baseline.
+    kept = result.all_messages()[-2]
+    assert isinstance(kept, ModelRequest)
+    assert kept.instructions == 'Rule 2'
+    assert isinstance(kept.parts[-1], InstructionBaselinePart)
     assert 'the password' in texts(result.all_messages())
     assert '[redacted]' not in texts(result.all_messages())
 
