@@ -954,10 +954,10 @@ like a `/compact` command or a context overflow, clear as without it. Past 90% o
 context window, measured as `CompactionThreshold` measures it, it never applies: the next request may
 overflow before a later capability compacts, so it clears whatever it can. With a default
 `CompactionThreshold()` at 85%, a small clear hands over between 85% and 90%. When the model's window
-isn't known, it applies at any size. `Coder` sets `0.25`; its own threshold alone is scoped to its
-`ClearToolResults`, so past it `Coder` still clears, but when an open threshold or a summarizer's own
-asks at the same time, the requests merge into one another capability may serve, and the fraction
-applies up to 90%.
+isn't known, it applies at any size. `Coder` sets `0.25`, and its own 70% threshold is scoped to its
+`ClearToolResults` with `fallback=True`, so the fraction applies there too: a small clear past 70% goes
+to a summarizer next to `Coder`, or with none, waits until the old results add up to a quarter of the
+history, or the history passes 90% of a known window.
 
 ## `WarnNearLimits` thresholds
 

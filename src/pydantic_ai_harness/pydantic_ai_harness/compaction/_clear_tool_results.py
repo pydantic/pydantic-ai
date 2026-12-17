@@ -121,8 +121,9 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     ([`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] is `None`), one that falls back to
     the others ([`fallback`][pydantic_ai.capabilities.CompactionRequest.fallback]), or one that's also for another
     capability, as when a summarizer's own threshold is crossed together with one for this capability. With no compaction capability
-    after it, such a request goes unserved. A threshold scoped to this capability alone, like `Coder`'s own, and
-    requests with another reason, like a `/compact` command or a context overflow, clear as without it.
+    after it, such a request goes unserved. A threshold scoped to this capability alone without `fallback`, and
+    requests with another reason, like a `/compact` command or a context overflow, clear as without it. `Coder`'s own
+    threshold falls back to the others, so it applies there.
 
     It never applies once the history is past 90% of the serving model's context window, as
     `CompactionThreshold` measures both, since the next request may overflow before a later capability compacts:
@@ -230,7 +231,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         """Whether declining this threshold's request leaves it to another capability.
 
         It does when the request is open to any capability, falls back to the others, or is also scoped to another
-        capability, like a summarizer's threshold merged with `Coder`'s own. One scoped to this capability alone, or to
+        capability, like a summarizer's threshold merged with one for this capability. One scoped to this capability alone, or to
         a wrapper or container holding it, would leave nothing compacting, so it clears as without `min_clear_fraction`.
         """
         if request.reason != 'threshold':

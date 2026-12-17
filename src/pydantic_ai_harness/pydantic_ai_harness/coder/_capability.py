@@ -412,16 +412,17 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
-        # Past a threshold any capability may serve, a clear that leaves the history over 75% of its size rewrites the
-        # cached prompt only to cross the threshold again soon: leave that request to a summarizer next to `Coder`.
-        # At Anthropic's 1h cache-write price, reading a quarter less from cache repays a whole-prompt rewrite in about
-        # 76 requests. Coder's own 70% threshold below is for this capability alone, so there it clears as before,
-        # and past 90% of a known window it clears whatever it can, also when an open threshold's request merged in.
+        # Past a threshold, a clear that leaves the history over 75% of its size rewrites the cached prompt only to
+        # cross the threshold again soon: leave that request to a summarizer next to `Coder`, or with none, wait until
+        # the old results add up to a quarter of the history. At Anthropic's 1h cache-write price, reading a quarter
+        # less from cache repays a whole-prompt rewrite in about 76 requests. Past 90% of a known window it clears
+        # whatever it can, so the history stays bounded.
         clear_tool_results = ClearToolResults[AgentDepsT](min_clear_fraction=0.25)
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
-            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
-            _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
+            # Its own `ClearToolResults` is asked first at 70%, and when it declines, the others: a summarizer next to
+            # `Coder` compacts from here then, so `min_clear_fraction` applies to this threshold too.
+            _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results, fallback=True),
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',

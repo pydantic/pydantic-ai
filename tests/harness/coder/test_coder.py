@@ -1330,16 +1330,32 @@ _COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
             id='open-threshold-large-clear',
             marks=_COMPACTS,
         ),
+        pytest.param(None, False, 145_000, 'found', None, id='coders-own-threshold-alone-small-clear-skipped'),
         pytest.param(
-            None, False, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-alone', marks=_COMPACTS
+            None,
+            False,
+            145_000,
+            'found ' * 10_000,
+            'clear_tool_results',
+            id='coders-own-threshold-alone-large-clear',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            None,
+            False,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='coders-own-threshold-alone-past-ceiling',
+            marks=_COMPACTS,
         ),
         pytest.param(
             None,
             True,
             145_000,
             'found',
-            'clear_tool_results',
-            id='coders-own-threshold-with-summarizer',
+            'summarizing',
+            id='coders-own-threshold-small-clear-hands-over',
             marks=_COMPACTS,
         ),
         pytest.param(
@@ -1385,7 +1401,7 @@ _COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
         ),
     ],
 )
-async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
+async def test_coder_clears_past_a_threshold_only_in_large_batches(
     tmp_path: Path,
     users_threshold: str | None,
     summarizer: bool,
@@ -1393,15 +1409,13 @@ async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
     oldest_result: str,
     handler: str | None,
 ) -> None:
-    """Past a threshold any capability may serve, Coder's `ClearToolResults` clears only to free a quarter of the history.
+    """Past Coder's own threshold or one any capability may serve, its `ClearToolResults` clears only in large batches.
 
     A history held at a threshold leaves only the result that just fell outside the kept pairs to clear, and clearing
-    it rewrites the cached prompt for a few hundred tokens: a summarizer next to `Coder` serves that request instead.
-    Without one, nothing compacts, until the history passes 90% of the window: there a clear can't wait any longer,
-    so it clears whatever it can, also when Coder's own 70% threshold was merged into the open one. Coder's own
-    threshold alone is for its `ClearToolResults` alone, so nothing else would compact if it declined: past it, a small
-    clear still clears, with or without a summarizer, unless the summarizer's own threshold asks at the same time: the
-    merged request is for the summarizer too, so a small clear hands it over.
+    it rewrites the cached prompt for a few hundred tokens: unless that frees a quarter of the history, a summarizer
+    next to `Coder` serves the request instead, also Coder's own, which falls back to the others. Without one, nothing
+    compacts until the old results add up to a quarter of the history, or the history passes 90% of the window: there
+    a clear can't wait any longer, so it clears whatever it can.
     """
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1455,17 +1469,19 @@ async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
 
 
 @pytest.mark.parametrize(
-    ('ask', 'summarizes'),
+    ('ask', 'input_tokens', 'summarizes'),
     [
-        pytest.param(False, False, id='coders-threshold'),
-        pytest.param(True, True, id='model-requested'),
+        pytest.param(False, 135_000, False, id='under-coders-threshold'),
+        pytest.param(False, 145_000, True, id='coders-threshold-falls-back', marks=_COMPACTS),
+        pytest.param(True, 135_000, True, id='model-requested', marks=_COMPACTS),
     ],
 )
-async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
-    tmp_path: Path, ask: bool, summarizes: bool
+async def test_coder_threshold_falls_back_to_a_summarizer_next_to_it(
+    tmp_path: Path, ask: bool, input_tokens: int, summarizes: bool
 ) -> None:
-    """Coder's 70% threshold is for its bundled `ClearToolResults`: with nothing to clear, a summarizer next to it
-    isn't run. The model asking with `compact_context` is a request for any capability, so the summarizer serves it."""
+    """Coder's 70% threshold asks its bundled `ClearToolResults` first, then falls back to the others: with nothing to
+    clear, a summarizer next to it serves the request. Under it, the summarizer waits for a request of its own, like
+    the model asking with `compact_context`."""
     summaries: list[str] = []
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1475,8 +1491,8 @@ async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
             tool = 'compact_context' if ask else 'lookup'
-            # Past 70% of the 200k Coder measures a model without a known window against.
-            return ModelResponse(parts=[ToolCallPart(tool, {})], usage=RequestUsage(input_tokens=145_000))
+            # 135k is under, and 145k past, 70% of the 200k Coder measures a model without a known window against.
+            return ModelResponse(parts=[ToolCallPart(tool, {})], usage=RequestUsage(input_tokens=input_tokens))
         return ModelResponse(parts=[TextPart('done')])
 
     agent = _coder_agent(

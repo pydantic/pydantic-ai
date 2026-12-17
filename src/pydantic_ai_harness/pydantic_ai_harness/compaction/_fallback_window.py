@@ -25,7 +25,7 @@ class _FallbackWindowThreshold(AbstractCapability[Any]):
 
     It has no default `id`, so a `CompactionThreshold` added next to it isn't combined with it: each requests
     compaction past its own threshold. `capability` and `fallback` scope its requests, as on `CompactionThreshold`:
-    `Coder`'s are for its bundled `ClearToolResults` only.
+    `Coder`'s are for its bundled `ClearToolResults` first, then fall back to the others.
     """
 
     fraction: float
