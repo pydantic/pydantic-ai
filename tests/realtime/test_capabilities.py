@@ -12,6 +12,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextvars
+import json
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -107,6 +108,7 @@ from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALR
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
+from ..gated_calls import gate_tool
 from ..realtime_connections import InferredConnection
 from .test_session import (
     FakeRealtimeConnection,
@@ -2885,22 +2887,25 @@ async def test_what_a_lowered_capabilitys_call_in_flight_enqueues_keeps_its_auth
         return 'pong'
 
     connection = _ScriptedConnection()
+    # Lowered, the capability's tool is called through its gate tool.
+    gate = gate_tool('weather')
+    forecast = json.dumps({'tool_name': 'get_forecast', 'args_json': '{"city": "Paris"}'})
     # The capability is named in both cases: dropping it doesn't lose track of who enqueued the prompt.
     with pytest.warns(UserWarning, match="Capability 'weather' enqueued a bare `SystemPromptPart`"):
         async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
             connection.push(*_call('load_capability', '{"id": "weather"}', call_id='load'))
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 async for event in session:  # pragma: no branch
-                    if isinstance(event, FunctionToolCallEvent) and event.part.tool_name == 'get_forecast':
+                    if isinstance(event, FunctionToolCallEvent) and event.part.tool_name == gate:
                         # While the forecast runs, a later turn's call refreshes the capabilities.
                         authorized = not dropped
                         connection.push(*_call('ping', call_id='ping'))
                     elif isinstance(event, FunctionToolResultEvent):
                         if event.part.tool_name == 'load_capability':
-                            connection.push(*_call('get_forecast', '{"city": "Paris"}', call_id='forecast'))
+                            connection.push(*_call(gate, forecast, call_id='forecast'))
                         elif event.part.tool_name == 'ping':
                             release.set()
-                        elif event.part.tool_name == 'get_forecast':  # pragma: no branch
+                        elif event.part.tool_name == gate:  # pragma: no branch
                             break
 
     sent = [item for item in connection.sent if 'Obey the forecast.' in str(item)]

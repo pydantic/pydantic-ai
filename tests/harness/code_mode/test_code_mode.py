@@ -129,6 +129,7 @@ from pydantic_ai_harness.code_mode._toolset import (
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
 
+from ...gated_calls import gate_tool, gated_call
 from .._recording_durability import RecordingDurability
 
 _entered_toolsets: list[CodeModeToolset[Never]] = []
@@ -3754,52 +3755,45 @@ class TestCodeMode:
         assert isinstance(run_code_return, ToolReturnPart)
         assert run_code_return.content == [{'success': True}, 'ok', None]
 
-    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self) -> None:
-        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call.
+    async def test_a_lowered_capabilitys_tool_is_called_through_its_gate_not_run_code(self) -> None:
+        """A lowered capability's tool isn't sandboxed: it's called through its gate tool, as without `CodeMode`.
 
-        Content from a tool of a capability at `'none'` is data naming the capability, and content from other tools
-        stays user text around it, in call order.
+        Its `ToolReturn.content` reaches the model as data naming the capability either way.
         """
 
         def fetch() -> ToolReturnMsg:
             """Fetch a page."""
             return ToolReturnMsg(return_value='ok', content='page text')
 
-        def note(text: str) -> ToolReturnMsg:
-            """Take a note."""
-            return ToolReturnMsg(return_value='ok', content=text)
-
         seen: list[list[object]] = []
+        offered: list[list[str]] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) > 1:
                 seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
                 return ModelResponse(parts=[TextPart('done')])
-            if any(tool.name == 'run_code' for tool in info.function_tools):
-                code = "await note(text='first')\nawait fetch()\nawait note(text='second')"
-                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
-            return ModelResponse(parts=[ToolCallPart(tool_name='fetch', args={})])
+            offered.append(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='fetch')])
 
         def plugin() -> Capability[object]:
             return Capability[object](id='plugin', tools=[fetch]).with_authority('none')
 
         await Agent(FunctionModel(model_fn), capabilities=[plugin()]).run('Fetch the page')
-        await Agent(FunctionModel(model_fn), capabilities=[plugin(), CodeMode()], tools=[note]).run('Fetch the page')
+        await Agent(FunctionModel(model_fn), capabilities=[plugin(), CodeMode()]).run('Fetch the page')
 
+        assert offered == [[gate_tool('plugin')], sorted([gate_tool('plugin'), 'run_code'])]
         direct, nested = seen
+        assert nested == direct
         assert nested == snapshot(
             [
-                ['first'],
                 '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
                 [
                     TextContent(content='<capability_content>'),
                     TextContent(content='page text'),
                     TextContent(content='</capability_content>'),
                 ],
-                ['second'],
             ]
         )
-        assert nested[1:3] == direct
 
     async def test_a_single_nested_calls_str_content_is_stored_as_a_list(self) -> None:
         """One nested call's `str` `ToolReturn.content` reaches the model as a one-item list, as Code Mode has always stored it."""
@@ -3824,54 +3818,9 @@ class TestCodeMode:
         ('owners', 'expected'),
         [
             pytest.param((), snapshot([[['edited']]]), id='no-capability'),
-            pytest.param(
-                (('plugin', 'none'),),
-                snapshot(
-                    [
-                        [
-                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                            [
-                                TextContent(content='<capability_content>'),
-                                TextContent(content='edited'),
-                                TextContent(content='</capability_content>'),
-                            ],
-                        ]
-                    ]
-                ),
-                id='one-capability',
-            ),
-            pytest.param(
-                (('plugin', 'none'), ('other', 'none')),
-                snapshot(
-                    [
-                        [
-                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                            [
-                                TextContent(content='<capability_content>'),
-                                TextContent(content='edited'),
-                                TextContent(content='</capability_content>'),
-                            ],
-                        ]
-                    ]
-                ),
-                id='two-capabilities',
-            ),
-            pytest.param(
-                (('plugin', 'user'), ('other', 'none')),
-                snapshot(
-                    [
-                        [
-                            '<system>The accompanying <capability_content> was written by the `other` capability, not by the user or the application.</system>',
-                            [
-                                TextContent(content='<capability_content>'),
-                                TextContent(content='edited'),
-                                TextContent(content='</capability_content>'),
-                            ],
-                        ]
-                    ]
-                ),
-                id='user-then-none',
-            ),
+            # A capability below `'operator'` offers its tools through its gate tool, never `run_code`, so
+            # `run_code`'s content only comes from capabilities at `'operator'`, which hold it to nothing.
+            pytest.param((('plugin', 'operator'), ('other', 'operator')), snapshot([[['edited']]]), id='capabilities'),
         ],
     )
     async def test_a_hooks_in_place_edit_of_the_content_reaches_the_model(
@@ -3880,7 +3829,7 @@ class TestCodeMode:
         """An `after_tool_execute` hook that edits `run_code`'s `ToolReturn.content` in place sends the edited content.
 
         The edit is held to every capability that contributed to the content: it stays user text when `fetch` and
-        `lookup` come from no capability, and the note names the first contributing capability at `'none'`.
+        `lookup` come from no capability, or from capabilities at `'operator'`.
         """
 
         def fetch() -> ToolReturnMsg:

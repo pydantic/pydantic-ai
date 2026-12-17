@@ -2187,6 +2187,12 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
     ] == [(1, 'Weather runbook.')]
 
 
+LOWERED_WEATHER_BLOCK = IsStr(
+    regex=r'Weather runbook\.\n\n\{"bridge_tool": "call_toolset_\w+_tool", .*"get_forecast".*\}'
+)
+"""The block of the `weather` capability below operator authority: its instructions, then its tools' gate catalog."""
+
+
 async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compacted_request():
     """A capability below operator authority keeps its instructions on the compacted request, in the user channel.
 
@@ -2222,11 +2228,12 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'Weather runbook.', 'user')]
+    ] == [(1, LOWERED_WEATHER_BLOCK, 'user')]
 
 
 def user_channel_statements(messages: Sequence[ModelMessage], text: str) -> int:
-    """How many user-channel parts in `messages` hold `text` as an item, as a block below operator authority is sent."""
+    """How many user-channel parts in `messages` hold an item that opens with `text`, as a block below operator authority
+    is sent: a lowered capability's block carries its tools' catalog after its instructions."""
     return sum(
         1
         for message in messages
@@ -2234,7 +2241,7 @@ def user_channel_statements(messages: Sequence[ModelMessage], text: str) -> int:
         for part in message.parts
         if isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
-        and any(isinstance(item, TextContent) and item.content == text for item in part.content)
+        and any(isinstance(item, TextContent) and item.content.startswith(text) for item in part.content)
     )
 
 
@@ -2278,7 +2285,7 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'Weather runbook.', 'user')]
+    ] == [(1, LOWERED_WEATHER_BLOCK, 'user')]
 
 
 async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():

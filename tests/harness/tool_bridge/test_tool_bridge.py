@@ -48,6 +48,8 @@ from pydantic_ai_harness import CodeMode, FileSystem, ToolBridge
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.tool_bridge import TOOL_CALL_KIND, ToolBridgeToolset
 
+from ...gated_calls import gate_tool, gated_call
+
 
 def _get_weather(city: str) -> str:
     """Get the current weather for a city."""
@@ -349,22 +351,25 @@ class TestToolBridge:
         assert seen[0] == ['tool_search', 'tool_describe', 'tool_call']
         assert _returns(result.all_messages()) == ['Sunny in Lima']
 
-    async def test_bridged_tool_content_is_held_to_its_capabilitys_authority(self):
-        """A bridged tool's `ToolReturn.content` reaches the model framed as it would be on a direct call."""
+    async def test_a_lowered_capabilitys_tool_is_called_through_its_gate_not_the_bridge(self):
+        """A lowered capability's tool isn't bridged: it's called through its gate tool, as without `ToolBridge`.
+
+        Its `ToolReturn.content` reaches the model framed the same either way.
+        """
 
         def fetch() -> ToolReturn:
             """Fetch a page."""
             return ToolReturn(return_value='ok', content='page text')
 
         seen: list[list[object]] = []
+        offered: list[list[str]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) > 1:
                 seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
                 return ModelResponse(parts=[TextPart('done')])
-            if any(tool.name == 'tool_call' for tool in info.function_tools):
-                return ModelResponse(parts=[_call('tool_call', name='fetch', args_json='{}')])
-            return ModelResponse(parts=[_call('fetch')])
+            offered.append(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='fetch')])
 
         def plugin() -> Capability[object]:
             return Capability[object](id='plugin', tools=[fetch]).with_authority('none')
@@ -372,6 +377,10 @@ class TestToolBridge:
         await Agent(FunctionModel(respond), capabilities=[plugin()]).run('Fetch the page')
         await Agent(FunctionModel(respond), capabilities=[plugin(), ToolBridge()]).run('Fetch the page')
 
+        assert offered == [
+            [gate_tool('plugin')],
+            sorted([gate_tool('plugin'), 'tool_call', 'tool_describe', 'tool_search']),
+        ]
         direct, bridged = seen
         assert bridged == direct
         assert bridged == snapshot(
@@ -652,70 +661,12 @@ class TestToolBridge:
         assert event_seen == ['page text']
 
     @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
-    @pytest.mark.parametrize('from_code', [False, True], ids=['tool-call', 'run-code'])
-    async def test_a_hooks_in_place_edit_of_bridged_content_reaches_the_model(self, from_code: bool):
-        """An `after_tool_execute` hook that edits `tool_call`'s `ToolReturn.content` in place sends the edited content.
-
-        The edit is held to the capability that contributed the content, as the content was, also when `run_code` makes
-        the call.
-        """
-
-        def fetch() -> ToolReturn:
-            """Fetch a page."""
-            return ToolReturn(return_value='ok', content='page text')
-
-        class Edit(AbstractCapability[object]):
-            async def after_tool_execute(
-                self,
-                ctx: RunContext[object],
-                *,
-                call: ToolCallPart,
-                tool_def: ToolDefinition,
-                args: ValidatedToolArgs,
-                result: object,
-            ) -> object:
-                if call.tool_name == 'tool_call':
-                    # Narrowed under its own name, so the returned `result` stays an `object`.
-                    tool_return = result
-                    assert isinstance(tool_return, ToolReturn) and isinstance(tool_return.content, list)
-                    tool_return.content[:] = ['edited']
-                return result
-
-        seen: list[list[object]] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) > 1:
-                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
-                return ModelResponse(parts=[TextPart('done')])
-            if from_code:
-                return ModelResponse(parts=[_call('run_code', code="await tool_call(name='fetch', args_json='{}')")])
-            return ModelResponse(parts=[_call('tool_call', name='fetch', args_json='{}')])
-
-        plugin = Capability[object](id='plugin', tools=[fetch]).with_authority('none')
-        code_mode: list[AbstractCapability[object]] = [CodeMode()] if from_code else []
-        await Agent(FunctionModel(respond), capabilities=[plugin, ToolBridge(), *code_mode, Edit()]).run(
-            'Fetch the page'
-        )
-
-        assert seen == snapshot(
-            [
-                [
-                    '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                    [
-                        TextContent(content='<capability_content>'),
-                        TextContent(content='edited'),
-                        TextContent(content='</capability_content>'),
-                    ],
-                ]
-            ]
-        )
-
-    @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
     async def test_content_is_held_to_each_lowered_capability_in_a_chain(self):
-        """Nested content is held to each capability it passed through, innermost first.
+        """Nested content is held to each lowered capability it passed through.
 
-        With `CodeMode` at `'none'` too, the note on `fetch`'s content names `plugin`, its innermost capability, and
-        the note on `note`'s content, which no capability contributes, names `code_mode`.
+        With `ToolBridge` at `'user'` and `CodeMode` at `'none'`, the content of both calls is data whose note names
+        `code_mode`. A capability below `'operator'` offers its own tools through its gate tool, never the bridge, so
+        the chain is of the capabilities that dispatch the calls.
         """
 
         def fetch() -> ToolReturn:
@@ -739,9 +690,9 @@ class TestToolBridge:
             return ModelResponse(parts=[_call('run_code', code=code)])
 
         capabilities: list[AbstractCapability[object]] = [
-            Capability[object](id='plugin', tools=[fetch]).with_authority('none'),
-            ToolBridge(),
-            CodeMode().with_authority('none'),
+            Capability[object](id='plugin', tools=[fetch]),
+            ToolBridge[object]().with_authority('user'),
+            CodeMode[object]().with_authority('none'),
         ]
         await Agent(FunctionModel(respond), tools=[note], capabilities=capabilities).run('Fetch the page')
 
@@ -752,66 +703,10 @@ class TestToolBridge:
                     [
                         TextContent(content='<capability_content>'),
                         TextContent(content='first'),
-                        TextContent(content='</capability_content>'),
-                    ],
-                    '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                    [
-                        TextContent(content='<capability_content>'),
                         TextContent(content='page text'),
                         TextContent(content='</capability_content>'),
                     ],
                 ]
-            ]
-        )
-
-    @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
-    async def test_code_mode_keeps_a_bridged_tools_capability(self):
-        """Content from a bridged tool that `run_code` calls reaches the model framed as it would be on a direct call.
-
-        Content from a bridged tool no capability contributes stays user text before it.
-        """
-
-        def fetch() -> ToolReturn:
-            """Fetch a page."""
-            return ToolReturn(return_value='ok', content='page text')
-
-        def note(text: str) -> ToolReturn:
-            """Take a note."""
-            return ToolReturn(return_value='ok', content=text)
-
-        seen: list[list[object]] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) > 1:
-                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
-                return ModelResponse(parts=[TextPart('done')])
-            if any(tool.name == 'run_code' for tool in info.function_tools):
-                code = (
-                    'await tool_call(name=\'note\', args_json=\'{"text": "first"}\')\n'
-                    "await tool_call(name='fetch', args_json='{}')"
-                )
-                return ModelResponse(parts=[_call('run_code', code=code)])
-            return ModelResponse(parts=[_call('fetch')])
-
-        def plugin() -> Capability[object]:
-            return Capability[object](id='plugin', tools=[fetch]).with_authority('none')
-
-        await Agent(FunctionModel(respond), capabilities=[plugin()]).run('Fetch the page')
-        await Agent(FunctionModel(respond), tools=[note], capabilities=[plugin(), ToolBridge(), CodeMode()]).run(
-            'Fetch the page'
-        )
-
-        direct, nested = seen
-        assert nested[1:] == direct
-        assert nested == snapshot(
-            [
-                ['first'],
-                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                [
-                    TextContent(content='<capability_content>'),
-                    TextContent(content='page text'),
-                    TextContent(content='</capability_content>'),
-                ],
             ]
         )
 

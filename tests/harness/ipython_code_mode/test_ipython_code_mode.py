@@ -54,6 +54,7 @@ from tests.harness._legacy_durable_wrappers import (
 )
 from tests.harness.conftest import IsDatetime, IsStr
 
+from ...gated_calls import gate_tool, gated_call
 from .._recording_durability import RecordingDurability
 
 with try_import() as imports_successful:
@@ -681,22 +682,27 @@ def book(*, trip: Trip, travellers: int) -> str:
         ]
         assert prompts == [['Note: first', 'Note: second']]
 
-    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
-        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call."""
+    async def test_a_lowered_capabilitys_tool_is_called_through_its_gate_not_run_code(
+        self, kernel: IPythonKernel
+    ) -> None:
+        """A lowered capability's tool isn't sandboxed: it's called through its gate tool, as without the kernel.
+
+        Its `ToolReturn.content` reaches the model as data naming the capability either way.
+        """
 
         def fetch() -> ToolReturn[str]:
             """Fetch a page."""
             return ToolReturn(return_value='ok', content='page text')
 
         seen: list[list[object]] = []
+        offered: list[list[str]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) > 1:
                 seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
                 return ModelResponse(parts=[TextPart('done')])
-            if any(tool.name == 'run_code' for tool in info.function_tools):
-                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'fetch()'})])
-            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+            offered.append(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='fetch')])
 
         def plugin() -> Capability[None]:
             return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
@@ -708,6 +714,7 @@ def book(*, trip: Trip, travellers: int) -> str:
         await direct_agent.run('Fetch the page')
         await nested_agent.run('Fetch the page')
 
+        assert offered == [[gate_tool('plugin')], sorted([gate_tool('plugin'), 'run_code'])]
         direct, nested = seen
         assert nested == direct
         assert nested == snapshot(

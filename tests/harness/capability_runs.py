@@ -1,7 +1,7 @@
 """Running each capability case's calls, and what the model sees of the parts they add, for the conformance suites.
 
 `run_native` runs a case's calls as plain tool calls, with every capability it builds lowered to
-`with_authority('none')`, and `typed_history` reads back each part the calls added besides what a call returned:
+`with_authority('none')` unless it's asked for another authority, and `typed_history` reads back each part the calls added besides what a call returned:
 its type, source, capability id, authority and frame. The route matrix (C1, `test_capability_routes.py`) compares that
 across the routes a tool call can take, and the wire suite (`test_capability_voice_wire.py`) sends the history
 `run_native` ends with to each provider.

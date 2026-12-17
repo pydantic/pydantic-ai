@@ -104,6 +104,7 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 
 from ._inline_snapshot import snapshot
 from .conftest import legacy_retry_prompt_part, try_import
+from .gated_calls import gated_call
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -2171,7 +2172,8 @@ def test_a_tools_user_content_is_held_to_its_capabilitys_ceiling(ceiling: Litera
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')])
+            # Lowered, the capability's tools are called through its gate tool.
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     agent = Agent(FunctionModel(respond), capabilities=[_ToolWithUserContent(id='plugin').with_authority(ceiling)])
@@ -2220,7 +2222,8 @@ def test_a_prepare_hook_that_rebuilds_tool_defs_keeps_the_tools_capability(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')])
+            # Lowered, the capability's tools are called through its gate tool.
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     def run(capabilities: list[AbstractCapability[Any]]) -> list[ModelMessage]:
