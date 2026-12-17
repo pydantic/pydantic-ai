@@ -1,3 +1,8 @@
+"""MockTransport lets these tests assert request payloads and reproduce transport failures.
+
+A cassette cannot exercise cancellation while the HTTP response stream is closing.
+"""
+
 from __future__ import annotations
 
 import base64
