@@ -62,7 +62,6 @@ class CancellableCloseStream(httpx2.AsyncByteStream):
         if not self.closing.is_set():
             self.closing.set()
             await self.can_close.wait()
-            await anyio.lowlevel.checkpoint()
         self.closed = True
 
 
@@ -216,12 +215,12 @@ class TestAgent37Sandbox:
 
             def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
                 last = messages[-1]
-                if isinstance(last, ModelRequest):
-                    for part in last.parts:
-                        if isinstance(part, ToolReturnPart):
-                            if part.tool_name == 'run_command':
-                                return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'project.txt'})])
-                            return ModelResponse(parts=[TextPart('done')])
+                assert isinstance(last, ModelRequest)
+                for part in last.parts:
+                    if isinstance(part, ToolReturnPart):
+                        if part.tool_name == 'run_command':
+                            return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'project.txt'})])
+                        return ModelResponse(parts=[TextPart('done')])
                 return ModelResponse(
                     parts=[ToolCallPart('run_command', {'command': 'printf "ran remotely\\n" | tee project.txt'})]
                 )
