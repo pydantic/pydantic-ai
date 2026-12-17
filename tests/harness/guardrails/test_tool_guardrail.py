@@ -604,6 +604,31 @@ class TestResultGuardOnAFailedTool:
         assert 'sk-live-000' not in result.output
         assert '[redacted]' in result.output
 
+    @pytest.mark.parametrize('error', [ModelRetry('boom'), ToolFailed('boom')])
+    async def test_a_failure_inside_code_mode_is_screened_once_per_registration(self, error: Exception):
+        """Each registration of one guardrail keeps its own running window, so the inner one closing it doesn't skip the outer."""
+        seen: list[object] = []
+
+        def result_guard(info: ToolResultInfo) -> GuardrailResult:
+            seen.append(info.result)
+            return GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await lookup(query="key")'})])
+
+        guard = ToolGuardrail[None](result_guard=result_guard, tools=['lookup'])
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[CodeMode[None](), guard, guard])
+
+        @agent.tool_plain
+        def lookup(query: str) -> str:
+            raise error
+
+        await agent.run('hi')
+
+        assert seen == ['boom', 'boom']
+
     async def test_a_failure_inside_code_mode_is_screened_across_a_durable_recovery(self):
         """A recovery replays the journaled tool call, and the running window its hooks open again screens its failure.
 

@@ -13,7 +13,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness import CodeMode
 from tests.conftest import try_import
 
-from ._code_mode_agent import CAPABILITIES, EXPECTED_ADDITIONS, add, additions, code_mode_model
+from .nested_tool_call_state import CAPABILITIES, EXPECTED_ADDITIONS, add, additions, code_mode_model, spilled
 
 with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -26,11 +26,11 @@ pytestmark = [
 ]
 
 
-@pytest.fixture
-def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
+@pytest.fixture(scope='module')
+def dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
-        'name': 'code_mode_state_repro',
-        'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
+        'name': 'pydantic_ai_harness_nested_tool_call_state',
+        'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
         'enable_otlp': False,
     }
     instance = DBOS(config=config)
@@ -42,7 +42,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
 
 
 @pytest.mark.parametrize('capability', list(CAPABILITIES))
-def test_nested_tool_call_hooks_read_state(dbos: DBOS, capability: str) -> None:
+def test_nested_tool_call_hooks_read_state(dbos: DBOS, tmp_path: Path, capability: str) -> None:
     """The hooks of the tool calls a `run_code` call makes read the run's capability state inside a DBOS workflow.
 
     Each capability keeps `tool_access='refuse'` state, which a durable unit can't reach, so the hooks must run in
@@ -51,8 +51,9 @@ def test_nested_tool_call_hooks_read_state(dbos: DBOS, capability: str) -> None:
     agent = Agent(
         FunctionModel(code_mode_model),
         name=f'code_mode_state_dbos_{capability}',
+        deps_type=type(None),
         tools=[add],
-        capabilities=[CodeMode(), CAPABILITIES[capability](), DBOSDurability()],
+        capabilities=[CodeMode(), CAPABILITIES[capability](tmp_path), DBOSDurability()],
     )
 
     @DBOS.workflow(name=f'code_mode_state_dbos_{capability}')
@@ -61,5 +62,9 @@ def test_nested_tool_call_hooks_read_state(dbos: DBOS, capability: str) -> None:
 
     additions.clear()
     with SetWorkflowID(str(uuid.uuid4())):
-        workflow()
+        output = workflow()
     assert additions == EXPECTED_ADDITIONS[capability]
+    if capability == 'tool_output_limits':
+        # Both nested results were spilled, and `run_code` handed the model the second one's handle, which names the
+        # nested call its spill came from.
+        assert spilled(output, tmp_path) == (2, ['code__2.0'])

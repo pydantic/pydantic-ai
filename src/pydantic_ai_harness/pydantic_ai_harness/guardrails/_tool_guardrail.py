@@ -312,6 +312,15 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         """Exclude a callable policy from YAML and JSON agent specifications."""
         return None
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolGuardrail[AgentDepsT]:
+        """Return a fresh instance, so each registration of one instance observes on its own.
+
+        What a guardrail observes is per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their running calls, and the inner one ending
+        a call's running window would keep the outer one from screening that call's failure.
+        """
+        return replace(self)
+
     def _guards(self, tool_name: str) -> bool:
         """Whether this guard applies to `tool_name`."""
         return self.tools is None or tool_name in self.tools
