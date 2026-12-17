@@ -4,6 +4,8 @@ A history's content comes from the user, tools and models, so a reader that writ
 role-prefixed lines or joined text lets a line in a tool result pass for the user's. The ones that hand a history to
 another model do it with `render_history_as_data`; the rest are listed below, each with why it is not that. The scan
 covers `SOURCES`: Pydantic AI, Pydantic AI Harness and Pax.
+
+Not a VCR test: it only scans the repository's source with `ast`, so there is no provider request to record.
 """
 
 from __future__ import annotations

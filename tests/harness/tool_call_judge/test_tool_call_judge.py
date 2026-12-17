@@ -47,7 +47,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -442,7 +441,11 @@ class TestDecisions:
             ran=[],
         )
         await agent.run('go')
-        assert instructions[0].endswith(HARNESS_HISTORY_NOTE)
+        # The conversation note tells the reader what an `origin` attribute means, since the harness adds one.
+        assert (
+            'An `origin` attribute names where a data element came from: `delegating agent` marks the task'
+            in (instructions[0])
+        )
 
 
 def _no_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
