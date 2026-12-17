@@ -180,7 +180,7 @@ contents from the count. For a feature or behavior change, use this order:
 1. **Opening explanation** — Keep it to a few sentences. Link the issue.
 2. **New public surface** — List each new maintained symbol, settings key, and telemetry name
    (span, attribute or event). Write `none` when there is none. List new model ids under their own
-   item, **Models added**, not here.
+   item, **Models added**, right after this one.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
 4. **Verification** — Link the exact proving tests from the PR's Files changed tab so links survive
@@ -514,10 +514,6 @@ Applying a review finding follows the same delta classification; an exact sugges
 To claim an exemption the table does not name, write down the rubric rung the delta could touch and
 why it cannot, in `pr-decisions.md`.
 
-Merge the target branch only when the PR conflicts with it, when it changed a file the PR touches,
-or when a check fails because of a fix on it. Do not merge it on a timer or before every push: the
-merge queue tests the PR against the current target branch.
-
 Never use the implementing agent as the reviewer. The one exception is the substitute the contract
 names for a harness that cannot launch a fresh no-history session at all — the author accepts it,
 and it leaves this gate unsatisfied. Never treat this gate as test execution.
@@ -540,6 +536,10 @@ For prose-only documentation, follow the exception above for local review and me
 
 Capture the PR head SHA after the push. Every post-push gate below must prove it covered that SHA;
 if the head changes, capture the new SHA and restart the loop.
+
+Merge the target branch only when the PR conflicts with it, when the target branch changed a file the
+PR touches, or when a check fails because of a fix on the target branch. Do not merge it on a timer or
+before every push: the merge queue tests the PR against the current target branch.
 
 1. **Synchronize PR metadata.** Update the title, summary, verification, and collapsed PR-decisions
    section for the pushed commit. Compare the dated decision entries in the body with the local log;

@@ -8,9 +8,13 @@ manager. It holds this lifecycle for its whole life, not only for its first task
 - Start each PR agent in its PR's worktree, with its first task and this file. Do the same when you
   clear and re-task one.
 - Tear down a PR agent that reported its PR merged or closed. Once a PR agent reports its PR at the
-  merge bar, or waiting on a hold with no work after it, end its session and watch the PR yourself.
-  Start a fresh PR agent in the same worktree when a comment, a conflict or a merge-queue removal
-  arrives. Re-instruct an idle PR agent that has no report waiting for you.
+  merge bar, or waiting on a hold with no work after it, end its session and watch the PR yourself:
+  - a comment, a conflict, a merge-queue removal or the end of the hold: start a fresh PR agent in
+    the same worktree for it;
+  - a wait that outlives its expected time, such as a hosted review that never posts: check what the
+    PR waits on, and act on what should have moved;
+  - the PR merged or closed: tear down its worktree.
+- Re-instruct an idle PR agent that has no report waiting for you.
 - When you hand a PR's task to a subagent of your own instead of a PR agent, the subagent inherits
   your instructions, not the PR worktree's, and its `branch-context` writes land in your worktree.
   Record its decisions in the PR worktree's `branch-context` yourself.
@@ -70,5 +74,6 @@ that the manager starts for an event handles it:
 - a new comment or review: triage it through step 4 of "After you push — the loop"; a comment that
   needs a maintainer's decision goes to the manager, and its thread stays open;
 - a conflict: merge the target branch and reach the merge bar again;
+- the end of the hold it reported: continue the work that waited on it;
 - a merge-queue removal: diagnose it as "Merge-queue removals" says, and report the failures, how you
   classified each, and your action to the manager.
