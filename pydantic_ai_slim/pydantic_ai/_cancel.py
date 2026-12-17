@@ -414,7 +414,10 @@ def claim_run_work(func: Callable[_P, CoroutineType[Any, Any, _R]]) -> Callable[
         work = _run_work.get()
         # Outside a step of a run, nothing delivers to the scope: the function just runs in it.
         claims: MutableMapping[asyncio.Task[Any], anyio.CancelScope | None] = work.claims if work is not None else {}
-        task = asyncio.current_task()
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:  # No running asyncio loop (e.g. a Trio-backed run): there is no task to claim
+            return await func(*args, **kwargs)
         assert task is not None
         scope = anyio.CancelScope()
         try:
@@ -439,7 +442,10 @@ def claim_run_work_task() -> None:
     after the `CancelledError` still runs.
     """
     if (work := _run_work.get()) is not None:
-        task = asyncio.current_task()
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:  # No running asyncio loop (e.g. a Trio-backed run): there is no task to claim
+            return
         assert task is not None
         work.claims[task] = None
 

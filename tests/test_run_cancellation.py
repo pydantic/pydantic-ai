@@ -46,7 +46,7 @@ from pydantic_ai import (
     UserError,
     capture_run_messages,
 )
-from pydantic_ai._cancel import RunCancellation
+from pydantic_ai._cancel import RunCancellation, claim_run_work, claim_run_work_task
 from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -3266,7 +3266,6 @@ async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
             raise
         # The regression this test pins: never reached once the cancellation is delivered.
         tool_awaits_raised.append(False)  # pragma: no cover
-        # The regression this test pins: never reached once the cancellation is delivered.
         return 'discarded'  # pragma: no cover
 
     with pytest.raises(RunCancelled):
@@ -3525,3 +3524,19 @@ async def test_cancel_from_a_tool_lets_its_cleanup_await():
         await agent.run('go')
 
     assert log == ['rolled back']
+
+
+@pytest.mark.parametrize('anyio_backend', ['trio'])
+async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
+    """Under Trio there is no asyncio task to claim, so a claimed node or tool call runs as it does outside a run.
+
+    Direct, because a Trio-backed `agent.run()` fails earlier, before it reaches a node.
+    """
+
+    @claim_run_work
+    async def node() -> str:
+        claim_run_work_task()
+        return 'ran'
+
+    with RunCancellation().running_work():
+        assert await node() == 'ran'
