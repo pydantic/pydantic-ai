@@ -10,15 +10,17 @@ import re
 from collections import UserList
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import UUID
 
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import Field
+from pydantic import BaseModel, Field, HttpUrl
 from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
@@ -558,6 +560,8 @@ _STRING_PROPERTIES = {
     'ref': {'$ref': '#/$defs/Ref'},
     'either': {'type': ['string', 'null']},
     'choice': {'oneOf': [{'type': 'integer'}, {'type': 'string'}]},
+    'loop': {'$ref': '#/$defs/Loop'},
+    'label': {'$ref': '#/$defs/Label'},
 }
 """Hand-written parameter schemas that may take a string."""
 _NON_STRING_PROPERTIES = {
@@ -565,8 +569,15 @@ _NON_STRING_PROPERTIES = {
     'size': {'oneOf': [{'type': 'integer'}, {'type': 'number'}]},
     'never': False,
     'mixed': {'anyOf': [{'type': 'integer'}, {'type': 'number'}]},
+    'code': {'$ref': '#/$defs/Code'},
 }
 """Hand-written parameter schemas that never take a string."""
+_DEFS = {
+    'Loop': {'$ref': '#/$defs/Loop'},
+    'Label': {'enum': ['a', 'b'], 'type': 'string'},
+    'Code': {'enum': [1, 2], 'type': 'integer'},
+}
+"""Definitions the hand-written schemas refer to; `Loop` refers to itself."""
 
 _RULES = [
     PermissionRule('allow', command='git status'),
@@ -575,6 +586,44 @@ _RULES = [
     PermissionRule('ask', command='git push'),
     PermissionRule('deny', command='rm -rf', reason='No recursive deletes.'),
 ]
+
+
+class _Env(Enum):
+    DEV = 'development'
+    PROD = 'production'
+
+
+class _Priority(IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+class _Address(BaseModel):
+    street: str
+
+
+class _Level(StrEnum):
+    LOW = 'low'
+    HIGH = 'high'
+
+
+_SAVE_NOTES = ('save', {'path': 'notes/a', 'content': 'x', 'dest': 'notes/b'})
+_READ_NOTES = ('read', {'filePath': 'notes/a'})
+_FETCH_INTERNAL = ('fetch', {'url': 'https://internal.example/x', 'id': '12345678-1234-5678-1234-567812345678', 'n': 5})
+_SAVE_SECRETS = (
+    'save',
+    {'path': 'notes/a', 'content': 'x', 'dest': '/project/secrets/key', 'env': 'production', 'level': 'high'},
+)
+
+
+def _outcome(output: str | DeferredToolRequests) -> str:
+    """Whether a call `_calls` made ran, was asked about, or was denied."""
+    if isinstance(output, DeferredToolRequests):
+        return 'ask'
+    if output == 'ran':
+        return 'ran'
+    assert output.startswith('A permission rule denied this')
+    return 'deny'
 
 
 def _rules_agent(
@@ -975,6 +1024,16 @@ class TestPermissionRules:
                 'other than a string, so the rule would match none of its calls.',
             ),
             (
+                PermissionRule('deny', tools=['raw'], args={'code': '1*'}),
+                'A permission rule that denies calls to `raw` globs `code`, which `raw` takes as something '
+                'other than a string, so the rule would match none of its calls.',
+            ),
+            (
+                PermissionRule('deny', tools=['refund'], args={'priority': '1*', 'address': '*'}),
+                'A permission rule that denies calls to `refund` globs `priority`, `address`, which `refund` takes as '
+                'something other than a string, so the rule would match none of its calls.',
+            ),
+            (
                 PermissionRule('deny', tools='refund', args={'amount': '5*'}),
                 'A permission rule that denies calls to `refund` globs `amount`, which `refund` takes as something '
                 'other than a string, so the rule would match none of its calls.',
@@ -986,7 +1045,7 @@ class TestPermissionRules:
     ) -> None:
         """A non-string argument matches no glob, so the calls the rule names would follow the mode."""
 
-        def refund(amount: float, reason: str, tags: list[str]) -> str:
+        def refund(amount: float, reason: str, tags: list[str], priority: _Priority, address: _Address) -> str:
             raise NotImplementedError
 
         def lookup(path: str) -> str:
@@ -999,7 +1058,9 @@ class TestPermissionRules:
                 _SHELL_TOOL,
                 Tool(refund),
                 Tool(lookup),
-                Tool.from_schema(lookup, 'raw', None, {'type': 'object', 'properties': _NON_STRING_PROPERTIES}),
+                Tool.from_schema(
+                    lookup, 'raw', None, {'type': 'object', 'properties': _NON_STRING_PROPERTIES, '$defs': _DEFS}
+                ),
             ],
             capabilities=[Permissions(managed_rules=[rule]) if managed else Permissions(rules=[rule])],
         )
@@ -1020,6 +1081,9 @@ class TestPermissionRules:
             PermissionRule('deny', tools=['raw'], args={'value': 'x*'}),
             PermissionRule('deny', tools=['raw'], args={'either': 'x*'}),
             PermissionRule('deny', tools=['raw'], args={'choice': 'x*'}),
+            PermissionRule('deny', tools=['raw'], args={'loop': 'x*'}),
+            PermissionRule('deny', tools=['raw'], args={'label': 'x*'}),
+            PermissionRule('deny', tools=['refund'], args={'currency': 'x*', 'env': 'prod*'}),
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
             PermissionRule('deny', args={'reason': 'x*'}),
             PermissionRule('deny', args={'nope': 'x*'}),
@@ -1041,6 +1105,7 @@ class TestPermissionRules:
             reason: str,
             note: str | None = None,
             currency: Literal['usd', 'eur'] = 'usd',
+            env: _Env = _Env.DEV,
         ) -> str:
             raise NotImplementedError
 
@@ -1054,7 +1119,9 @@ class TestPermissionRules:
                 _SHELL_TOOL,
                 Tool(refund, metadata={'billing': True}),
                 Tool(tag),
-                Tool.from_schema(tag, 'raw', None, {'type': 'object', 'properties': _STRING_PROPERTIES}),
+                Tool.from_schema(
+                    tag, 'raw', None, {'type': 'object', 'properties': _STRING_PROPERTIES, '$defs': _DEFS}
+                ),
                 Tool.from_schema(tag, 'bare', None, {'type': 'object'}),
             ],
             capabilities=[Permissions(rules=[rule])],
@@ -1098,6 +1165,106 @@ class TestPermissionRules:
         result = await agent.run('go')
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
+    @pytest.mark.parametrize(
+        ('rule', 'mode', 'call', 'expected'),
+        [
+            # An argument the tool doesn't take, such as a misspelled name, matches for ask and deny rules naming it.
+            (PermissionRule('deny', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
+            (PermissionRule('ask', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ask'),
+            (PermissionRule('deny', tools='save', args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
+            (PermissionRule('deny', tools=['raw'], args={'nope': 'x*'}), 'full', ('raw', {}), 'deny'),
+            (PermissionRule('deny', tools=['loose'], args={'nope': 'x*'}), 'full', ('loose', {}), 'deny'),
+            # So does an aliased parameter named by its Python name whose value isn't text.
+            (PermissionRule('deny', tools=['fetch'], args={'count': '1*'}), 'full', _FETCH_INTERNAL, 'deny'),
+            # But not one left at `None`, which a call that sends it can still match.
+            (PermissionRule('deny', tools=['read'], args={'note': 'x*'}), 'full', _READ_NOTES, 'ran'),
+            (
+                PermissionRule('deny', tools=['read'], args={'note': 'x*'}),
+                'full',
+                ('read', {'filePath': 'a', 'noteText': 'xy'}),
+                'deny',
+            ),
+            # A name another tool the rule names declares is left to that tool, as is one a tool not offered may take.
+            (PermissionRule('deny', tools=['read', 'save'], args={'dest': 'x*'}), 'full', _READ_NOTES, 'ran'),
+            (PermissionRule('deny', tools=['read', 'missing'], args={'dest': 'x*'}), 'full', _READ_NOTES, 'ran'),
+            # The other arguments still have to match.
+            (
+                PermissionRule('deny', tools=['save'], args={'pth': 'x', 'path': 'secrets/*'}),
+                'full',
+                _SAVE_NOTES,
+                'ran',
+            ),
+            # The Python name and the alias are both arguments the tool takes.
+            (PermissionRule('deny', tools=['read'], args={'file_path': 'secrets/*'}), 'full', _READ_NOTES, 'ran'),
+            (PermissionRule('deny', tools=['read'], args={'filePath': 'secrets/*'}), 'full', _READ_NOTES, 'ran'),
+            (PermissionRule('deny', tools=['read'], args={'filePath': 'notes/*'}), 'full', _READ_NOTES, 'deny'),
+            (PermissionRule('ask', args={'filePath': 'notes/*'}), 'full', _READ_NOTES, 'ask'),
+            (PermissionRule('deny', tools=['read'], args={'file_path': 'notes/*'}), 'full', _READ_NOTES, 'deny'),
+            (PermissionRule('deny', tools=['read'], args={'file': 'secrets/*'}), 'full', _READ_NOTES, 'deny'),
+            # So are an optional argument the call leaves out and any name a `**kwargs` tool accepts.
+            (PermissionRule('deny', tools=['raw'], args={'opt': 'x*'}), 'full', ('raw', {}), 'ran'),
+            (PermissionRule('deny', tools=['tag'], args={'label': 'x*'}), 'full', ('tag', {'other': 'y'}), 'ran'),
+            # Rules not naming the tool, and allow rules, are unchanged.
+            (PermissionRule('deny', args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ran'),
+            (PermissionRule('deny', tools=lambda ctx, tool_def: True, args={'pth': '*'}), 'full', _SAVE_NOTES, 'ran'),
+            (PermissionRule('allow', tools=['save'], args={'pth': '*'}), 'read-only', _SAVE_NOTES, 'ask'),
+            (PermissionRule('allow', tools=['save'], args={'path': 'notes/*'}), 'read-only', _SAVE_NOTES, 'ran'),
+            # Ask and deny rules match a path or a string enum by its string; allow rules still don't.
+            (PermissionRule('deny', tools=['save'], args={'dest': 'secrets/*'}), 'full', _SAVE_SECRETS, 'deny'),
+            (PermissionRule('ask', tools=['save'], args={'dest': 'secrets/*'}), 'full', _SAVE_SECRETS, 'ask'),
+            (PermissionRule('deny', args={'dest': 'secrets/*'}), 'full', _SAVE_SECRETS, 'deny'),
+            (PermissionRule('deny', tools=['save'], args={'dest': 'secrets/*'}), 'full', _SAVE_NOTES, 'ran'),
+            (PermissionRule('deny', tools=['save'], args={'env': 'prod*'}), 'full', _SAVE_SECRETS, 'deny'),
+            (PermissionRule('deny', tools=['save'], args={'env': 'prod*'}), 'full', _SAVE_NOTES, 'ran'),
+            (PermissionRule('deny', tools=['save'], args={'level': 'hi*'}), 'full', _SAVE_SECRETS, 'deny'),
+            # And any value validation turned from text into another type, by the text the model sent.
+            (PermissionRule('deny', tools=['fetch'], args={'url': '*internal*'}), 'full', _FETCH_INTERNAL, 'deny'),
+            (PermissionRule('deny', tools=['fetch'], args={'id': '12345678-*'}), 'full', _FETCH_INTERNAL, 'deny'),
+            (PermissionRule('deny', tools=['fetch'], args={'url': '*public*'}), 'full', _FETCH_INTERNAL, 'ran'),
+            (PermissionRule('allow', tools=['save'], args={'dest': 'notes/*'}), 'read-only', _SAVE_NOTES, 'ask'),
+            (PermissionRule('allow', tools=['save'], args={'env': 'dev*'}), 'read-only', _SAVE_NOTES, 'ask'),
+        ],
+    )
+    async def test_ask_and_deny_rules_match_unknown_and_path_arguments(
+        self, rule: PermissionRule, mode: PermissionMode, call: tuple[str, dict[str, object]], expected: str
+    ) -> None:
+        """An ask or deny rule never misses a call for a misspelled name or a value validation turned into a non-string."""
+
+        def save(
+            path: str,
+            content: str,
+            dest: Path,
+            env: _Env = _Env.DEV,
+            level: _Level = _Level.LOW,
+        ) -> str:
+            return 'ran'
+
+        def read(
+            file_path: Annotated[str, Field(alias='filePath')],
+            note: Annotated[str | None, Field(alias='noteText')] = None,
+        ) -> str:
+            return 'ran'
+
+        def tag(**labels: str) -> str:
+            return 'ran'
+
+        def fetch(url: HttpUrl, id: UUID, count: Annotated[int, Field(alias='n')] = 0) -> str:
+            return 'ran'
+
+        raw = Tool.from_schema(
+            tag,
+            'raw',
+            None,
+            {'type': 'object', 'properties': {'opt': {'type': 'string'}}, 'additionalProperties': False},
+        )
+        loose = Tool.from_schema(tag, 'loose', None, {'type': 'object', 'properties': {'opt': {'type': 'string'}}})
+        tools = [Tool(save, tool_kind=WRITE_FILE_KIND), Tool(read), Tool(tag), Tool(fetch), raw, loose]
+        agent = _rules_agent(_calls(call), [rule], mode, *tools)
+
+        output = (await agent.run('go')).output
+
+        assert _outcome(output) == expected
 
     async def test_allow_rule_overrides_the_mode_and_ask_rule_names_the_written_path(self, tmp_path: Path) -> None:
         rules = [

@@ -54,6 +54,7 @@ from pydantic_ai_harness.permissions._rules import (
     PermissionVerdict,
     command_matches,
     decide,
+    tool_names,
 )
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -399,12 +400,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
         Such a rule matches no call to that tool, so those calls would follow the mode instead. A rule selecting tools
         by `'all'`, metadata or a predicate isn't checked: its `args` may be what picks among the tools it covers, and
         which of those a step offers can change from step to step. Nor is an argument the schema doesn't declare: a
-        function tool's arguments are matched by their Python names, which an alias keeps out of the schema.
+        function tool's arguments are matched by their Python names, which an alias keeps out of the schema, so such a
+        rule is matched when the tool is called instead, where an argument none of the tools it names declares counts
+        as matching.
         """
         named = [
             rule
             for rule in (*self.managed_rules, *self.rules)
-            if rule.verdict != 'allow' and rule.args and rule.tools != 'all' and isinstance(rule.tools, Sequence)
+            if rule.verdict != 'allow' and rule.args and tool_names(rule) is not None
         ]
         for rule in named:
             for tool_def in tool_defs:
@@ -428,7 +431,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """
         if ctx.tool_call_approved or not _holds_for_a_person(self):
             return args
-        decision = await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)
+        decision = await self._decide(ctx, *self._modes(ctx), call=call, tool_def=tool_def, args=args)
         # A denied call is left to `before_tool_execute`, which refuses it.
         if decision.verdict == 'ask' and decision.person_only:
             raise _refusal(decision)
@@ -447,7 +450,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         # response before running any, and an earlier call can change the workspace in between (a symlink into a
         # protected folder, then a write through it), so the protected check has to read the workspace now.
         person, ceiling = self._modes(ctx)
-        decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
+        decision = await self._decide(ctx, person, ceiling, call=call, tool_def=tool_def, args=args)
         mode = _stricter(person, ceiling)
         decision = self._settle(ctx, call.tool_name, decision)
         if (
@@ -477,7 +480,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not await self.review(ctx, replace(call, args=args)):
             return False
         # Read the modes last: they may change while the review or this decision awaits.
-        decided = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
+        decided = await self._decide(ctx, person, ceiling, call=call, tool_def=tool_def, args=args)
         return decided.review and self._modes(ctx) == (person, ceiling)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
@@ -524,7 +527,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
         if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
             return result
-        asked = (await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)).asked
+        asked = (await self._decide(ctx, *self._modes(ctx), call=call, tool_def=tool_def, args=args)).asked
         if asked is None or asked.person_only or _nests_tool_return(result):
             return result
         tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else ToolReturn[Any](result)
@@ -542,17 +545,19 @@ class Permissions(AbstractCapability[AgentDepsT]):
         person: PermissionMode,
         ceiling: PermissionMode,
         *,
+        call: ToolCallPart,
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> _Decision:
         """Whether the rules, protected paths, or mode allow, ask about, or deny this call, before approvals and memory."""
         command = shell_command(tool_def, args)
         posix = ctx.workspace.platform != 'windows'
+        sent = call.args_as_dict()
         # A managed deny inside quotes stays a deny: the person it restricts mustn't approve their way past it.
         managed = await _decided(
-            ctx, self.managed_rules, tool_def=tool_def, args=args, command=command, posix=posix, strict=True
+            ctx, self.managed_rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix, strict=True
         )
-        rule = await _decided(ctx, self.rules, tool_def=tool_def, args=args, command=command, posix=posix)
+        rule = await _decided(ctx, self.rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix)
         subject = _subject(tool_def, args, command)
         # Every deny before any ask: a person approving a managed ask must not run a call a rule denies.
         action = None if subject is None else subject[0]
@@ -695,23 +700,50 @@ async def _decided(
     *,
     tool_def: ToolDefinition,
     args: dict[str, Any],
+    sent: dict[str, Any],
     command: str | None,
     posix: bool,
     strict: bool = False,
 ) -> PermissionRule[AgentDepsT] | None:
-    """The rule among `rules` deciding a call, or `None` when none applies; see `decide` for `strict`."""
+    """The rule among `rules` deciding a call, or `None` when none applies; see `decide` for `sent` and `strict`."""
     applying = [rule for rule in rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
+    offered = (ctx.tool_manager.tools if ctx.tool_manager is not None else None) or {}
+
+    def takes(rule: PermissionRule[Any], name: str) -> bool:
+        """Whether the called tool or another tool `rule` names declares argument `name`; one not offered now may."""
+        others = [offered.get(other) for other in tool_names(rule) or () if other != tool_def.name]
+        return _declares(tool_def, name) or any(tool is None or _declares(tool.tool_def, name) for tool in others)
+
     return decide(
-        applying, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix, strict=strict
+        applying,
+        command=command,
+        command_arg=shell_command_arg(tool_def),
+        args=args,
+        sent=sent,
+        takes=takes,
+        posix=posix,
+        strict=strict,
+    )
+
+
+def _declares(tool_def: ToolDefinition, name: str) -> bool:
+    """Whether `tool_def`'s schema declares argument `name`, or sets `additionalProperties` to anything but `false`."""
+    schema = tool_def.parameters_json_schema
+    properties = schema.get('properties')
+    return schema.get('additionalProperties', False) is not False or (
+        is_str_keyed_dict(properties) and name in properties
     )
 
 
 def _check_args(rule: PermissionRule[Any], tool_def: ToolDefinition) -> None:
     """Raise `UserError` when `tool_def`'s schema types one of `rule.args` as something other than a string."""
-    properties = tool_def.parameters_json_schema.get('properties')
+    schema = tool_def.parameters_json_schema
+    properties = schema.get('properties')
     if not is_str_keyed_dict(properties):
         return
-    typed = [name for name in rule.args if name in properties and not _may_be_string(properties[name])]
+    found = schema.get('$defs')
+    defs: dict[str, object] = found if is_str_keyed_dict(found) else {}
+    typed = [name for name in rule.args if name in properties and not _may_be_string(properties[name], defs)]
     if typed:
         names = ', '.join(f'`{name}`' for name in typed)
         raise UserError(
@@ -721,15 +753,20 @@ def _check_args(rule: PermissionRule[Any], tool_def: ToolDefinition) -> None:
         )
 
 
-def _may_be_string(schema: object) -> bool:
-    """Whether a JSON schema may accept a string; one without a `type`, such as a `$ref`, counts as possibly one."""
+def _may_be_string(schema: object, defs: dict[str, object], seen: frozenset[str] = frozenset()) -> bool:
+    """Whether a JSON schema may accept a string, following `$ref`s into `defs`; one without a `type` may."""
     if schema is True:
         return True
     if not is_str_keyed_dict(schema):
         return False
+    ref = schema.get('$ref')
+    if isinstance(ref, str) and ref.startswith('#/$defs/') and ref not in seen:
+        target = defs.get(ref.removeprefix('#/$defs/'))
+        if target is not None:
+            return _may_be_string(target, defs, seen | {ref})
     variants = [variant for key in ('anyOf', 'oneOf') if is_object_list(found := schema.get(key)) for variant in found]
     if variants:
-        return any(_may_be_string(variant) for variant in variants)
+        return any(_may_be_string(variant, defs, seen) for variant in variants)
     kind = schema.get('type')
     return kind is None or kind == 'string' or (is_object_list(kind) and 'string' in kind)
 
