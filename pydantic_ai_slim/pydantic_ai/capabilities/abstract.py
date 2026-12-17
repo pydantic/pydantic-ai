@@ -867,8 +867,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Called once per run, before `get_*()` re-extraction and before any hooks fire.
         Keep state the run changes in a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], which needs no
         copy; override this for per-run configuration, such as a value resolved from `ctx`.
-        Under durable execution, worker processes re-derive this instance from the deserialized
-        run context, so all per-run state must be derivable from `ctx`.
+        Under durable execution, worker processes call this again on the deserialized run context, so the per-run
+        configuration it returns must be derivable from `ctx`.
         Default: return `self` (shared across runs).
 
         Return per-run instances here, but don't acquire resources (connections, processes,

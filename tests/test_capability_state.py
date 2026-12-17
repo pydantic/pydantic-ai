@@ -918,3 +918,24 @@ async def test_copy_state_of_a_per_step_capability_copied_again_on_a_later_step_
 
     # The second copy holds the value the first one left, as `scope='run'` state outlasts a deactivation.
     assert seen_by_tool == [['1'], ['1', '2'], ['1', '2', '3']]
+
+
+async def test_a_combination_activates_and_deactivates_on_a_context_built_outside_a_run():
+    """A hook's unit test can drive a combination's activation hooks on a hand-built context, which holds no state."""
+    log: list[str] = []
+
+    @dataclass
+    class Logged(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            log.append('activate')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            log.append('deactivate')
+
+    combined = CombinedCapability[None]([Logged()])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+
+    await combined.on_activate(ctx)
+    await combined.on_deactivate(ctx)
+
+    assert log == ['activate', 'deactivate']

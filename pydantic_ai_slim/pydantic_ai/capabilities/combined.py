@@ -1621,7 +1621,9 @@ async def _deactivate_in_order(
 def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> None:
     """Drop the `'activation'`-scoped `CapabilityState` of `capability`, and of the capabilities it wraps."""
     run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
-    assert run_state is not None, 'capabilities are only activated during a run, which holds their state'
+    if run_state is None:
+        # A context built outside a run, such as in a hook's unit test, holds no state to drop.
+        return
     run_state.drop(capability, 'activation')
     # A wrapper's hooks run the wrapped capability's own methods, which read its state, not the wrapper's.
     while isinstance(capability, WrapperCapability):
