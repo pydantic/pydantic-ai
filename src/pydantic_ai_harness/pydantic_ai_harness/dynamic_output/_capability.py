@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 from collections.abc import Sequence
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -271,6 +272,15 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> DynamicOutput[AgentDepsT]:
+        """Return a copy per registration, as the run's state is kept per instance.
+
+        An instance registered twice (with `id=None`, under two `PrefixTools`) would otherwise share one pinned record,
+        so one registration deactivating a schema would make the other report it as unknown.
+        """
+        self.get_toolset()
+        return copy(self)
 
     @property
     def store(self) -> OutputModelStore:
