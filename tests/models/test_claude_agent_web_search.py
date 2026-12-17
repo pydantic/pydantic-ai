@@ -13,7 +13,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, NativeToolCallPart, TextPart, ToolCallPart, WebFetchTool, WebSearchTool
-from pydantic_ai.capabilities import NativeTool, WebFetch
+from pydantic_ai.capabilities import NativeTool, WebFetch, WebSearch
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
 
@@ -95,6 +95,31 @@ async def test_claude_codes_web_search_comes_back_as_native_tool_parts():
     )
     [session] = fake.sessions
     assert (session.options.tools, session.options.allowed_tools) == (['WebSearch'], ['WebSearch'])
+
+
+async def test_the_web_search_capability_uses_claude_codes_web_search():
+    model, fake = claude_agent(search_call(), FakeResponse([text('It ships often.')]))
+    fake.external_results['WebSearch'] = RESULT
+
+    result = await Agent(model, capabilities=[WebSearch()]).run('What is the latest release?')
+
+    assert result.output == 'It ships often.'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    call, returned, _ = response.parts
+    assert isinstance(call, NativeToolCallPart) and isinstance(returned, NativeToolReturnPart)
+    assert (call.tool_name, returned.tool_name) == ('web_search', 'web_search')
+    [session] = fake.sessions
+    assert (session.options.tools, session.options.allowed_tools) == (['WebSearch'], ['WebSearch'])
+
+
+async def test_a_web_search_capability_claude_code_cant_restrict_raises():
+    model, fake = claude_agent()
+
+    with pytest.raises(UserError, match='allowed_domains'):
+        await Agent(model, capabilities=[WebSearch(allowed_domains=['example.com'])]).run('Search.')
+
+    assert fake.sessions == []
 
 
 @pytest.mark.parametrize('content', ['no links here', 'Links: [not json]', 'Links: [1, {"title": "No URL"}]'])
