@@ -20,6 +20,7 @@ from pydantic_ai import (
     CachePoint,
     Choices,
     CompactionPart,
+    FilePart,
     ModelConnectionError,
     ModelHTTPError,
     ModelMessage,
@@ -49,7 +50,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AgentRunResult
-from pydantic_ai.capabilities import Capability, NativeTool
+from pydantic_ai.capabilities import Capability, FileUnderstanding, NativeTool
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.models import ModelRequestParameters, decision
@@ -149,7 +150,7 @@ def typesafe_model(typesafe_api_key: str, request_capture: RequestCapture) -> Ty
 
 @pytest.fixture
 def jev_1_16(typesafe_model: TypeSafeModel) -> TypeSafeModel:
-    """Jev 1.16, the first LTSafe model, which TypeSafe says improves image handling, on the recording client."""
+    """Jev 1.16 on the recording client."""
     return TypeSafeModel('jev-1.16.0', provider=TypeSafeProvider(typesafe_client=typesafe_model.client))
 
 
@@ -2770,6 +2771,59 @@ Is this the same one?
     assert assets == [b'first', b'second']
     assert 'typesafe-danger-zone-images' not in text_request.headers
     assert json.loads(text_request.content)['state'] == 'Is a cat a mammal?'
+
+
+async def test_an_image_a_tool_returned_and_one_in_a_response_go_as_assets(allow_model_requests: None):
+    seen: list[httpx2.Request] = []
+
+    def record(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return answers(response={'type': 'noul', 'noul': 0.9})
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Take a photo.')]),
+        ModelResponse(parts=[ToolCallPart('camera', {}, 'call-1')]),
+        ModelRequest(
+            parts=[ToolReturnPart('camera', ['A cat.', BinaryContent(b'tool', media_type='image/png')], 'call-1')]
+        ),
+        ModelResponse(parts=[FilePart(content=BinaryContent(b'reply', media_type='image/jpeg'))]),
+    ]
+    await Agent(mock_model(record), output_type=bool, instructions='Is it a cat?').run(
+        'Is it a cat?', message_history=history
+    )
+
+    body, assets = multipart(seen[0].headers, seen[0].content)
+    assert body['assets'] == snapshot(
+        {'<image 1>': {'type': 'image', 'part': 'asset-0'}, '<image 2>': {'type': 'image', 'part': 'asset-1'}}
+    )
+    assert assets == [b'tool', b'reply']
+
+
+async def test_file_understanding_describes_an_image_format_jev_does_not_read(allow_model_requests: None):
+    """A PNG goes to Jev as an asset, while a GIF, which the API refuses, is described in its place."""
+    seen: list[httpx2.Request] = []
+
+    def record(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return answers(response={'type': 'noul', 'noul': 0.9})
+
+    def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('A gif of a cat.')])
+
+    agent = Agent(
+        mock_model(record),
+        output_type=bool,
+        instructions='Is it a cat?',
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describe))],
+    )
+    await agent.run(
+        ['Look:', BinaryContent(b'GIF89a', media_type='image/gif'), BinaryContent(b'png', media_type='image/png')]
+    )
+
+    body, assets = multipart(seen[0].headers, seen[0].content)
+    assert assets == [b'png']
+    assert 'A gif of a cat.' in json.dumps(body['state'])
+    assert body['assets'] == snapshot({'<image 1>': {'type': 'image', 'part': 'asset-0'}})
 
 
 async def test_decide_rejects_non_image_evidence_before_a_request(

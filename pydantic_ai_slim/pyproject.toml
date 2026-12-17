@@ -120,6 +120,7 @@ zai = ["openai>=3.67.0,<4"]
 snowflake = ["openai>=3.67.0,<4"]
 crusoe = ["openai>=3.67.0,<4"]
 cerebras = ["openai>=3.67.0,<4"]
+# 0.7.5 is the first release with `Image` assets, which `TypeSafeModel` sends for image input.
 typesafe = ["typesafe-sdk>=0.7.5,<1"]
 huggingface = [
     "huggingface-hub>=1.3.4,<2.0.0",

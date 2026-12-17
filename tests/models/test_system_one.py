@@ -227,6 +227,7 @@ def test_jev_profile():
         **decision_model_profile('jev-latest'),
         'decision_max_choice_options': 255,
         'decision_max_score_levels': 10,
+        'supported_image_media_types': frozenset({'image/png', 'image/jpeg'}),
     }
     # Jev is used through `TypeSafeModel`, so this provider gives no model name limits of its own.
     assert SystemOneProvider.model_profile('jev-latest') == decision_model_profile('jev-latest')
