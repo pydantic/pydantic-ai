@@ -558,7 +558,8 @@ class TestMyEngine(DurableEngineSuite):
 - Declare each cell that isn't supported in `support`, keyed by the case's capability class name or the
   scenario's name, as a [`Support`][pydantic_ai.durable_exec.conformance.Support]:
     - `'limited'`: the cell works with a limit, which its `check` asserts on the run, its `reason` documents, and
-      its `issue` tracks.
+      its `issue` tracks. The check also owns the count of the run's model requests, for a run that records them
+      differently by design, such as a fallback model's request under a unit of its own.
     - `'refused'`: your engine raises a `UserError` matching `match` before the refused operation records a result.
       It may still record the operation's inputs and the failure; see
       [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).

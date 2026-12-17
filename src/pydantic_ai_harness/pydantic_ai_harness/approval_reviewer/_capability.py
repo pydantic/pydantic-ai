@@ -243,10 +243,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         for call in requests.approvals:
             if person_only_request(requests.metadata.get(call.tool_call_id)) or not await self._selects(ctx, call):
                 continue
-            review = await self._review_call(ctx, call)
-            if self.on_review is not None:
-                self.on_review(review)
-            if review.decision == 'approve':
+            if (await self.review(ctx, call)).decision == 'approve':
                 approved[call.tool_call_id] = ToolApproved()
         if not approved:
             return None
@@ -256,6 +253,18 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             metadata={call_id: approval_metadata('agent') for call_id in approved},
             answered_by=dict.fromkeys(approved, _ANSWERED_BY),
         )
+
+    async def review(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ApprovalReview:
+        """Review one call, whatever `tools` selects, and pass the review to `on_review`.
+
+        For use outside the approval flow, such as a `Permissions(review=...)` function. In a durable run the review is
+        a durable operation only when this reviewer is one of the agent's capabilities, with an `id`; pass `tools=[]`
+        then, so its approval handler reviews nothing on its own.
+        """
+        review = await self._review_call(ctx, call)
+        if self.on_review is not None:
+            self.on_review(review)
+        return review
 
     async def _selects(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         """Whether `tools` selects the called tool. A tool the run cannot resolve is left for the person."""
