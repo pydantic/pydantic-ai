@@ -1831,7 +1831,7 @@ class TestRemoteSubAgents:
         assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in result.output
         assert [event.kind for event in recorder.of(TaskFailedEvent)] == ['sub_agents.task_failed']
         # The worker that eventually picks the task up is told to stop it.
-        assert isinstance(await transport.receive('agent:remote'), TaskAssignedEvent)
+        assert isinstance(await transport.receive('agent:remote:task-authority'), TaskAssignedEvent)
 
     async def test_a_remote_agent_runs_on_its_own_model(self) -> None:
         parent, _ = remote_parent(
@@ -2756,6 +2756,7 @@ class TestTaskControlTelemetry:
         toolset = SubAgentToolset[object](
             agents={'researcher': researcher(), 'limited': researcher(max_calls=0)},
             forward_usage=True,
+            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -3145,7 +3146,16 @@ class TestSubAgentMessages:
         ]
         for message in messages:
             assert deserialize_message(serialize_message(message)) == message
-        assert [message.mailbox for message in messages[:3]] == ['agent:a', 'agent:a', 'task:t:worker']
+        assert [message.mailbox for message in messages[:3]] == [
+            'agent:a:task-authority',
+            'agent:a:task-authority',
+            'task:t:worker',
+        ]
+        raised = TaskAssignedEvent(task_id='t', agent_name='a', prompt='p', task_authority='user')
+        assert raised.mailbox == 'agent:a:task-authority'
+        both = replace(raised, steering_authority='user')
+        assert both.mailbox == 'agent:a'
+        assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
 
     def test_deserialize_message_rejects_other_events(self) -> None:
@@ -3563,6 +3573,7 @@ class TestTaskControlEdges:
         toolset = SubAgentToolset[Any](
             agents={'researcher': researcher()},
             forward_usage=True,
+            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -3643,6 +3654,7 @@ class TestTaskControlEdges:
         common: dict[str, Any] = dict(
             agents={},
             forward_usage=True,
+            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',

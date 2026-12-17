@@ -110,7 +110,7 @@ If the target lacks a protocol feature, retain the existing adapter or propose a
 
 ## A tested Harness composition
 
-Use this smoke test when a local coding-agent composition is plausible; `Coder()` beside `LocalWorkspace(root)` is shorter when its documented defaults match the source. Run it in the exact target environment: it proves that imports and public constructor signatures resolve against the locked versions, not that behavior matches the source application.
+Use this smoke test when a local coding-agent composition is plausible; `Coder(workspace)` is shorter when its documented defaults match the source. Run it in the exact target environment: it proves that imports and public constructor signatures resolve against the locked versions, not that behavior matches the source application.
 
 ```python {noqa="I001"}
 # ruff: noqa: I001
@@ -120,7 +120,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -155,8 +154,7 @@ with TemporaryDirectory() as workspace:
         capabilities=[
             Planning(),
             FileSystem(root, read_only=True),
-            LocalWorkspace(root),
-            RepoContext(),
+            RepoContext(workspace_dir=root),
             Skills(root / 'skills'),
             SubAgents(agents=[SubAgent(worker, max_calls=1)]),
             CompactionThreshold(tokens=100_000),
