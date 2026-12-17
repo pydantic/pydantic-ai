@@ -610,7 +610,7 @@ values. Keep `.env` files containing credentials out of version control. For `pa
 - `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH`, which the plugin folder follows
 - `LOGFIRE_*` (including `LOGFIRE_TOKEN`), `OTEL_EXPORTER_*`, and any name ending in `_URL`, `_API_BASE`, or `_ENDPOINT`, such as `OPENAI_BASE_URL` or `PAX_BLEEDING_URL`, which choose where telemetry, model requests and downloads go, and the credentials they carry
 - `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `DOCKER_HOST`, and `CONTAINER_HOST`
-- `CHROME_PATH`, `BROWSER`, `EDITOR`, `VISUAL`, `PATH`, `PATHEXT`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXEC_PATH`, `GIT_CONFIG*`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH`, `PYTHONSTARTUP`, and `PYTHONHOME`, which choose programs and code Pax and the programs it starts run
+- `CHROME_PATH`, `BROWSER`, `EDITOR`, `VISUAL`, `PATH`, `PATHEXT`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXEC_PATH`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG*`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH`, `PYTHONSTARTUP`, and `PYTHONHOME`, which choose programs and code Pax and the programs it starts run
 
 Set them in the editor's agent server configuration instead.
 
