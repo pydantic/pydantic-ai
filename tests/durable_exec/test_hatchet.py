@@ -1392,15 +1392,15 @@ async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
-    # The run's start time, the patch marker, then the model request. The released patch records no marker.
-    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
+    # The run's start time, a marker for each new patch, then the model request. The released patch records none.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
 
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
     assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
-    assert scenario.calls == ['patched', 'model', 'patched']
+    assert scenario.calls == ['earlier=True', 'gated=True', 'model', 'earlier=True', 'gated=True']
 
 
 async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -1430,10 +1430,48 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
     assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
-    # The replay kept the old path for the new patch, took the released one, and got the model response back from
+    # The replay kept the old path for the new patches, took the released one, and got the model response back from
     # the recorded model request.
-    assert scenario.calls == ['patched', 'model', 'unpatched']
+    assert scenario.calls == ['earlier=True', 'gated=True', 'model', 'earlier=False', 'gated=False']
     # And recorded no marker, which would have taken the model request's position.
+    after = await durable_event_log(app.hatchet, task_run.external_id)
+    assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
+        (entry.node_id, entry.kind.value) for entry in log
+    ]
+
+
+async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A patch asked just before one whose marker a run recorded finds that other marker there and is not taken.
+
+    The run was recorded on code that asked only `REPLAY_PATCH`, so at the position `EARLIER_PATCH` now asks for its
+    marker the engine holds `REPLAY_PATCH`'s: a memo of the same kind with another key. Not a VCR test: it pins the
+    entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def without_earlier_patch(self: HatchetDurability[object], patch_id: str) -> bool:
+        return True if patch_id == EARLIER_PATCH else await real_patched(self, patch_id)
+
+    scenario = app.replay_patch
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', without_earlier_patch)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # The run's start time, `REPLAY_PATCH`'s marker, then the model request.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
+
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
+    # The engine refused `EARLIER_PATCH`'s marker for the other key, and `REPLAY_PATCH` then found its own.
+    assert scenario.calls == ['earlier=True', 'gated=True', 'model', 'earlier=False', 'gated=True']
     after = await durable_event_log(app.hatchet, task_run.external_id)
     assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
         (entry.node_id, entry.kind.value) for entry in log
@@ -2424,21 +2462,23 @@ class _CutShortState:
     rejected: list[str] = field(default_factory=list[str])
 
 
+EARLIER_PATCH = 'pydantic_ai_test:earlier_change'
 REPLAY_PATCH = 'pydantic_ai_test:gated_change'
 # Released before Hatchet versioning, so runs recorded before then took it without a marker.
 RELEASED_PATCH = 'pydantic_ai:compacted_size'
 
 
 def _build_replay_patch(hatchet: Hatchet) -> Scenario:
-    """A run with a capability that asks for `REPLAY_PATCH` and `RELEASED_PATCH` at its start, then makes one model request."""
+    """A run whose capability asks for `EARLIER_PATCH`, `REPLAY_PATCH` and `RELEASED_PATCH`, then makes a model request."""
     calls: list[str] = []
 
     class Gated(AbstractCapability[None]):
         def durable_traits(self) -> DurableTraits:
-            return DurableTraits(replay_patches=(REPLAY_PATCH, RELEASED_PATCH))
+            return DurableTraits(replay_patches=(EARLIER_PATCH, REPLAY_PATCH, RELEASED_PATCH))
 
         async def before_run(self, ctx: RunContext[None]) -> None:
-            calls.append('patched' if await replay_patched(ctx, REPLAY_PATCH) else 'unpatched')
+            calls.append(f'earlier={await replay_patched(ctx, EARLIER_PATCH)}')
+            calls.append(f'gated={await replay_patched(ctx, REPLAY_PATCH)}')
             if not await replay_patched(ctx, RELEASED_PATCH):  # pragma: no cover
                 calls.append('released patch refused')
 
