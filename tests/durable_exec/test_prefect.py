@@ -3953,6 +3953,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
         '_capability_resolutions',  # live capability instances for the run span's record; no effect on a task result
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
@@ -3965,6 +3966,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # which are never part of a task's inputs.
         '_enclosing_runs',
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
+        # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
+        # `_patched` always answers `True`, so a refused call is refused in flow code and never reaches a task.
+        '_tool_refusal',
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
@@ -7909,3 +7913,167 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+_activation_hook_calls: list[str] = []
+_activation_executions: list[str] = []
+
+
+class _ActivationOperations(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so a retry shows where they fire."""
+
+    def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
+        self.id = capability_id
+        self.label = capability_id
+        self.defer_loading = defer_loading
+        if defer_loading:
+            self.description = 'Loaded by the model.'
+
+    @durable_operation('set_up')
+    async def set_up(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: set_up')
+        return self.label
+
+    @durable_operation('tear_down')
+    async def tear_down(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: tear_down')
+        return self.label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: activate')
+        await self.set_up(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: deactivate')
+        await self.tear_down(ctx)
+
+
+def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _activation_executions.append('model request')
+    if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_the_flow_retries() -> None:
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, decided from history.
+
+    A retried flow replays its recorded tasks, so its hooks fire at the same points: their operations take the recorded
+    results and don't run again. Not a VCR test: it pins the tasks Prefect records and replays; the model is a
+    `FunctionModel`.
+    """
+    _activation_hook_calls.clear()
+    _activation_executions.clear()
+
+    def before_model_request(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        # Flow code, so it runs on both attempts, unlike the model request task the retry takes from the cache.
+        _activation_hook_calls.append('model request')
+        return request_context
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(_activation_model_fn),
+        name='prefect_activation_agent',
+        deps_type=type(None),
+        capabilities=[
+            _ActivationOperations('audit'),
+            _ActivationOperations('ledger', defer_loading=True),
+            Hooks[None](before_model_request=before_model_request),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @flow(retries=1, name='test_prefect_durability_activation_hooks_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('hi')
+        if attempts == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    # Both attempts, in the same order: the retry fires the hooks at the same points.
+    assert _activation_hook_calls == snapshot(
+        [
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+        ]
+    )
+    assert _activation_executions == snapshot(
+        ['audit: set_up', 'model request', 'ledger: set_up', 'model request', 'ledger: tear_down', 'audit: tear_down']
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_retries_after_it() -> None:
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    The flow fails after the drop, in the tool call of the step that dropped the capability. Its retry takes the
+    recorded tasks from the cache and runs the hooks again, in flow code, at the same steps. Not a VCR test: it pins
+    the tasks Prefect records and replays; the model is a `FunctionModel`.
+    """
+    hook_calls: list[str] = []
+
+    @dataclass
+    class Dropped(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'activate at step {ctx.run_step}')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+    dropped = Dropped(id='ledger', description='Loaded by the model.', defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn),
+        name='prefect_per_step_drop_agent',
+        deps_type=type(None),
+        capabilities=[
+            DynamicCapability(lambda ctx: dropped if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @agent.tool_plain
+    def checkpoint() -> str:
+        if attempts == 1:
+            raise RuntimeError('crashed after the drop')
+        return 'saved'
+
+    executions: list[list[str]] = []
+
+    @flow(retries=1, name='test_prefect_per_step_drop_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        hook_calls.clear()
+        try:
+            return (await agent.run('hi')).output
+        finally:
+            executions.append(list(hook_calls))
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    assert executions == [['activate at step 1', 'deactivate at step 2']] * 2

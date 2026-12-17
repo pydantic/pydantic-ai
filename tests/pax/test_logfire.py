@@ -188,7 +188,7 @@ async def test_default_traces_leave_content_out_even_with_an_ambient_token(
     assert recorder.options[0]['send_to_logfire'] == 'if-token-present'
 
 
-async def test_a_managed_file_tags_every_run_span(
+async def test_a_managed_file_tags_the_session_root_and_run_span(
     recorder: Recorder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / 'managed-settings.json'
@@ -208,12 +208,14 @@ async def test_a_managed_file_tags_every_run_span(
         managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
     expected = managed.span_attributes()
     assert {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.version'} <= expected.keys()
-    spans = [
-        span for span in recorder.spans() if operation(span) in {'invoke_agent', 'chat'} or span.name == 'Pax session'
-    ]
-    assert {operation(span) or span.name for span in spans} == {'invoke_agent', 'chat', 'Pax session'}
+    spans = [span for span in recorder.spans() if operation(span) == 'invoke_agent' or span.name == 'Pax session']
+    assert {operation(span) or span.name for span in spans} == {'invoke_agent', 'Pax session'}
     for span in spans:
         assert dict(span.attributes or {}).items() >= expected.items(), span.name
+    chats = [span for span in recorder.spans() if operation(span) == 'chat']
+    assert chats
+    for span in chats:
+        assert not expected.keys() & (span.attributes or {}).keys(), span.name
 
 
 async def test_included_content_images_tools_and_usage_are_traced(recorder: Recorder, tmp_path: Path) -> None:
