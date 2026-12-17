@@ -1465,7 +1465,10 @@ async def test_code_mode_leaves_the_servers_tools_to_the_gate_tool(denied: bool)
     result = await agent.run('hi')
 
     assert [tool.name for tool in received.tools[0]] == ['run_code', 'call_mcp_46b42b42_tool']
-    assert 'add(' not in (received.instructions[0] or '')
+    # No sandbox function is listed for the gate tool or the server's tools, in instructions or any tool description.
+    for text in (received.instructions[0] or '', *(tool.description or '' for tool in received.tools[0])):
+        assert 'call_mcp_46b42b42_tool(' not in text
+        assert 'add(' not in text
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
     assert [part.tool_name for part in tool_returns(result.all_messages())] == ['call_mcp_46b42b42_tool']
