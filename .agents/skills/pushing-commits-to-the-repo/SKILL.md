@@ -178,7 +178,9 @@ Keep visible body content within 40 lines. Exclude template lines and collapsed 
 contents from the count. For a feature or behavior change, use this order:
 
 1. **Opening explanation** — Keep it to a few sentences. Link the issue.
-2. **New public surface** — List each new maintained symbol. Write `none` when there is none.
+2. **New public surface** — List each new maintained symbol, settings key, and telemetry name
+   (span, attribute or event). Write `none` when there is none. List new model ids under their own
+   item, **Models added**, right after this one.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
 4. **Verification** — Link the exact proving tests from the PR's Files changed tab so links survive
@@ -535,6 +537,10 @@ For prose-only documentation, follow the exception above for local review and me
 Capture the PR head SHA after the push. Every post-push gate below must prove it covered that SHA;
 if the head changes, capture the new SHA and restart the loop.
 
+Merge the target branch only when the PR conflicts with it, when the target branch changed a file the
+PR touches, or when a check fails because of a fix on the target branch. Do not merge it on a timer or
+before every push: the merge queue tests the PR against the current target branch.
+
 1. **Synchronize PR metadata.** Update the title, summary, verification, and collapsed PR-decisions
    section for the pushed commit. Compare the dated decision entries in the body with the local log;
    the local log is authoritative.
@@ -703,7 +709,7 @@ Skip this choice for prose-only documentation, mechanical text/data refreshes de
 The required reviews are not on this menu. Step 3 applies the merge bar to them.
 
 What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
-person whose PR it is, not to you.
+person whose PR it is, or to whoever they delegated it to in the instructions you run under.
 
 Report the diff first: its size label, how many files it changes, and where the change lands on the
 review rubric — public API, then concepts and behavior, documentation, tests, code quality. Then
@@ -721,8 +727,8 @@ cheap to review, so take one when the call is close.
 | local | No hosted surface fits, or you want a read before the PR moves again. Dispatch `pre-push-review` under the context contract above and triage its findings like any other. |
 | none | No second opinion. The merge bar still gates the PR. |
 
-If the author does not answer, stop and hand the PR back naming the surface still pending. Do not
-pick one yourself to keep moving.
+If neither the author nor a delegation answers, stop and hand the PR back naming the surface still
+pending.
 
 ### Triggering a hosted surface
 
@@ -820,13 +826,17 @@ Any author-selected additional review must also have settled.
 
 ## After handback — watch until merge or close
 
-Keep watching the PR after you hand it back, until it merges or closes.
+Keep watching the PR after you hand it back, until it merges or closes, unless the instructions you run under hand the watch to another session, as below.
 Poll the PR's state, timeline, comments and reviews every 30 minutes.
 The merge queue can remove the PR after handback, and new reviews can still land.
 Handle a merge-queue removal as [Merge-queue removals](#merge-queue-removals) requires, then keep watching.
 Triage each new comment or review through step 4 of [After you push — the loop](#after-you-push--the-loop).
 A push changes the head, so restart that loop on the new head.
 
+When the instructions you run under hand the PR's watch to another session at the merge bar, do not watch it yourself.
+Record a handoff in `branch-context`, report the PR at the bar, and end your session.
+The session that takes over keeps this section's watch and resumes the PR from `branch-context` when an event needs work on it.
+
 This section exempts a non-interactive run that exits when it hands back.
 A pydanty run and a hosted review workflow are examples.
-If an interactive session ends before the PR merges or closes, its last report states that nothing watches the PR.
+If an interactive session ends before the PR merges or closes and no session took over its watch, its last report states that nothing watches the PR.
