@@ -332,8 +332,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
-        # A request of the run, like a summary's, so it's checked against the request limit too, and reserved until
-        # it's counted so that runs sharing the usage can't send requests past the limit meanwhile.
+        # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
+        # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
         if (limits := request_step_usage_limits(ctx)) is not None:  # pragma: no branch
             limits.check_before_request(nested_usage(ctx).usage)
         reservation = RequestReservation(ctx.usage)

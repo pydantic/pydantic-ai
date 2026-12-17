@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
+import anyio
 import pytest
 from pydantic import BaseModel
 
@@ -38,6 +39,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import InContextCompaction, pin
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from tests._inline_snapshot import snapshot
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -117,6 +119,14 @@ def _rejects_records(response: ModelResponse) -> bool:
 
 def _rejects_the_first_record(response: ModelResponse) -> bool:
     return _rejects_records(response) and response.model_name == 'a'
+
+
+async def assert_nothing_reserved(usage: RunUsage) -> None:
+    """A run sharing `usage` still gets every request `request_limit` leaves it: no reservation is left behind."""
+    limits = UsageLimits(request_limit=usage.requests + 1)
+    await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
+        'hi', usage=usage, usage_limits=limits
+    )
 
 
 def sent_parts(messages: list[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
@@ -394,8 +404,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         usage = RunUsage()
         limits = UsageLimits(request_limit=2)
         sent: list[str] = []
-        record_in_flight = asyncio.Event()
-        release = asyncio.Event()
+        record_in_flight = anyio.Event()
+        release = anyio.Event()
 
         async def compacting(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             last = messages[-1].parts[-1]
@@ -411,19 +421,42 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             sent.append('other')  # pragma: no cover
             return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
 
-        compacting_agent = Agent(FunctionModel(compacting), capabilities=[InContextCompaction()])
-        task = asyncio.create_task(
-            compacting_agent.run('Book it.', message_history=history(), compact=True, usage=usage, usage_limits=limits)
-        )
-        await record_in_flight.wait()
-
-        with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
-            await Agent(FunctionModel(other)).run('hi', usage=usage, usage_limits=limits)
-        release.set()
-        await task
+        agent = Agent(FunctionModel(compacting), capabilities=[InContextCompaction()])
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                partial(
+                    agent.run, 'Book it.', message_history=history(), compact=True, usage=usage, usage_limits=limits
+                )
+            )
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await record_in_flight.wait()
+                with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
+                    await Agent(FunctionModel(other)).run('hi', usage=usage, usage_limits=limits)
+            finally:
+                release.set()
 
         assert sent == ['record', 'parent']
         assert usage.requests == 2
+        await assert_nothing_reserved(usage)
+
+    @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
+    async def test_releases_the_reservation_of_a_failed_record_request(self, reason: str):
+        usage = RunUsage()
+        agent = Agent(
+            FunctionModel(Recorder(record=ModelAPIError('function', 'overloaded'))),
+            capabilities=[InContextCompaction()],
+        )
+
+        await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': reason},
+            usage=usage,
+            usage_limits=UsageLimits(request_limit=5),
+        )
+
+        await assert_nothing_reserved(usage)
 
     async def test_declines_when_the_turn_holds_a_provider_compaction(self):
         recorder = Recorder()
