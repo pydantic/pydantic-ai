@@ -1380,7 +1380,10 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
 
 
 async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
-    """A new run records a marker where it first asks for a patch and takes it, and its replay finds the marker."""
+    """A new run records a marker where it first asks for a patch and takes it, and its replay finds the marker.
+
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
     scenario = app.replay_patch
     ref = await _trigger(scenario)
     await finished_in_olap(app.hatchet, ref.workflow_run_id)
@@ -1389,7 +1392,7 @@ async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
-    # The run's start time, the patch marker, then the model request.
+    # The run's start time, the patch marker, then the model request. The released patch records no marker.
     assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
 
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
@@ -1401,9 +1404,12 @@ async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
 
 
 async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkeypatch: pytest.MonkeyPatch):
-    """A run recorded on code that took every patch without a marker replays along its old path, without errors."""
+    """A run recorded on code that took every patch without a marker replays along its old path, without errors.
 
-    async def take_every_patch(self: HatchetDurability[Any], patch_id: str) -> bool:
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+
+    async def take_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
         return True
 
     scenario = app.replay_patch
@@ -1424,7 +1430,8 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
     assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
-    # The replay kept the old path and got the model response back from the recorded model request.
+    # The replay kept the old path for the new patch, took the released one, and got the model response back from
+    # the recorded model request.
     assert scenario.calls == ['patched', 'model', 'unpatched']
     # And recorded no marker, which would have taken the model request's position.
     after = await durable_event_log(app.hatchet, task_run.external_id)
@@ -2418,30 +2425,34 @@ class _CutShortState:
 
 
 REPLAY_PATCH = 'pydantic_ai_test:gated_change'
+# Released before Hatchet versioning, so runs recorded before then took it without a marker.
+RELEASED_PATCH = 'pydantic_ai:compacted_size'
 
 
 def _build_replay_patch(hatchet: Hatchet) -> Scenario:
-    """A run with a capability that asks for `REPLAY_PATCH` at its start, then makes one model request."""
+    """A run with a capability that asks for `REPLAY_PATCH` and `RELEASED_PATCH` at its start, then makes one model request."""
     calls: list[str] = []
 
-    class Gated(AbstractCapability[Any]):
+    class Gated(AbstractCapability[None]):
         def durable_traits(self) -> DurableTraits:
-            return DurableTraits(replay_patches=(REPLAY_PATCH,))
+            return DurableTraits(replay_patches=(REPLAY_PATCH, RELEASED_PATCH))
 
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+        async def before_run(self, ctx: RunContext[None]) -> None:
             calls.append('patched' if await replay_patched(ctx, REPLAY_PATCH) else 'unpatched')
+            if not await replay_patched(ctx, RELEASED_PATCH):  # pragma: no cover
+                calls.append('released patch refused')
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls.append('model')
         return ModelResponse(parts=[TextPart('done')])
 
-    durability = HatchetDurability[Any](hatchet)
-    agent = Agent(FunctionModel(respond), name='replay_patch', capabilities=[Gated(), durability])
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(FunctionModel(respond), name='replay_patch', deps_type=type(None), capabilities=[Gated(), durability])
 
     @hatchet.durable_task(
         name='pydantic_ai_test_replay_patch', input_validator=Prompt, idempotency=one_run_per_prompt()
     )
-    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
         return {'output': (await agent.run(input.prompt)).output}
 
     return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
