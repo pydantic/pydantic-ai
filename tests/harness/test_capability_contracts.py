@@ -18,7 +18,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
-from typing import Any, TypeVar, assert_never
+from typing import TypeVar, assert_never
 
 import anyio
 import pytest
@@ -188,7 +188,7 @@ async def test_tools_behave_the_same_under_a_prefix(name: str, tmp_path: Path) -
 _GATE_TOOL = re.compile(r'call_\w+_[0-9a-f]{8}_tool')
 
 
-def _as_made(part: ToolCallPart) -> tuple[str, dict[str, Any], str]:
+def _as_made(part: ToolCallPart) -> tuple[str, dict[str, object], str]:
     """The call as the case makes it: lowered, its capability's tools are called through a gate tool, which names it."""
     args = part.args_as_dict()
     if _GATE_TOOL.fullmatch(part.tool_name) and set(args) == {'tool_name', 'args_json'}:

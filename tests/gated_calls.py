@@ -7,7 +7,7 @@ A capability lowered with `with_authority()` offers its tools through one gate t
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Mapping
 
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.toolsets._definition_authority import GateWording
@@ -19,7 +19,7 @@ def gate_tool(namespace: str) -> str:
     return gate_tool_name(namespace, GateWording())
 
 
-def gated_call(namespace: str, tool_name: str, args: dict[str, Any], *, tool_call_id: str) -> ToolCallPart:
+def gated_call(namespace: str, tool_name: str, args: Mapping[str, object], *, tool_call_id: str) -> ToolCallPart:
     """A call to `tool_name` through the gate tool of the capability or toolset whose `id` is `namespace`."""
     return ToolCallPart(
         gate_tool(namespace), {'tool_name': tool_name, 'args_json': json.dumps(args)}, tool_call_id=tool_call_id
