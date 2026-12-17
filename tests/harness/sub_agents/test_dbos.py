@@ -487,6 +487,7 @@ async def test_a_durable_delegate_passes_the_managed_layer_on_to_its_own_delegat
     toolset = SubAgentToolset[object](
         agents={'grandchild': SubAgent(grandchild)},
         forward_usage=True,
+        inherit_tools=False,
         shared_capabilities=[],
         event_stream_handler=None,
         tool_name='delegate_task',
