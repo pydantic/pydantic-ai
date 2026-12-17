@@ -425,6 +425,145 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
 
+    @pytest.mark.parametrize('implementation', ['capability', 'Hooks'])
+    async def test_before_model_request_returning_none_raises_user_error(self, implementation: str):
+        capability: Any
+        if implementation == 'capability':
+
+            class ReturnNoneCap(AbstractCapability[None]):
+                async def before_model_request(
+                    self, ctx: RunContext[None], request_context: ModelRequestContext
+                ) -> ModelRequestContext:
+                    return None  # pyright: ignore[reportReturnType]
+
+            capability = ReturnNoneCap()
+        else:
+            hooks = Hooks()
+
+            @hooks.on.before_model_request
+            async def _(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+                return None  # pyright: ignore[reportReturnType]
+
+            capability = hooks
+
+        agent = Agent(TestModel(), capabilities=[capability])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
+            'Return a `ModelRequestContext`.'
+        )
+
+    @pytest.mark.parametrize('implementation', ['capability', 'Hooks'])
+    async def test_after_model_request_returning_none_raises_user_error(self, implementation: str):
+        capability: Any
+        if implementation == 'capability':
+
+            class ReturnNoneCap(AbstractCapability[None]):
+                async def after_model_request(
+                    self,
+                    ctx: RunContext[None],
+                    *,
+                    request_context: ModelRequestContext,
+                    response: ModelResponse,
+                ) -> ModelResponse:
+                    return None  # pyright: ignore[reportReturnType]
+
+            capability = ReturnNoneCap()
+        else:
+            hooks = Hooks()
+
+            @hooks.on.after_model_request
+            async def _(
+                ctx: RunContext[Any],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+            capability = hooks
+
+        agent = Agent(TestModel(), capabilities=[capability])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    async def test_after_model_request_none_mid_chain_replaced_by_later_hook_still_completes(self):
+        seen: list[ModelResponse | None] = []
+
+        class ReplaceResponseCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse | None,
+            ) -> ModelResponse:
+                seen.append(response)
+                return make_text_response('replaced')
+
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[ReplaceResponseCap(), ReturnNoneCap()])
+        result = await agent.run('hello')
+        assert seen == [None]
+        assert result.output == 'replaced'
+
+    async def test_after_model_request_returning_none_raises_user_error_in_run_stream(self):
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(
+            FunctionModel(simple_model_function, stream_function=simple_stream_function),
+            capabilities=[ReturnNoneCap()],
+        )
+        with pytest.raises(UserError) as exc_info:
+            async with agent.run_stream('hello') as stream:
+                await stream.get_output()
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    async def test_wrap_model_request_returning_none_diagnostic_does_not_blame_after_model_request(self):
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                await handler(request_context)
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[ReturnNoneCap()])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
     async def test_after_model_request_sees_the_settings_before_model_request_set(self):
         """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
         seen: list[tuple[str, object]] = []
