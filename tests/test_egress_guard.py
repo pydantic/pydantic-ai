@@ -19,7 +19,6 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Literal
 
@@ -59,9 +58,8 @@ GUARDED_HTTP_CLIENTS = frozenset(
 """Calls that open an outbound HTTP connection, build an HTTP client, or construct a transport that does."""
 
 
-@cache
 def parse(path: Path) -> ast.Module:
-    """The module at `path`, parsed once per process."""
+    """The module at `path`, parsed; nothing keeps the tree, so a scan of every source file stays small."""
     return ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
 
 
@@ -582,7 +580,6 @@ def guarded_calls(tree: ast.Module, package_parts: tuple[str, ...]) -> dict[str,
     return visitor.calls
 
 
-@cache
 def outbound_sites() -> Mapping[str, frozenset[str]]:
     """The guarded names every call site in the source trees calls, keyed as `CLASSIFIED` is."""
     sites: dict[str, frozenset[str]] = {}
