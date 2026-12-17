@@ -6,6 +6,7 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import NoReturn
 
@@ -14,6 +15,7 @@ import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
@@ -21,7 +23,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     WrapperCapability,
 )
-from pydantic_ai.capabilities.abstract import AgentNode
+from pydantic_ai.capabilities.abstract import AgentNode, WrapRunHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
@@ -589,6 +591,42 @@ async def test_in_flight_work_stops_before_capabilities_deactivate(ending: str) 
         *after_run,
         'audit: toolset exit',
     ]
+
+
+_WRAP_RUN_VAR: ContextVar[str | None] = ContextVar('test_capability_activation.wrap_run_var', default=None)
+
+
+async def test_on_deactivate_sees_its_runs_context_with_two_runs_iterated_from_one_task() -> None:
+    """`on_deactivate` is a step of its run, as the toolset's exit is: with two runs iterated from one task, each
+    sees its own run as the current one, and the values its `wrap_run` set as its own steps last left them."""
+    seen: list[tuple[str, bool, str | None]] = []
+
+    @dataclass
+    class Scoped(AbstractCapability[str]):
+        async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+            token = _WRAP_RUN_VAR.set(ctx.deps)
+            try:
+                return await handler()
+            finally:
+                _WRAP_RUN_VAR.reset(token)
+
+        async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
+            _WRAP_RUN_VAR.set(f'{ctx.deps} after a step')
+            return node
+
+        async def on_deactivate(self, ctx: RunContext[str]) -> None:
+            current = get_current_run_context()
+            seen.append((ctx.deps, current is not None and current.run_id == ctx.run_id, _WRAP_RUN_VAR.get()))
+
+    agent = Agent(FunctionModel(_answers([])), capabilities=[Scoped()], deps_type=str)
+    async with agent.iter('a', deps='A') as run_a:
+        async with agent.iter('b', deps='B') as run_b:
+            async for _ in run_b:
+                pass
+            async for _ in run_a:
+                pass
+
+    assert seen == [('B', True, 'B after a step'), ('A', True, 'A after a step')]
 
 
 async def test_a_failing_on_activate_at_the_start_fails_the_run_and_deactivates_the_rest() -> None:
