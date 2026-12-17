@@ -38,7 +38,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from pydantic_ai import Agent
 from pydantic_ai._instrumentation import provider_attributes
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import HandleDeferredToolCalls, Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -461,21 +461,36 @@ class _SeededPagePart(DataCapabilityPart, namespace='test_realtime_redaction', n
     pass
 
 
+@dataclass
+class _ContentIdCapability(AbstractCapability[Any]):
+    """A capability whose `id` comes from run content, as a Harness skill's name does."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_seeded_capability_parts_honor_include_content(include_content: bool) -> None:
-    """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on."""
+    """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on.
+
+    That includes the id of a session capability that comes from content, which the part names.
+    """
     settings, exporter = _settings(include_content=include_content)
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 UserPromptPart('Check the page.'),
                 _SeededNudgePart(content=OperatorText('SENTINEL-capability-instruction'), source=OperatorSource()),
-                _SeededPagePart(content='SENTINEL-capability-data', source=ToolResultSource(tool_name='fetch')),
+                _SeededPagePart(
+                    content='SENTINEL-capability-data',
+                    source=ToolResultSource(tool_name='fetch'),
+                    capability_id='SENTINEL-content-id',
+                ),
             ]
         ),
         ModelResponse(parts=[TextPart('Done.')]),
     ]
-    agent: Agent[None, str] = Agent()
+    agent: Agent[None, str] = Agent(capabilities=[_ContentIdCapability(id='SENTINEL-content-id')])
     agent.instrument = settings
     async with agent.realtime(_Model(_Connection([ResponseDone()])), message_history=history).session() as session:
         _ = [e async for e in session]
@@ -483,7 +498,7 @@ async def test_seeded_capability_parts_honor_include_content(include_content: bo
     [session_span] = [s for s in exporter.get_finished_spans() if s.name == 'invoke_agent agent']
     exported = json.dumps(dict(session_span.attributes or {}), default=str)
     assert 'pydantic_ai.all_messages' in exported
-    for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data'):
+    for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data', 'SENTINEL-content-id'):
         assert (sentinel in exported) is include_content
 
 

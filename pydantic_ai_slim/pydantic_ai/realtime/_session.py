@@ -935,6 +935,7 @@ class RealtimeSession:
                 else model_settings
             ),
             output_type='speech' if output_modality == 'audio' else 'text',
+            capabilities=self._run_context.capabilities if self._run_context is not None else None,
         )
         self._usage_limits = usage_limits
         self._audio_retention = audio_retention
