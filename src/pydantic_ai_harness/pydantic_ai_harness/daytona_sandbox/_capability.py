@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, stacklevel_past_positional_shim
+from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness._workspace import innermost_backend, with_authority
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
@@ -120,7 +120,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
                 f'`DaytonaSandbox(auto_stop_interval={self.auto_stop_interval})` is deprecated: pass '
                 f'`idle_timeout={self.auto_stop_interval * 60}`, in seconds. The alias will be removed in a future release.',
                 HarnessDeprecationWarning,
-                stacklevel=stacklevel_past_positional_shim(3),
+                stacklevel=3,
             )
             self.idle_timeout, self.auto_stop_interval = self.auto_stop_interval * 60, None
         check_integer('idle_timeout', self.idle_timeout, minimum=0, optional=True)

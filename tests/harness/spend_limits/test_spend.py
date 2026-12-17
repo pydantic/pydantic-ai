@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -26,7 +25,6 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     CompactionRequest,
     CompactionResult,
-    Hooks,
     ModelFallback,
     WrapModelRequestHandler,
 )
@@ -58,7 +56,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -67,7 +65,6 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
-from pydantic_ai_harness import HarnessDeprecationWarning, spend_limits
 from pydantic_ai_harness.spend_limits import (
     Budget,
     InMemorySpendStore,
@@ -76,20 +73,14 @@ from pydantic_ai_harness.spend_limits import (
     SpendLimitExceeded,
     SpendLimits,
     SpendRecordedEvent,
-    SpendSnapshot,
     Spent,
     UnpricedModelError,
     UnpricedModelWarning,
 )
-from pydantic_ai_harness.spend_limits._exceptions import SpendCompositionWarning
 from pydantic_graph import End
 from tests.capability_models import BilledThenFailsModel
 from tests.continuation_utils import ScriptedContinuationModel, StreamSegment
-
-pytestmark = [
-    pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
-]
-
+from tests.harness.spend_limits._events import EventFunctionModel, spend_recorder
 
 _EPOCH = datetime(2026, 7, 26, 12, 0, tzinfo=UTC)
 
@@ -248,35 +239,18 @@ def _agent(
             provider_name=provider_name,
         )
 
-    function_model: FunctionModel = FunctionModel(respond, model_name=model_name)
-    capabilities: list[AbstractCapability[None]] = [guard]
-    if spend_events is not None:
-        hooks = Hooks[None]()
+    if spend_events is None:
+        return Agent(FunctionModel(respond, model_name=model_name), deps_type=type(None), capabilities=[guard])
+    model = EventFunctionModel(respond, model_name=model_name)
+    return Agent(model, deps_type=type(None), capabilities=[guard, spend_recorder(spend_events)])
 
-        @hooks.on.event(SpendRecordedEvent)
-        async def record_spend(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
-            spend_events.append(event)
 
-        class EventFunctionModel(FunctionModel):
-            @asynccontextmanager
-            async def request_stream(
-                self,
-                messages: list[ModelMessage],
-                model_settings: ModelSettings | None,
-                model_request_parameters: ModelRequestParameters,
-                run_context: RunContext[Any] | None = None,
-            ) -> AsyncGenerator[StreamedResponse, None]:
-                response = await self.request(messages, model_settings, model_request_parameters)
-                yield CompletedStreamedResponse(
-                    response,
-                    model_request_parameters=model_request_parameters,
-                    replay_events=True,
-                )
-
-        function_model = EventFunctionModel(respond, model_name=model_name)
-        capabilities.append(hooks)
-
-    return Agent(function_model, deps_type=type(None), capabilities=capabilities)
+def _streamed_chain() -> list[StreamSegment]:
+    """A streamed continuation chain of 10 then 11 tokens."""
+    return [
+        StreamSegment(texts=['A'], state='suspended', provider_response_id='a', input_tokens=7, output_tokens=3),
+        StreamSegment(texts=['B'], state='complete', provider_response_id='b', input_tokens=8, output_tokens=3),
+    ]
 
 
 def _no_price(response: ModelResponse) -> Decimal | None:
@@ -898,81 +872,21 @@ class TestOrdering:
         assert spent.requests == 2
         assert spent.unpriced_requests == 2
 
-    async def test_every_committed_response_accrues_before_a_callback_error_is_raised(self):
-        def reject_snapshot(snapshot: SpendSnapshot) -> None:
-            raise RuntimeError('reporting failed')
-
-        guard = SpendLimits(
-            budgets=[Budget(window='total')],
-            price=lambda response: Decimal('1'),
-            on_spend=reject_snapshot,
-        )
-        first = _response(provider_response_id='first')
-        second = _response(provider_response_id='second')
-        request_context: Any = _UsageRequestContext()
-
-        async def handler(request_context: ModelRequestContext) -> ModelResponse:
-            setattr(request_context, '_usage_responses', (first, second))
-            return second
-
-        with pytest.raises(RuntimeError, match='reporting failed'):
-            await guard.wrap_model_request(_guard_ctx(guard), request_context=request_context, handler=handler)
-
-        assert (await guard.status())[0].spent.requests == 2
-
-    @pytest.mark.parametrize('invalid_price', [False, True])
-    async def test_falsy_callback_error_outranks_pricing_error(self, invalid_price: bool):
-        class ReportingError(Exception):
-            def __bool__(self) -> bool:
-                return False
-
-        error = ReportingError('reporting failed')
-        assert not error
-
-        def reject_snapshot(snapshot: SpendSnapshot) -> None:
-            raise error
-
-        guard = SpendLimits(
-            budgets=[Budget(window='total')],
-            price=lambda response: Decimal('-1') if invalid_price else None,
-            on_unpriced='raise',
-            on_spend=reject_snapshot,
-        )
-        with pytest.raises(ReportingError) as caught:
-            await _record(guard, model_name='unknown:model')
-
-        assert caught.value is error
-        assert (await guard.status())[0].spent.requests == 1
-
-    @pytest.mark.parametrize('callback_fails', [False, True])
-    async def test_unpriced_warning_does_not_hide_an_existing_error(self, callback_fails: bool):
-        def record(snapshot: SpendSnapshot) -> None:
-            if callback_fails:
-                raise LookupError('callback failed')
-
+    async def test_unpriced_warning_does_not_hide_an_existing_error(self):
         guard = SpendLimits(
             budgets=[Budget(window='total', usd=Decimal('10'))],
             price=lambda response: Decimal('-1'),
-            on_spend=record,
         )
         with warnings.catch_warnings():
             warnings.simplefilter('error', UnpricedModelWarning)
-            with pytest.raises(LookupError if callback_fails else UserError):
+            with pytest.raises(UserError):
                 await Agent(TestModel(), capabilities=[guard]).run('hello')
 
         assert (await guard.status())[0].spent.requests == 1
 
-    async def test_a_failed_request_outranks_an_accrual_error(self):
-        """A retryable rejection keeps propagating; a reporting error must not turn it into a dead run."""
-
-        def reject_snapshot(snapshot: SpendSnapshot) -> None:
-            raise RuntimeError('reporting failed')
-
-        guard = SpendLimits(
-            budgets=[Budget(window='total')],
-            price=lambda response: Decimal('1'),
-            on_spend=reject_snapshot,
-        )
+    async def test_a_failed_request_outranks_a_pricing_error(self):
+        """A retryable rejection keeps propagating; a pricing error must not turn it into a dead run."""
+        guard = SpendLimits(budgets=[Budget(window='total')], price=lambda response: Decimal('-1'))
         billed = _response(provider_response_id='billed')
         request_context: Any = _UsageRequestContext()
 
@@ -986,12 +900,7 @@ class TestOrdering:
         assert (await guard.status())[0].spent.requests == 1
 
     async def test_each_wrapper_invocation_accrues_only_new_provider_responses(self):
-        snapshots: list[SpendSnapshot] = []
-        guard = SpendLimits(
-            budgets=[Budget(window='total')],
-            price=lambda response: Decimal('1'),
-            on_spend=snapshots.append,
-        )
+        guard = SpendLimits(budgets=[Budget(window='total')], price=lambda response: Decimal('1'))
         request_context: Any = _UsageRequestContext()
         responses = iter(
             [
@@ -1010,7 +919,6 @@ class TestOrdering:
         await guard.wrap_model_request(_guard_ctx(guard), request_context=request_context, handler=handler)
 
         assert (await guard.status())[0].spent.requests == 2
-        assert len(snapshots) == 2
 
     async def test_warning_errors_are_deferred_until_every_provider_response_accrues(self):
         guard = SpendLimits(budgets=[Budget(usd=Decimal('10'), window='total')])
@@ -1283,12 +1191,7 @@ class TestPricing:
     @pytest.mark.parametrize(('amount', 'message'), [('-1', 'negative amount'), ('NaN', 'non-finite amount')])
     async def test_a_rejected_price_still_records_the_response(self, amount: str, message: str):
         """The request was billed by the provider whatever the pricing function returned."""
-        seen: list[SpendSnapshot] = []
-        guard = SpendLimits(
-            budgets=[Budget(window='total', name='audit')],
-            price=lambda r: Decimal(amount),
-            on_spend=seen.append,
-        )
+        guard = SpendLimits(budgets=[Budget(window='total', name='audit')], price=lambda r: Decimal(amount))
 
         with pytest.raises(UserError, match=message):
             await _record(guard)
@@ -1298,7 +1201,6 @@ class TestPricing:
         assert spent.tokens > 0
         assert spent.usd == Decimal(0)
         assert spent.unpriced_requests == 1
-        assert len(seen) == 1
 
     async def test_an_unpriced_response_warns_once_per_model_against_a_usd_ceiling(self):
         """A USD ceiling cannot be reached by requests nothing can price, so it says so -- once."""
@@ -1376,17 +1278,18 @@ class TestPricing:
         assert spent.requests == 1
         assert spent.unpriced_requests == 1
 
-    async def test_a_refused_response_still_reaches_on_spend(self):
+    @pytest.mark.xfail(
+        strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/18469'
+    )
+    async def test_a_refused_response_is_still_reported(self):
         """An audit that skipped exactly the unpriced responses would miss the ones that matter."""
-        seen: list[SpendSnapshot] = []
-        guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise', on_spend=seen.append)
+        events: list[SpendRecordedEvent] = []
+        guard = SpendLimits[None](budgets=[Budget(window='total')], on_unpriced='raise')
 
         with pytest.raises(UnpricedModelError):
-            await _record(guard, model_name=None)
+            await _agent(guard, spend_events=events).run('go')
 
-        assert len(seen) == 1
-        assert seen[0].priced is False
-        assert seen[0].usage.input_tokens == 1000
+        assert [(event.priced, event.usage.input_tokens) for event in events] == [(False, 1000)]
 
     async def test_raising_on_an_unpriceable_response(self):
         guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise')
@@ -1412,28 +1315,7 @@ class TestConfigurationFromData:
 
 
 class TestObservability:
-    """Push through `on_spend`, pull through `status`."""
-
-    async def test_on_spend_receives_the_response_usage_verbatim(self):
-        seen: list[SpendSnapshot] = []
-        guard = SpendLimits(budgets=[Budget(window='total')], on_spend=seen.append)
-        await _record(guard)
-
-        assert len(seen) == 1
-        assert seen[0].usage.input_tokens == 1000
-        assert seen[0].priced is True
-        assert seen[0].budgets[0].budget.window == 'total'
-
-    async def test_on_spend_may_be_async(self):
-        seen: list[Decimal] = []
-
-        async def record(snapshot: SpendSnapshot) -> None:
-            seen.append(snapshot.usd)
-
-        guard = SpendLimits[None](price=lambda r: Decimal('3'), on_spend=record)
-        await _record(guard)
-
-        assert seen == [Decimal('3')]
+    """Pull through `status`."""
 
     async def test_status_reports_what_is_left(self):
         guard = SpendLimits(
@@ -2179,31 +2061,6 @@ class TestRedisStore:
 
         assert added['k'].usd == Decimal('0.000123457')
         assert read['k'].usd == Decimal('0.000123457')
-
-
-class _LegacyStore:
-    """A store written against the released `SpendStore`: one key per call, and no token."""
-
-    def __init__(self) -> None:
-        self.writes: list[str] = []
-        self._counters = InMemorySpendStore()
-
-    async def get(self, key: str) -> Spent:
-        return (await self._counters.get_many([key]))[key]
-
-    async def add(
-        self,
-        key: str,
-        *,
-        usd: Decimal,
-        tokens: int,
-        requests: int,
-        unpriced: int,
-        ttl: timedelta | None,
-    ) -> Spent:
-        self.writes.append(key)
-        entry = SpendEntry(key=key, usd=usd, tokens=tokens, requests=requests, unpriced=unpriced, ttl=ttl)
-        return (await self._counters.add_many([entry]))[key]
 
 
 class TestBatchAccrual:
@@ -3050,33 +2907,22 @@ class TestContinuationAccrual:
         assert (final.tokens, final.usd, final.requests) == (21, Decimal('0.021'), 1)
         assert len(store.batches) == (2 if journal_capabilities else 4)
 
-    async def test_a_chain_is_reported_once_with_its_combined_usage(self):
-        """Accruing at each boundary changes what reaches the store, not what is reported."""
-        snapshots: list[SpendSnapshot] = []
+    async def test_a_chain_is_counted_once_with_its_combined_usage(self):
+        """Accruing at each boundary changes what reaches the store, not what is counted."""
         store = _CountingStore()
         model = ScriptedContinuationModel(responses=_paused_then_finished())
-        limits = SpendLimits[None](
-            budgets=[Budget(window='total')], store=store, price=_billed_cost, on_spend=snapshots.append
-        )
+        limits = SpendLimits[None](budgets=[Budget(window='total')], store=store, price=_billed_cost)
 
         result = await Agent(model, deps_type=type(None), capabilities=[limits]).run('go')
 
-        assert [(s.usage.total_tokens, s.usd) for s in snapshots] == [(21, Decimal('0.021'))]
-        assert snapshots[0].budgets[0].spent == Spent(usd=Decimal('0.021'), tokens=21, requests=1)
+        assert (await limits.status())[0].spent == Spent(usd=Decimal('0.021'), tokens=21, requests=1)
         assert result.usage.total_tokens == 21
         assert len(store.batches) == 2
 
     async def test_a_streamed_chain_is_accrued_at_each_boundary(self):
         """The streamed composite reports its segments to the observers present when it was opened."""
         store = _CountingStore()
-        model = ScriptedContinuationModel(
-            segments=[
-                StreamSegment(
-                    texts=['A'], state='suspended', provider_response_id='a', input_tokens=7, output_tokens=3
-                ),
-                StreamSegment(texts=['B'], state='complete', provider_response_id='b', input_tokens=8, output_tokens=3),
-            ]
-        )
+        model = ScriptedContinuationModel(segments=_streamed_chain())
         limits = SpendLimits[None](
             budgets=[Budget(window='total')], store=store, price=lambda response: Decimal(response.usage.total_tokens)
         )
@@ -3089,6 +2935,18 @@ class TestContinuationAccrual:
             [(10, 1)],
             [(11, 0)],
         ]
+
+    async def test_a_chain_is_reported_once_with_its_combined_usage(self):
+        """A listener gets one `SpendRecordedEvent` for the merged response, not one per segment."""
+        model = ScriptedContinuationModel(segments=_streamed_chain())
+        limits = SpendLimits[None](
+            budgets=[Budget(window='total')], price=lambda response: Decimal(response.usage.total_tokens)
+        )
+        events: list[SpendRecordedEvent] = []
+
+        await Agent(model, deps_type=type(None), capabilities=[limits, spend_recorder(events)]).run('go')
+
+        assert [(event.usage.total_tokens, event.usd) for event in events] == [(21, Decimal('21'))]
 
     async def test_idle_polls_of_one_background_job_are_not_accrued(self):
         """Polls of one job replace the response, so only growth in its usage is new spend."""
@@ -3434,14 +3292,12 @@ def _compacting_agent(
     model: FunctionModel, events: list[SpendRecordedEvent], *capabilities: AbstractCapability[None]
 ) -> Agent[None, str]:
     """An agent that compacts its first request, charging `SpendLimits` and recording what it accrues."""
-    hooks = Hooks[None]()
-
-    @hooks.on.event(SpendRecordedEvent)
-    async def record_spend(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
-        events.append(event)
-
     guard = SpendLimits[None](budgets=[Budget(window='total')], price=lambda r: Decimal(r.usage.input_tokens))
-    return Agent(model, deps_type=type(None), capabilities=[guard, hooks, _SummarizeOnRequest(), *capabilities])
+    return Agent(
+        model,
+        deps_type=type(None),
+        capabilities=[guard, spend_recorder(events), _SummarizeOnRequest(), *capabilities],
+    )
 
 
 async def _consume(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -3501,187 +3357,6 @@ class TestDiscardedCompactions:
             await agent.run('hi', event_stream_handler=_consume)
 
         assert [(event.model, event.failed_attempt) for event in events] == snapshot([('primary', True)])
-
-
-class TestDeprecatedStore:
-    """A store written against the released `SpendStore` keeps working, and says what it costs."""
-
-    def test_it_warns_once_naming_what_is_lost(self):
-        """`HarnessDeprecationWarning` rather than `DeprecationWarning`, which is the whole warning.
-
-        Python filters `DeprecationWarning` out by default unless it is triggered from
-        `__main__`, and this one is raised inside the package, so a library caller would
-        see nothing at all. `HarnessDeprecationWarning` derives from `UserWarning`, which
-        is shown by default and which the docs give one recipe for silencing.
-        """
-        with pytest.warns(HarnessDeprecationWarning) as warned:
-            SpendLimits[None](budgets=[Budget(window='total')], store=_LegacyStore())
-
-        assert len(warned) == 1
-        message = str(warned[0].message)
-        assert 'one window at a time' in message
-        assert 'durable journal' in message
-        assert 'removed in' not in message
-        assert 'get_many' in message
-
-    def test_a_batch_store_is_not_warned_about(self):
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            SpendLimits[None](budgets=[Budget(window='total')], store=InMemorySpendStore())
-
-    async def test_it_still_accrues_and_gates(self):
-        with pytest.warns(HarnessDeprecationWarning):
-            guard = SpendLimits(
-                budgets=[Budget(usd=Decimal('0.02'), window='day')],
-                store=_LegacyStore(),
-                price=lambda r: Decimal('0.01'),
-            )
-        agent = _agent(guard)
-
-        await agent.run('hi')
-        await agent.run('hi')
-        with pytest.raises(SpendLimitExceeded):
-            await agent.run('hi')
-
-    async def test_it_is_driven_one_window_per_call(self):
-        """Which is what it is warned about: two windows are two writes, not one."""
-        store = _LegacyStore()
-        with pytest.warns(HarnessDeprecationWarning):
-            guard = SpendLimits(
-                budgets=[Budget(window='day'), Budget(window='month')],
-                store=store,
-                price=lambda r: Decimal('1'),
-            )
-        await _record(guard)
-
-        assert len(store.writes) == 2
-
-    async def test_a_replayed_response_counts_twice(self):
-        """`SpendEntry.token` has nowhere to go on a store that never sees it."""
-        with pytest.warns(HarnessDeprecationWarning):
-            guard = SpendLimits(budgets=[Budget(window='total')], store=_LegacyStore(), price=lambda r: Decimal('1'))
-        response = _response(provider_response_id='resp-1')
-
-        await _record(guard, response=response)
-        await _record(guard, response=response)
-
-        assert (await guard.status())[0].spent.requests == 2
-
-
-class TestUnreachableOverrides:
-    """A subclass that overrode the single-key pair is told it is no longer on the path."""
-
-    def test_a_single_key_override_is_reported(self):
-        """`SpendLimits` drives `add_many`, so an audit bolted onto `add` stops running.
-
-        Before the batch pair existed that override *was* the path, so a subclass upgrading
-        into this loses whatever it added and gets nothing back saying so.
-        """
-
-        class Audited(InMemorySpendStore):
-            async def add(
-                self,
-                key: str,
-                *,
-                usd: Decimal,
-                tokens: int,
-                requests: int,
-                unpriced: int,
-                ttl: timedelta | None,
-            ) -> Spent:
-                raise AssertionError('never reached, which is what the warning is about')  # pragma: no cover
-
-        with pytest.warns(HarnessDeprecationWarning, match='never called'):
-            Audited()
-
-    async def test_a_subclass_that_moved_to_the_batch_pair_is_silent(self):
-        """And its batch override really is driven, which is what makes the move the fix."""
-        applied: list[int] = []
-
-        class Moved(InMemorySpendStore):
-            async def add(
-                self,
-                key: str,
-                *,
-                usd: Decimal,
-                tokens: int,
-                requests: int,
-                unpriced: int,
-                ttl: timedelta | None,
-            ) -> Spent:
-                raise AssertionError('never reached, and no longer claimed to be')  # pragma: no cover
-
-            async def add_many(self, entries: Sequence[SpendEntry]) -> Mapping[str, Spent]:
-                applied.append(len(entries))
-                return await super().add_many(entries)
-
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            store = Moved()
-
-        await store.add_many([SpendEntry(key='k', usd=Decimal('1'), requests=1)])
-
-        assert applied == [1]
-
-    def test_the_stores_themselves_are_silent(self):
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            InMemorySpendStore()
-            RedisSpendStore(FakeRedis())
-
-    def test_the_redis_store_reports_it_too(self):
-        class Mirrored(RedisSpendStore):
-            async def get(self, key: str) -> Spent:
-                raise AssertionError('never reached, which is what the warning is about')  # pragma: no cover
-
-        with pytest.warns(HarnessDeprecationWarning, match='never called'):
-            Mirrored(FakeRedis())
-
-
-class TestDeprecatedSingleKeyMethods:
-    """The concrete stores' single-key pair warns about itself (#688).
-
-    `SpendLimits` drives the batch pair, so the only caller that reaches `get` or `add` is an
-    application holding a concrete store and calling it by hand -- the caller nothing else
-    reaches.
-    """
-
-    async def test_in_memory_get_warns_and_still_reads(self):
-        store = InMemorySpendStore()
-        await store.add_many([SpendEntry(key='k', usd=Decimal('1'), requests=1)])
-
-        with pytest.warns(HarnessDeprecationWarning, match='`InMemorySpendStore.get`'):
-            assert (await store.get('k')).usd == Decimal('1')
-
-    async def test_in_memory_add_warns_and_still_applies(self):
-        store = InMemorySpendStore()
-
-        with pytest.warns(HarnessDeprecationWarning, match='`InMemorySpendStore.add`'):
-            added = await store.add('k', usd=Decimal('1'), tokens=1, requests=1, unpriced=0, ttl=None)
-
-        assert added == Spent(usd=Decimal('1'), tokens=1, requests=1)
-
-    async def test_redis_get_warns_and_still_reads(self):
-        store = RedisSpendStore(FakeRedis())
-        await store.add_many([SpendEntry(key='k', usd=Decimal('1'), requests=1)])
-
-        with pytest.warns(HarnessDeprecationWarning, match='`RedisSpendStore.get`'):
-            assert (await store.get('k')).usd == Decimal('1')
-
-    async def test_redis_add_warns_and_still_applies(self):
-        store = RedisSpendStore(FakeRedis())
-
-        with pytest.warns(HarnessDeprecationWarning, match='`RedisSpendStore.add`'):
-            added = await store.add('k', usd=Decimal('1'), tokens=1, requests=1, unpriced=0, ttl=None)
-
-        assert added == Spent(usd=Decimal('1'), tokens=1, requests=1)
-
-    async def test_the_warning_points_at_the_caller(self):
-        """`stacklevel=2` lands the warning on the line that called the method, not inside the store."""
-        with pytest.warns(HarnessDeprecationWarning) as warned:
-            await InMemorySpendStore().get('k')
-
-        assert warned[0].filename == __file__
 
 
 class TestReportedPrecision:
@@ -3947,8 +3622,8 @@ class TestSpec:
         assert guard.on_unpriced == 'raise'
 
     def test_a_callable_field_is_refused(self):
-        with pytest.raises(UserError, match=r"\['on_spend', 'price'\]"):
-            SpendLimits[None].from_spec(price=_no_price, on_spend=print)
+        with pytest.raises(UserError, match=r"\['price'\]"):
+            SpendLimits[None].from_spec(price=_no_price)
 
     def test_a_budget_must_be_a_mapping(self):
         with pytest.raises(UserError, match='must be a mapping'):
@@ -3984,7 +3659,7 @@ class TestSpec:
         assert '"on_unpriced"' in schema
         assert '"tools"' in schema
         # The four runtime-only fields take callables or a live store and have no spec form.
-        for runtime_only in ('"store"', '"price"', '"on_spend"', '"clock"', '"scope"'):
+        for runtime_only in ('"store"', '"price"', '"clock"', '"scope"'):
             assert runtime_only not in schema, runtime_only
 
     def test_the_schema_describes_a_budget_rather_than_an_open_object(self):
@@ -4075,22 +3750,6 @@ class TestDurableClock:
 
         with pytest.raises(ZeroDivisionError, match='the clock is broken'):
             await _gate(guard)
-
-
-def test_spend_composition_warning_is_a_deprecated_alias() -> None:
-    """`SpendCompositionWarning` is no longer emitted, but importing it keeps working with a deprecation warning."""
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', HarnessDeprecationWarning)
-        spend = importlib.import_module('pydantic_ai_harness.spend')
-    with pytest.warns(
-        HarnessDeprecationWarning, match='`pydantic_ai_harness.spend.SpendCompositionWarning` is deprecated'
-    ):
-        alias = spend.SpendCompositionWarning
-    assert alias is SpendCompositionWarning
-    assert 'SpendCompositionWarning' not in spend_limits.__all__
-
-    with pytest.raises(AttributeError, match='has no attribute'):
-        _ = spend.NotAnExport
 
 
 def test_a_later_tools_replaces_an_earlier_one() -> None:
