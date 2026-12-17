@@ -3150,15 +3150,48 @@ async def _tool_content_in_run_and_session(
     return _user_channel(run.all_messages()), _user_channel(messages), sent
 
 
-@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
-async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
-    """A tool a capability contributes at `'none'` has its content recorded and sent as that capability's data, as a run does."""
+def fetch_from_plugin() -> ToolReturn:
+    """An operator tool that returns the content of a tool the `plugin` capability contributes, as `run_code` would."""
+    return ToolReturn(return_value='ok', content=NestedCallContent([('plugin', 'page text')]))
 
-    def fetch() -> ToolReturn:
-        return ToolReturn(return_value='ok', content='page text')
+
+def _plugin_at_none_and_reader() -> Agent[None, str]:
+    """An agent whose `reader` capability's `fetch` returns content from the `plugin` capability, at `'none'`.
+
+    `plugin` contributes no tool of its own: a session refuses a lowered capability with tools, since only a run can
+    state their definitions as data (see `test_session_refuses_a_lowered_capabilitys_tools`).
+    """
+    return Agent(
+        capabilities=[
+            Capability(id='plugin', tools=[]).with_authority('none'),
+            Capability(id='reader', tools=[fetch_from_plugin]),
+        ]
+    )
+
+
+async def test_session_refuses_a_lowered_capabilitys_tools() -> None:
+    """A session refuses a capability lowered below `'operator'` with tools, rather than offer its gate tool alone.
+
+    A run offers the tools through a gate tool and states their catalog as data; a session has no channel for that.
+    """
+
+    def fetch() -> str:
+        return 'ok'  # pragma: no cover
 
     agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
-    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'fetch')
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+
+    with pytest.raises(UserError, match=r"The tools of 'plugin' have definitions written below operator authority"):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
+    """Content from a tool a capability contributes at `'none'` is recorded and sent as that capability's data, as a run does."""
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(
+        _plugin_at_none_and_reader(), 'fetch_from_plugin'
+    )
 
     assert [kind for kind, _ in _kinds_and_content(run_parts)] == ['_CapabilityContentPart']
     assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
@@ -3233,13 +3266,9 @@ async def test_session_keeps_nested_call_content_no_capability_lowers_as_returne
 
 @pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
 async def test_new_session_shows_a_capabilitys_tool_content_as_the_old_one_was_sent() -> None:
-    """A session seeded with the history of one that called a capability's tool shows the model the content as it was sent."""
-
-    def fetch() -> ToolReturn:
-        return ToolReturn(return_value='ok', content='page text')
-
-    agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
-    history, sent = await _session_calling(agent, 'fetch')
+    """A session seeded with the history of one that got a capability's tool content shows the model it as it was sent."""
+    agent = _plugin_at_none_and_reader()
+    history, sent = await _session_calling(agent, 'fetch_from_plugin')
 
     restarted = _RecordingModel()
     await _drain(agent, restarted, message_history=history)
