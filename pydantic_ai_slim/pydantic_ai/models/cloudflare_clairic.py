@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from math import isfinite
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, assert_never
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler, JsonValue, TypeAdapter, ValidationError
@@ -23,16 +23,31 @@ from ..messages import (
     BinaryContent,
     CachePoint,
     DocumentUrl,
+    FilePart,
     ImageUrl,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
     InstructionPart,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
+    SpeechPart,
     SystemPromptPart,
     TextContent,
     TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    ToolSearchCallPart,
+    ToolSearchReturnPart,
     UserContent,
     UserPromptPart,
 )
@@ -50,6 +65,10 @@ from . import (
     ModelRequestParameters,
     StreamedResponse,
     _download_item,  # pyright: ignore[reportPrivateUsage]
+    _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
+    _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
+    _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
+    _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
 )
 
@@ -327,7 +346,7 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         if params.output_mode != 'native' or params.output_object is None:
             raise UserError('Cloudflare Clairic requires one native structured output.')
         fields, field_names = _clairic_fields(params.output_object, self._get_instruction_parts(messages, params) or [])
-        state, images, documents = await _clairic_state(self.model_name, self.prepare_messages(messages, params))
+        state, images, documents = await _clairic_state(self.model_name, messages)
         body = _request_body(self._model_name, settings, state=state, fields=fields, images=images, documents=documents)
         http_request = self._build_request(body, settings)
         response = await send_request(self.client, http_request, model_name=self._model_name)
@@ -608,16 +627,39 @@ async def _add_user_content(state: _ClairicState, item: UserContent) -> None:
 
 
 async def _add_part(state: _ClairicState, part: ModelRequestPart | ModelResponsePart) -> None:
-    match part:
-        case SystemPromptPart():
-            _add_text(state, 'system', part.content)
-        case UserPromptPart():
-            for item in [part.content] if isinstance(part.content, str) else part.content:
-                await _add_user_content(state, item)
-        case TextPart():
-            _add_text(state, 'assistant', part.content)
-        case _:
-            raise UserError(f'Cloudflare Clairic does not support history part {type(part).__name__!r}.')
+    if isinstance(part, SystemPromptPart):
+        _add_text(state, 'system', part.content)
+    elif isinstance(part, UserPromptPart):
+        for item in [part.content] if isinstance(part.content, str) else part.content:
+            await _add_user_content(state, item)
+    elif isinstance(part, TextPart):
+        _add_text(state, 'assistant', part.content)
+    elif isinstance(part, _UnpreparedPart):
+        raise _unprepared_part_error(part)
+    elif isinstance(part, (InstructionBaselinePart, InstructionDeltaPart)):
+        raise _unprojected_instruction_delta_error()
+    elif isinstance(part, SpeechPart):
+        raise _unconverted_speech_part_error()
+    elif isinstance(
+        part,
+        (
+            ToolCallPart,
+            ToolReturnPart,
+            ToolSearchCallPart,
+            ToolSearchReturnPart,
+            LoadCapabilityCallPart,
+            LoadCapabilityReturnPart,
+            NativeToolCallPart,
+            NativeToolReturnPart,
+            NativeToolSearchCallPart,
+            NativeToolSearchReturnPart,
+            ThinkingPart,
+            FilePart,
+        ),
+    ):
+        raise UserError(f'Cloudflare Clairic does not support history part {type(part).__name__!r}.')
+    else:
+        assert_never(part)
 
 
 async def _clairic_state(model_name: str, messages: list[ModelMessage]) -> tuple[str, list[str], list[str]]:

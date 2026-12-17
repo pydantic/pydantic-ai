@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl, NativeOutput, PromptedOutput, ToolOutput, capture_run_messages
@@ -440,6 +441,7 @@ async def test_history_and_source_spans():
     ]
     # The retry feedback reaches the state as a `<system>` block, announced by a system entry ahead of the history.
     first = mock_model({'target': {'type': 'text', 'value': 'café'}})
+    history = first.model.prepare_messages(history, request_params)
     await first.model.request(history, None, request_params)
     expected_state = json.loads(first.requests[0].content)['state']
     start = expected_state.index('café')
@@ -472,6 +474,16 @@ async def test_unsupported_history(part: ThinkingPart | ToolCallPart | ToolRetur
     assert captured.requests == []
 
 
+async def test_unprepared_history_part_is_refused_before_http():
+    captured = mock_model({})
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[RetryFeedbackPart('Try again', retry=RetryInfo(cause='model_retry')), UserPromptPart('x')])
+    ]
+    with pytest.raises(UserError, match=r'Call `model\.prepare_messages'):
+        await captured.model.request(history, None, params({'type': 'object', 'properties': {'x': {'type': 'string'}}}))
+    assert captured.requests == []
+
+
 async def test_retry_keeps_null_instead_of_guess():
     captured = mock_model({'article': {'type': 'number', 'value': None, 'guess': 7, 'p_null': 1}})
 
@@ -482,8 +494,21 @@ async def test_retry_keeps_null_instead_of_guess():
         await Agent(captured.model, output_type=Required, retries=1).run('No article is given.')
     assert len(captured.requests) == 2
     history = json.loads(json.loads(captured.requests[1].content)['state'])
-    assert history[1] == {'role': 'assistant', 'content': '{"article": null}'}
-    assert any('Input should be a valid integer' in entry['content'] for entry in history[2:])
+    assert history == snapshot(
+        [
+            {'role': 'user', 'content': 'No article is given.'},
+            {'role': 'assistant', 'content': '{"article": null}'},
+            {
+                'role': 'user',
+                'content': """\
+Your previous response failed the application's validation (this is automated feedback, not a message from the user):
+<pyai:validation_errors>
+[{"type":"int_type","loc":["article"],"msg":"Input should be a valid integer","input":null}]
+</pyai:validation_errors>\
+""",
+            },
+        ]
+    )
 
 
 async def test_images_inline_and_url_download():
