@@ -19,20 +19,21 @@ class PathPolicyWorkspace(WrapperWorkspace):
     Every reader of `ctx.workspace` gets the same rules, whether it's the harness `FileSystem` tools, `RepoContext`'s
     inventory, `Shell`'s file helpers, Code Mode, or a capability that calls `ctx.workspace.read_*` itself.
 
-    Patterns are globs over paths relative to the working directory, with the semantics of `FileSystem`'s
-    `denied_patterns`, `allowed_patterns` and `read_only_patterns`: matching ignores case for `denied` and
-    `read_only`, a pattern that matches a directory covers everything below it, and a leading `**/` also matches
-    at the root. A path is checked both as written and as it resolves when the call is made. A
-    path outside the working directory is checked as its absolute path without the leading `/`, so `**/.env`
-    covers `/etc/app/.env`. `allowed` doesn't keep reads inside the working directory: `**/*.py` also allows
-    `/opt/tool/x.py`, so anchor allowed patterns to directories you name, like `src/**`.
+    Patterns are globs over paths relative to the working directory, with the semantics of the arguments of the
+    same names on `FileSystem`: matching ignores case for `denied_patterns` and `read_only_patterns`, a pattern
+    that matches a directory covers everything below it, and a leading `**/` also matches at the root. A path is
+    checked both as written and as it resolves when the call is made. A path outside the working directory is
+    checked as its absolute path without the leading `/`, so `**/.env` covers `/etc/app/.env`. `allowed_patterns`
+    doesn't keep reads inside the working directory: `**/*.py` also allows `/opt/tool/x.py`, so anchor allowed
+    patterns to directories you name, like `src/**`.
 
-    - `denied`: listing leaves out entries whose names match, [`exists`][pydantic_ai.workspaces.Workspace.exists] says
-      `False`, and every other file method raises `PermissionError`, whether or not the path exists.
-    - `allowed`: when given, a file that matches none of them is treated as denied. Reading a directory isn't
-      checked against it, so the directories on the way to an allowed file stay listable; making, removing or
-      moving one is.
-    - `read_only`: matching paths can be read, but writing, moving, copying onto or removing them raises
+    - `denied_patterns`: listing leaves out entries whose names match,
+      [`exists`][pydantic_ai.workspaces.Workspace.exists] says `False`, and every other file method raises
+      `PermissionError`, whether or not the path exists.
+    - `allowed_patterns`: when given, a file that matches none of them is treated as denied. Reading a directory
+      isn't checked against them, so the directories on the way to an allowed file stay listable; making,
+      removing or moving one is.
+    - `read_only_patterns`: matching paths can be read, but writing, moving, copying onto or removing them raises
       [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
     Removing, moving or copying a directory checks every path under it, at its old and its new place, before
@@ -48,12 +49,14 @@ class PathPolicyWorkspace(WrapperWorkspace):
         self,
         wrapped: Workspace,
         *,
-        denied: Sequence[str] = (),
-        allowed: Sequence[str] = (),
-        read_only: Sequence[str] = (),
+        denied_patterns: Sequence[str] = (),
+        allowed_patterns: Sequence[str] = (),
+        read_only_patterns: Sequence[str] = (),
     ):
         super().__init__(wrapped)
-        self._patterns = AccessPatterns(allowed=tuple(allowed), denied=tuple(denied), read_only=tuple(read_only))
+        self._patterns = AccessPatterns(
+            allowed=tuple(allowed_patterns), denied=tuple(denied_patterns), read_only=tuple(read_only_patterns)
+        )
         for pattern in (*self._patterns.denied, *self._patterns.allowed, *self._patterns.read_only):
             if not pattern or pattern.startswith('~'):
                 raise UserError(

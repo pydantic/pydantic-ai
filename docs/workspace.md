@@ -446,24 +446,26 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, PathPolicyWorkspace, W
 
 workspace = PathPolicyWorkspace(
     Workspace(LocalWorkspaceBackend('~/projects/current')),
-    denied=['**/.env', '**/*.pem', 'secrets'],
-    read_only=['vendor'],
+    denied_patterns=['**/.env', '**/*.pem', 'secrets'],
+    read_only_patterns=['vendor'],
 )
 ```
 
 Pass it to a run with `agent.run(..., workspace=workspace)`, as the
 [reviewer above](#hand-the-workspace-to-another-agent) does with `ReadOnlyWorkspace`.
 
-- `denied` paths are left out of listings, `exists` says `False` for them, and every other file method
-  except [`realpath`][pydantic_ai.workspaces.Workspace.realpath], which reads no file, raises `PermissionError`.
-- With `allowed`, a file that matches none of them is treated as denied. Reading a directory is not checked
-  against it, so the way to an allowed file stays listable, but making or removing one is. A path outside the working directory is matched as its
-  absolute path, so `**/*.py` also allows Python files elsewhere: name the directories, like `src/**/*.py`.
-- `read_only` paths can be read, but changing them raises
+- `denied_patterns` paths are left out of listings, `exists` says `False` for them, and every other file
+  method except [`realpath`][pydantic_ai.workspaces.Workspace.realpath], which reads no file, raises
+  `PermissionError`.
+- With `allowed_patterns`, a file that matches none of them is treated as denied. Reading a directory is not
+  checked against them, so the way to an allowed file stays listable, but making or removing one is. A path
+  outside the working directory is matched as its absolute path, so `**/*.py` also allows Python files
+  elsewhere: name the directories, like `src/**/*.py`.
+- `read_only_patterns` paths can be read, but changing them raises
   [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
-The patterns work like the harness [`FileSystem`](harness/filesystem.md)'s `denied_patterns`,
-`allowed_patterns` and `read_only_patterns`, and they apply to every tool and capability that goes through
+The patterns work like the arguments of the same names on the harness [`FileSystem`](harness/filesystem.md),
+and they apply to every tool and capability that goes through
 `ctx.workspace`, not only to one toolset. A path is checked as written and as it resolves when the call is
 made; a listing can still show a link's own name. While any pattern is set, commands are refused, since a
 command can read any file, and [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is

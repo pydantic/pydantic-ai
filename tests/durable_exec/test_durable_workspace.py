@@ -392,7 +392,7 @@ class DeniedPaths(WrapperCapability[object]):
         if delegated is None:
             return None
         workspace = delegated if isinstance(delegated, Workspace) else Workspace(delegated)
-        return PathPolicyWorkspace(workspace, denied=self.denied)
+        return PathPolicyWorkspace(workspace, denied_patterns=self.denied)
 
 
 async def test_path_patterns_survive_the_durable_layer(tmp_path: Path) -> None:
@@ -412,8 +412,8 @@ async def test_path_patterns_survive_the_durable_layer(tmp_path: Path) -> None:
 
     backend = LocalWorkspaceBackend(tmp_path)
     with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
-        await agent.run('go', workspace=PathPolicyWorkspace(Workspace(backend), denied=('secrets',)))
-    kept = await agent.run('go', workspace=PathPolicyWorkspace(Workspace(backend), denied=('.env',)))
+        await agent.run('go', workspace=PathPolicyWorkspace(Workspace(backend), denied_patterns=('secrets',)))
+    kept = await agent.run('go', workspace=PathPolicyWorkspace(Workspace(backend), denied_patterns=('.env',)))
     assert isinstance(kept.workspace, DurableWorkspace)
     other = WorkspaceRef(provider='other', id='nope')
     assert DeniedPaths(LocalWorkspace(tmp_path), ()).get_workspace(_run_context(), ref=other) is None

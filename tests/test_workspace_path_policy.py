@@ -42,7 +42,7 @@ def _policy(root: Path, **patterns: tuple[str, ...]) -> PathPolicyWorkspace:
 
 @posix_only
 async def test_denied_paths_are_hidden_and_refused(root: Path) -> None:
-    workspace = _policy(root, denied=('secrets', '**/.ENV'))
+    workspace = _policy(root, denied_patterns=('secrets', '**/.ENV'))
 
     assert sorted(entry.name for entry in await workspace.list_dir('.')) == ['src', 'vendor']
     assert not await workspace.exists('.env')
@@ -83,7 +83,7 @@ async def test_denied_paths_are_hidden_and_refused(root: Path) -> None:
 async def test_a_link_to_a_denied_path_is_refused(root: Path) -> None:
     (root / 'src' / 'innocent.txt').symlink_to(root / 'secrets' / 'key.pem')
     (root / 'src' / 'hidden').symlink_to(root / 'secrets')
-    workspace = _policy(root, denied=('secrets',))
+    workspace = _policy(root, denied_patterns=('secrets',))
 
     with pytest.raises(PermissionError, match='denied by pattern'):
         await workspace.read_bytes('src/innocent.txt')
@@ -96,7 +96,7 @@ async def test_a_link_to_a_denied_path_is_refused(root: Path) -> None:
 
 @posix_only
 async def test_only_allowed_files_are_seen(root: Path) -> None:
-    workspace = _policy(root, allowed=('src/**/*.py',))
+    workspace = _policy(root, allowed_patterns=('src/**/*.py',))
 
     assert sorted(entry.name for entry in await workspace.list_dir('.')) == ['secrets', 'src', 'vendor']
     assert [entry.name for entry in await workspace.list_dir('src')] == ['pkg']
@@ -141,7 +141,7 @@ async def test_only_allowed_files_are_seen(root: Path) -> None:
 
 @posix_only
 async def test_read_only_paths_can_be_read_but_not_changed(root: Path) -> None:
-    workspace = _policy(root, read_only=('vendor',))
+    workspace = _policy(root, read_only_patterns=('vendor',))
 
     assert await workspace.read_bytes('vendor/lib.py') == b'lib'
     assert [entry.name for entry in await workspace.list_dir('vendor')] == ['lib.py']
@@ -169,7 +169,7 @@ async def test_read_only_paths_can_be_read_but_not_changed(root: Path) -> None:
 @posix_only
 async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Path) -> None:
     (root / 'src' / 'pkg' / 'link').symlink_to(root / 'vendor')
-    workspace = _policy(root, denied=('**/app.py',))
+    workspace = _policy(root, denied_patterns=('**/app.py',))
 
     with pytest.raises(PermissionError, match='denied by pattern'):
         await workspace.move('src', 'moved')
@@ -183,7 +183,7 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
 
     (root / 'docs').mkdir()
     (root / 'docs' / 'key-link').symlink_to(root / 'secrets' / 'key.pem')
-    hides_secrets = _policy(root, denied=('secrets',))
+    hides_secrets = _policy(root, denied_patterns=('secrets',))
     with pytest.raises(PermissionError, match='denied by pattern'):
         await hides_secrets.copy('docs', 'docs2')
     with pytest.raises(PermissionError, match='denied by pattern'):
@@ -191,12 +191,12 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
     assert not (root / 'docs2').exists()
     await hides_secrets.remove('docs')
 
-    read_only_target = _policy(root, read_only=('backup/pkg/*.py',))
+    read_only_target = _policy(root, read_only_patterns=('backup/pkg/*.py',))
     with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
         await read_only_target.copy('src', 'backup')
     assert not (root / 'backup').exists()
 
-    read_only_inside = _policy(root, read_only=('src/pkg/app.py',))
+    read_only_inside = _policy(root, read_only_patterns=('src/pkg/app.py',))
     with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
         await read_only_inside.move('src', 'moved')
     assert (root / 'src' / 'pkg' / 'app.py').exists()
@@ -207,7 +207,7 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
     assert (root / 'third_party' / 'lib.py').read_text() == 'lib'
 
     (root / 'src' / 'vendor_link').symlink_to(root / 'third_party')
-    only_src = _policy(root, allowed=('src/**',))
+    only_src = _policy(root, allowed_patterns=('src/**',))
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await only_src.copy('src/vendor_link', 'src/copied')
     assert not (root / 'src' / 'copied').exists()
@@ -215,7 +215,7 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
 
 @posix_only
 async def test_commands_are_refused_while_any_pattern_is_set(root: Path) -> None:
-    workspace = _policy(root, read_only=('vendor',))
+    workspace = _policy(root, read_only_patterns=('vendor',))
     with pytest.raises(PermissionError, match='runs no commands'):
         await workspace.run('cat .env', shell=True)
 
@@ -225,42 +225,50 @@ async def test_commands_are_refused_while_any_pattern_is_set(root: Path) -> None
 
 @posix_only
 async def test_composes_with_the_other_wrappers(root: Path) -> None:
-    workspace = AuthorityWorkspace(_policy(root, denied=('secrets',)), authority='user')
+    workspace = AuthorityWorkspace(_policy(root, denied_patterns=('secrets',)), authority='user')
     assert workspace.authority == 'user'
     with pytest.raises(PermissionError, match='denied by pattern'):
         await workspace.read_bytes('secrets/key.pem')
     assert await workspace.read_bytes('src/notes.txt') == b'notes'
 
-    read_only = ReadOnlyWorkspace(_policy(root, denied=('secrets',)))
+    read_only = ReadOnlyWorkspace(_policy(root, denied_patterns=('secrets',)))
     assert sorted(entry.name for entry in await read_only.list_dir('.')) == ['.env', 'src', 'vendor']
     with pytest.raises(WorkspaceReadOnlyError):
         await read_only.write_bytes('src/notes.txt', b'x')
 
-    inside = PathPolicyWorkspace(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(root))), denied=('secrets',))
+    inside = PathPolicyWorkspace(
+        ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(root))), denied_patterns=('secrets',)
+    )
     assert inside.read_only
     assert not await inside.exists('secrets/key.pem')
 
 
 @posix_only
 def test_patterns_are_part_of_the_durable_policy(root: Path) -> None:
-    assert _policy(root, denied=('secrets',), read_only=('vendor',)).durable_policy() == (
+    assert _policy(root, denied_patterns=('secrets',), read_only_patterns=('vendor',)).durable_policy() == (
         ('secrets',),
         (),
         ('vendor',),
     )
-    assert _policy(root, denied=('secrets',)).durable_policy() != _policy(root, allowed=('secrets',)).durable_policy()
+    assert (
+        _policy(root, denied_patterns=('secrets',)).durable_policy()
+        != _policy(root, allowed_patterns=('secrets',)).durable_policy()
+    )
 
 
 @pytest.mark.parametrize('pattern', ['', '~/.ssh'])
 @posix_only
 def test_an_empty_or_home_relative_pattern_is_refused(root: Path, pattern: str) -> None:
     with pytest.raises(UserError, match='cannot be empty or start with `~`'):
-        _policy(root, denied=(pattern,))
+        _policy(root, denied_patterns=(pattern,))
 
 
 async def test_windows_paths_are_matched_with_forward_slashes_and_any_case() -> None:
     workspace = PathPolicyWorkspace(
-        Workspace(FakeWindowsBackend()), denied=('secrets',), allowed=('src/**', 'VENDOR/**'), read_only=('vendor',)
+        Workspace(FakeWindowsBackend()),
+        denied_patterns=('secrets',),
+        allowed_patterns=('src/**', 'VENDOR/**'),
+        read_only_patterns=('vendor',),
     )
 
     with pytest.raises(PermissionError, match=r"'SECRETS/key\.txt' is denied"):

@@ -2762,7 +2762,7 @@ class TestReadOnlyWorkspace:
     async def test_a_path_policy_offers_no_shell_tools(self, tmp_path: Path) -> None:
         """While a `PathPolicyWorkspace` has patterns it refuses commands, so the shell offers none, through outer wrappers too."""
         ts = _shell_toolset(tmp_path)
-        policy = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied=('.env',))
+        policy = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=('.env',))
         assert await ts.get_tools(_run_context(Workspace(policy))) == {}
         assert await ts.get_tools(_run_context(PathPolicyWorkspace(policy))) == {}
         unrestricted = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
