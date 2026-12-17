@@ -379,13 +379,21 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return self.mode_for(ctx) == 'read-only'
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """Raise `UserError` for an ask or deny rule whose `args` none of the tools it applies to takes all as strings.
+        """Raise `UserError` for an ask or deny rule naming an offered tool that doesn't take all its `args` as strings.
 
-        Such a rule matches no call, so the calls it was written for would follow the mode instead.
+        Such a rule matches no call to that tool, so those calls would follow the mode instead. A rule selecting tools
+        by `'all'`, metadata or a predicate isn't checked: its `args` may be what picks among the tools it covers, and
+        which of those a step offers can change from step to step.
         """
-        for rule in (*self.managed_rules, *self.rules):
-            if rule.verdict != 'allow' and rule.args:
-                _check_args(rule, [tool for tool in tool_defs if await matches_tool_selector(rule.tools, ctx, tool)])
+        named = [
+            rule
+            for rule in (*self.managed_rules, *self.rules)
+            if rule.verdict != 'allow' and rule.args and rule.tools != 'all' and isinstance(rule.tools, Sequence)
+        ]
+        for rule in named:
+            for tool_def in tool_defs:
+                if await matches_tool_selector(rule.tools, ctx, tool_def):
+                    _check_args(rule, tool_def)
         return tool_defs
 
     async def after_tool_validate(
@@ -649,20 +657,16 @@ async def _decided(
     )
 
 
-def _check_args(rule: PermissionRule[Any], applying: Sequence[ToolDefinition]) -> None:
-    """Raise `UserError` when none of `applying`, the tools `rule` applies to, takes all its `args` as strings.
-
-    A rule matches a call only when every glob matches an argument of that call, so one tool must take them all.
-    """
-    if not applying or any(all(_takes_string(tool, name) for name in rule.args) for tool in applying):
+def _check_args(rule: PermissionRule[Any], tool_def: ToolDefinition) -> None:
+    """Raise `UserError` unless `tool_def` takes all of `rule.args` as strings, as a call must for the rule to match."""
+    if all(_takes_string(tool_def, name) for name in rule.args):
         return
     single = len(rule.args) == 1
     names = ', '.join(f'`{name}`' for name in rule.args)
-    tools = ', '.join(f'`{tool.name}`' for tool in applying)
     raise UserError(
-        f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls globs the '
-        f'argument{"" if single else "s"} {names}, but none of the tools it applies to ({tools}) takes '
-        f'{"it as a string" if single else "all of them as strings"}, so the rule would match no call.'
+        f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls to `{tool_def.name}` '
+        f"globs the argument{'' if single else 's'} {names}, but `{tool_def.name}` doesn't take "
+        f'{"it as a string" if single else "all of them as strings"}, so the rule would match none of its calls.'
     )
 
 
