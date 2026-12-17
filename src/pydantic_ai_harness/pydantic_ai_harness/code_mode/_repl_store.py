@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from functools import partial
@@ -184,9 +185,24 @@ class FileReplStore(Generic[AgentDepsT]):
 
 
 def _read_private(path: Path) -> bytes:
-    """Read `path` once its directory passes `check_private_dir`; a missing directory raises `FileNotFoundError`."""
+    """Read `path` once its directory passes `check_private_dir` and the file is one this user wrote.
+
+    Tightening the directory cannot say who wrote a file already in it, so the file itself must be a regular
+    file this user owns that no one else can write, as the store's own saves leave it; any other is refused.
+    A missing directory or file raises `FileNotFoundError`.
+    """
     check_private_dir(path.parent, 'REPL state directory', 'read the REPL state from it')
-    return path.read_bytes()
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(descriptor, 'rb') as stream:
+        st = os.fstat(descriptor)
+        geteuid = getattr(os, 'geteuid', None)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or (geteuid is not None and st.st_uid != geteuid())
+            or stat.S_IMODE(st.st_mode) & 0o022
+        ):
+            raise PermissionError(f'REPL state {str(path)!r} was not written by this store; refusing to load it.')
+        return stream.read()
 
 
 def _link(source: Path, target: Path) -> None:

@@ -647,6 +647,7 @@ class TestFileReplStore:
         shared.mkdir()
         shared.chmod(0o777)
         (shared / 'c1.bin').write_bytes(b'state')
+        (shared / 'c1.bin').chmod(0o644)  # This user's file, which no one else can write: it still loads.
         store = FileReplStore[None](shared)
 
         assert await store.load(context('c1')) == b'state'
@@ -654,3 +655,24 @@ class TestFileReplStore:
         shared.chmod(0o770)
         await store.save(context('c1'), b'newer')
         assert shared.stat().st_mode & 0o777 == 0o700
+
+    @pytest.mark.parametrize('plant', ['symlink', 'writable by others'])
+    async def test_a_state_file_this_store_did_not_write_is_refused(
+        self, tmp_path: Path, plant: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Tightening the directory can't say who wrote a file already in it, so the file itself is checked."""
+        states = tmp_path / 'states'
+        states.mkdir(mode=0o700)
+        elsewhere = tmp_path / 'elsewhere.bin'
+        elsewhere.write_bytes(b'planted')
+        if plant == 'symlink':
+            (states / 'c1.bin').symlink_to(elsewhere)
+        else:
+            (states / 'c1.bin').write_bytes(b'planted')
+            (states / 'c1.bin').chmod(0o622)
+        store = FileReplStore[None](states)
+
+        with caplog.at_level(logging.WARNING):
+            assert await store.load(context('c1')) is None
+
+        assert 'Could not read the saved REPL state' in caplog.text
