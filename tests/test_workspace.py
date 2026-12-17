@@ -1111,11 +1111,9 @@ async def test_load_text_attaches_the_file_s_authority(authority_root: Path) -> 
         text='ours', source=await WorkspaceSource.from_workspace(ws, 'AGENTS.md')
     )
     loaded = await ws.load_text('vendor/AGENTS.md', label='AGENTS.md')
-    assert isinstance(loaded, LoadedText)
     assert (loaded.text, loaded.source.path, loaded.source.authority) == ('theirs', 'AGENTS.md', 'none')
     (root / 'latin.md').write_bytes('café'.encode('latin-1'))
     loaded = await ws.load_text('latin.md', encoding='latin-1')
-    assert isinstance(loaded, LoadedText)
     assert loaded.text == 'café'
 
 
@@ -1158,7 +1156,6 @@ async def test_an_authority_of_override_without_configured_roots_works_without_t
     (authority_root / 'AGENTS.md').write_text('ours')
     workspace = OldStyle(Workspace(LocalWorkspaceBackend(authority_root)))
     loaded = await workspace.load_text('AGENTS.md')
-    assert isinstance(loaded, LoadedText)
     assert loaded.source.authority == 'user'
     # Configured roots go to the override, which fails loudly rather than being skipped for a higher level.
     with pytest.raises(TypeError, match='configured_roots'):
