@@ -1067,6 +1067,8 @@ async def test_a_configured_root_outside_the_working_directory_gets_the_workspac
 
     assert await plain.authority_of(skill) == 'none'
     assert await plain.authority_of(skill, configured_roots=[str(library)]) == 'operator'
+    # A relative root resolves against the working directory, like a `path_authority` key.
+    assert await plain.authority_of(skill, configured_roots=['../skills']) == 'operator'
     # A configured root never raises a level: a lowered workspace lowers it too, and a `path_authority` entry wins.
     assert (
         await AuthorityWorkspace(plain, authority='user').authority_of(skill, configured_roots=[str(library)]) == 'user'
@@ -1089,6 +1091,7 @@ async def test_a_link_out_of_a_configured_root_gets_no_more_than_the_link(author
     assert await ws.authority_of(str(library / 'shared' / 'SKILL.md'), configured_roots=[str(library)]) == 'none'
 
 
+@posix_only
 async def test_configured_roots_must_be_a_sequence_of_absolute_or_workspace_paths(authority_root: Path) -> None:
     ws = Workspace(LocalWorkspaceBackend(authority_root))
     with pytest.raises(UserError, match='not one string'):
@@ -1110,6 +1113,10 @@ async def test_load_text_attaches_the_file_s_authority(authority_root: Path) -> 
     loaded = await ws.load_text('vendor/AGENTS.md', label='AGENTS.md')
     assert isinstance(loaded, LoadedText)
     assert (loaded.text, loaded.source.path, loaded.source.authority) == ('theirs', 'AGENTS.md', 'none')
+    (root / 'latin.md').write_bytes('café'.encode('latin-1'))
+    loaded = await ws.load_text('latin.md', encoding='latin-1')
+    assert isinstance(loaded, LoadedText)
+    assert loaded.text == 'café'
 
 
 @posix_only
@@ -1141,6 +1148,7 @@ async def test_load_text_refuses_without_reading(authority_root: Path) -> None:
         await ws.load_text('missing.md')
 
 
+@posix_only
 async def test_an_authority_of_override_without_configured_roots_works_without_them(authority_root: Path) -> None:
     class OldStyle(WrapperWorkspace):
         # An override written before `configured_roots` existed.
