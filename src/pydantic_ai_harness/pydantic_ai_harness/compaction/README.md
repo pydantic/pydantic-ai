@@ -1207,7 +1207,9 @@ starting with `pydantic-ai-harness.`, is not a user message: today a `Background
 `TrajectoryJudge` feedback, or a `Memory` snapshot (including one an older release marked with a
 plain string). It renders as a `role="data"` element at `authority="none"` with its `origin`, subject
 to `tool_return_max_chars` like a tool return, not as `role="user"`. So does data a capability part
-added, with its `kind`. When the transcript holds such content, and only then, the summary request also
+added, or an instruction part whose source has less than the application's authority, with its
+`kind`; an instruction part from the user's own source renders at `authority="user"` and isn't cut.
+When the transcript holds such content, and only then, the summary request also
 tells the summarizer not to treat it as the user's requests or standing constraints. A
 [`focus`](#compacting-outside-a-run-compact_now) is added last, as "Give particular weight to:
 ...". `keep_tokens` decides what is retained; it doesn't cap the summary-request payload.
