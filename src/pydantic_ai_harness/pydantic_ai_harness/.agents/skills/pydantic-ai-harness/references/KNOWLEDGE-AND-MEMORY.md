@@ -264,7 +264,8 @@ a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` w
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
 To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
-`LogfireHistorySource()`. With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
+`LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused
+across queries, the default one is built per query). With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
 the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
 write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
 environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;

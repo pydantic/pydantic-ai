@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import types
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -745,14 +746,15 @@ class OwnedClient(FakeClient):
 class TestFromLogfireConfiguration:
     @pytest.fixture(autouse=True)
     def owned_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import logfire.query_client
-
+        # A stand-in `logfire.query_client` module, so these tests also run on the lowest `logfire` the extra allows.
+        query_client = types.ModuleType('logfire.query_client')
+        monkeypatch.setattr(query_client, 'AsyncLogfireQueryClient', OwnedClient, raising=False)
+        monkeypatch.setitem(sys.modules, 'logfire.query_client', query_client)
         # `logfire.configure()` reads these when an argument is `None`, so a developer's shell or `.env` would
         # otherwise decide what each test configures.
         for name in ('LOGFIRE_API_KEY', 'LOGFIRE_SERVICE_NAME', 'LOGFIRE_ENVIRONMENT'):
             monkeypatch.delenv(name, raising=False)
         OwnedClient.made = []
-        monkeypatch.setattr(logfire.query_client, 'AsyncLogfireQueryClient', OwnedClient)
 
     def _instance(
         self, *, service_name: str | None = None, environment: str | None = None, api_key: str | None = None
@@ -841,14 +843,30 @@ class TestFromLogfireConfiguration:
     async def test_without_logfire_installed_names_the_extra(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(sys.modules, 'logfire', None)
         source = LogfireHistorySource(agents='all')
-        with pytest.raises(UserError, match=re.escape('pip install "pydantic-ai-harness[logfire]"')):
+        with pytest.raises(UserError, match=re.escape('pip install "pydantic-ai-harness[logfire]" "logfire>=5.0.0"')):
             await source.list_runs()
 
     async def test_a_logfire_without_the_query_client_names_the_extra(self, monkeypatch: pytest.MonkeyPatch) -> None:
         instance = self._instance(service_name='support', api_key='pylf_v1_us_key')
         monkeypatch.setitem(sys.modules, 'logfire.query_client', None)
         source = LogfireHistorySource(logfire_instance=instance, agents='all')
-        with pytest.raises(UserError, match=r'`logfire` package \(5\.0 or later\)'):
+        with pytest.raises(UserError, match=re.escape('needs `logfire>=5.0.0`')):
+            await source.list_runs()
+
+    async def test_a_logfire_before_5_names_the_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Logfire4Client:
+            """`logfire` 4.x's client, whose `query_json_rows` takes no `environment`."""
+
+            async def query_json_rows(
+                self, sql: str, min_timestamp: datetime | None = None, limit: int | None = None
+            ) -> dict[str, object]:
+                raise NotImplementedError
+
+        monkeypatch.setattr(sys.modules['logfire.query_client'], 'AsyncLogfireQueryClient', Logfire4Client)
+        source = LogfireHistorySource(
+            logfire_instance=self._instance(service_name='support', api_key='pylf_v1_us_key'), agents='all'
+        )
+        with pytest.raises(UserError, match=re.escape('uv add "pydantic-ai-harness[logfire]" "logfire>=5.0.0"')):
             await source.list_runs()
 
     async def test_a_given_client_works_without_logfire_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,6 +9,7 @@ indexed locally: Logfire narrows the runs, and the matching messages are ranked 
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import uuid
 from collections import Counter
@@ -59,7 +60,7 @@ _NOT_RECORDED = '[content not recorded]'
 """Stands in for what a run recorded with `include_content=False` left out, so it doesn't read as an empty value."""
 MAX_LISTED_RUNS = 10_000
 _RUN_ID = "attributes->>'gen_ai.agent.call.id'"
-"""The agent's run id (`ctx.run_id`), which the run span records, so it is the id compaction receipts reference."""
+"""The agent's run id (`ctx.run_id`), which the run span records: the id `list_runs` returns and `run_history` takes."""
 _CONVERSATION_ID = "nullif(attributes->>'gen_ai.conversation.id', '')"
 """The run's conversation id. Instrumentation records a run without one as `''`, which this reads as none."""
 
@@ -79,9 +80,9 @@ class _AsyncQueryClient(Protocol):
 
 
 _MISSING_LOGFIRE = (
-    '`LogfireHistorySource` needs the `logfire` package (5.0 or later) to read its configuration and query Logfire: '
-    'install the `logfire` extra with `pip install "pydantic-ai-harness[logfire]"` or '
-    '`uv add "pydantic-ai-harness[logfire]"`, or pass your own `client` with a `service_name`.'
+    '`LogfireHistorySource` needs `logfire>=5.0.0` to read its configuration and query Logfire: install it with '
+    '`pip install "pydantic-ai-harness[logfire]" "logfire>=5.0.0"` or '
+    '`uv add "pydantic-ai-harness[logfire]" "logfire>=5.0.0"`, or pass your own `client` with a `service_name`.'
 )
 
 
@@ -109,8 +110,11 @@ def _client_from_logfire(instance: logfire.Logfire | None) -> AsyncLogfireQueryC
     config = _instance(instance).config
     try:
         from logfire.query_client import AsyncLogfireQueryClient
-    except ImportError as e:  # `logfire` before 5.0 has no `logfire.query_client`
+    except ImportError as e:
         raise UserError(_MISSING_LOGFIRE) from e
+    # The `logfire` extra allows 4.31, whose `query_json_rows` takes no `environment`: that arrived in 5.0.
+    if 'environment' not in inspect.signature(AsyncLogfireQueryClient.query_json_rows).parameters:
+        raise UserError(_MISSING_LOGFIRE)
 
     api_key = config.api_key
     if not api_key:
@@ -343,10 +347,11 @@ class LogfireHistorySource:
         """Create the source.
 
         Args:
-            client: A Logfire query client, such as `logfire.query_client.AsyncLogfireQueryClient(read_token=...)`.
-                By default the source queries with the project API key the Logfire instance was configured with
-                (`LOGFIRE_API_KEY` or `logfire.configure(api_key=...)`), built at the first query so
-                `logfire.configure()` can run after the agent is created.
+            client: A Logfire query client, such as `logfire.query_client.AsyncLogfireQueryClient(read_token=...)`
+                from `logfire>=5.0.0`. The source uses it for every query and never closes it, so one connection is
+                reused. By default the source builds a client with the project API key the Logfire instance was
+                configured with (`LOGFIRE_API_KEY` or `logfire.configure(api_key=...)`) for each query and closes it
+                afterwards, so `logfire.configure()` can run after the agent is created; that needs `logfire>=5.0.0`.
             logfire_instance: The Logfire instance whose configuration supplies the API key, service and environment.
                 Defaults to the one `logfire.configure()` sets up.
             service_name: Only runs from this service (`service_name` in Logfire) are searched. Defaults to the
