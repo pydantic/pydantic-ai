@@ -688,7 +688,10 @@ def test_version_policy_matches_across_surfaces() -> None:
 
 
 def test_version_policy_names_the_minor_offset_the_versions_use() -> None:
-    """The Pydantic AI minor the policy says Harness 1.0.0 shipped with is the offset `format-jinja` subtracts."""
+    """The Pydantic AI minor the policy says Harness 1.0.0 shipped with is the offset `format-jinja` subtracts.
+
+    It reads the docs and packaging metadata, with no model request, so it is not a VCR test.
+    """
     pyproject = (_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
     [offset] = re.findall(r'format-jinja = "1\.\{\{ \[minor - (\d+), 0\] \| max \}\}', pyproject)
     policy = _section('../../docs/harness/index.md', _VERSION_POLICY_HEADING)
