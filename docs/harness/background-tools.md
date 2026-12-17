@@ -150,7 +150,7 @@ to the background without restarting it. Set `tools=[]` and `model_facing=False`
 backgrounding strictly host- or user-driven, without adding background instructions, auto-backgrounding marked
 tools, or exposing `run_in_background` arguments:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import BackgroundTools, RunningCalls
 
