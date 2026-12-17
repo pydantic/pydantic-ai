@@ -8,7 +8,11 @@ from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
-from pydantic_ai.messages import Authority
+from pydantic_ai.messages import (
+    _LOWERED_CATALOG_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    _LOWERED_CATALOG_HASHED_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    Authority,
+)
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
@@ -30,8 +34,15 @@ DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH = (
 )
 
 
+LOWERED_CATALOG_ENTRIES_LINE = (
+    '- More deferred capabilities are listed in separate blocks of data, one per capability, each starting with its id. '
+    'Load them by that id with `load_capability` the same way.'
+)
+"""The catalog's line, in the operator's voice, that points the model at the lowered entries stated as data."""
+
+
 async def _render_deferred_capability_catalog(
-    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry]
+    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry], *, has_lowered_entries: bool = False
 ) -> str:
     # Deliberately lists EVERY deferred capability on every turn, including ones the model
     # has already loaded — do not filter by load state here.
@@ -51,9 +62,10 @@ async def _render_deferred_capability_catalog(
     # far cheaper than busting the prefix cache on every load.
     # Only entries from `'operator'` authority are in the operator's voice: the id and description of a lower
     # authority's capability are text it wrote, and are stated as framed data instead (`catalog` leaves them out).
-    entries = '\n'.join(
-        f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog
-    )
+    lines = [f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog]
+    if has_lowered_entries:
+        lines.append(LOWERED_CATALOG_ENTRIES_LINE)
+    entries = '\n'.join(lines)
     # Steer the model away from tool search only when a search surface actually exists in the
     # run — mentioning searching in a run that has none invites hallucinated search calls. Two
     # signals cover the two ways a surface arises: the `search_tools` definition is registered
@@ -86,9 +98,9 @@ def lowered_catalog_block_id(capability_id: str) -> str:
     The two kinds take different prefixes, so an id used as is never collides with another id's hashed form.
     """
     if _BLOCK_ID_SAFE.fullmatch(capability_id):
-        return f':deferred_description.{capability_id}'
+        return f'{_LOWERED_CATALOG_BLOCK_PREFIX}{capability_id}'
     digest = hashlib.sha256(capability_id.encode()).hexdigest()[:12]
-    return f':deferred_description_hashed.{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
+    return f'{_LOWERED_CATALOG_HASHED_BLOCK_PREFIX}{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
 
 
 @dataclass
@@ -119,7 +131,9 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         # Entries below `'operator'` authority are stated as data instead. With all of them lowered, the catalog still
         # renders, without entries, so the operator's guidance on loading capabilities stays in the prefix.
         return await _render_deferred_capability_catalog(
-            ctx, [entry for entry in catalog if entry.id not in self.lowered_entries]
+            ctx,
+            [entry for entry in catalog if entry.id not in self.lowered_entries],
+            has_lowered_entries=bool(self.lowered_entries),
         )
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:

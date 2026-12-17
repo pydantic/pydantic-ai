@@ -846,7 +846,7 @@ async def test_a_servers_reported_name_never_reaches_the_application_voice():
 _LOWERED_PLUGIN_CATALOG_ENTRY = InstructionDeltaPart(
     id=InstructionId(CapabilityInstructionSource(''), name='deferred_description.plugin'),
     content='plugin: A plugin.',
-    source=CapabilitySource(capability_id=':deferred_description.plugin', authority='none'),
+    source=CapabilitySource(capability_id='plugin', authority='none'),
 )
 """The catalog entry of the lowered deferred `plugin` capability, stated as data rather than in the catalog."""
 

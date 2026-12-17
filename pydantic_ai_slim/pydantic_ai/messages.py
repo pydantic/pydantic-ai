@@ -3907,9 +3907,22 @@ def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] 
 
     A capability with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
     across runs, and never a real capability id, since those can't contain a colon.
+    A lowered deferred capability's catalog entry is keyed by that capability's id, so it names that capability; one
+    keyed by a hash of its id names none.
     """
     id_text = str(instruction_id) if instruction_id is not None else ''
-    return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
+    if not id_text.startswith('capability:'):
+        return ''
+    block_id = id_text.removeprefix('capability:')
+    if block_id.startswith(_LOWERED_CATALOG_HASHED_BLOCK_PREFIX):
+        return ''
+    return block_id.removeprefix(_LOWERED_CATALOG_BLOCK_PREFIX)
+
+
+_LOWERED_CATALOG_BLOCK_PREFIX = ':deferred_description.'
+"""What a lowered deferred capability's catalog block id starts with, before the capability's id."""
+_LOWERED_CATALOG_HASHED_BLOCK_PREFIX = ':deferred_description_hashed.'
+"""What a lowered deferred capability's catalog block id starts with when it holds a hash of the capability's id."""
 
 
 _instruction_delta_init = InstructionDeltaPart.__init__

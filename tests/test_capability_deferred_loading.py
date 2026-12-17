@@ -38,6 +38,7 @@ from pydantic_ai.capabilities import (
     WrapModelRequestHandler,
     WrapperCapability,
 )
+from pydantic_ai.capabilities._deferred_capability_loader import LOWERED_CATALOG_ENTRIES_LINE
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
@@ -58,6 +59,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     CompactionPart,
     EnqueuedMessagesEvent,
     InstructionDeltaPart,
@@ -4761,6 +4763,8 @@ async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Lit
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert 'The following capabilities are deferred' in (info.instructions or '')
+        # With every entry lowered, the operator's catalog lists only the line that points at the entries stated as data.
+        assert f'until it is loaded:\n{LOWERED_CATALOG_ENTRIES_LINE}\n' in (info.instructions or '')
         assert 'catalog_demo' not in (info.instructions or '')
         assert 'Catalog marker' not in (info.instructions or '')
         assert 'catalog_demo: Catalog marker' in repr(messages)
@@ -4778,12 +4782,16 @@ async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Lit
     bare = Capability[object](id='catalog_bare', defer_loading=True).with_authority(level)
     result = await Agent(FunctionModel(respond), capabilities=[plugin, bare]).run('hi')
 
+    # Each entry is credited to its own capability.
     assert [
-        (part.content, part.authority)
+        (part.content, part.source)
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [('catalog_demo: Catalog marker', level), ('catalog_bare', level)]
+    ] == [
+        ('catalog_demo: Catalog marker', CapabilitySource(capability_id='catalog_demo', authority=level)),
+        ('catalog_bare', CapabilitySource(capability_id='catalog_bare', authority=level)),
+    ]
 
 
 async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_stay_distinct():

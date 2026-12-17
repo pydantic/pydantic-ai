@@ -82,7 +82,7 @@ from pydantic_ai._utils import (
     now_utc,
 )
 from pydantic_ai._uuid import uuid7
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
 from pydantic_ai.capabilities.capability import Capability
@@ -2512,12 +2512,11 @@ async def _get_lowered_instructions(
             )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
-    await _add_lowered_catalog_entries(ctx, run_context, parts, authorities, only)
+    await _add_lowered_catalog_entries(run_context, parts, authorities, only)
     return parts, authorities, gate_ids
 
 
 async def _add_lowered_catalog_entries(
-    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
     parts: dict[str, list[_messages.InstructionPart]],
     authorities: dict[str, _messages.Authority],
@@ -2528,17 +2527,7 @@ async def _add_lowered_catalog_entries(
     The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
     lower authority wrote. With `only`, just those blocks are resolved, but the authorities are still added for all.
     """
-    from .capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
-
-    loader = next(
-        (
-            capability
-            for capability in ctx.deps.capabilities.values()
-            if isinstance(capability, DeferredCapabilityLoader)
-        ),
-        None,
-    )
-    if loader is None:
+    if (loader := _deferred_capability_loader(run_context)) is None:
         return
     await loader.catalog(run_context)
     for capability_id, (description, authority) in loader.lowered_entries.items():
@@ -2649,8 +2638,13 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     Called after the instructions are rendered, which is when the loader resolves the catalog for the step, so both
     read the same resolution.
     """
-    loader = next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
+    loader = _deferred_capability_loader(run_context)
     return [] if loader is None else await loader.catalog(run_context)
+
+
+def _deferred_capability_loader(run_context: RunContext[DepsT]) -> DeferredCapabilityLoader[DepsT] | None:
+    """The run's deferred capability loader, if it has deferred capabilities."""
+    return next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
 
 
 def _run_may_add_deferred_tools(
