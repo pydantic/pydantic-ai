@@ -746,7 +746,7 @@ async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypa
         [item] = part.content
         assert isinstance(item, ImageUrl)
         await download_item(item, data_format='bytes')
-        return ModelResponse(parts=[TextPart('A description.')])  # pragma: no cover
+        return ModelResponse(parts=[TextPart('A description.')])
 
     text_only = FunctionModel(
         lambda messages, info: ModelResponse(parts=[TextPart('ok')]),  # pragma: no cover
@@ -758,6 +758,40 @@ async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypa
 
     with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
         await agent.run(images)
+
+
+async def test_files_a_fallback_model_downloads_are_downloaded_one_at_a_time(monkeypatch: pytest.MonkeyPatch):
+    """The describing requests download one file at a time, so small files all fit in the shared total.
+
+    Eleven downloads in flight at once would each reserve the 1 KiB per-file limit of the 10 KiB total, and the last
+    would get nothing.
+
+    Not a VCR test: the files are served locally to count the downloads in flight.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    sizes = {f'small{i}': 5 for i in range(11)}
+    in_flight = serve_text_files(monkeypatch, sizes)
+    scale_download_limits(monkeypatch)
+
+    async def download_and_describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        [item] = part.content
+        assert isinstance(item, ImageUrl)
+        await download_item(item, data_format='bytes')
+        return ModelResponse(parts=[TextPart('A description.')])
+
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=ModelProfile(supports_image_input=False)
+    )
+    agent = Agent(
+        text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(download_and_describe))]
+    )
+
+    await agent.run([ImageUrl(f'https://93.184.215.14/{name}.txt', media_type='image/png') for name in sizes])
+
+    assert in_flight == [1] * 11
 
 
 @pytest.mark.skipif(not imports_successful(), reason='anthropic or google not installed')
