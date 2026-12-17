@@ -356,9 +356,9 @@ class TestRelevanceCompaction:
 
         bound = SerializedContextDurability.from_agent(agent)
         assert bound is not None
-        summarize_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.summarize')]
-        assert summarize_inputs
-        assert all(secret not in repr(operation_input) for operation_input in summarize_inputs)
+        assert any(name.endswith('.summarize') for name, _ in bound.calls)
+        # The whole recorded input, run context included, and every recorded result.
+        assert secret not in repr(bound.calls) + repr(bound.results)
         assert observed_settings == [{'extra_headers': {'Authorization': secret}}] * 2
 
     async def test_summary_input_is_bounded(self) -> None:
