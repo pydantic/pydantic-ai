@@ -1701,6 +1701,10 @@ async def test_a_compacted_history_has_no_bad_sequence(
     else:
         assert system_at == []
 
+    # The summary's own text never reaches the system voice: not the system prompt, not a mid-conversation system message.
+    assert not any(SUMMARY in entry for entry in wire.lead)
+    assert not any(SUMMARY in text for index in system_at for text in wire.messages[index].texts)
+
     # The roles alternate where the API requires it, no assistant turn follows another, and the request ends on the user.
     roles = [message.role for message in non_system]
     if provider in ALTERNATING:
