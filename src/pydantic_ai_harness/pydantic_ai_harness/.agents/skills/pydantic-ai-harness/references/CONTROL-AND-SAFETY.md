@@ -96,6 +96,7 @@ returns `bool` (`True` = allow) or a `GuardrailResult`: `allow()`, `block(messag
 `replace(value)`, `retry(message)`, `approve()`. Any other return value (a `'safe'` label, `None`, a
 `numpy.bool_`) raises `UserError`, since a truthy label read for truthiness would allow the value;
 return an explicit check such as `label == 'safe'`, and `bool(...)` only for boolean scalars.
+A sync guard runs in a worker thread, as a sync tool does, so slow work in it does not block the event loop.
 
 | Verdict | `InputGuardrail` | `OutputGuardrail` | `StreamGuardrail` | `ToolGuardrail.guard` (args) | `ToolGuardrail.result_guard` |
 |---|---|---|---|---|---|
@@ -300,7 +301,7 @@ prefix; a run that never had a listed name ends with a `UserWarning` naming it, 
 `ImportError`. Not scanned: provider-native tools, externally supplied deferred results,
 `ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. A withheld result carries
 diagnostics in `ToolReturn.metadata['prompt_injection']` (not sent to the model). Every flagged verdict
-emits a zero-duration `prompt_injection flagged` span (`prompt_injection.action`, `.risk_level`,
+emits a zero-duration `prompt_injection flagged` span (`pydantic_ai.prompt_injection.action`, `.risk_level`,
 `.detections`; sanitized field names only with content tracing). With a custom ML
 `defense`, call `defense.warmup_tier2()` at startup (on the worker, under durable execution).
 Under Temporal, DBOS, and Prefect, semantic warmup and classification with `semantic_detection=True`
@@ -461,7 +462,9 @@ cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `su
 `!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it.
 `ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
 lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
-it with `'read-only'` or `protected_paths`. Other tools are not checked unless a rule matches them.
+it with `'read-only'` or `protected_paths`. Tools annotated `ToolAnnotations(read_only=False)`, such as mutating MCP
+tools, ask in `'auto'` and `'read-only'`, with subject `name(args)` (arguments as they serialize, plus a keyed fingerprint when that hides a difference). Other tools are not
+checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
@@ -532,16 +535,17 @@ Gotchas:
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
 - `review=async (ctx, call) -> bool` decides, in `'auto'`, the commands no rule or `ask_commands` pattern
-  matches, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
+  matches and the `read_only=False` tool calls no rule allows, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
   `(await reviewer.review(ctx, call)).decision == 'approve'` with an `ApprovalReviewer`. A cleared call still needs
   any approval its own tool requires. In a durable run, the reviewer must be one of the agent's capabilities with an
   `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
-  skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
+  skips asking about the same tool and command, path, or `read_only=False` call arguments for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
-- Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `protected`,
-  `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with `trace_include_content`.
+- Each decision is recorded on core's `execute_tool` span as `pydantic_ai.permissions.decision`, `.source`
+  (`rule`, `protected`, `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with
+  `trace_include_content`.
 - `ask_commands` patterns and `rules` are a convenience, not a sandbox: use a sandbox workspace when the agent
   must not reach something. An allow rule trusts everything after its words (`find` allows `find . -delete`).
 - Commands with `$`, backticks, quoted operators, brace expansion, globbed command names, subshells,
@@ -958,7 +962,7 @@ except LoopDetectedError as error:
   `.tool_names` (only the tools the run offers unless `trace_include_content` is set);
   `.fingerprints` and `.passage` only with `trace_include_content`); no
   arguments or results otherwise. A failed judge emits `loop judge failed`
-  (`error.type`). A `model=` judge isn't instrumented; its usage is added to the run's.
+  (`pydantic_ai.detect_loops.judge_error`). A `model=` judge isn't instrumented; its usage is added to the run's.
 
 ## ToolBudgets
 
@@ -1010,7 +1014,7 @@ print([part.metadata for part in parts if isinstance(part, ToolReturnPart) and p
 - A call a tool makes through `ctx.tool_manager` (Tool Bridge, sub-agents) inside a durable unit that runs
   in the run's process, such as a Prefect task, counts against the run's budgets; a replay that returns
   that unit's recorded result doesn't count those calls again.
-- Emits a `tool call refused` span (`tool_budgets.reason`, `tool_budgets.tool_name`).
+- Emits a `tool call refused` span (`pydantic_ai.tool_budgets.reason`, `gen_ai.tool.name`, `gen_ai.tool.call.id`).
 
 ## ReportToolErrors
 
@@ -1203,8 +1207,8 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   and shell edits of the turn from history (not check results). An answer to a redirect with no tool call ends the redirects
   and emits the event. Hooks run in workflow code under Temporal, DBOS, and Prefect. Skipped like
   `RefineOutput`: deferred or pending output, output from no model request, and `run_stream()`.
-- Emits `verification required` (`require_verification.attempt`) and `completion unverified`
-  (`require_verification.attempts`) spans.
+- Emits `verification required` (`pydantic_ai.require_verification.attempt`) and `completion unverified`
+  (`pydantic_ai.require_verification.attempts`) spans.
 
 ## WrapUpAtLimits
 
@@ -1259,7 +1263,7 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 - Compaction still runs on the final request; there, `SummarizingCompaction` and `RelevanceCompaction`
   decline an automatic compaction (any reason but `'manual'` or `'context_overflow'`) that would leave no request after it (`compaction.skipped='request_limit'`),
   leaving the request to the next handler or uncompacted. Keeps per-run timing state in run-scoped `CapabilityState`; under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
-  (`wrap_up_at_limits.limit`).
+  (`pydantic_ai.wrap_up_at_limits.limit`).
 
 ## See also
 
