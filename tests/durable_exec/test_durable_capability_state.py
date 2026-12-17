@@ -3,6 +3,9 @@
 The engine here journals each unit's JSON payload by name and position, and a run that finds a unit in the journal
 returns the recorded payload without running the unit's body, as DBOS recovery, a Prefect cache hit or a Temporal
 replay does. So a value only a tool changes survives a replay only if the change travels in the recorded result.
+
+Not VCR tests: they pin the payloads the journal records and what a replay does with them, which no recorded provider
+exchange shows, so the model is a `FunctionModel`.
 """
 
 from __future__ import annotations
