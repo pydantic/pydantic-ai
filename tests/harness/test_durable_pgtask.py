@@ -4,8 +4,8 @@ pgtask stores each step's result as a checkpoint in PostgreSQL, and runs a task 
 serving each step whose checkpoint it stored from the checkpoint instead of running its body. `PGTaskEngine` runs each
 agent in a task on a real pgtask schema (`PGTASK_TEST_DATABASE_URL`, as in `tests/harness/pgtask/conftest.py`): the task
 fails once the agent has finished, so pgtask retries it, the way it retries a task whose worker crashed. Recovering the
-run lets that retry run, from all of the stored checkpoints or only the first few of them, so the steps after the cut run
-live. `pydantic_ai_harness.pgtask._conformance` declares the cells that aren't `supported`.
+run lets that retry run, from all of the stored checkpoints or only the first few of them, so the steps after the cut
+run live. `pydantic_ai_harness.pgtask._conformance` declares the cells that aren't `supported`.
 `tests/harness/_durable_cases.py` lists the same suite under the other engines.
 """
 
@@ -89,7 +89,8 @@ def _record_steps() -> Iterator[None]:
 
 
 class _Recover(Exception):
-    """Fails each attempt of a task once the agent has finished, so pgtask retries it, as it retries a crashed worker."""
+    """Fails each attempt of a task once the agent has finished, so pgtask retries it, as it retries a crashed
+    worker."""
 
 
 @dataclass
