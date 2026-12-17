@@ -1686,6 +1686,23 @@ async def test_the_servers_tools_keep_their_authority_across_a_durable_unit():
     assert tool_def.description_authority == 'none'
 
 
+async def test_a_sub_agent_run_inside_a_durable_unit_calls_the_servers_tools_through_the_gate():
+    """A sub-agent run from a tool inside a durable unit, like a Temporal activity, has no durability capability.
+
+    So its context reads the unit from `durable_unit_scope`, and its definitions don't cross the boundary: the gate
+    offers and calls the server's tools as in any run.
+    """
+    agent, received = bridged_run()
+    with durable_unit_scope():
+        result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
+
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']] * 2
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [
+        ('call_mcp_46b42b42_tool', 3)
+    ]
+    assert result.usage.tool_calls == 2
+
+
 @dataclass
 class RebuildingToolset(WrapperToolset[None]):
     """A wrapper that builds a fresh `ToolsetTool` for each tool, rather than `replace`-ing the one it was given."""
