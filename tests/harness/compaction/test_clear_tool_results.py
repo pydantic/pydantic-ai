@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 import pytest
 from inline_snapshot import snapshot
@@ -10,6 +11,7 @@ from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ToolOutput, ToolReturn
 from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -30,6 +32,7 @@ from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import compacted
 
 CLEARED = '[tool result cleared]'
+_NOW = datetime.now(timezone.utc)
 _BLOBS_CODE = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
 
 
@@ -588,3 +591,46 @@ async def test_clearing_a_run_code_result_clears_its_nested_returns(
     assert cleared.metadata['pydantic-ai-harness.compaction.cleared-tool-result.v1'] is True
     nested = to_jsonable_python(cleared.metadata['tool_returns'])
     assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2
+
+
+class TestClearToolResultsContinuation:
+    async def test_cleared_loaded_return_without_a_timestamp_is_kept_once(self):
+        """A loaded request may have no timestamp; clearing its return must not duplicate it on the next run.
+
+        https://github.com/pydantic/pydantic-ai/issues/18545
+        """
+        agent, _ = _recording_agent(ClearToolResults[None](keep_pairs=0))
+        history = [
+            _call('search', 'a'),
+            ModelRequest(parts=[ToolReturnPart('search', 'a result', tool_call_id='a')]),
+        ]
+
+        result = await agent.run('go', conversation=Conversation(conversation_id='c', messages=history))
+
+        returns = [
+            (part.tool_call_id, str(part.content))
+            for message in result.conversation.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns == [('a', 'a result')]
+
+    async def test_cleared_loaded_return_with_a_timestamp_is_kept_once(self):
+        """The same continuation with a timestamped loaded request, for contrast."""
+        agent, _ = _recording_agent(ClearToolResults[None](keep_pairs=0))
+        history = [
+            _call('search', 'a'),
+            ModelRequest(parts=[ToolReturnPart('search', 'a result', tool_call_id='a')], timestamp=_NOW),
+        ]
+
+        result = await agent.run('go', conversation=Conversation(conversation_id='c', messages=history))
+
+        returns = [
+            (part.tool_call_id, str(part.content))
+            for message in result.conversation.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns == [('a', 'a result')]

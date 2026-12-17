@@ -40,6 +40,24 @@ def _keeps_in_order(parts: Sequence[object], kept: Sequence[object]) -> bool:
     return all(part in remaining for part in kept)
 
 
+def _shares_tool_call(message: _messages.ModelRequest, original: _messages.ModelRequest) -> bool:
+    """Whether the two requests share a tool call id, so one can be a copy of the other with contents changed.
+
+    Clearing a tool result or input keeps the part and its pairing; a message a capability adds has no
+    part of the message it sits in place of to point back to.
+    """
+    ids = {
+        part.tool_call_id
+        for part in message.parts
+        if isinstance(part, (_messages.ToolCallPart, _messages.ToolReturnPart))
+    }
+    return any(
+        part.tool_call_id in ids
+        for part in original.parts
+        if isinstance(part, (_messages.ToolCallPart, _messages.ToolReturnPart))
+    )
+
+
 def conversation_from_state(
     state: _agent_graph.GraphAgentState,
     new_message_index: int,
@@ -285,6 +303,9 @@ class _HistoryMerge:
 
         A copy that only fills in or adds to a message, as `rewritten` allows, stands for it. So does one that keeps
         its timestamp and run, as `dataclasses.replace` does, as a rewrite of it, even with a `run_id` the run filled in.
+        A loaded request can have no timestamp, so equality covers two missing timestamps too — then the copy must
+        still share a tool call with the message it stands for, which clearing keeps, while a message a capability
+        added shares nothing with the request it sits in place of.
         """
         for index in range(self._start, len(self.recorded)):
             original = self.recorded[index]
@@ -294,10 +315,7 @@ class _HistoryMerge:
                 continue
             if not rewritten(message, original):
                 return index, False
-            if (
-                original.timestamp is not None
-                and message.timestamp == original.timestamp
-                and original.run_id in (None, message.run_id)
-            ):
-                return index, True
+            if message.timestamp == original.timestamp and original.run_id in (None, message.run_id):
+                if original.timestamp is not None or _shares_tool_call(message, original):
+                    return index, True
         return None, False
