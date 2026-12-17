@@ -7,7 +7,7 @@ import inspect
 import re
 import threading
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -4553,7 +4553,7 @@ class TestRunningCalls:
         started_1 = asyncio.Event()
         started_2 = asyncio.Event()
         step = 0
-        captured_work: list[InFlightWork[Any]] = []
+        captured_work: list[InFlightWork[None]] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal step
@@ -4767,3 +4767,110 @@ class TestRunningCalls:
 
         assert {c.invocation for c in completions} == {snap_0.invocation, snap_1.invocation}
         assert {str(c.part.content) for c in completions if c.part is not None} == {'val-0', 'val-1'}
+
+    async def test_many_parallel_calls_do_not_scan_in_flight_live_and_reuse_stays_unique(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Starting many background calls is O(1) per start (no `ctx.in_flight.live()` scan) and keeps IDs unique."""
+        real_live = InFlightRegistry.live
+        live_calls = 0
+
+        def counting_live(registry: InFlightRegistry, *, kind: str | None = None) -> tuple[InFlightWork[object], ...]:
+            nonlocal live_calls  # pragma: no cover
+            live_calls += 1  # pragma: no cover
+            return real_live(registry, kind=kind)  # pragma: no cover
+
+        monkeypatch.setattr(InFlightRegistry, 'live', counting_live)
+
+        # 1. Dispatch 2,000 parallel background calls in one response without scanning `ctx.in_flight.live()`.
+        count = 2000
+
+        def _delivered_count(messages: list[ModelMessage], tool_name: str) -> int:
+            needle = f'<tool_result tool_name="{tool_name}"'
+            return sum(1 for text in _prompt_texts(messages) if text.startswith(needle))
+
+        def many_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _delivered_count(messages, 'fast_bg') >= count:
+                return ModelResponse(parts=[TextPart(content='all-done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='fast_bg', args='{}', tool_call_id=f'c_{i}') for i in range(count)]
+            )
+
+        many_agent = Agent(FunctionModel(many_model), capabilities=[BackgroundTools()])
+
+        @many_agent.tool_plain(metadata={'background': True})
+        async def fast_bg() -> str:
+            return 'ok'
+
+        res = await many_agent.run('many')
+        assert res.output == 'all-done'
+        assert len(_results(res.all_messages())) == count
+        assert live_calls == 0
+
+        # 2. Reused call IDs (including colliding with an already-live suffixed ID `'a#1'`) allocate unique work IDs
+        #    in O(1) without calling `ctx.in_flight.live()`.
+        release = asyncio.Event()
+        step = 0
+
+        def reuse_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='hold_bg', args='{"label": "a1"}', tool_call_id='a#1'),
+                        ToolCallPart(tool_name='hold_bg', args='{"label": "a"}', tool_call_id='a'),
+                    ]
+                )
+            if step == 2:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='hold_bg', args='{"label": "a2"}', tool_call_id='a')]
+                )
+            if _delivered_count(messages, 'hold_bg') == 3:
+                return ModelResponse(parts=[TextPart(content='reused-done')])
+            release.set()
+            return ModelResponse(parts=[TextPart(content='waiting')])
+
+        reuse_agent = Agent(FunctionModel(reuse_model), capabilities=[BackgroundTools()])
+        observed_work_ids: list[str] = []
+        real_start = InFlightRegistry.start
+
+        def record_start(
+            registry: InFlightRegistry,
+            fn: Callable[[], Awaitable[None]],
+            /,
+            *,
+            kind: str,
+            name: str,
+            id: str,
+            on_end: Literal['drain', 'cancel'] = 'drain',
+            durable: bool = False,
+        ) -> InFlightWork[None]:
+            observed_work_ids.append(id)
+            return real_start(registry, fn, kind=kind, name=name, id=id, on_end=on_end, durable=durable)
+
+        monkeypatch.setattr(InFlightRegistry, 'start', record_start)
+
+        @reuse_agent.tool_plain(metadata={'background': True})
+        async def hold_bg(label: str) -> str:
+            await release.wait()
+            return label
+
+        reuse_res = await reuse_agent.run('reuse')
+        assert reuse_res.output == 'reused-done'
+        assert observed_work_ids == ['a#1', 'a', 'a#2']
+        assert live_calls == 0
+
+        # 3. A non-collision `UserError` from `ctx.in_flight.start` propagates instead of retrying forever.
+        def failing_start(*args: object, **kwargs: object) -> InFlightWork[None]:
+            raise UserError('registry unavailable')
+
+        monkeypatch.setattr(InFlightRegistry, 'start', failing_start)
+        err_agent = Agent(_model_calling('fast_bg_err', tool_call_id='err_1'), capabilities=[BackgroundTools()])
+
+        @err_agent.tool_plain(metadata={'background': True})
+        async def fast_bg_err() -> str:
+            return 'never'  # pragma: no cover
+
+        with pytest.raises(UserError, match='registry unavailable'):
+            await err_agent.run('err')

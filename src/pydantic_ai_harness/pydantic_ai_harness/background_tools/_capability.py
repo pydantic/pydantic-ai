@@ -437,6 +437,7 @@ def _finish_detached_task(
     call: ToolCallPart,
     adopted: _TrackedCall,
     work: InFlightWork[None],
+    work_ids: set[str],
     on_complete: Callable[[BackgroundCallCompletion], None],
     done_task: asyncio.Task[_DetachedOutcome],
 ) -> None:
@@ -450,6 +451,7 @@ def _finish_detached_task(
         error: BaseException | None = None
     else:
         outcome, part, error = done_task.result()
+    work_ids.discard(work.id)
     ctx.in_flight.settle(work, error=error)
     on_complete(
         BackgroundCallCompletion(
@@ -793,6 +795,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     Their `tool_calls` reservations are not released yet. Other work in the registry can share their kind, so a pause
     or pending model response waits for or cancels only these.
     """
+    _work_ids: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    """Live work IDs allocated by this capability (attached and detached), for O(1) collision checks."""
+    _work_id_next: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
+    """Next suffix index per `task_id`, keeping repeated-ID allocation O(1) amortized."""
     _adopted: dict[str, _TrackedCall] = field(
         default_factory=dict[str, _TrackedCall], init=False, repr=False, compare=False
     )
@@ -990,13 +996,20 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
 
-        # The model-visible task ID stays the call's, but the work needs an ID none of this capability's live calls has,
-        # as a call ID can repeat. Looked up in its own calls, so dispatching many calls stays linear.
-        work_id = self._unique_work_id(ctx, task_id)
+        # The model-visible task ID stays the call's, but the work needs an ID none of the run's live work has,
+        # as a call ID can repeat. Checked in O(1) against `_work_ids`, so dispatching many calls stays linear.
         action: Callable[[], Awaitable[Any]] = adopted.scoped.result if adopted is not None else partial(handler, args)
         execute = partial(_execute_traced, ctx, call, action)
-        run = self._background_run(ctx, call, execute, dispatched, work_id)
-        work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
+        work_id, work = self._allocate_work(
+            task_id,
+            lambda candidate: ctx.in_flight.start(
+                self._background_run(ctx, call, execute, dispatched, candidate),
+                kind=_KIND,
+                name=tool_name,
+                id=candidate,
+                on_end='drain',
+            ),
+        )
         if adopted is not None:
             adopted.cancel_work = work.cancel
             self._adopted[work_id] = adopted
@@ -1006,13 +1019,25 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._started = True
         return _background_receipt(tool_name, task_id)
 
-    def _unique_work_id(self, ctx: RunContext[AgentDepsT], task_id: str) -> str:
-        live_ids = {work.id for work in ctx.in_flight.live()}
-        work_id, repeats = task_id, 0
-        while work_id in self._works or work_id in live_ids:
+    def _allocate_work(
+        self, task_id: str, create: Callable[[str], InFlightWork[None]]
+    ) -> tuple[str, InFlightWork[None]]:
+        """Allocate an unused work ID in O(1) without scanning `ctx.in_flight.live()`."""
+        repeats = self._work_id_next.get(task_id, 0)
+        while True:
+            work_id = task_id if repeats == 0 else f'{task_id}#{repeats}'
             repeats += 1
-            work_id = f'{task_id}#{repeats}'
-        return work_id
+            if work_id in self._work_ids:
+                continue
+            try:
+                work = create(work_id)
+            except UserError as exc:
+                if 'already running in this run' not in str(exc):
+                    raise
+                continue
+            self._work_id_next[task_id] = repeats
+            self._work_ids.add(work_id)
+            return work_id, work
 
     def _start_detached(
         self,
@@ -1026,7 +1051,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         assert calls is not None
         task_id = call.tool_call_id
         tool_name = call.tool_name
-        work_id = self._unique_work_id(ctx, task_id)
         detached_task: asyncio.Task[_DetachedOutcome] | None = None
 
         def cancel_detached() -> None:
@@ -1035,18 +1059,26 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if detached_task is not None and not detached_task.done():  # pragma: no branch
                 detached_task.cancel()
 
-        work = ctx.in_flight.register(kind=_KIND, name=tool_name, id=work_id, on_end='detach', cancel=cancel_detached)
+        work_id, work = self._allocate_work(
+            task_id,
+            lambda candidate: ctx.in_flight.register(
+                kind=_KIND, name=tool_name, id=candidate, on_end='detach', cancel=cancel_detached
+            ),
+        )
         adopted.cancel_work = cancel_detached
         detached_task = asyncio.create_task(
             _run_detached_call(ctx, call, adopted), name=f'background_tool_detached {work_id}'
         )
         _detached_tasks(calls)[detached_task] = adopted
-        detached_task.add_done_callback(partial(_finish_detached_task, calls, ctx, call, adopted, work, on_complete))
+        detached_task.add_done_callback(
+            partial(_finish_detached_task, calls, ctx, call, adopted, work, self._work_ids, on_complete)
+        )
         self._receipts.add(tool_name)
         return _background_receipt(tool_name, task_id)
 
     def _release(self, ctx: RunContext[AgentDepsT], work_id: str) -> None:
         """Release the `tool_calls` reservation of a call, once."""
+        self._work_ids.discard(work_id)
         # Only an eager task factory runs the work's `finally` after `_release_settled` has released it.
         if self._works.pop(work_id, None) is not None:  # pragma: no branch
             ctx.usage.tool_calls -= 1

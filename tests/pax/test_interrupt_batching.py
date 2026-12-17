@@ -37,6 +37,7 @@ from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -276,11 +277,10 @@ async def test_interrupt_batching_stops_at_commands_and_shell_lines(tmp_path: Pa
     assert ran_commands == ['ping']
 
 
-async def test_interrupt_batching_stops_at_shell_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_interrupt_batching_stops_at_shell_passthrough(tmp_path: Path) -> None:
     first_streaming = anyio.Event()
     all_done = anyio.Event()
     seen_requests: list[list[object]] = []
-    ran_shell: list[str] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         seen_requests.append([part.content for part in _last_user_parts(messages)])
@@ -294,18 +294,13 @@ async def test_interrupt_batching_stops_at_shell_passthrough(tmp_path: Path, mon
 
     transcript = StringIO()
     shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
-
-    async def fake_shell_line(command: str) -> None:
-        ran_shell.append(command)
-
-    monkeypatch.setattr(shell, '_shell_line', fake_shell_line)
     async with _bound_editor(shell) as live:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(shell.loop)
             _queue(live, 'start')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await first_streaming.wait()
-            _queue(live, 'alpha', '!git status', 'beta')
+            _queue(live, 'alpha', '!echo shell-passthrough', 'beta')
             live.feed('escape')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await all_done.wait()
@@ -313,8 +308,20 @@ async def test_interrupt_batching_stops_at_shell_passthrough(tmp_path: Path, mon
             live.submit(EOFError())
     await shell.close('eof')
 
-    assert seen_requests == [['start'], ['alpha'], ['beta']]
-    assert ran_shell == ['git status']
+    assert len(seen_requests) == 3
+    assert seen_requests[:2] == [['start'], ['alpha']]
+    assert seen_requests[2][-1] == 'beta'
+    assert any('<shell_output command="echo shell-passthrough"' in str(item) for item in seen_requests[2][:-1])
+    shell_parts = [
+        part
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ShellOutputPart)
+    ]
+    assert len(shell_parts) == 1
+    assert shell_parts[0].command == 'echo shell-passthrough'
+    assert 'shell-passthrough' in shell_parts[0].content
 
 
 async def test_command_at_head_after_interrupt_does_not_batch_later_prompts(tmp_path: Path) -> None:
@@ -646,22 +653,49 @@ async def test_interrupt_batching_via_inbox_without_editor(tmp_path: Path) -> No
 
 
 async def test_interrupt_batching_stops_if_candidate_vanishes_during_override_check(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    second_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    vanished = False
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'alpha reply'
+        second_done.set()
+
     transcript = StringIO()
-    shell = _shell(Agent(FunctionModel(stream_function=_noop_stream)), tmp_path, transcript, headless=True)
-    shell.send_input('$unknown:not-a-model still plain')
-    entry = shell._inbox.entries[0]  # pyright: ignore[reportPrivateUsage]
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript, headless=True)
 
     def vanish(name: str) -> str:
-        shell._inbox.remove(entry)  # pyright: ignore[reportPrivateUsage]
+        nonlocal vanished
+        assert not vanished and name == 'unknown:not-a-model'
+        vanished = True
+        target = next(item for item in shell.queue if 'still plain' in item.text)
+        shell.remove_queued(target.id)
         return name
 
     shell.session.resolve_model = vanish
-    assert await shell._take_batched_followups() == ()  # pyright: ignore[reportPrivateUsage]
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.loop)
+        shell.send_input('start')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await first_streaming.wait()
+        shell.send_input('alpha')
+        shell.send_input('$unknown:not-a-model still plain')
+        assert shell.interrupts.cancel(exit_on_repeat=False)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await second_done.wait()
+        await anyio.lowlevel.checkpoint()
+        tasks.cancel_scope.cancel()
     await shell.close('exit')
 
-
-async def _noop_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-    yield 'ok'  # pragma: no cover
+    assert vanished is True
+    assert seen_requests == [['start'], ['alpha']]
+    assert shell.queue == []
 
 
 async def test_queue_helpers_respect_held_edits_control_signals_and_explicit_steering() -> None:
