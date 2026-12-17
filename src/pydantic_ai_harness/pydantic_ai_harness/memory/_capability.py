@@ -16,18 +16,10 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
     DataCapabilityPart,
-    ModelMessage,
-    ModelRequest,
-    ModelRequestPart,
-    ModelResponse,
     ModelSource,
-    TextContent,
-    ToolReturnPart,
-    UserPromptPart,
+    StatePart,
     WorkspaceSource,
-    post_compaction_window,
 )
-from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
@@ -41,7 +33,6 @@ from pydantic_ai_harness.memory._sqlite import SqliteMemoryStore
 from pydantic_ai_harness.memory._store import MemoryFile, MemoryStore, encode_metadata, validate_store_path
 from pydantic_ai_harness.memory._toolset import (
     MAIN_FILENAME,
-    MEMORY_ORIGIN,
     MemoryDeleteResult,
     MemorySearchResponse,
     MemoryToolOperations,
@@ -84,16 +75,30 @@ _MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
 authority. Stores don't record which entries a user edited."""
 
 
-# The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
-@dataclass(kw_only=True)
-class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
-    """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
+class MemoryState(
+    StatePart,
+    namespace='memory',
+    name='state',
+    tag='memory',
+    description='Your persistent memory from earlier runs, as it was when this run started.',
+):
+    """A snapshot of stored memory, as `Memory` states it at the start of each run.
 
     Memory is data the agent wrote in earlier runs, so it goes on the user channel in a `<memory>` frame, never in the
     application's voice, with a note saying who wrote it: the agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below
-    `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored:
-    text in it that looks like a framework frame, or opens or closes `<memory>`, gets a note naming that author, not
-    the application. Find snapshots in history by this type.
+    `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. Its `key` is the
+    `Memory` capability's `id`. The framework records it when it differs from what the model last received, as a diff
+    when that's shorter, and states it again after a compaction. Read the current one with
+    `MemoryState.current(messages, key)`.
+    """
+
+
+@dataclass(kw_only=True)
+class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
+    """A snapshot of stored memory, as `Memory` recorded it before it stated a `MemoryState` instead.
+
+    No longer recorded: kept registered so histories that hold one still load, and compaction still keeps the latest
+    one it finds.
     """
 
     scope_hash: str
@@ -192,17 +197,11 @@ class Memory(AbstractCapability[AgentDepsT]):
 
     _resolved_scope: tuple[MemoryStore, str] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _run_snapshot: str | None = field(default=None, init=False, repr=False, compare=False)
-    """The snapshot the model reads as current during this run, kept so compaction can't take it away."""
+    _run_state: MemoryState | None = field(default=None, init=False, repr=False, compare=False)
+    """The snapshot this run states, loaded on its first request; `None` until then."""
 
-    _run_source: CapabilityPartSource = field(default=_MEMORY_SOURCE, init=False, repr=False, compare=False)
-    """Who wrote the snapshot this run records, worked out by `_load_snapshot` with the read: see `_store_source`."""
-
-    _run_started: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run's first `before_model_request` call ran, which an earlier hook's retry can postpone."""
-
-    _run_continues: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run continues earlier work instead of answering a prompt, decided once when it starts."""
+    _run_loaded: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run loaded its snapshot, or tried to."""
 
     _toolset: MemoryToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `memory` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
@@ -225,29 +224,15 @@ class Memory(AbstractCapability[AgentDepsT]):
         """Return a clone with scope resolution isolated to this run."""
         clone = copy(self)
         clone._resolved_scope = None
-        clone._run_snapshot = None
-        clone._run_source = _MEMORY_SOURCE
-        clone._run_started = False
-        clone._run_continues = False
+        clone._run_state = None
+        clone._run_loaded = False
         store, scope = clone._resolve_scope(ctx)
         clone._resolved_scope = (store.bind(ctx.workspace) if isinstance(store, FileMemoryStore) else store, scope)
         return clone
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Note what the run starts from, and fail it when a `FileMemoryStore` has no workspace to keep its files in.
-
-        Read here rather than in `for_run`, which a durable engine also calls to rebuild the capability inside an
-        activity, where the run's prompt and history aren't carried.
-        """
-        store, scope = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
-        self._run_continues = _continues_earlier_work(ctx)
-        # The latest snapshot recorded in the history the run starts with, before any compaction hook runs, so a run
-        # that continues earlier work can put back the same one after the boundary. Taken from the whole history:
-        # a provider can compact in the very response that asked for the approval being resumed.
-        metadata = snapshot_metadata(scope, self.id)
-        # Put back with the source it was recorded with, read from history rather than the store, without I/O.
-        latest = _latest_snapshot(ctx.messages, metadata)
-        self._run_snapshot, self._run_source = latest if latest is not None else (None, _MEMORY_SOURCE)
+        """Fail the run when a `FileMemoryStore` has no workspace to keep its files in."""
+        store, _ = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         if isinstance(store, FileMemoryStore) and store.workspace is None and not ctx.workspace.attached:
             raise UserError(
                 "`Memory(store=FileMemoryStore(...))` keeps memory files in the run's workspace, but none is attached "
@@ -320,8 +305,8 @@ class Memory(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Provide trusted static guidance about using memory.
 
-        Stored memory is added separately as user-role context by
-        `before_model_request` so model-written content is not placed in the
+        Stored memory is stated separately as user-role data by
+        `get_state` so model-written content is not placed in the
         instruction channel. The guidance is the same in every run, so it stays
         static and inside the cached prefix; when `read_file` reads the files in
         place of `read_memory`, the injected snapshot says where they are.
@@ -341,41 +326,24 @@ class Memory(AbstractCapability[AgentDepsT]):
             max_tokens=self.max_tokens,
         )
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Record a memory snapshot in history at the start of a run, when memory changed since the last one.
+    async def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, MemoryState | None]:
+        """State the memory snapshot, loaded once per run on its first request, under the key `id`.
 
-        The snapshot is enqueued, so it is added to the conversation once and sent unchanged with every later
-        request: history only ever grows. It is only added before the model has responded in this run, which
-        keeps it with the user's prompt, placed before it so the question comes last: later requests carry tool
-        results, where a block of user-channel text reads as a new message from the user. If compaction later in
-        the run drops the snapshot the run started with, the same snapshot is enqueued again, at the end of the
-        request being sent, without reading the store again.
+        The framework records it when it differs from what the model last received, so it's added to the conversation
+        once per run in which memory changed, and states it again after a compaction. When the load fails or the
+        snapshot doesn't fit `max_tokens`, the snapshot the history states stays current.
         """
         if not self.inject_memory:
-            return request_context
+            return {}
+        key = self.id or 'memory'
+        if not self._run_loaded:
+            self._run_loaded = True
+            self._run_state = await self._load_state(ctx, key)
+        return {key: self._run_state or MemoryState.current(ctx.messages, key)}
+
+    async def _load_state(self, ctx: RunContext[AgentDepsT], key: str) -> MemoryState | None:
+        """The snapshot to state this run, or `None` to keep what the history states."""
         store, scope = self.resolve_scope(ctx)
-        metadata = snapshot_metadata(scope, self.id)
-        scope_hash = metadata['scope']
-        # Compaction replaces what came before its boundary, so a snapshot there is no longer seen by the model.
-        latest_snapshot = _latest_snapshot(post_compaction_window(ctx.messages), metadata)
-        latest = None if latest_snapshot is None else latest_snapshot[0]
-        first_request = not self._run_started
-        self._run_started = True
-        # Only a run's first request injects. Even then, Memory waits for the next prompt when the model has
-        # already responded in this run (a deferred `Memory` loaded mid-run) or the run continues from tool results
-        # without a prompt of its own (resuming after a deferred tool approval): there, a snapshot follows what the
-        # model already saw or tool results.
-        if not first_request or self._run_continues or _responded_in_run(ctx):
-            if self._run_snapshot is not None and latest != self._run_snapshot:
-                # Compaction dropped it: what the provider is sent after the boundary is the request being sent,
-                # so it goes there, after any tool results, rather than anywhere the provider would trim.
-                ctx.enqueue(_snapshot_part(self._run_snapshot, metadata, self._run_source))
-            return request_context
-        self._run_snapshot = latest
         with ctx.tracer.start_as_current_span(
             'memory.inject', record_exception=False, set_status_on_exception=False
         ) as span:
@@ -383,7 +351,7 @@ class Memory(AbstractCapability[AgentDepsT]):
                 span.set_attributes(
                     {
                         'memory.backend': type(store).__name__,
-                        'memory.scope_hash': scope_hash,
+                        'memory.scope_hash': snapshot_metadata(scope, self.id)['scope'],
                     }
                 )
             try:
@@ -392,19 +360,16 @@ class Memory(AbstractCapability[AgentDepsT]):
                 _record_load_error(span, type(exc).__name__)
                 if self.injection_errors == 'raise':
                     raise
-                return request_context
+                return None
             if len(loaded) == 4:
                 # Journaled before the read recorded its source, which was always the agent's then.
                 main, subfiles, files_truncated, error_type = loaded
                 source = _MEMORY_SOURCE
             else:
                 main, subfiles, files_truncated, error_type, source = loaded
-
             if error_type is not None:
-                # The snapshot this run keeps is still the one history recorded, with the source it was recorded with.
                 _record_load_error(span, error_type)
-                return request_context
-            self._run_source = source
+                return None
 
             main, withheld = self._withhold_flagged(ctx, main)
             snapshot = self._render_snapshot(
@@ -414,15 +379,15 @@ class Memory(AbstractCapability[AgentDepsT]):
                 file_reader(ctx, store, scope),
                 reserved=len(directory_instruction(self, store, scope) or ''),
             )
-            appended = _snapshot_to_append(ctx.messages, snapshot, latest)
-            if appended is not None:
-                # Context goes before the question. The request hasn't been sent, so the cached prefix holds. When
-                # an earlier hook retried the first request, the request being sent holds its retry feedback, not
-                # the prompt, so this lands after the feedback: still ahead of any response.
-                ctx.enqueue(_snapshot_part(appended, metadata, self._run_source), placement='before_prompt')
-                self._run_snapshot = appended
+            current = MemoryState.current(ctx.messages, key)
+            state: MemoryState | None = None
+            # An empty memory is left out of a fresh conversation, whose history is just this request: nothing
+            # earlier could show memory that has since been emptied.
+            if snapshot is not None and not (snapshot[1] and len(ctx.messages) <= 1 and current is None):
+                state = MemoryState(key=key, content=snapshot[0], source=source)
+            appended = None if state is None or (current is not None and current.text == state.text) else state.text
             self._record_injection(span, main, subfiles, files_truncated, snapshot, appended, withheld)
-        return request_context
+            return state
 
     def _record_injection(
         self,
@@ -607,94 +572,9 @@ async def _store_source(ctx: RunContext[AgentDepsT], store: MemoryStore, scope: 
     return _MEMORY_SOURCE if source.authority == 'operator' else source
 
 
-def _snapshot_part(content: str, metadata: dict[str, str], source: CapabilityPartSource) -> MemorySnapshotPart:
-    """A snapshot as `Memory` records it: `content` is the frame's body, its line breaks included."""
-    return MemorySnapshotPart(
-        content=content,
-        source=source,
-        scope_hash=metadata['scope'],
-        memory_id=metadata['id'],
-    )
-
-
-def _latest_snapshot(messages: list[ModelMessage], metadata: dict[str, str]) -> tuple[str, CapabilityPartSource] | None:
-    """The content and source of the latest snapshot for this scope in history, or `None` when there is none.
-
-    Snapshots are `MemorySnapshotPart`s, recognized by their type, scope and capability id, never by their text.
-    Earlier versions recorded them as user text marked with metadata, or before that a plain string, which still
-    identifies them. That text includes the `<memory>` frame, which is left out, so a snapshot that matches the
-    current memory isn't recorded again. Those recorded no source: they were the agent's own memory.
-    """
-    legacy = (f'{MEMORY_ORIGIN}:{metadata["scope"]}', MEMORY_ORIGIN)
-    for message in reversed(messages):
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in reversed(message.parts):
-            if (snapshot := _part_snapshot(part, metadata, legacy)) is not None:
-                return snapshot
-    return None
-
-
-def _snapshot_to_append(
-    messages: list[ModelMessage], snapshot: tuple[str, bool] | None, latest: str | None
-) -> str | None:
-    """The snapshot to record: `None` when it does not fit the budget, can be skipped, or is already the latest."""
-    if snapshot is None:
-        return None
-    rendered, skippable = snapshot
-    # Memory just emptied could still be shown by anything earlier in the history: an older snapshot, or a
-    # summary that kept its facts. So an empty snapshot is skipped only in a fresh conversation, whose history
-    # is just this request and holds no snapshot (a promptless resume after a failed first request merges the
-    # old one into it), and recorded once per run in which it isn't already the latest snapshot.
-    if skippable and len(messages) <= 1 and latest is None:
-        return None
-    return rendered if rendered != latest else None
-
-
 def _record_load_error(span: Span, exception_type: str) -> None:
     if span.is_recording():
         span.set_attributes({'memory.outcome': 'error', 'memory.exception_type': exception_type})
-
-
-def _part_snapshot(
-    part: ModelRequestPart, metadata: dict[str, str], legacy: tuple[str, str]
-) -> tuple[str, CapabilityPartSource] | None:
-    """The content and source of the snapshot for this scope that `part` is or holds, or `None` when it has none.
-
-    `legacy` is the plain-string metadata older versions marked a snapshot with.
-    """
-    if (
-        isinstance(part, MemorySnapshotPart)
-        and part.scope_hash == metadata['scope']
-        and part.memory_id == metadata['id']
-    ):
-        return part.content, part.source
-    if not isinstance(part, UserPromptPart) or isinstance(part.content, str):
-        return None
-    for item in reversed(part.content):
-        if isinstance(item, TextContent) and (item.metadata == metadata or item.metadata in legacy):
-            # A legacy snapshot's body sits on lines of its own, between the tags.
-            return item.content.removeprefix('<memory>\n').removesuffix('\n</memory>'), _MEMORY_SOURCE
-    return None
-
-
-def _responded_in_run(ctx: RunContext[AgentDepsT]) -> bool:
-    """Whether the model has already responded in this run."""
-    return any(isinstance(message, ModelResponse) and message.run_id == ctx.run_id for message in ctx.messages)
-
-
-def _continues_earlier_work(ctx: RunContext[AgentDepsT]) -> bool:
-    """Whether a run starts without a prompt of its own, from history that ends in a response or in tool results.
-
-    That's a deferred tool approval being resumed, a provider-suspended response being continued, or tool
-    results being sent on: a snapshot there would follow what the model already saw. It's decided from the
-    history the run starts with, so a retry before the first request is sent doesn't change it, and it ignores
-    user-channel content a tool added beside its result (`ToolReturn(content=...)`), which isn't the user.
-    """
-    if ctx.prompt is not None or not ctx.messages:
-        return False
-    last = ctx.messages[-1]
-    return isinstance(last, ModelResponse) or any(isinstance(part, ToolReturnPart) for part in last.parts)
 
 
 def _validate_positive(name: str, value: int) -> None:

@@ -172,8 +172,8 @@ print(asked[0].questions[0].header)
 
 `Memory()` defaults to `InMemoryMemoryStore`. Seed it with `InMemoryMemoryStore({'<scope>/<file>': text})`, where
 scope is `agent_name` (default `'main'`), prefixed by `namespace/` when one is set, and read `store.files`
-afterwards. The snapshot is a `MemorySnapshotPart` kept in message history, which the model gets
-as data in a `<memory>` tag on the user channel, before the prompt. It's added on a run's first request only when
+afterwards. The snapshot is a `MemoryState` statement kept in message history, which the model gets
+as data in a `<memory>` tag on the user channel. It's stated on a run's first request only when
 memory changed since the last one.
 
 ```python

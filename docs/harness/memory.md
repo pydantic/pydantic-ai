@@ -12,7 +12,7 @@ Give an agent a persistent notebook that it can update, search, and reuse across
 ```mermaid
 flowchart TB
     accTitle: Memory: a notebook the agent keeps across runs
-    accDescr: Your code gives Memory a namespace, such as from ctx.deps. The model calls Memory's four tools, such as write_memory, which read and make compare-and-swap writes in a store, such as FileMemoryStore, with alice/main/MEMORY.md and auth-notes.md. On the first request of each run, Memory sends the model a memory block (MEMORY.md excerpt, names of other files) before the user's prompt.
+    accDescr: Your code gives Memory a namespace, such as from ctx.deps. The model calls Memory's four tools, such as write_memory, which read and make compare-and-swap writes in a store, such as FileMemoryStore, with alice/main/MEMORY.md and auth-notes.md. On the first request of each run, Memory states a memory block (MEMORY.md excerpt, names of other files) when it changed.
     model(["model"])
     code["your code"]
     memory["Memory()<br/>four tools, such as<br/>write_memory"]:::capability
@@ -22,7 +22,7 @@ flowchart TB
     model <-->|"tool call, result"| memory
     memory <-->|"reads,<br/>compare-and-swap<br/>writes"| store
     memory -->|"first request of each run"| snapshot
-    snapshot -->|"before the user's prompt"| model
+    snapshot -->|"stated when it changed"| model
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
 ```
@@ -31,7 +31,7 @@ flowchart TB
 
 Memory gives each agent a notebook made of Markdown files:
 
-- `MEMORY.md` is the main notebook. By default, a bounded excerpt and the names of other files are recorded before the user's prompt as delimited user-role context, once per run in which they changed.
+- `MEMORY.md` is the main notebook. By default, a bounded excerpt and the names of other files are stated as delimited user-role data, once per run in which they changed.
 - Other files hold longer or focused notes. The model reads them on demand or finds them with bounded text search.
 
 The model gets four tools:
@@ -76,7 +76,7 @@ The directory includes the namespace. With file tools over the run's workspace, 
 
 ## Injection modes and limits
 
-Automatic injection is on by default. The usage guidance goes in the model instructions, and stored memory goes in a `<memory>` block, a user-role part recorded before the user's prompt. The guidance, `MEMORY.md`, and the list of other files share `max_tokens` (default 2,000, estimated at four characters per token); the default guidance alone uses about 200 of them. `max_lines` also caps the `MEMORY.md` lines shown, and `max_memory_size` caps each backend read. The file listing is bounded by the same budget, so the capability never requests an unbounded file or listing. Whatever does not fit is left out, with a note pointing the model to `read_memory` (or `read_file`, where it replaces `read_memory`) or `search_memory`. When the guidance alone fills the budget, nothing is injected and the `memory.inject` span records `memory.outcome='budget_exhausted'`.
+Automatic injection is on by default. The usage guidance goes in the model instructions, and stored memory goes in a `<memory>` block, a user-role statement of state. The guidance, `MEMORY.md`, and the list of other files share `max_tokens` (default 2,000, estimated at four characters per token); the default guidance alone uses about 200 of them. `max_lines` also caps the `MEMORY.md` lines shown, and `max_memory_size` caps each backend read. The file listing is bounded by the same budget, so the capability never requests an unbounded file or listing. Whatever does not fit is left out, with a note pointing the model to `read_memory` (or `read_file`, where it replaces `read_memory`) or `search_memory`. When the guidance alone fills the budget, nothing is injected and the `memory.inject` span records `memory.outcome='budget_exhausted'`.
 
 When `heading` is set, the same `## {heading}` labels both the trusted guidance and the user-role memory block.
 
@@ -91,23 +91,15 @@ memory = Memory(
 )
 ```
 
-The snapshot is added to the conversation's message history, so every later request sends it unchanged and the cached prompt prefix holds. `Memory` adds one on the first request of a run, [before the user's prompt](../message-history.md#placing-context-before-the-prompt) in the same request, so the question comes last, and only when memory changed since the latest snapshot in the history (or there is none yet). A conversation therefore carries one snapshot per run in which memory changed; earlier ones stay where they were sent, and the default guidance tells the model that a later `<memory>` block for the same memory supersedes its earlier ones. When memory is emptied, the new snapshot says so, under the memory's `heading`. An empty snapshot is skipped only in a fresh conversation, whose history is just the current prompt: anything earlier, such as an older snapshot a provider still sends after another provider's compaction or a summary that kept memory's facts, could still show what was deleted. A snapshot before the latest compaction boundary no longer counts, so the next run records the current memory again.
+The snapshot is [state](../capabilities/custom.md#state): a `MemoryState` statement keyed by the capability's `id`, which the framework records in the conversation's message history only when it differs from what the model last received, so every later request sends it unchanged and the cached prompt prefix holds. `Memory` loads it once per run, on the run's first model request, and a conversation therefore carries one snapshot per run in which memory changed, sent as a diff when that's shorter. When memory is emptied, the new snapshot says so, under the memory's `heading`. An empty snapshot is skipped only in a fresh conversation, whose history is just the current prompt. When the load fails, or the snapshot doesn't fit `max_tokens`, the snapshot the history holds stays current.
 
-New or changed memory is not added after tool results, where a model could read it as a new message from the user. The one exception is restoring the run's own snapshot when compaction drops it mid-loop, described below. Memory that changes during a run, through `write_memory` or an external update, reaches the model with the next user prompt; the model's own writes are already in the conversation as its tool calls.
-
-A snapshot is only added before the model has responded in the run:
-
-- A run with no prompt and no tool results, such as `agent.run()` on an empty history, gets its snapshot on its first request.
-- A run that resumes without a new prompt from history ending in tool results or a response (such as after a deferred tool approval or a provider-suspended response) adds no new snapshot, even if a hook retries its first request. A `Memory` capability loaded mid-run with `defer_loading=True` adds none either. In both cases, updated memory reaches the model with the next user prompt.
-- If an earlier capability's `before_model_request` retries the run's first request, the request holds the retry feedback rather than the prompt, so the snapshot follows the feedback, still ahead of any response.
-
-Every snapshot is enqueued, so UI adapters stream it as an `EnqueuedMessagesEvent`.
+The statement goes after the user's prompt in the request it's recorded in. A run that resumes without a new prompt, such as after a deferred tool approval, or a `Memory` loaded mid-run with `defer_loading=True`, states changed memory on its next request, after any tool results: its `<memory>` frame and note say it's memory, not the user. Memory that changes during a run, through `write_memory` or an external update, reaches the model on the next run; the model's own writes are already in the conversation as its tool calls.
 
 Stored memory and the listed file names go into the snapshot as data, with a note in the application's voice that the agent wrote it in an earlier run, not the user or the application. They go in as stored: text in them that looks like the framework's framing tags, such as `<system>`, or opens or closes `<memory>` itself, gets a further note saying the agent wrote it, so memory can't close its block or read as the application speaking.
 
-Each snapshot is a `MemorySnapshotPart`, a [capability part](../capabilities/custom.md#capability-parts) holding data the agent wrote in an earlier run, never trusted, and recognized by its type and its `scope_hash` and `memory_id` fields (the hashed scope and the capability's `id`), never by its text. The UI adapters keep capability parts on the server, so a history that goes through a UI client comes back without its snapshots and gets a fresh one on every run. Keep the history on the server when that matters. Snapshots saved by earlier releases, as user text marked with metadata or a plain string, are recognized and kept, and so are ones those releases recorded after the prompt, where they were sent.
+Read the current snapshot with `MemoryState.current(messages, 'memory')` (the capability's `id`). The UI adapters keep capability parts on the server, so a history that goes through a UI client comes back without its snapshots and gets a fresh one on every run. Keep the history on the server when that matters. Snapshots saved by earlier releases, as a `MemorySnapshotPart`, user text marked with metadata, or a plain string, still load and stay where they were sent; the first run after them states memory once more as a `MemoryState`.
 
-When combining it with compaction, list compaction before `Memory`, so `Memory` sees the history compaction leaves. If compaction drops the snapshot a run started with, `Memory` enqueues that same snapshot again on the same request, without reading the store again. Unlike the run's first snapshot, it lands at the end of the request being sent, after its tool results, which is the one place every compaction keeps, native compaction included; on a later run's first request it records the current memory again if needed.
+After a compaction, whatever strategy made it, native compaction included, the framework states the current snapshot again on the next request, without `Memory` reading the store again.
 
 A `FileMemoryStore` whose `MEMORY.md` is below `'operator'` [authority](../workspace.md#workspace-authority), such as one in the run's workspace when that's a repository the operator doesn't control, can hold text the agent never wrote. Its snapshot is still injected as data, but attributed to that file's author rather than to the agent. To keep memory the agent can rely on while working in such a workspace, keep it in an operator workspace of its own with `FileMemoryStore(..., workspace=LocalWorkspaceBackend(...))`. Writes work in either.
 
@@ -310,7 +302,7 @@ A store records write metadata when it has a `write_with_metadata` method, so a 
 An agent can carry several `Memory` capabilities at once, for example a personal notebook plus a shared org notebook. Four constraints apply:
 
 - Give each instance a distinct `id`. Instances that share the default `id='memory'` are one capability to the agent: unless they share one store instance and the same settings, constructing the agent raises `UserError`.
-- Give each instance a distinct `agent_name` or `namespace` when they should keep separate notes. The resolved scope is where an instance stores its files; two instances with the same scope (and store) read and write the same notebook. Snapshots are tracked by scope and `id` together, so each instance records and supersedes only its own snapshots, even when two share a scope.
+- Give each instance a distinct `agent_name` or `namespace` when they should keep separate notes. The resolved scope is where an instance stores its files; two instances with the same scope (and store) read and write the same notebook. Snapshots are keyed by the capability's `id`, so each instance states and supersedes only its own snapshot, even when two share a scope.
 - All instances define the same tool names, so wrap every instance but one in `prefix_tools` to keep the tool schemas distinct.
 - Set a distinct `heading` on each instance so the model sees the blocks as separate sections. `agent_name` is a storage key and never appears in the prompt, so it can't label them.
 
@@ -456,5 +448,7 @@ With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_
 The public module exports `Memory`, `MemoryToolset`, the bundled stores, the store protocols, mutation and search result models, and conflict exceptions. Import them from `pydantic_ai_harness.memory`.
 
 ::: pydantic_ai_harness.memory.Memory
+
+::: pydantic_ai_harness.memory.MemoryState
 
 ::: pydantic_ai_harness.memory.MemoryToolset

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -343,8 +344,9 @@ class TestDirectoryBlockShape:
         assert isinstance(guidance, str)
         directory = 'Memory files are in `.agent-memory/main/` in the workspace; read them with the file-reading tool.'
         assert directory in instructions
-        [snapshot] = [text for text in recorder.user_text if text.startswith("[TextContent(content='<memory>")]
-        snapshot_text = snapshot.split("content='", 1)[1].rsplit("', metadata", 1)[0]
+        [snapshot] = [text for text in recorder.user_text if text.startswith("[TextContent(content='<memory")]
+        # The frame's opening tag, body and closing tag are separate items; the body is the longest.
+        snapshot_text = max(re.findall(r"content='([^']*)'", snapshot), key=len)
         assert len(guidance) + len(directory) + len(snapshot_text) <= 400 * 4
 
     async def test_reader_guidance_that_does_not_fit_keeps_read_memory(self, tmp_path: Path) -> None:
