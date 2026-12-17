@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -282,7 +283,24 @@ class TestLocalSocketPeerNetwork:
     async def test_a_handle_is_not_a_path(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         for handle in ('../x', 'team/alice', 'a' * 300):
             async with network.join(handle=handle):
-                assert all(path.parent == group for path in group.iterdir())
+                assert all(
+                    re.fullmatch(r'[0-9a-f]{16}\.(sock|json)|[0-9a-f]{32}\.claim', p.name) for p in group.iterdir()
+                )
+        assert names(group) == []
+
+    async def test_identity_too_long_for_a_frame_is_refused(self, network: LocalSocketPeerNetwork) -> None:
+        with pytest.raises(UserError, match='at most 512'):
+            async with network.join(handle='alice', title='t' * 513):
+                raise AssertionError('joined')
+
+    async def test_a_platform_without_peer_credentials_cannot_join(
+        self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(socket, 'SO_PEERCRED', raising=False)
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', 'freebsd15')
+        with pytest.raises(UserError, match='peer credentials'):
+            async with network.join(handle='alice'):
+                raise AssertionError('joined')
 
     async def test_an_empty_handle_is_refused(self, network: LocalSocketPeerNetwork) -> None:
         with pytest.raises(UserError, match='must not be empty'):
@@ -368,7 +386,7 @@ class TestStaleRegistrations:
         write_record(group, DEAD_ID)
         async with network.join(handle='alice') as alice:
             assert await alice.peers() == []
-            assert names(group) == sorted(path.name for path in group.iterdir()) and len(names(group)) == 3
+            assert len(names(group)) == 3 and not any(name.startswith(DEAD_ID) for name in names(group))
 
     async def test_a_record_without_a_socket_is_removed(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         write_record(group, DEAD_ID)
@@ -413,11 +431,11 @@ class TestStaleRegistrations:
     async def test_a_peer_answering_with_the_wrong_frame_is_unreachable(
         self, network: LocalSocketPeerNetwork, group: Path
     ) -> None:
-        wrong = json.dumps({'op': 'error', 'error': 'refused'}).encode()
+        wrong = json.dumps({'op': 'error', 'error': 'unsupported'}).encode()
         async with serve_raw(group, DEAD_ID, wrong), network.join(handle='alice') as alice:
             with pytest.raises(LookupError, match='unexpected reply'):
                 await alice.send(DEAD_ID, 'hi', key='k')
-            with pytest.raises(LookupError, match='not reachable'):
+            with pytest.raises(LookupError, match='unexpected reply'):
                 await alice.send(DEAD_ID, 'x' * 16_385, key='k')
         async with serve_raw(group, DEAD_ID, b'garbage'), network.join(handle='alice') as alice:
             with pytest.raises(LookupError, match='not reachable'):
@@ -430,10 +448,8 @@ class TestServer:
     async def member(network: LocalSocketPeerNetwork, group: Path) -> AsyncGenerator[tuple[Path, LocalPeerInbox, str]]:
         inbox = LocalPeerInbox()
         async with network.join(handle='bob', inbox=inbox), network.join(handle='alice') as alice:
-            (target,) = sockets(group)[:1] or [None]
             bob_id = await only_peer(alice)
             yield group / f'{bob_id}.sock', inbox, bob_id
-            assert target is not None
 
     async def test_hello_describes_the_member(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         async with self.member(network, group) as (path, _, bob_id):
@@ -486,7 +502,7 @@ class TestServer:
         self, network: LocalSocketPeerNetwork, group: Path
     ) -> None:
         async with self.member(network, group) as (path, _, _):
-            reply = json.loads(await request(path, b'{"op":"error","protocol":1,"error":"refused"}\n'))
+            reply = json.loads(await request(path, b'{"op":"error","protocol":1,"error":"unsupported"}\n'))
         assert reply['op'] == 'error' and reply['error'] == 'unsupported'
 
     @pytest.mark.parametrize(
@@ -533,7 +549,7 @@ class TestServer:
 
             def getpeereid(descriptor: int, uid: object, gid: object) -> int:
                 if succeeds:
-                    uid._obj.value = os.geteuid()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                    uid._obj.value = os.geteuid()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # `byref` wraps the `c_uint` it points at
                 return 0 if succeeds else -1
 
             monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', 'darwin')

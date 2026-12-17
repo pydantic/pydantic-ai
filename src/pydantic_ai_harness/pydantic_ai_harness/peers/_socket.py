@@ -37,12 +37,6 @@ from pydantic_ai_harness.peers._types import (
 
 PROTOCOL: Literal[1] = 1
 
-MIN_FRAME_BYTES = 65_536
-"""Smallest frame limit, newline included, in either direction."""
-
-MAX_SOCKET_PATH_BYTES = 103
-"""Longest socket path that fits `sun_path` on macOS and the BSDs; Linux allows 107."""
-
 _ID = re.compile(r'[0-9a-f]{16}')
 
 
@@ -78,7 +72,7 @@ class SendReply:
 class Error:
     op: Literal['error'] = 'error'
     protocol: Literal[1] = PROTOCOL
-    error: Literal['unsupported', 'refused']
+    error: Literal['unsupported']
     message: str = ''
 
 
@@ -86,12 +80,9 @@ Frame = Annotated[Hello | HelloReply | Send | SendReply | Error, Field(discrimin
 FRAME: TypeAdapter[Frame] = TypeAdapter(Frame)
 
 
-def encode_frame(frame: Frame, limit: int) -> bytes:
-    """One newline-terminated JSON line; `UserError` when it exceeds `limit` bytes."""
-    line = FRAME.dump_json(frame) + b'\n'
-    if len(line) > limit:
-        raise UserError(f'A peer frame must be at most {limit} bytes.')
-    return line
+def encode_frame(frame: Frame) -> bytes:
+    """One newline-terminated JSON line."""
+    return FRAME.dump_json(frame) + b'\n'
 
 
 def decode_frame(line: bytes, limit: int) -> Frame | None:
@@ -121,32 +112,6 @@ RECORD: TypeAdapter[Record] = TypeAdapter(Record)
 
 Ping = Callable[[Path], Awaitable[HelloReply]]
 """Send `hello` to a socket and return the member's reply."""
-
-
-def check_private_directory(path: Path) -> Path:
-    """`path` as an absolute directory this user owns, with no group or world access."""
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise UserError(f'Peer directory {path} must be a directory only this user can access (mode 0700).')
-    return path
-
-
-def check_socket_path(path: Path) -> Path:
-    """`path`, or `UserError` when `sun_path` cannot hold it."""
-    if len(os.fsencode(path)) > MAX_SOCKET_PATH_BYTES:
-        raise UserError(
-            f'Peer socket path {path} is longer than {MAX_SOCKET_PATH_BYTES} bytes; use a shorter directory.'
-        )
-    return path
-
-
-def owned_socket(path: Path) -> bool:
-    """Whether `path` is a socket this user owns with no group or world access."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
 
 
 def unlink_if_unchanged(path: Path, inode: int) -> None:
@@ -185,11 +150,14 @@ def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, 
     if not _ID.fullmatch(record.id):
         return None
     socket_path = directory / f'{record.id}.sock'
-    if not owned_socket(socket_path):
-        if not socket_path.exists() and not socket_path.is_symlink():
-            unlink_if_unchanged(record_path, record_info.st_ino)
+    try:
+        socket_info = socket_path.lstat()
+    except FileNotFoundError:
+        unlink_if_unchanged(record_path, record_info.st_ino)
         return None
-    return record, record_info.st_ino, socket_path.lstat().st_ino
+    if not stat.S_ISSOCK(socket_info.st_mode) or socket_info.st_uid != os.geteuid() or socket_info.st_mode & 0o077:
+        return None
+    return record, record_info.st_ino, socket_info.st_ino
 
 
 async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloReply | None:
@@ -234,11 +202,6 @@ def live_sender(directory: Path, sender_id: str) -> Record | None:
     return found[0]
 
 
-def list_records(directory: Path) -> list[Path]:
-    """Registration files of the group."""
-    return [path for path in directory.glob('*.json') if _ID.fullmatch(path.stem)]
-
-
 def secure_socket(path: Path) -> int:
     """Restrict the socket at `path` to this user; its inode."""
     path.chmod(0o600)
@@ -250,7 +213,9 @@ def prepare_directory(directory: Path) -> None:
         raise UserError(f'Peer directory {directory} must be an absolute path.')
     with suppress(FileExistsError):  # Not a directory: the check below reports it.
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    check_private_directory(directory)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
 
 
 def stage_record(directory: Path, record: Record) -> tuple[Path, int]:
@@ -260,19 +225,6 @@ def stage_record(directory: Path, record: Record) -> tuple[Path, int]:
     with os.fdopen(descriptor, 'wb') as stream:
         stream.write(RECORD.dump_json(record))
     return staged, staged.lstat().st_ino
-
-
-def claim(staged: Path, claim_path: Path) -> bool:
-    """Link `staged` at `claim_path`, which succeeds for exactly one member of a handle."""
-    try:
-        os.link(staged, claim_path)
-    except FileExistsError:
-        return False
-    return True
-
-
-def publish(staged: Path, record_path: Path) -> None:
-    os.replace(staged, record_path)
 
 
 def remove_member(directory: Path, record: Record, claim_path: Path, inode: int, socket_inode: int) -> None:
@@ -315,7 +267,7 @@ class _Member:
             if frame is None:
                 return
             reply = await self.answer(frame)
-            writer.write(encode_frame(reply, limit))
+            writer.write(encode_frame(reply))
             with fail_after(self.network.timeout):
                 await writer.drain()
         except (OSError, TimeoutError, ValueError):
@@ -361,12 +313,12 @@ class _Connection(PeerConnection):
 
     async def peers(self) -> Sequence[PeerInfo]:
         network = self.member.network
-        records = await run_sync(list_records, self.member.directory)
+        records = await run_sync(list, self.member.directory.glob('*.json'))
         replies = await asyncio.gather(
             *(
                 probe_record(path, self.member.directory, network.ping)
                 for path in records
-                if path.stem != self.member.record.id
+                if _ID.fullmatch(path.stem) and path.stem != self.member.record.id
             )
         )
         return sorted((reply.info for reply in replies if reply is not None), key=lambda info: info.handle)
@@ -387,8 +339,10 @@ class _Connection(PeerConnection):
             reply_to=reply_to,
         )
         if len(text.encode('utf-8')) > network.max_message_bytes:
-            reply = await network.hello(path)
-            return PeerDelivery(message_id=message.id, status='refused', reason='too long', pending=reply.info.pending)
+            alive = await network.retried(path, Hello())
+            if not isinstance(alive, HelloReply):
+                raise LookupError(f'Peer {recipient!r} sent an unexpected reply.')
+            return PeerDelivery(message_id=message.id, status='refused', reason='too long', pending=alive.info.pending)
         reply = await network.retried(path, Send(message=message))
         if isinstance(reply, SendReply):
             return reply.delivery
@@ -413,7 +367,8 @@ class LocalSocketPeerNetwork:
         self.directory = directory
         self.max_message_bytes = max_message_bytes
         self.timeout = timeout
-        self.max_frame_bytes = max(MIN_FRAME_BYTES, 6 * max_message_bytes + 4_096)
+        # A text of control characters escapes to six bytes each; the rest covers the frame around it.
+        self.max_frame_bytes = max(65_536, 6 * max_message_bytes + 4_096)
 
     async def exchange(self, path: Path, frame: Frame) -> Frame:
         """One request and its reply; the connection errors of a missing or unresponsive peer propagate."""
@@ -421,7 +376,7 @@ class LocalSocketPeerNetwork:
         with fail_after(self.timeout):
             reader, writer = await asyncio.open_unix_connection(str(path), limit=limit + 1)
         try:
-            writer.write(encode_frame(frame, limit))
+            writer.write(encode_frame(frame))
             with fail_after(self.timeout):
                 await writer.drain()
                 line = await reader.readline()
@@ -441,22 +396,15 @@ class LocalSocketPeerNetwork:
             raise ValueError('Unexpected peer frame.')
         return reply
 
-    async def hello(self, path: Path) -> HelloReply:
-        """The reply of the peer at `path`; `LookupError` when it is not reachable."""
-        try:
-            return await self.ping(path)
-        except (OSError, TimeoutError, ValueError) as exc:
-            raise LookupError(f'Peer at {path.name} is not reachable.') from exc
-
     async def retried(self, path: Path, frame: Frame) -> Frame:
         """`exchange` once more after a transport failure, then `LookupError`; a resent message keeps its id."""
-        for attempt in range(2):
+        failure: Exception | None = None
+        for _ in range(2):
             try:
                 return await self.exchange(path, frame)
             except (OSError, TimeoutError, ValueError) as exc:
-                if attempt:
-                    raise LookupError(f'Peer at {path.name} is not reachable.') from exc
-        raise AssertionError('unreachable')  # pragma: no cover
+                failure = exc
+        raise LookupError(f'Peer at {path.name} is not reachable.') from failure
 
     @asynccontextmanager
     async def join(
@@ -467,10 +415,12 @@ class LocalSocketPeerNetwork:
         Pass the same `inbox` to `Peers(connection, inbox=...)`. With no inbox, this peer can send but refuses
         incoming messages. Raises `UserError` when a live peer already holds `handle`.
         """
-        if os.name != 'posix':
-            raise UserError('`LocalSocketPeerNetwork` needs Unix sockets, which this platform does not provide.')
+        if os.name != 'posix' or not (sys.platform == 'darwin' or hasattr(socket, 'SO_PEERCRED')):
+            raise UserError('`LocalSocketPeerNetwork` needs Unix sockets with peer credentials (Linux or macOS).')
         if not handle.strip():
             raise UserError('Peer handle must not be empty.')
+        if len((handle + workspace + title).encode('utf-8')) > 512:
+            raise UserError('A peer handle, workspace and title must total at most 512 UTF-8 bytes.')
         directory = self.directory
         await run_sync(prepare_directory, directory)
         record = Record(
@@ -481,7 +431,9 @@ class LocalSocketPeerNetwork:
             pid=os.getpid(),
             instance=secrets.token_hex(16),
         )
-        socket_path = check_socket_path(directory / f'{record.id}.sock')
+        socket_path = directory / f'{record.id}.sock'
+        if len(os.fsencode(socket_path)) > 103:  # `sun_path` on macOS and the BSDs; Linux allows 107.
+            raise UserError(f'Peer socket path {socket_path} is longer than 103 bytes; use a shorter directory.')
         claim_path = directory / f'{hashlib.sha256(handle.encode("utf-8")).hexdigest()[:32]}.claim'
         member = _Member(
             directory=directory, record=record, inbox=inbox or LocalPeerInbox(accepting=False), network=self
@@ -490,12 +442,7 @@ class LocalSocketPeerNetwork:
         server: asyncio.AbstractServer | None = None
         inode = socket_inode = 0
         try:
-            # The umask is process-wide, so it changes only while no other task can run.
-            previous_umask = os.umask(0o077)
-            try:
-                listener.bind(str(socket_path))
-            finally:
-                os.umask(previous_umask)
+            listener.bind(str(socket_path))
             socket_inode = await run_sync(secure_socket, socket_path)
             listener.listen()
             listener.setblocking(False)
@@ -513,11 +460,13 @@ class LocalSocketPeerNetwork:
     async def register(self, record: Record, claim_path: Path) -> int:
         """Publish `record` under its handle's claim; the inode of the record file."""
         staged, inode = await run_sync(stage_record, self.directory, record)
-        for attempt in range(2):
-            if await run_sync(claim, staged, claim_path):
-                await run_sync(publish, staged, self.directory / f'{record.id}.json')
+        for _ in range(2):  # The second claim follows the removal of a stale holder's.
+            try:
+                await run_sync(os.link, staged, claim_path)
+            except FileExistsError:
+                if await probe_record(claim_path, self.directory, self.ping) is not None:
+                    break
+            else:
+                await run_sync(os.replace, staged, self.directory / f'{record.id}.json')
                 return inode
-            holder = await probe_record(claim_path, self.directory, self.ping)
-            if holder is not None or attempt:
-                raise UserError(f'Peer handle {record.handle!r} is already in use.')
-        raise AssertionError('unreachable')  # pragma: no cover
+        raise UserError(f'Peer handle {record.handle!r} is already in use.')

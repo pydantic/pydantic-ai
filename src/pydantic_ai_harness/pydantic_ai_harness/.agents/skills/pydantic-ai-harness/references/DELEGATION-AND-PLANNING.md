@@ -396,7 +396,7 @@ Agents in separate processes of one user on one machine use `LocalSocketPeerNetw
 The directory is the group: it must be owned by the current user with mode `0700` (a missing one is created),
 and a socket path over 103 bytes is refused. Each process joins with
 `async with network.join(handle=..., inbox=inbox) as connection:` and passes
-`Peers(connection, inbox=inbox)`; `Peers(network)` with this network raises `UserError`. Unix only. A handle held by
+`Peers(connection, inbox=inbox)`; `Peers(network)` with this network raises `UserError`. Linux and macOS only. A handle held by
 a live peer raises `UserError`; a send to a peer that cannot be reached raises `LookupError`. The socket checks the
 connecting user ID, not the process, so agents that must not trust each other need separate users or directories.
 
