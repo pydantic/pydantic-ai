@@ -77,9 +77,9 @@ The refusal is a [`ToolReturn`](https://pydantic.dev/docs/ai/api/pydantic-ai/mes
 
 ## Durable execution
 
-The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/). When Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same refusals, so a replay doesn't double-count.
+The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/). If only direct model calls use a budget, Temporal, DBOS, and Prefect replay the checks in the same order over the recorded responses and reach the same refusals.
 
-A call that a tool makes itself through `ctx.tool_manager`, as [Tool Bridge](../tool_bridge/) does, is checked in the tool's own durable unit when that unit runs in the run's process, such as a Prefect task, and counts against the run's budgets. A replay that returns that unit's recorded result without running it doesn't count those calls again.
+A call that a tool makes itself through `ctx.tool_manager`, as [Tool Bridge](../tool_bridge/) does, is checked in the tool's own durable unit when that unit runs in the run's process, such as a Prefect task, and counts against the run's budgets. When replay returns the outer unit's recorded result without running it, the nested call is missing from the count. A later direct call that shares the budget may then run instead of being refused. If you need the same refusals on replay, reserve the budget for tools the model calls directly.
 
 ## Telemetry
 

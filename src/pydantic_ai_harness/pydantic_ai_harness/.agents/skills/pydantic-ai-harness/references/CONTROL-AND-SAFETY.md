@@ -1007,13 +1007,14 @@ print([part.metadata for part in parts if isinstance(part, ToolReturnPart) and p
   capability skips or holds for approval, and refused calls, don't. Repeats match tool name plus sorted-key
   JSON arguments; a failed call isn't remembered. Parallel calls can't overshoot: they are checked against
   calls still in flight, so one refused because of a call that is then skipped stays refused.
-- Counts live in run-scoped `CapabilityState`, so compaction doesn't reset them; hooks run in
-  workflow code under Temporal, DBOS, and Prefect, so replay reaches the same refusals. Each new run
+- Counts live in run-scoped `CapabilityState`, so compaction doesn't reset them. Each new run
   starts at zero, including one resumed after an approval round outside the run, so with approval
   rounds the budget is per round, not per task.
 - A call a tool makes through `ctx.tool_manager` (Tool Bridge, sub-agents) inside a durable unit that runs
   in the run's process, such as a Prefect task, counts against the run's budgets; a replay that returns
-  that unit's recorded result doesn't count those calls again.
+  that unit's recorded result skips the nested call and its charge. A later direct call sharing the
+  budget may then run instead of being refused. For the same refusals on replay under Temporal,
+  DBOS, or Prefect, reserve the budget for tools the model calls directly.
 - Emits a `tool call refused` span (`pydantic_ai.tool_budgets.reason`, `gen_ai.tool.name`, `gen_ai.tool.call.id`).
 
 ## ReportToolErrors
