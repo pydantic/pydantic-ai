@@ -1232,6 +1232,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             # that runs function tools in workflow code, where a run recorded before the patch keeps running it there.
             isinstance(ctx, DurableRunContext)
             or not ctx.durability.runs_function_tools_inline
+            # A delegate bound to a durability capability of its own records its steps there, in workflow code.
+            or ((sub_agent := self._agents.get(agent_name)) is not None and _bound_to_durability(sub_agent.agent))
             or not await replay_patched(ctx, PLAIN_DELEGATION_PATCH)
         ):
             return None
@@ -2389,6 +2391,11 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         cost_limit=cost,
         count_tokens_before_request=parent.count_tokens_before_request or child.count_tokens_before_request,
     )
+
+
+def _bound_to_durability(agent: AbstractAgent[Any, Any]) -> bool:
+    """Whether `agent` has a durability capability of its own."""
+    return BaseDurabilityCapability.from_agent(agent) is not None
 
 
 def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:

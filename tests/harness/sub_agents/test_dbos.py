@@ -339,6 +339,39 @@ async def test_plain_delegation_survives_recovery(dbos: DBOS) -> None:
     assert calls == [], 'recovery ran the delegate again'
 
 
+async def test_a_plain_delegation_to_a_durable_delegate_records_its_steps_in_the_workflow(dbos: DBOS) -> None:
+    """A delegate bound to `DBOSDurability` itself runs in workflow code, where its model requests are its own steps."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('worker')
+        return ModelResponse(parts=[TextPart('from the worker')])
+
+    durable_worker = Agent(FunctionModel(respond), name='durable_worker', capabilities=[DBOSDurability[object]()])
+    agent = Agent(
+        delegate_each(('durable_worker',), calls),
+        name='subagents_durable_delegate',
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(durable_worker)], agent_folders=None), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_durable_delegate')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == 'lead got: from the worker'
+    assert calls == ['lead', 'worker', 'lead']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+        'subagents_durable_delegate__model.request',
+        'durable_worker__model.request',
+        'subagents_durable_delegate__model.request',
+    ]
+
+
 async def test_a_run_recorded_before_the_patch_keeps_its_plain_delegation_in_the_workflow(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
