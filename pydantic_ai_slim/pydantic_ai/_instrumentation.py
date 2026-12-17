@@ -1193,26 +1193,37 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
     return frozenset(ids)
 
 
-def unowned_state_capability_ids(messages: Iterable[ModelMessage], owned_ids: Iterable[str]) -> frozenset[str]:
-    """The `capability_id`s of `StatePart`s in `messages` that no capability in `owned_ids` produced.
+def unowned_state_capability_ids(
+    messages: Iterable[ModelMessage],
+    owned_ids: Iterable[str],
+    *,
+    include_content: bool,
+    content_ids: Iterable[str] = (),
+) -> frozenset[str]:
+    """The `capability_id`s of `StatePart`s in `messages` a trace withholds.
 
     A statement stays in history after the capability that made it is gone, and so does its id, which may be
     URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says whether it
-    is, so the trace withholds it, as `withhold_unowned_toolset_ids` does for toolset instruction ids. An id starting
-    with `:` is a class name, never a URL, so it's kept.
+    is, so the trace withholds an id no capability in `owned_ids` produced, as `withhold_unowned_toolset_ids` does for
+    toolset instruction ids. An id starting with `:` is assigned by the framework, never a URL, but it's built from a
+    class name or a state key, which may be the user's own, so like `recorded_capability_ids` the trace keeps it only
+    with `include_content`, and the same goes for an owned id in `content_ids`, which a capability derived from content.
     """
     from pydantic_ai.messages import ModelRequest, StatePart
 
-    owned = set(owned_ids)
+    owned, content = set(owned_ids), set(content_ids)
+
+    def withheld(capability_id: str) -> bool:
+        if capability_id.startswith(':') or capability_id in content:
+            return not include_content
+        return capability_id not in owned
+
     return frozenset(
         part.capability_id
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, StatePart)
-        and part.capability_id is not None
-        and not part.capability_id.startswith(':')
-        and part.capability_id not in owned
+        if isinstance(part, StatePart) and part.capability_id is not None and withheld(part.capability_id)
     )
 
 

@@ -484,7 +484,12 @@ class Instrumentation(AbstractCapability[Any]):
             ),
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_state_capability_ids(
-            message_history, ctx.capabilities
+            message_history,
+            ctx.capabilities,
+            include_content=settings.include_content,
+            content_ids=[
+                capability_id for capability_id, capability in ctx.capabilities.items() if capability._id_is_content()
+            ],
         )
 
         if new_messages is None:

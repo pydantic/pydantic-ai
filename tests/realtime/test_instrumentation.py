@@ -497,8 +497,8 @@ async def test_seeded_state_from_a_capability_the_session_lacks_is_masked() -> N
     """A seeded statement from a capability the session doesn't have is exported with its id masked.
 
     Nothing says whether that id was derived from an MCP server's URL, so the session span and the `chat` span withhold
-    it, as the classic run span does. An id of the session's own capability, and a class-name id, which is never a URL,
-    are kept.
+    it, as the classic run span does. An id of the session's own capability is kept. A class-name id is never a URL but
+    may be the user's own name, so without content it's withheld too.
     """
     settings, exporter = _settings(include_content=False)
     history: list[ModelMessage] = [
@@ -535,8 +535,8 @@ async def test_seeded_state_from_a_capability_the_session_lacks_is_masked() -> N
     }
     assert exported == snapshot(
         {
-            'chat gpt-realtime': ['[REDACTED]', 'kept', ':_status'],
-            'invoke_agent agent': ['[REDACTED]', 'kept', ':_status'],
+            'chat gpt-realtime': ['[REDACTED]', 'kept', '[REDACTED]'],
+            'invoke_agent agent': ['[REDACTED]', 'kept', '[REDACTED]'],
         }
     )
 

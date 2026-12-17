@@ -310,7 +310,10 @@ class SessionInstrumentation:
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
         )
-        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_state_capability_ids(messages, capability_ids)
+        include_content = self.settings is not None and self.settings.include_content
+        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_state_capability_ids(
+            messages, capability_ids, include_content=include_content
+        )
 
     def end_chat_span(
         self,

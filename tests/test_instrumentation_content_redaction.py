@@ -1422,7 +1422,8 @@ async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_mas
     """A statement in history from a capability the run doesn't have is exported with its id masked.
 
     Nothing says whether that id was derived from an MCP server's URL, so the run span withholds it. An id the run's
-    own capabilities state under, and a class-name id, which is never a URL, are kept. A `chat` span records the
+    own capabilities state under is kept. A framework-assigned id, built from a class name, is never a URL but may be
+    the user's own name, so without content it's withheld too, as a run's other framework-assigned ids are. A `chat` span records the
     messages the model was sent, where statements are rendered as text, so no id reaches it.
     """
 
@@ -1472,12 +1473,30 @@ async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_mas
             ('[REDACTED]', 'baseline'),
             ('[REDACTED]', 'baseline'),
             ('kept', 'baseline'),
-            (':_status', 'baseline'),
+            ('[REDACTED]', 'baseline'),
             ('[REDACTED]', 'withdrawal'),
             ('[REDACTED]', 'withdrawal'),
-            (':_status', 'withdrawal'),
+            ('[REDACTED]', 'withdrawal'),
         ]
     )
+
+    # With content, the framework-assigned id is recorded; the unowned ones are still withheld.
+    settings, exporter = redacted_setup(include_content=True)
+    agent = Agent(TestModel(), capabilities=[_Status(id='kept'), Instrumentation(settings=settings)])
+    await agent.run('again', message_history=history)
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    exported_ids = {
+        part['capability_id']
+        for message in json.loads(str(agent_span.attributes['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if 'capability_kind' in part
+    }
+    assert exported_ids == {'[REDACTED]', 'kept', ':_status'}
 
 
 @pytest.mark.parametrize('include_content', [True, False])
