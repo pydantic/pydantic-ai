@@ -927,15 +927,30 @@ class UnitCapabilityState(CapabilityStateValues):
     its own nouns. `tool_access='copy'` state is read from `snapshot`, the serialized values when the unit was
     dispatched: each execution of the unit's body works on its own copies, and what it changes is recorded in the
     unit's result, which the container writes back. A unit whose result doesn't carry side effects refuses it too.
+
+    With `run_values`, the run's own values, `tool_access='refuse'` state is read and changed there instead: that is
+    the state the hooks of a tool call the unit makes through the run's tool manager see, as they did when such state
+    lived on the capability instance. Their change isn't recorded in the unit's result, so a replay that returns it
+    without running the unit doesn't make it again.
     """
 
-    def __init__(self, snapshot: Mapping[str, Any], unit_noun: str, container_noun: str):
+    def __init__(
+        self,
+        snapshot: Mapping[str, Any],
+        unit_noun: str,
+        container_noun: str,
+        *,
+        run_values: CapabilityStateValues | None = None,
+    ):
         super().__init__()
         self._unit_snapshot = snapshot
         self._unit_noun = unit_noun
         self._container_noun = container_noun
+        self.run_values = run_values
 
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        if state.tool_access == 'refuse' and self.run_values is not None:
+            return self.run_values.get(capability, state)
         return self._copies(state).get(capability, state)
 
     # Written to and snapshotted when the unit makes a tool call through the run's tool manager: the call writes its
@@ -968,17 +983,6 @@ class UnitCapabilityState(CapabilityStateValues):
         return copies
 
 
-def unit_capability_state(
-    store: CapabilityStateValues | None, *, unit_noun: str, container_noun: str
-) -> UnitCapabilityState:
-    """The capability state for code in a durable unit dispatched with `store`, the state of the run or of an outer unit.
-
-    A unit dispatched inside another unit starts from that unit's values as they are now, and records its own changes,
-    which the outer unit then takes into its own result.
-    """
-    return UnitCapabilityState({} if store is None else store.snapshot(), unit_noun, container_noun)
-
-
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
     """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
 
@@ -996,6 +1000,10 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     tool listing): their context gets the enqueue guard in `deserialize_run_context` instead (its
     `cancel` protection is structural: the live controller is never serialized).
     """
+    # The state of the run or, for a unit dispatched inside another unit, of that unit: the inner unit starts from the
+    # outer unit's values as they are now, and records its own changes, which the outer unit takes into its result.
+    store = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+    snapshot = {} if store is None else store.snapshot()
     guarded = replace(
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
@@ -1003,22 +1011,23 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
             compaction_request_not_supported_message(unit_noun, container_noun)
         ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
-        _run_state=unit_capability_state(
-            ctx._run_state,  # pyright: ignore[reportPrivateUsage]
-            unit_noun=unit_noun,
-            container_noun=container_noun,
-        ),
+        _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun),
     )
     if (tool_manager := ctx.tool_manager) is not None and tool_manager.ctx is not None:
         # A tool call the unit makes through the run's tool manager, as `SubAgents` does, runs on the unit's context,
         # so what it changes and enqueues is recorded in this unit's result rather than applied to the run directly,
-        # where a replay that returns this unit's recorded result without running it would lose it.
+        # where a replay that returns this unit's recorded result without running it would lose it. Its hooks, such
+        # as `ToolBudgets` counting the call, read and change `tool_access='refuse'` state on the run's values, as
+        # they did before such state existed: the unit is in the run's process, and the state is the hooks' own. A
+        # tool the call dispatches in a unit of its own is still refused that state. Both states work on the same
+        # copies of `tool_access='copy'` state: the unit's recording holds them (see `unit_state_copies`), not the state.
+        run_values = store.run_values if isinstance(store, UnitCapabilityState) else store
         unit_ctx = replace(
             tool_manager.ctx,
             pending_messages=guarded.pending_messages,
             _compaction_requests=guarded._compaction_requests,  # pyright: ignore[reportPrivateUsage]
             _cancellation=guarded._cancellation,  # pyright: ignore[reportPrivateUsage]
-            _run_state=guarded._run_state,  # pyright: ignore[reportPrivateUsage]
+            _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun, run_values=run_values),
         )
         guarded.tool_manager = replace(tool_manager, ctx=unit_ctx)
     return guarded

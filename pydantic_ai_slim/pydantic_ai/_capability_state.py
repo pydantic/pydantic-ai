@@ -51,9 +51,11 @@ CapabilityStateToolAccess: TypeAlias = Literal['refuse', 'copy']
 [`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
 
 Capability hooks run in the run's own code, which under durable execution is the durable container (a Temporal
-workflow, a DBOS workflow, a Prefect flow), and always read and change the run's value. Every engine rebuilds that
-value on recovery by running the container's code again, so state that only hooks touch works the same in either
-mode. The mode decides what code inside a durable unit, such as a tool, gets:
+workflow, a DBOS workflow, a Prefect flow), and read and change the run's value. Every engine rebuilds that value on
+recovery by running the container's code again, so state that only hooks touch works the same in either mode. The
+hooks of a tool call that a tool makes itself, through `ctx.tool_manager`, are the exception: see
+[`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. The mode decides what code inside a durable unit, such
+as a tool, gets:
 
 - `'refuse'`: reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError],
   because a change made there would be lost when the engine replays the unit's recorded result. Outside durable
@@ -105,6 +107,12 @@ class CapabilityState(Generic[StateT]):
     inside a durable unit raises instead. Either way, a durable unit that isn't a tool call or a capability durable
     operation, such as a model request's, where an `event_stream_handler` runs, can't read the state: its result
     doesn't carry changes back.
+
+    A tool call that a tool makes itself, through `ctx.tool_manager`, runs inside the outer call: its hooks read and
+    change `tool_access='copy'` state on the outer call's copy. When the outer call runs in a durable unit in the run's
+    own process, such as a DBOS step or a Prefect task, they read and change `tool_access='refuse'` state on the run's
+    value, and that change isn't recorded in the unit's result: a replay that returns the result without running the
+    unit doesn't make it again.
 
     With `tool_access='copy'`, a change conflicts when a tool call or durable unit changes a state that something
     else changed after the call started: another call running at the same time, or a hook. The call started from
@@ -198,7 +206,7 @@ class CapabilityState(Generic[StateT]):
         The items of each set are sorted, so the same value dumps the same in every process.
         """
         assert self._adapter is not None, "only `tool_access='copy'` state is serialized"
-        return _sorted_sets(self._adapter.dump_python(value, mode='json'), self._adapter.dump_python(value))
+        return _sorted_sets(self._adapter.dump_python(value, mode='json'), value)
 
     def _load(self, data: Any) -> StateT:
         """A new value from what `_dump` returned."""
@@ -241,30 +249,40 @@ def _copy_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
         ) from error
 
 
-def _sorted_sets(data: Any, shape: Any) -> Any:
-    """`data`, a value dumped in JSON mode, with the items of each set sorted.
+def _sorted_sets(data: Any, value: Any) -> Any:
+    """`data`, `value` dumped in JSON mode, with the items of each set sorted.
 
     Pydantic dumps a `set` or `frozenset` in iteration order, which for strings depends on `PYTHONHASHSEED`, so the same
     value would dump differently in another process, and a Prefect cache key holding it would differ between a run and
-    its retry on another worker. `shape` is the same value dumped in Python mode, where sets stay sets, so it tells
-    which lists in `data` hold one. Both dumps list a dict's items, and a dataclass's or model's fields, in the same
-    order. The items of a set nested in another set aren't sorted: they can't be matched to their Python-mode dumps.
+    its retry on another worker. Walking `value` alongside its dump tells which lists in `data` hold a set: a mapping's
+    items and a dataclass's or model's fields are dumped under their keys and names. The items of a set nested in
+    another set, under a key that isn't a string, or in a field dumped under an alias, aren't sorted: they can't be
+    matched to the value they came from.
     """
-    if isinstance(shape, set | frozenset) and is_list(data):
+    if _is_set(value) and is_list(data):
         return sorted(data, key=partial(json.dumps, sort_keys=True))
-    # A Python-mode dict can have keys of other types, but only its values are read.
-    if is_str_dict(shape) and is_str_dict(data) and len(shape) == len(data):
-        return {
-            key: _sorted_sets(item, item_shape)
-            for (key, item), item_shape in zip(data.items(), shape.values(), strict=True)
-        }
-    if _is_list_or_tuple(shape) and is_list(data) and len(shape) == len(data):
-        return [_sorted_sets(item, item_shape) for item, item_shape in zip(data, shape, strict=True)]
+    if is_str_dict(data):
+        if _is_mapping(value):
+            return {key: _sorted_sets(item, value.get(key)) for key, item in data.items()}
+        # A dataclass or model, whose fields are dumped under their names.
+        return {key: _sorted_sets(item, getattr(value, key, None)) for key, item in data.items()}
+    if _is_list_or_tuple(value) and is_list(data) and len(value) == len(data):
+        return [_sorted_sets(item, item_value) for item, item_value in zip(data, value, strict=True)]
     return data
 
 
+def _is_set(value: Any) -> TypeGuard[set[Any] | frozenset[Any]]:
+    """Whether `value` is a set, which Pydantic dumps to a list in iteration order."""
+    return isinstance(value, set | frozenset)
+
+
+def _is_mapping(value: Any) -> TypeGuard[Mapping[Any, Any]]:
+    """Whether `value` is a mapping, whose items are dumped under their keys."""
+    return isinstance(value, Mapping)
+
+
 def _is_list_or_tuple(value: Any) -> TypeGuard[list[Any] | tuple[Any, ...]]:
-    """Whether a Python-mode dump is a list or a tuple, which dump to a list in JSON mode."""
+    """Whether `value` is a list or a tuple, which dump to a list in JSON mode."""
     return isinstance(value, list | tuple)
 
 
@@ -451,8 +469,12 @@ class CapabilityStateValues:
             self._set(self._owner(capability, state), state, value)
 
     def snapshot(self) -> dict[str, Any]:
-        """The serialized `tool_access='copy'` values by `state_key`, for a durable unit to start from."""
-        if (scope := self._open_scope()) is not None:
+        """The serialized `tool_access='copy'` values by `state_key`, for a durable unit or tool call to start from.
+
+        Code that outlives the tool call it started in, such as a task the tool didn't await, gets the run's values:
+        the call has written its copies back, so the run's values hold its changes.
+        """
+        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self and not scope.closed:
             return scope.copies.view()
         return self._snapshot()
 

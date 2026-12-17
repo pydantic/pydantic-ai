@@ -130,6 +130,7 @@ def _make_ctx(
         # The run's capability state, which the hook keeps its spill names in. Private until a hand-built
         # `RunContext` has a public state store: https://github.com/pydantic/pydantic-ai/issues/18472.
         _run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues)
+        instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
@@ -138,6 +139,15 @@ def _make_ctx(
     if model is not None:
         ctx.model = model
     return ctx
+
+
+class _UntracedInstrumentation:
+    """`ctx.instrumentation` of an untraced run: no tool call span records, so the capability records nothing."""
+
+    _is_recording_tool_call = False
+
+    def annotate_tool_call(self, attributes: object, *, content: object = None) -> None:
+        """Nothing to annotate without a recording span."""
 
 
 def _fixed_model(text: str) -> FunctionModel:

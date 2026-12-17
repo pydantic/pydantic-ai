@@ -18,6 +18,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     validate_instruction_id_segment,
 )
+from pydantic_ai._request_settings import merge_request_settings
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
@@ -101,6 +102,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.id is not None:
             validate_instruction_id_segment(self.id, kind='Capability id')
+        # The children as configured, before flattening merged nested containers in. Flattening loses a
+        # `CombinedCapability` subclass the user configured as one, like Harness `Coder`, so the agent run span reads
+        # this to record it. Set once and carried unchanged by `_rebound`: the span maps each configured child to what
+        # binding and `for_run` replaced it with (see `_resolutions`), so nothing is rebuilt on the run path.
+        # An attribute rather than a dataclass field: engines that walk a task's inputs, like Prefect, descend into
+        # dataclass fields, and these configured instances never ran the hooks that set their per-run state.
+        self._configured: Sequence[AbstractCapability[AgentDepsT]] = list(self.capabilities)
         instruction_sources: list[AbstractCapability[AgentDepsT]] = []
         for capability in self.capabilities:
             if (
@@ -376,7 +384,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         is set on every child as well as on the container.
         """
         lowered = super().with_authority(authority)
-        return lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        children = [child.with_authority(authority) for child in self.capabilities]
+        result = lowered._rebound(children)
+        result._configured = _configured_view(self._configured, dict(zip(map(id, self.capabilities), children)))
+        return result
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> CombinedCapability[AgentDepsT]:
         new_caps = [capability._keep_authority(capability.for_agent(agent)) for capability in self.capabilities]
@@ -554,6 +565,19 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if (model := await capability.resolve_model_id(ctx, model_id=model_id)) is not None:
                 return model
         return None
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        settings: ModelSettings | None = None
+        for capability in self._dispatch:
+            if capability.defer_loading is True:
+                continue
+            settings = merge_request_settings(settings, await capability.resolve_model_settings(ctx, model=model))
+        return settings
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         toolsets: list[AbstractToolset[AgentDepsT]] = []
@@ -1334,6 +1358,25 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return accumulated if any_handled else None
 
 
+def _configured_view(
+    configured: Sequence[AbstractCapability[AgentDepsT]],
+    replaced: Mapping[int, AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`configured` with each flattened child swapped for its replacement in `replaced`, nested containers included.
+
+    A nested container's copy holds the replacements as its configured children, for the agent run span to read.
+    """
+    view: list[AbstractCapability[AgentDepsT]] = []
+    for capability in configured:
+        if isinstance(capability, CombinedCapability) and id(capability) not in replaced:
+            copied = replace_no_init(capability)
+            copied._configured = _configured_view(capability._configured, replaced)  # pyright: ignore[reportPrivateUsage]
+            view.append(copied)
+        else:
+            view.append(replaced.get(id(capability), capability))
+    return view
+
+
 def _take_decision(
     capability: AbstractCapability[AgentDepsT],
     pending: dict[int, list[AbstractCapability[AgentDepsT] | None]],
@@ -1598,7 +1641,8 @@ async def _deactivate_in_order(
 ) -> list[Exception]:
     """Deactivate `capabilities` in the order given, dropping each from the run's activation record first.
 
-    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped.
+    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped. The error a
+    durable engine suspends the run with is raised at once, unwrapped, as `suspends_run` says.
     """
     errors: list[Exception] = []
     for capability in list(capabilities):
@@ -1608,6 +1652,8 @@ async def _deactivate_in_order(
         try:
             await capability.on_deactivate(_ctx_for_cap(capability, ctx))
         except Exception as error:
+            if suspends_run(ctx, error):
+                raise
             errors.append(error)
         finally:
             # After `on_deactivate`, which can still read it to release what the activation held.
@@ -1618,7 +1664,9 @@ async def _deactivate_in_order(
 def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> None:
     """Drop the `'activation'`-scoped `CapabilityState` of `capability`, and of the capabilities it wraps."""
     run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
-    assert run_state is not None, 'capabilities are only activated during a run, which holds their state'
+    if run_state is None:
+        # A context built outside a run, such as in a hook's unit test, holds no state to drop.
+        return
     run_state.drop(capability, 'activation')
     # A wrapper's hooks run the wrapped capability's own methods, which read its state, not the wrapper's.
     while isinstance(capability, WrapperCapability):
