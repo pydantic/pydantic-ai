@@ -46,6 +46,7 @@ from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserE
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.models import (
     ModelRequestContext,
+    ModelRequestParameters,
     _has_instruction_state,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
 )
@@ -311,6 +312,12 @@ async def test_native_compaction_sends_the_history_as_prepare_messages_renders_i
         ModelRequest(parts=[UserPromptPart('My name is Bob.', timestamp=TIMESTAMP), delta], timestamp=TIMESTAMP),
         ModelResponse(parts=[TextPart('Hi Bob!')], timestamp=TIMESTAMP),
     ]
+    # Sent as stored, the model rejects it, as the adapters do.
+    unrendered = ModelRequestContext(
+        model=model, messages=stored, model_settings=None, model_request_parameters=ModelRequestParameters()
+    )
+    with pytest.raises(UserError):
+        await model.compact_messages(unrendered)
     agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
     result = await agent.run('What is my name?', message_history=stored)
 
