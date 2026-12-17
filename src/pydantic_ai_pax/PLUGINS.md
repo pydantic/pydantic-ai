@@ -2324,12 +2324,12 @@ from a clone deletes the clone, unless a branch, tag, stash or detached `HEAD` t
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
-(`~/.local/state/...` by default), readable by you alone, holding `workspace.json`: kind,
+(`~/.local/state/...` by default), readable by your account alone, holding `workspace.json`: kind,
 repository, ref, branch, folder, creation time, teardown, and `conversation`, the saved session the
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
-directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+directly inside the folder it was made in, and only when `git worktree list` shows that folder as a
+linked worktree, through `git worktree remove`. A `create` whose record fails to save, or is cancelled, removes its
 checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
@@ -2402,7 +2402,11 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
 orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace;
 the model is told to ask that way. Its questions show only in the orchestrator chat and only you
-answer them there, never the terminal, so the model cannot give the answer itself.
+answer them there, never the terminal. An answer saved in the chat file from an earlier turn
+counts for nothing.
+A workspace's session can write the saved chat file and the
+registry like any file of yours, so outside `/permissions full` a session's write to either asks you
+first, and under `full` it does not.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
@@ -2420,8 +2424,8 @@ you. It still sends the session prompts and reads its output, which can steer th
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
 
-**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by you
-alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
+**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by your
+account alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than

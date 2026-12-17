@@ -304,7 +304,7 @@ Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflo
 ## Running under other durable engines
 
 Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
-[workflow of its own](../durable_execution/dbos.md#parallel-tool-execution), so concurrent calls' steps
+[workflow of its own](dbos.md#parallel-tool-execution), so concurrent calls' steps
 recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
 after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
 DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the

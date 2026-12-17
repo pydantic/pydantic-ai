@@ -6,8 +6,7 @@ agent in a task on a real Absurd schema (`ABSURD_TEST_DATABASE_URL`, as in `test
 fails once the agent has finished, so Absurd retries it, the way it retries a task whose worker crashed. Recovering the
 run lets that retry run, from all of the stored checkpoints or only the first few of them, so the steps after the cut run
 live. `pydantic_ai_harness.absurd._conformance` declares the cells that aren't `supported`.
-`tests/harness/test_durable_tool_io.py` runs the same suite under DBOS, `tests/harness/test_durable_prefect.py` under
-Prefect, and `tests/harness/test_durable_aws_lambda.py` under AWS Lambda.
+`tests/harness/_durable_cases.py` lists the same suite under the other engines.
 """
 
 from __future__ import annotations
