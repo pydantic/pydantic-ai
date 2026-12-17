@@ -200,6 +200,9 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
 _NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_authority'
 """The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
 
+_NESTED_AUTHORITY_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_nested_file_authority'
+"""The AWS Lambda step that records the same patch."""
+
 
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
@@ -1054,7 +1057,9 @@ CASES: dict[str, CapabilityCase] = {
             ),
             aws_lambda=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
-                *('capability__workspace.call',) * 9,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1292,9 +1297,11 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 10,
             ),
             aws_lambda=(
-                *('capability__workspace.call',) * 16,
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 10,
             ),
         ),
     ),
