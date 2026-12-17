@@ -54,6 +54,7 @@ from .messages import (
     TextContent,
     UnknownCapabilityPart,
     UserPromptPart,
+    _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
@@ -177,7 +178,7 @@ def capability_statements(
 
     A value may be a `StatePart`, which gives its key its own source and class: its authority is the lower of its
     source's and the capability's, so a key can be stated with less authority than the capability, never more. It may
-    leave out its `key`, which is the one it's returned under.
+    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's.
     """
     statements: list[StateStatement] = []
     for key, value in state.items():
@@ -193,7 +194,9 @@ def capability_statements(
             StateStatement(
                 key=key,
                 content=statement_content(value),
-                authority=authority if template is None else _lower_authority(template.source.authority, authority),
+                authority=authority
+                if template is None or _is_unsourced(template)
+                else _lower_authority(template.source.authority, authority),
                 capability_id=capability_id,
                 on_change=on_change if template is None else template.on_change,
                 template=template,
@@ -647,7 +650,7 @@ def _statement_part(statement: StateStatement) -> StatePart:
     """
     template = statement.template
     source = _state_source(statement.authority, statement.capability_id)
-    if template is not None and template.source.authority == statement.authority:
+    if template is not None and not _is_unsourced(template) and template.source.authority == statement.authority:
         source = template.source
     if template is None:
         part = StatePart(

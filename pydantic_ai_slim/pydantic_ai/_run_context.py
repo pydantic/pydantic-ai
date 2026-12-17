@@ -1497,6 +1497,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             priority=priority,
             placement=placement,
             _tool_call=None if self.tool_call_id is None else (self.tool_call_id, self.run_step),
+            _stated=self._caller()[0] is not None,
         )
         if pending is None:
             return None
@@ -1569,11 +1570,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 stacklevel=stacklevel + 1,
             )
 
-    def _stamp_as_caller(self, pending: PendingMessage) -> tuple[str | None, str | None]:
-        """Stamp a built message with the calling capability, held to its authority.
-
-        Returns the capability's id, and what it built by hand that the stamping converted, if anything.
-        """
+    def _caller(self) -> tuple[str | None, AbstractCapability[Any] | None]:
+        """The id of the capability content enqueued from this context is attributed to, or `None`, and that capability."""
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
         if owner is None:
@@ -1587,6 +1585,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still
             # held to its authority, and named by its class.
             capability_id = type(owner).__name__
+        return capability_id, owner
+
+    def _stamp_as_caller(self, pending: PendingMessage) -> tuple[str | None, str | None]:
+        """Stamp a built message with the calling capability, held to its authority.
+
+        Returns the capability's id, and what it built by hand that the stamping converted, if anything.
+        """
+        capability_id, owner = self._caller()
         # Read before stamping, which converts what a capability below operator authority built by hand.
         hand_built = None if capability_id is None else hand_built_capability_speech(pending.messages)
         if capability_id is not None:

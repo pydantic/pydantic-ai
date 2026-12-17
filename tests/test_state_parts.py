@@ -1389,7 +1389,7 @@ async def test_state_lowered_below_operator_never_reaches_the_system_voice():
 
 
 @dataclass(kw_only=True)
-class CartPart(StatePart, namespace='shop', tag='cart_state', note="The accompanying {frame} is the shopper's cart."):
+class CartPart(StatePart, namespace='shop', tag='cart_state', description="The shopper's cart."):
     """A kind of state with its own frame tag and note."""
 
 
@@ -1498,6 +1498,97 @@ async def test_a_statement_loaded_before_its_kind_was_imported_is_followed_by_th
     assert getattr(records(project_state(history))[-1], 'form') == 'full'
 
 
+async def test_a_state_part_a_capability_states_may_leave_out_its_source():
+    class Step(StatePart, namespace='shop', name='step'):
+        """The step of the checkout."""
+
+    @dataclass
+    class Checkout(AbstractCapability[Any]):
+        authority = 'user'
+
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'step': Step(content='payment'), 'plain': StatePart(content='kept')}
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='enqueued', content='from a hook'))
+            return request_context
+
+    received = Received()
+    agent = Agent(recording_model(received), capabilities=[Checkout(id='checkout')])
+
+    @agent.state(authority='none')
+    def weather() -> StatePart:
+        return StatePart(content='clear')
+
+    result = await agent.run('Hi')
+    # Each takes the authority of the capability that states it.
+    assert {part.key: part.source for part in records(result.all_messages())} == {
+        'step': CapabilitySource('checkout', authority='user'),
+        'plain': CapabilitySource('checkout', authority='user'),
+        'enqueued': CapabilitySource('checkout', authority='user'),
+        'weather': CapabilitySource(':state:weather', authority='none'),
+    }
+
+    # Code that isn't a capability's has no authority to lend it, so it has to say where the value came from.
+    def learn(ctx: RunContext[Any]) -> str:
+        ctx.enqueue(StatePart(key='learned', content='a fact'))
+        return 'ok'  # pragma: no cover
+
+    with pytest.raises(UserError, match=r"The enqueued `StatePart` for 'learned' has no `source`"):
+        await Agent(recording_model(Received(), [ModelResponse(parts=[ToolCallPart('learn', {})])]), tools=[learn]).run(
+            'Hi'
+        )
+
+
+async def test_a_description_says_what_the_state_is():
+    received = Received()
+    agent = Agent(recording_model(received), deps_type=Deps)
+
+    @agent.state(authority='user', description="The items in the user's cart.")
+    def cart(ctx: RunContext[Deps]) -> list[str]:
+        return ctx.deps.state
+
+    @agent.state(authority='operator', description='What the user is doing.')
+    def mode() -> str:
+        return 'Shopping.'
+
+    await agent.run('Hi', deps=Deps(['milk']))
+    assert received.texts(0)[2:] == snapshot(
+        [
+            """\
+<state key="cart">
+The items in the user's cart.
+["milk"]
+</state>\
+""",
+            """\
+<pyai:context id="state:mode">
+What the user is doing.
+Shopping.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+        ]
+    )
+
+    # A kind's description is written into its note; its tag defaults to its name.
+    class CheckoutStep(StatePart, namespace='shop', description='The step of the checkout the user is on.'):
+        pass
+
+    part = CheckoutStep(key='step', content='payment', source=UserSource())
+    assert part.rendering.tag == 'checkout_step'
+    assert part.rendering.note == (
+        'The step of the checkout the user is on. The accompanying {frame} is its latest value, which replaces any '
+        'earlier one.'
+    )
+    with pytest.raises(TypeError, match='pass `description=`'):
+
+        class Noted(StatePart, namespace='shop', note='The accompanying {frame} is a note.'):  # pyright: ignore[reportUnusedClass]
+            pass
+
+
 async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
     """Resuming a turn a provider suspended sends nothing new, so no state is recorded for it.
 
@@ -1566,7 +1657,8 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     deps = Deps(CartPart(key='cart', content=StructuredContent(value=cart()), source=UserSource()))
     first = await agent.run('One', deps=deps)
     assert received.texts(0)[1].startswith(
-        'The accompanying <cart_state key="cart"> is the shopper\'s cart. It\'s from the user'
+        'The shopper\'s cart. The accompanying <cart_state key="cart"> is its latest value, which replaces any earlier '
+        "one. It's from the user"
     )
     assert received.texts(0)[2].startswith('<cart_state key="cart">{"items"')
     assert [part.kind for part in records(first.all_messages())] == ['shop.cart']
@@ -1767,8 +1859,8 @@ async def test_a_kind_this_process_has_not_imported_is_sent_as_the_kind_itself_w
 
     unknown = await sent(loaded)
     assert [text for text in unknown if '<cart_state' in text] == [
-        'The accompanying <cart_state key="cart"> is the shopper\'s cart. It\'s from the user: the application attached '
-        "it on the user's behalf, and the user didn't type it now.",
+        'The shopper\'s cart. The accompanying <cart_state key="cart"> is its latest value, which replaces any earlier '
+        "one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
         '<cart_state key="cart">new</cart_state>',
     ]
     assert unknown == await sent(history)
@@ -1796,7 +1888,7 @@ async def test_a_withdrawal_of_a_kind_this_process_has_not_imported_loads_and_is
             'rendering': {
                 'voice': 'data',
                 'tag': 'cart_state',
-                'note': "The accompanying {frame} is the shopper's cart.",
+                'note': "The shopper's cart. The accompanying {frame} is its latest value, which replaces any earlier one.",
                 'attributes': [],
             },
             'kind': 'shop.cart',

@@ -5902,7 +5902,10 @@ class CapabilityPart:
                 f'Duplicate capability part kind {part_kind!r}: already registered by {existing.__qualname__}. '
                 f'Pass an explicit `name`.'
             )
-        if not recreated and (shadowed := _shadowed_envelope_fields(cls, _CAPABILITY_PART_ENVELOPE_FIELDS)):
+        # `StatePart` gives `source` a default, as a statement a capability makes takes the capability's.
+        own_state_part = cls.__module__ == __name__ and cls.__qualname__ == 'StatePart'
+        envelope = _CAPABILITY_PART_ENVELOPE_FIELDS - ({'source'} if own_state_part else set())
+        if not recreated and (shadowed := _shadowed_envelope_fields(cls, envelope)):
             raise UserError(
                 f'Capability part {cls.__qualname__} declares field(s) reserved for the part envelope: {shadowed}.'
             )
@@ -6239,6 +6242,17 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     """
 
 
+_UNSOURCED: Final = CapabilitySource('', authority='none')
+"""The `source` of a [`StatePart`][pydantic_ai.messages.StatePart] built without one, which takes the authority of the
+capability that states it when it's recorded or enqueued. No capability has an empty id, and the authority is the
+lowest, should one ever be stored."""
+
+
+def _is_unsourced(part: StatePart) -> bool:
+    """Whether `part` was built without a `source`, to take its stater's."""
+    return part.source == _UNSOURCED
+
+
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
@@ -6288,14 +6302,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     channel behind a note saying where it came from, never in the application's voice. Either way it's its own part
     after the user's text in the request it's recorded in.
 
-    Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-    (`namespace`, required as `pydantic_ai` is the framework's own, `name`, `tag` and `note`, but not `attributes`: the
-    frame carries the `key` alone), for a kind of state with its own frame tag and note. It can't add fields: a statement is recorded and compared by its `content`
-    alone, so a change to another field would never be recorded. So it needs no `@dataclass` decorator: the subclass is
-    made a dataclass for you, and one it's given anyway builds the same class. Statements are tracked per kind and key, so two kinds can use the
-    same key, and the recording, changes, withdrawal and restatement work for every kind the same way. A subclass's
-    `note` is written in the application's voice and names its frame with `{frame}`, as a data part's does; it's sent
-    with a full statement, and the framework's wording describes a change or a withdrawal.
+    Subclass it for a kind of state you read back by class, or one with its own change format
+    ([`render_change`][pydantic_ai.messages.StatePart.render_change]), with the class arguments `namespace` (required,
+    as `pydantic_ai` is the framework's own), `name` (defaults to the class name in snake case, and is also the tag the
+    value is framed in unless `tag` says otherwise) and `description`, what the value is, which the framework writes into
+    the note sent with a full statement below `'operator'`. It can't add fields: a statement is recorded and compared by
+    its `content` alone, so a change to another field would never be recorded. So it needs no `@dataclass` decorator:
+    the subclass is made a dataclass for you, and one it's given anyway builds the same class. Statements are tracked per
+    kind and key, so two kinds can use the same key, and the recording, changes, withdrawal and restatement work for
+    every kind the same way.
     """
 
     def __init_subclass__(
@@ -6304,11 +6319,17 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         namespace: str | None = None,
         name: str | None = None,
         tag: str | None = None,
+        description: str | None = None,
         note: str | None = None,
         attributes: Sequence[str] | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
+        if note is not None:
+            raise TypeError(
+                f'`StatePart` subclass {cls.__qualname__} declares a `note`: pass `description=`, what the value is, '
+                "such as `description='The step of the checkout the user is on.'`, and the framework writes the note."
+            )
         if attributes is not None:
             raise TypeError(
                 f'`StatePart` subclass {cls.__qualname__} declares `attributes`, which a statement of state has no '
@@ -6325,6 +6346,11 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
                     f"the framework's own kinds, e.g. `class {cls.__name__}(StatePart, namespace='my_capability', "
                     f"tag='my_state')`."
                 )
+        if _register and tag is None and cls.__dict__.get('_registered_kind') is None:
+            # Framed in a tag of its own name, so a kind reads as itself rather than as the framework's `state`.
+            tag = _capability_part_kind(cls, namespace, name).rsplit('.', 1)[-1]
+        if description is not None:
+            note = f'{description} The accompanying {_FRAME_PLACEHOLDER} is its latest value, which replaces any earlier one.'
         super().__init_subclass__(namespace=namespace, name=name, tag=tag, note=note, _register=_register, **kwargs)
         if _register and '__dataclass_fields__' not in cls.__dict__:
             _make_state_dataclass(cls)
@@ -6336,6 +6362,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     `_.:/-`.
     Required, except on a part returned as a value from
     [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], which takes the key it's returned under.
+    """
+
+    source: CapabilityPartSource = field(default_factory=lambda: _UNSOURCED)
+    """Where the value came from, which gives the statement its [`Authority`][pydantic_ai.messages.Authority].
+
+    Leave it out on a part a capability states, returned from a state function or
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] or enqueued from its hook or tool: it takes
+    the capability's authority. Set it to state a value with less, such as `UserSource()` for what the user
+    controls. Code that isn't a capability's, such as a plain agent tool, has to set it to enqueue the part.
     """
 
     base_hash: str | None = None
@@ -6379,6 +6414,10 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     """
 
     def __post_init__(self) -> None:
+        content = self.content
+        if _is_unsourced(self) and isinstance(content, OperatorText) and content._source is not None:  # pyright: ignore[reportPrivateUsage]
+            # Text read from a workspace never has more authority than the workspace, whoever states it.
+            self.source = content._source  # pyright: ignore[reportPrivateUsage]
         super().__post_init__()
         # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
         if self.key and not _STATE_KEY.fullmatch(self.key):
