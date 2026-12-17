@@ -371,8 +371,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
     - Merging consecutive requests in the history doesn't change it, as only responses are counted.
     - A [compaction](../capabilities/compaction.md) records in the compacted history how many requests it replaced,
       so the count carries on past it. A response that holds only a compaction, like the one a provider's compaction
-      call returns, stands in for the history it replaced, so it isn't counted. History that's rewritten another way, by a history processor, a capability's
-      hook or by hand, is counted as it is: dropping responses from it makes the count go back.
+      call returns, stands in for the history it replaced, so it isn't counted. History that's rewritten another
+      way, by a history processor, a capability's hook or by hand, is counted as it is: dropping responses from it
+      makes the count go back.
     - A fork or rewind continues from the point the history was cut at.
     - It's 0 during a realtime session.
     """
