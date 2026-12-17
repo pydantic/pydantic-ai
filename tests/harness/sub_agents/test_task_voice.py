@@ -732,7 +732,9 @@ class TestSubAgentsTaskAuthorityUser:
 
         slow = Agent(scripted(call('pause'), after_pause), tools=[gate.pause])
 
-        def steer(messages: list[ModelMessage]) -> ModelResponse:
+        async def steer(messages: list[ModelMessage]) -> ModelResponse:
+            # Steer while the child is paused, so the message arrives with the paused tool's return.
+            await gate.entered.wait()
             return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Hurry.')
 
         def release(messages: list[ModelMessage]) -> ModelResponse:
