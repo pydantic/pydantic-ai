@@ -478,18 +478,17 @@ def _id_changed_past_approval(ctx: RunContext[Any], capability_id: str) -> str |
 
 
 def _named_capability_id(ctx: RunContext[Any]) -> str | None:
-    """The capability id the call being executed names in the response being executed, the last one in history.
+    """The capability id the call being executed names, searching the newest response in history first.
 
     Matched by name and call id, not by `LoadCapabilityCallPart`: a response a hook supplied or rewrote, or a call
     restored from history, can hold the call as a plain `ToolCallPart`.
     """
-    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    if response is None:
-        return None
     return next(
         (
             part.args_as_dict().get('id')
-            for part in response.parts
+            for message in reversed(ctx.messages)
+            if isinstance(message, ModelResponse)
+            for part in message.parts
             if isinstance(part, ToolCallPart)
             and part.tool_name == LOAD_CAPABILITY_TOOL_NAME
             and part.tool_call_id == ctx.tool_call_id
