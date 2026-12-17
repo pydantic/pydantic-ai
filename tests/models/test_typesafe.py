@@ -2719,9 +2719,9 @@ This is what I bought at the market.
 async def test_images_are_sent_as_assets_with_the_opt_in_header(allow_model_requests: None):
     """Each image goes as an asset under the label the state gives it, on a request that opts in to images.
 
-    A user's own spelling of the opt-in header is kept rather than sent twice, and a text-only request neither
-    opts in nor turns multipart. Not a recording: `test_image_input` shows the API accepts such a request, and this
-    pins how several images and a user's headers are sent without recording more images.
+    A caller's own spelling or value of the opt-in header is replaced by one `true`, not sent twice, and a text-only
+    request neither opts in nor turns multipart. Not a recording: `test_image_input` shows the API accepts such a
+    request, and this pins how several images and a user's headers are sent without recording more images.
     """
     seen: list[httpx2.Request] = []
 
@@ -2737,7 +2737,7 @@ async def test_images_are_sent_as_assets_with_the_opt_in_header(allow_model_requ
     await agent.run(
         ['Is this the same one?', BinaryContent(b'second', media_type='image/jpeg')],
         message_history=history,
-        model_settings={'extra_headers': {'typesafe-danger-zone-images': 'true', 'X-Trace': 'abc'}},
+        model_settings={'extra_headers': {'typesafe-danger-zone-images': 'false', 'X-Trace': 'abc'}},
     )
     await agent.run('Is a cat a mammal?')
 

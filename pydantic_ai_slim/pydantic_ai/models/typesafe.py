@@ -229,8 +229,9 @@ class TypeSafeModel(DecisionModel[AsyncTypeSafeClient]):
         max_retries = model_settings.get('max_retries')
         extra_headers = httpx2.Headers(model_settings.get('extra_headers'))
         if request.images:
-            # TypeSafe refuses a request with an image unless it opts in to the still-experimental image input.
-            extra_headers.setdefault('TypeSafe-Danger-Zone-Images', 'true')
+            # TypeSafe refuses a request with an image unless it opts in to the still-experimental image input, so a
+            # caller's own value for this header is replaced rather than kept.
+            extra_headers['TypeSafe-Danger-Zone-Images'] = 'true'
         try:
             questions = {name: _to_typesafe_question(question) for name, question in request.questions.items()}
             # The SDK's recursive JSON type aliases read as partially unknown.
