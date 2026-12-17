@@ -838,6 +838,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             deferred_state_store=self._deferred_state_store,
             _record_delegation=self._delegate,
             _charged_by_capability=True,
+            _plain_delegation_gated=not self._records_every(),
         )
 
     def _records_every(self) -> bool:

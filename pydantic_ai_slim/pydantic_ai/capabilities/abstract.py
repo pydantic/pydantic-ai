@@ -394,8 +394,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Internal, in-tree only. The agent asks it before `for_run` to decide which declared patches to ask the engine,
         and a capability may ask it again in its own `for_run`, so both calls must give the same answer: the first
-        ask for a patch has to come at the same point on every execution. Base it on configuration, not on state
-        that changes during the run, like the configuration and what `ctx.durability` says the engine does.
+        ask for a patch has to come at the same point on every execution. Base it on what stays fixed for the run,
+        like the configuration and what `ctx.durability` says the engine does, not on state that changes during it.
         """
         return True
 
