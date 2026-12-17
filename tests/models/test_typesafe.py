@@ -145,12 +145,6 @@ def typesafe_model(typesafe_api_key: str, request_capture: RequestCapture) -> Ty
     return TypeSafeModel('jev-latest', provider=TypeSafeProvider(typesafe_client=client))
 
 
-@pytest.fixture
-def jev_1_16(typesafe_model: TypeSafeModel) -> TypeSafeModel:
-    """Jev 1.16 on the recording client."""
-    return TypeSafeModel('jev-1.16.0', provider=TypeSafeProvider(typesafe_client=typesafe_model.client))
-
-
 def mock_model(handler: Callable[[httpx2.Request], httpx2.Response]) -> TypeSafeModel:
     """A model whose HTTP goes to `handler`, with the SDK's own retries and request compression off."""
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
