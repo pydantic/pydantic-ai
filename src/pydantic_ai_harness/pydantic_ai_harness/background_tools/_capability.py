@@ -513,6 +513,7 @@ class _TrackedCall:
     token: object = field(default_factory=object)
     request: anyio.Event = field(default_factory=anyio.Event)
     backgrounded: bool = False
+    cancel_work: Callable[[], None] | None = None
 
     @property
     def key(self) -> tuple[str | None, str]:
@@ -634,6 +635,23 @@ class RunningCalls:
             return False
         entry.backgrounded = True
         entry.request.set()
+        return True
+
+    def cancel(self, call: RunningCall) -> bool:
+        """Cancel `call` while it is still running; return `True` if cancellation was requested.
+
+        Works for both foreground and backgrounded calls tracked by this handle. Must be called from
+        the event loop thread running the agent (not thread-safe). Returns `False` if `call` is unknown,
+        from another `RunningCalls` handle, already finished, or from a superseded invocation.
+        """
+        entry = self._registry.entries.get((call.run_id, call.call_id))
+        if entry is None or entry.scoped.task.done() or entry.token is not call._token:  # pyright: ignore[reportPrivateUsage]
+            return False
+        self._registry.discard(entry)
+        if entry.cancel_work is not None:
+            entry.cancel_work()
+        if not entry.scoped.task.done():  # pragma: no branch
+            entry.scoped.task.cancel()
         return True
 
     async def aclose(self, *, conversation_id: str | None = None) -> None:
@@ -971,6 +989,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         run = self._background_run(ctx, call, execute, dispatched, work_id)
         work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         if adopted is not None:
+            adopted.cancel_work = work.cancel
             self._adopted[work_id] = adopted
         ctx.usage.tool_calls += 1
         self._works[work_id] = work
@@ -1008,6 +1027,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 detached_task.cancel()
 
         work = ctx.in_flight.register(kind=_KIND, name=tool_name, id=work_id, on_end='detach', cancel=cancel_detached)
+        adopted.cancel_work = cancel_detached
         detached_task = asyncio.create_task(
             _run_detached_call(ctx, call, adopted), name=f'background_tool_detached {work_id}'
         )

@@ -166,7 +166,7 @@ from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
-from pydantic_ai_pax.runtime.tasks import PickerRequest, Tasks, question_row, resume_prompt
+from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, PickerRequest, Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     folder_pax_picked,
@@ -214,7 +214,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text
+from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text, terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -1668,7 +1668,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await open_tasks(self.tasks)
         if len(args) != 2 or args[0] not in ('stop', 'background', 'resume'):
             raise ValueError('Usage: /tasks [stop|background|resume ID]')
-        record = self.tasks.resolve(args[1])
+        target = self.tasks.resolve_target(args[1])
+        if isinstance(target, BackgroundToolRecord):
+            name = terminal_text(target.tool_name, keep='')
+            short_id = terminal_text(target.id[:8], keep='')
+            if args[0] == 'stop':
+                self.tasks.stop_tool(target.id)
+                return f'Stopped tool `{name}` [{short_id}].'
+            if args[0] == 'background':
+                raise ValueError(f'Tool `{name}` [{short_id}] is already running in the background.')
+            raise ValueError(f'Tool `{name}` [{short_id}] cannot be resumed.')
+        record = target
         if args[0] == 'stop':
             await self.tasks.stop(record.id)
             return f'Stopping task {record.id[:8]} and its descendants.'

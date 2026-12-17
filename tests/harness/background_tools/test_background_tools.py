@@ -4534,3 +4534,114 @@ class TestRunningCalls:
             await calls.aclose()
             assert all(c.outcome == 'cancelled' and c.part is None for c in completions)
             assert len(completions) == 2
+
+    async def test_running_calls_cancel_foreground_in_run_detached_and_stale(self) -> None:
+        # 1. Foreground cancel: cancels the running tool call and rejects stale/foreign/unknown snapshots.
+        fg_calls = RunningCalls()
+        other_calls = RunningCalls()
+        fg_started = asyncio.Event()
+        fg_cleaned = asyncio.Event()
+
+        fg_agent = Agent(
+            _model_calling('wait_fg', tool_call_id='fg_1'),
+            capabilities=[BackgroundTools(tools=[], calls=fg_calls)],
+        )
+
+        @fg_agent.tool_plain
+        async def wait_fg() -> str:
+            fg_started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                fg_cleaned.set()
+
+        with no_leaked_tasks():
+            fg_run = asyncio.create_task(fg_agent.run('go'))
+            await asyncio.wait_for(fg_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [fg_snap] = fg_calls.live()
+            assert other_calls.cancel(fg_snap) is False
+            assert fg_calls.cancel(RunningCall('fg_1', 'wait_fg', False, run_id=fg_snap.run_id)) is False
+            assert fg_calls.cancel(fg_snap) is True
+            assert fg_calls.cancel(fg_snap) is False
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(fg_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert fg_cleaned.is_set()
+            assert fg_calls.live() == ()
+
+        # 2. In-run (`on_end='drain'`) adopted cancel: cancels background work cleanly so run ends.
+        drain_calls = RunningCalls()
+        drain_started = asyncio.Event()
+        drain_cleaned = asyncio.Event()
+        drain_ack = asyncio.Event()
+
+        drain_agent = Agent(
+            _model_calling('wait_drain', ack_callback=drain_ack.set, tool_call_id='dr_1'),
+            capabilities=[BackgroundTools(tools=[], calls=drain_calls)],
+        )
+
+        @drain_agent.tool_plain
+        async def wait_drain() -> str:
+            drain_started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                drain_cleaned.set()
+
+        with no_leaked_tasks():
+            drain_run = asyncio.create_task(drain_agent.run('go'))
+            await asyncio.wait_for(drain_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [dr_snap] = drain_calls.live()
+            assert drain_calls.background(dr_snap) is True
+            await asyncio.wait_for(drain_ack.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [bg_snap] = drain_calls.live()
+            assert bg_snap.backgrounded is True
+            assert drain_calls.cancel(bg_snap) is True
+            assert drain_calls.cancel(bg_snap) is False
+            res = await asyncio.wait_for(drain_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert res.output == 'waiting'
+            assert drain_cleaned.is_set()
+            assert drain_calls.live() == ()
+
+        # 3. Detached (`on_complete=...`) adopted cancel: stops detached task and reports `cancelled`.
+        completions: list[BackgroundCallCompletion] = []
+        done_event = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            done_event.set()
+
+        det_calls = RunningCalls(on_complete=on_complete)
+        det_started = asyncio.Event()
+        det_cleaned = asyncio.Event()
+
+        det_agent = Agent(
+            _model_calling('wait_det', tool_call_id='dt_1'),
+            capabilities=[BackgroundTools(tools=[], calls=det_calls)],
+        )
+
+        @det_agent.tool_plain
+        async def wait_det() -> str:
+            det_started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                det_cleaned.set()
+
+        with no_leaked_tasks():
+            det_run = asyncio.create_task(det_agent.run('go', conversation_id='c-det'))
+            await asyncio.wait_for(det_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [dt_snap] = det_calls.live()
+            assert det_calls.background(dt_snap) is True
+            res = await asyncio.wait_for(det_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert res.output == 'waiting'
+            [dt_bg_snap] = det_calls.live()
+            assert det_calls.cancel(dt_bg_snap) is True
+            await asyncio.wait_for(done_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert det_cleaned.is_set()
+            assert det_calls.live() == ()
+            assert len(completions) == 1
+            assert completions[0].outcome == 'cancelled'
+            assert completions[0].part is None

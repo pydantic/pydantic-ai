@@ -347,6 +347,21 @@ class BackgroundCandidate:
     call: RunningCall | None = None
 
 
+@dataclass
+class BackgroundToolRecord:
+    """One Ctrl+B backgrounded tool call tracked for `/tasks` status and cancellation."""
+
+    id: str
+    call_id: str
+    tool_name: str
+    conversation_id: str
+    started_at: float
+    call: RunningCall
+    status: Literal['running', 'finished'] = 'running'
+    outcome: Literal['ok', 'failed', 'cancelled', 'error'] | None = None
+    finished_at: float | None = None
+
+
 def _nothing_backgrounded(candidates: Sequence[BackgroundCandidate]) -> str:
     if candidates and all(candidate.kind == 'tool' for candidate in candidates):
         if len(candidates) == 1:
@@ -567,6 +582,8 @@ class Tasks:
         )
         self._tool_reports = BackgroundToolReports(queue=self._tool_queue)
         self.calls = RunningCalls(on_complete=self._on_tool_complete) if calls is None and detach_tools else calls
+        self._tool_records: dict[str, BackgroundToolRecord] = {}
+        self._tool_keys: dict[tuple[str | None, str], str] = {}
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
@@ -629,7 +646,85 @@ class Tasks:
         )
 
     def _on_tool_complete(self, completion: BackgroundCallCompletion) -> None:
+        record_id = self._tool_keys.get((completion.run_id, completion.call_id))
+        if record_id is not None and (record := self._tool_records.get(record_id)) is not None:
+            record.status = 'finished'
+            record.outcome = record.outcome or completion.outcome
+            record.finished_at = record.finished_at or time.time()
         self._tool_queue.record(completion)
+
+    def _record_background_tool(self, call: RunningCall) -> BackgroundToolRecord:
+        key = (call.run_id, call.call_id)
+        if (existing_id := self._tool_keys.get(key)) is not None and existing_id in self._tool_records:
+            return self._tool_records[existing_id]
+        record_id, n = call.call_id, 0
+        while record_id in self._tool_records:
+            n += 1
+            record_id = f'{call.call_id}#{n}'
+        record = BackgroundToolRecord(
+            id=record_id,
+            call_id=call.call_id,
+            tool_name=call.tool_name,
+            conversation_id=self.conversation_id(),
+            started_at=time.time(),
+            call=call,
+        )
+        self._tool_records[record_id] = record
+        self._tool_keys[key] = record_id
+        return record
+
+    def _background_tool(self, call: RunningCall) -> bool:
+        if self.calls is None or not self.calls.background(call):
+            return False
+        self._record_background_tool(call)
+        return True
+
+    def tool_records(self) -> tuple[BackgroundToolRecord, ...]:
+        """Backgrounded tool calls belonging to the active conversation, oldest first."""
+        cid = self.conversation_id()
+        live_keys: set[tuple[str | None, str]] = set()
+        for call in self._live_tools(conversation_id=cid):
+            if call.backgrounded:
+                live_keys.add((call.run_id, call.call_id))
+                self._record_background_tool(call)
+        now = time.time()
+        result: list[BackgroundToolRecord] = []
+        for record in self._tool_records.values():
+            if record.conversation_id != cid:
+                continue
+            if record.status == 'running' and (record.call.run_id, record.call.call_id) not in live_keys:
+                record.status = 'finished'
+                record.outcome = record.outcome or 'ok'
+                record.finished_at = record.finished_at or now
+            result.append(record)
+        return tuple(result)
+
+    def _tool_record(self, record_id: str) -> BackgroundToolRecord | None:
+        record = self._tool_records.get(record_id)
+        if record is None or record.conversation_id != self.conversation_id():
+            return None
+        return record
+
+    def is_tool(self, record_id: str) -> bool:
+        """Whether `record_id` names a backgrounded tool call in this conversation."""
+        return self._tool_record(record_id) is not None
+
+    def stop_tool(self, record_id: str) -> BackgroundToolRecord:
+        """Cancel a running backgrounded tool call and mark it cancelled."""
+        record = self._tool_record(record_id)
+        if record is None:
+            raise LookupError(f'No tool call {record_id!r} in this conversation.')
+        name = terminal_text(record.tool_name, keep='')
+        if record.status != 'running':
+            raise ValueError(f'Tool `{name}` already finished.')
+        if self.calls is None or not self.calls.cancel(record.call):
+            record.status = 'finished'
+            record.finished_at = record.finished_at or time.time()
+            raise ValueError(f'Tool `{name}` already finished.')
+        record.status = 'finished'
+        record.outcome = 'cancelled'
+        record.finished_at = time.time()
+        return record
 
     def tool_reports(self) -> BackgroundToolReports:
         """The run capability delivering finished detached Ctrl+B tool results."""
@@ -656,6 +751,10 @@ class Tasks:
         if self.calls is not None:
             await self.calls.aclose(conversation_id=conversation_id)
         self._tool_queue.clear(conversation_id=conversation_id)
+        removed = [rid for rid, rec in self._tool_records.items() if rec.conversation_id == conversation_id]
+        for rid in removed:
+            rec = self._tool_records.pop(rid)
+            self._tool_keys.pop((rec.call.run_id, rec.call.call_id), None)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """What the owner tells the router, which reaches this view when it holds the task's conversation."""
@@ -856,7 +955,7 @@ class Tasks:
         if candidate.kind == 'task':
             _, message = self._background_task(candidate)
             return message
-        if self.calls is not None and candidate.call is not None and self.calls.background(candidate.call):
+        if candidate.call is not None and self._background_tool(candidate.call):
             return f'Moved `{candidate.name}` to background.'
         return f'`{terminal_text(candidate.name, keep="")}` already finished.'
 
@@ -869,7 +968,7 @@ class Tasks:
                 moved, _ = self._background_task(candidate)
                 if moved:
                     moved_tasks += 1
-            elif self.calls is not None and candidate.call is not None and self.calls.background(candidate.call):
+            elif candidate.call is not None and self._background_tool(candidate.call):
                 moved_tools.append(candidate.name)
         if moved_tasks and moved_tools:
             return f'Moved {moved_tasks} task(s) and {len(moved_tools)} tool(s) to background. /tasks to inspect.'
@@ -899,7 +998,7 @@ class Tasks:
         if not any(record.backgroundable for record in running) and len(tools) == 1:
             call = tools[0]
             clean_name = terminal_text(call.tool_name, keep='')
-            if self.calls is not None and self.calls.background(call):
+            if self._background_tool(call):
                 return f'Moved `{clean_name}` to background.'
             return f'`{clean_name}` already finished.'
         if self.request_picker is not None:
@@ -1078,6 +1177,9 @@ class Tasks:
         return self.owner.history(self._record(task_id).id)
 
     async def stop(self, task_id: str) -> None:
+        if self._tool_record(task_id) is not None:
+            self.stop_tool(task_id)
+            return
         record = self._record(task_id)
         await self.owner.cancel(record.id)
         await self.owner.save(record)
@@ -1205,6 +1307,16 @@ class Tasks:
 
     def resolve(self, prefix: str) -> DelegationTask:
         matches = [record for record in self.records() if record.id.startswith(prefix)]
+        if len(matches) != 1:
+            raise ValueError(f'Task ID {prefix!r} is unknown or ambiguous. Use /tasks.')
+        return matches[0]
+
+    def resolve_target(self, prefix: str) -> DelegationTask | BackgroundToolRecord:
+        """Resolve `prefix` across both delegated tasks and backgrounded tool calls in this conversation."""
+        matches: list[DelegationTask | BackgroundToolRecord] = [
+            *(record for record in self.records() if record.id.startswith(prefix)),
+            *(record for record in self.tool_records() if record.id.startswith(prefix)),
+        ]
         if len(matches) != 1:
             raise ValueError(f'Task ID {prefix!r} is unknown or ambiguous. Use /tasks.')
         return matches[0]

@@ -3583,7 +3583,10 @@ Definition files are read as data and never executed.
   so a paste is never sent until you press Enter.
 - **Ctrl+B / `/tasks background ID`** backgrounds the selected child.
 - **Ctrl+X / `/tasks stop ID`** stops that child and its descendants, leaving siblings
-  running. Stopping a child prevents automatic model resume.
+  running, or cancels a running Ctrl+B backgrounded tool call. Stopping a child prevents
+  automatic model resume. Backgrounded tool calls also appear in `/tasks` with their
+  running/finished/failed/cancelled status and elapsed time; steering, prompting, and
+  resuming apply only to delegated tasks.
 - **Ctrl+R** on a finished child does what `/tasks resume ID` does, and closes the view.
 - **`/tasks resume ID`** explicitly authorizes resume and queues a request to the
   parent to continue the saved child. Explore and Plan cannot resume. The parent

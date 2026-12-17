@@ -46,8 +46,9 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, prepare_plugin
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, PickerRequest, Tasks
+from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, BackgroundToolRecord, PickerRequest, Tasks
 from pydantic_ai_pax.ui.menus.background_picker import BACKGROUND_ALL, build_background_menu, open_background_picker
+from pydantic_ai_pax.ui.menus.task_view import open_tasks
 from pydantic_ai_pax.ui.rendering import theme
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script, pick
@@ -1539,3 +1540,146 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
         assert res_closed.output == 'ok'
     assert queue.waiting('c1') is True
     queue.clear()
+
+
+async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path: Path) -> None:
+    """`/tasks` and `/tasks stop ID` inspect and cancel live Ctrl+B backgrounded tool calls."""
+    from termflow.live import LiveApp
+
+    from tests.pax.live_script import press
+
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+    call_counter = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        call_id = f'toolcall_{call_counter}'
+        if any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == call_id
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        ):
+            yield 'running-in-bg'
+            return
+        yield {0: DeltaToolCall(name='slow_tool', json_args='{}', tool_call_id=call_id)}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def slow_tool() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+        finally:
+            cleaned_up.set()
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+
+    async def start_and_background() -> BackgroundToolRecord:
+        nonlocal call_counter
+        call_counter += 1
+        started.clear()
+        cleaned_up.clear()
+
+        async def promote() -> str:
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return shell.tasks.promote()
+
+        promote_task = asyncio.create_task(promote())
+        outcome = await shell.run_turn(TurnStart(text=f'run {call_counter}'))
+        assert outcome.outcome == 'completed', outcome.error
+        assert await asyncio.wait_for(promote_task, timeout=READINESS_WAIT_TIMEOUT) == (
+            'Moved `slow_tool` to background.'
+        )
+        return shell.tasks.tool_records()[-1]
+
+    async with shell.process, agent:
+        # 1. `/tasks stop ID` cancels the live detached tool; background/resume refuse clearly.
+        rec1 = await start_and_background()
+        assert rec1.status == 'running' and rec1.tool_name == 'slow_tool'
+        with pytest.raises(ValueError, match='already running in the background'):
+            await shell.tasks_command(['background', rec1.id[:8]])
+        with pytest.raises(ValueError, match='cannot be resumed'):
+            await shell.tasks_command(['resume', rec1.id[:8]])
+
+        stopped_msg = await shell.tasks_command(['stop', rec1.id[:8]])
+        assert stopped_msg == f'Stopped tool `slow_tool` [{rec1.id[:8]}].'
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert rec1.status == 'finished' and rec1.outcome == 'cancelled'
+        assert shell.tasks.waiting(shell.session.summary.id) is False
+        with pytest.raises(ValueError, match='already finished'):
+            await shell.tasks_command(['stop', rec1.id[:8]])
+
+        # 2. `/tasks` live inspector (`open_tasks`) displays the backgrounded tool and cancels it on Ctrl+X.
+        rec2 = await start_and_background()
+        screens: list[str] = []
+
+        def run_view(app: LiveApp) -> None:
+            app.running = True
+            screens.append(press(app, 'ctrl-x', 'escape'))
+
+        assert await open_tasks(shell.tasks, run=run_view) == ''
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert rec2.status == 'finished' and rec2.outcome == 'cancelled'
+        assert 'slow_tool' in screens[0] and 'Stopped' in screens[0]
+
+    await shell.close('exit')
+
+    # 3. Direct unit checks for `Tasks` tool-record edge branches (suffixing, conversation filter, resolve_target, stop_tool).
+    conv = ['c1']
+    stub_calls = _StubCalls([('same_id', 'cmd_a', True), ('fg_only', 'fg_cmd', False)])
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: conv[0], directory=None, calls=stub_calls)
+    [r1] = ui.tool_records()
+    assert r1.id == 'same_id' and r1.status == 'running'
+    # Conversation isolation: other conversation sees none, and `_tool_record` returns None.
+    conv[0] = 'c2'
+    assert ui.tool_records() == ()
+    assert ui.is_tool('same_id') is False
+    with pytest.raises(LookupError):
+        ui.stop_tool('same_id')
+    conv[0] = 'c1'
+
+    # When a call disappears from `calls.live()` without an `on_complete` callback, `tool_records()` marks it finished.
+    stub_calls.entries.clear()
+    [r1_done] = ui.tool_records()
+    assert r1_done.status == 'finished' and r1_done.outcome == 'ok'
+
+    # Reusing the same `call_id` on a new `run_id` allocates a suffixed record id (`same_id#1`).
+    rec_dup = ui._record_background_tool(RunningCall('same_id', 'cmd_b', True, run_id='run-2'))  # pyright: ignore[reportPrivateUsage]
+    assert rec_dup.id == 'same_id#1'
+    # If `calls.cancel` refuses (e.g. already gone), `stop_tool` marks it finished and raises ValueError.
+    with pytest.raises(ValueError, match='already finished'):
+        ui.stop_tool(rec_dup.id)
+    assert rec_dup.status == 'finished'
+
+    # `resolve_target` matches unique prefix, rejects ambiguous/unknown, and resolves delegated tasks too.
+    t1 = task(task_id='unique_task_1234', conversation_id='c1')
+    ui.owner.records[t1.id] = t1
+    assert ui.resolve_target('unique_task') is t1
+    assert ui.resolve_target('same_id#') is rec_dup
+    with pytest.raises(ValueError, match='unknown or ambiguous'):
+        ui.resolve_target('same_id')
+    with pytest.raises(ValueError, match='unknown or ambiguous'):
+        ui.resolve_target('missing')
+    # `_on_tool_complete` on an untracked completion still queues without failing.
+    ui._on_tool_complete(  # pyright: ignore[reportPrivateUsage]
+        BackgroundCallCompletion(
+            call_id='untracked', tool_name='x', run_id='r0', conversation_id='c1', outcome='cancelled', part=None
+        )
+    )

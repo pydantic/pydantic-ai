@@ -26,11 +26,21 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.background_tools import RunningCall, RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, ParentMessagePart
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
-from pydantic_ai_pax.runtime.tasks import Tasks
+from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, Tasks
 from pydantic_ai_pax.ui.control_hints import keyboard_hints
-from pydantic_ai_pax.ui.menus.task_view import Action, TaskView, perform, task_rows, transcript_blocks
+from pydantic_ai_pax.ui.menus.task_view import (
+    Action,
+    TaskView,
+    ToolRow,
+    inspector_rows,
+    perform,
+    task_rows,
+    tool_blocks,
+    transcript_blocks,
+)
 from tests.pax.live_script import frame, press
 
 SIZE = (110, 26)
@@ -489,3 +499,105 @@ async def test_perform_stops_and_resumes() -> None:
         assert record.user_stopped and record.status == 'finished'
         assert await perform(ui, 'resume', record.id) == f'Resuming {record.id[:8]}.'
         assert len(sent) == 1 and record.id in sent[0] and not record.user_stopped
+
+
+async def test_task_view_displays_backgrounded_tools_and_supports_ctrl_x_cancel() -> None:
+    class _StubToolCalls(RunningCalls):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entries: dict[str, tuple[str, bool]] = {'toolrun1234': ('run_command', True)}
+            self.cancelled: list[str] = []
+
+        def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
+            return tuple(RunningCall(cid, name, bg) for cid, (name, bg) in self.entries.items())
+
+        def cancel(self, call: RunningCall) -> bool:
+            self.cancelled.append(call.call_id)
+            return self.entries.pop(call.call_id, None) is not None
+
+    calls = _StubToolCalls()
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None, calls=calls)
+    delegated = task('a', outcome='ok')
+    ui.owner.records[delegated.id] = delegated
+
+    now = time.time()
+    ok_tool = BackgroundToolRecord(
+        id='toolok1111',
+        call_id='toolok1111',
+        tool_name='fetch_logs',
+        conversation_id='root',
+        started_at=now - 5.0,
+        call=RunningCall('toolok1111', 'fetch_logs', True),
+        status='finished',
+        outcome='ok',
+        finished_at=now - 1.0,
+    )
+    failed_tool = BackgroundToolRecord(
+        id='toolfail22',
+        call_id='toolfail22',
+        tool_name='deploy',
+        conversation_id='root',
+        started_at=now - 3.0,
+        call=RunningCall('toolfail22', 'deploy', True),
+        status='finished',
+        outcome='failed',
+        finished_at=now - 0.5,
+    )
+    ui._tool_records[ok_tool.id] = ok_tool  # pyright: ignore[reportPrivateUsage]
+    ui._tool_records[failed_tool.id] = failed_tool  # pyright: ignore[reportPrivateUsage]
+
+    rows = inspector_rows(ui)
+    assert len(rows) == 4
+    assert isinstance(rows[1], ToolRow) and rows[1].tool.id == 'toolok1111'
+    assert isinstance(rows[3], ToolRow) and rows[3].tool.id == 'toolrun1234'
+
+    actions: list[tuple[Action, str, str]] = []
+
+    def act(action: Action, target_id: str, text: str) -> str:
+        actions.append((action, target_id, text))
+        if action == 'stop':
+            ui.stop_tool(target_id)
+            return f'Stopped {target_id[:8]}.'
+        return 'unexpected'  # pragma: no cover
+
+    view = TaskView(snapshot=lambda: inspector_rows(ui), act=act, size=lambda: SIZE)
+    view.app.running = True
+    screen = frame(view.app)
+    assert 'run_command toolrun1' in screen
+    assert 'tool · bg' in screen
+    assert 'Tool `run_command` takes no messages.' in screen
+    assert 'stop' in screen and 'background' not in screen.splitlines()[-1]
+
+    # Unsupported actions on a tool row refuse cleanly with a clear message.
+    assert 'does not support background' in press(view.app, 'ctrl-b')
+    assert 'does not support resume' in press(view.app, 'ctrl-r')
+    press(view.app, *'hello')
+    typed = press(view.app, 'enter')
+    assert 'Tool `run_command` takes no messages.' in typed
+    assert view.draft == 'hello'
+    press(view.app, 'escape')
+
+    # Ctrl+X cancels the running tool row and updates its status to cancelled.
+    after_stop = press(view.app, 'ctrl-x')
+    assert actions == [('stop', 'toolrun1234', '')]
+    assert calls.cancelled == ['toolrun1234']
+    assert 'Stopped toolrun1.' in after_stop
+    assert 'tool · cancelled' in after_stop
+
+    # Pressing Ctrl+X again on the now-finished tool row refuses cleanly.
+    assert 'Stop needs a running tool call.' in press(view.app, 'ctrl-x')
+
+    # Inspecting settled ok and failed tool rows shows their status and summary blocks.
+    assert 'fetch_logs' in '\n'.join(tool_blocks(ok_tool))
+    assert 'failed' in '\n'.join(tool_blocks(failed_tool))
+    screen_after_move = press(view.app, 'up')
+    assert 'deploy' in screen_after_move and 'tool · failed' in screen_after_move
+
+    # `perform` supports `'stop'` on a running tool call and rejects steer/prompt/background/resume.
+    calls.entries['toolrun2'] = ('slow_cmd', True)
+    inspector_rows(ui)
+    for unsupported in ('steer', 'prompt', 'background', 'resume'):
+        with pytest.raises(ValueError, match=f'does not support {unsupported}'):
+            await perform(ui, unsupported, 'toolrun2', 'hi')
+    assert await perform(ui, 'stop', 'toolrun2') == 'Stopped toolrun2.'
+    assert calls.cancelled == ['toolrun1234', 'toolrun2']
