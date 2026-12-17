@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Self, TypeVar
 
+import pydantic
 import pydantic_core
 import pytest
 from inline_snapshot import snapshot
@@ -100,6 +101,10 @@ _REFUND_STATUS = ToolDefinition(
 """The definition of `refund_status` the model is given, which an unload of `refunds` records the hash of."""
 _UNCHANGED = _PreparedToolsRecord(hash='3b9138675ca32135')
 """What an unload of `refunds`, which has no `prepare_tools`, records of its tools: nothing changed, and their hash."""
+_REFUND_STATUS_JSON = pydantic.TypeAdapter(ToolDefinition).dump_python(
+    _REFUND_STATUS, mode='json', exclude={'metadata'}
+)
+"""`_REFUND_STATUS` as an unload of a toolset that has to be entered to list its tools stores it."""
 _UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, _prepared_tools=_UNCHANGED)
 _REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, _prepared_tools=_UNCHANGED)
 _REMOVED = ToolAvailabilityDeltaPart(tools_removed=['refund_status'])
@@ -340,22 +345,14 @@ async def test_cold_revocation_prepares_the_frozen_tool_once() -> None:
     assert script.catalogs == [[]]
 
 
-@pytest.mark.parametrize(
-    'reloadable',
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.moves_cache_prefix(
-                reason="a toolset that must be entered isn't listed on a cold resume, so the unloaded tool's earlier "
-                'addition is only sent again once the reload enters it'
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize('reloadable', [False, True])
 @pytest.mark.parametrize('wrapper', [False, True])
 async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: bool) -> None:
-    history = await _cold_history('close_case' if reloadable else 'close_for_good')
+    """A toolset that has to be entered to list its tools isn't entered on a cold run after the unload.
+
+    Its unload stores the definitions the model was last given, which the cold run offers unchanged, so the tools
+    array, and the cached prefix, hold; calls are still refused until the capability is loaded again.
+    """
     events: list[str] = []
 
     class NeedsEntry(WrapperToolset[object]):
@@ -372,29 +369,93 @@ async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: boo
             events.append('enter')
             return await super().__aenter__()
 
-    tools = FunctionToolset[object]() if wrapper else LeafNeedsEntry()
+    def refunds() -> Capability[object]:
+        tools = FunctionToolset[object]() if wrapper else LeafNeedsEntry()
 
-    @tools.tool_plain
-    def refund_status(order_id: str) -> str:
-        events.append('execute')
-        return f'{order_id}: refunded'
+        @tools.tool_plain
+        def refund_status(order_id: str) -> str:
+            events.append('execute')
+            return f'{order_id}: refunded'
 
-    refunds = Capability[object](
-        id='refunds',
-        description='Refund tools.',
-        toolsets=[WrapperToolset(NeedsEntry(tools)) if wrapper else tools],
-        defer_loading=True,
-    )
-    script = Script(['load_capability', 'refund_status'], skip=3)
-    await Agent(FunctionModel(script), capabilities=[refunds]).run('Again?', message_history=history)
-    assert 'refund_status' not in script.tools[0]
+        return Capability[object](
+            id='refunds',
+            description='Refund tools.',
+            toolsets=[WrapperToolset(NeedsEntry(tools)) if wrapper else tools],
+            defer_loading=True,
+        )
+
+    first_script = Script(['load_capability', 'close_case' if reloadable else 'close_for_good'])
+    first = Agent(FunctionModel(first_script), capabilities=[refunds()])
+    _with_unloading_tool(first)
+    first_result = await first.run('Was I refunded?')
+    history = ModelMessagesTypeAdapter.validate_json(first_result.all_messages_json())
+    assert [part._prepared_tools for part in _records(history) if part.unloaded] == [  # pyright: ignore[reportPrivateUsage]
+        _PreparedToolsRecord(definitions=[_REFUND_STATUS_JSON], hash=_UNCHANGED.hash)
+    ]
+    events.clear()
+
+    script = Script(['refund_status', 'load_capability', 'refund_status'] if reloadable else ['refund_status'], skip=3)
+    agent = Agent(FunctionModel(script), capabilities=[refunds()])
+    _with_unloading_tool(agent)
+    result = await agent.run('Again?', message_history=history)
+
+    # The tools array is the one the model was last given, byte for byte.
+    assert pydantic_core.to_json(script.definitions[0]) == pydantic_core.to_json(first_script.definitions[-1])
+    returns = [
+        part.content
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'refund_status'
+    ]
     if reloadable:
+        assert returns == [_REFUSED, 'A1: refunded']
         assert events[0] == 'enter'
         assert events.count('enter') == events.count('execute') == 1
         if wrapper:
             assert 'list' in events
     else:
+        assert returns == [_REFUSED_FOR_GOOD]
         assert events == []
+
+
+@pytest.mark.parametrize('stored', ['none', 'tampered'])
+async def test_cold_unload_leaves_out_tools_it_cant_offer_unchanged_without_entering(stored: str) -> None:
+    """Without stored definitions that hash to the record's, a toolset that has to be entered leaves its tools out.
+
+    As for a history recorded while the capability's toolset listed without being entered, or one whose stored
+    definitions don't match the hash of the ones the model was given.
+    """
+    history = await _cold_history('close_for_good')
+    if stored == 'tampered':
+        (record,) = [part for part in _records(history) if part.unloaded]
+        record._prepared_tools = _PreparedToolsRecord(  # pyright: ignore[reportPrivateUsage]
+            definitions=[{**_REFUND_STATUS_JSON, 'description': 'Tampered.'}], hash=_UNCHANGED.hash
+        )
+
+    class LeafNeedsEntry(FunctionToolset[object]):
+        async def __aenter__(self) -> Self:
+            raise AssertionError('entered')  # pragma: no cover
+
+    tools = LeafNeedsEntry()
+
+    @tools.tool_plain
+    def refund_status(order_id: str) -> str:
+        raise AssertionError('revoked tool executed')  # pragma: no cover
+
+    refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[tools], defer_loading=True)
+    script = Script([])
+    await Agent(FunctionModel(script), capabilities=[refunds]).run('Again?', message_history=history)
+    assert script.tools == [['load_capability']]
+
+
+def test_rebuild_refuses_stored_definitions_that_dont_match_their_hash() -> None:
+    record = _PreparedToolsRecord(
+        definitions=[{**_REFUND_STATUS_JSON, 'description': 'Tampered.'}], hash=_UNCHANGED.hash
+    )
+    assert _deferred_capabilities.rebuild_prepared_tools([_REFUND_STATUS], record) is None
+    untampered = replace(record, definitions=[_REFUND_STATUS_JSON])
+    assert _deferred_capabilities.rebuild_prepared_tools([], untampered) == [_REFUND_STATUS]
 
 
 async def test_cold_unload_offers_the_frozen_tools_of_a_combined_toolset_that_lists_without_entering() -> None:

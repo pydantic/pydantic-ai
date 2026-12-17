@@ -222,6 +222,7 @@ from .tools import (
     ToolDefinition,
     ToolUIVisibility,
 )
+from .toolsets._capability_owned import lists_only_once_entered
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
@@ -8082,7 +8083,8 @@ async def _record_prepared_tools_of_unloads(
     step it was made in, and those the capability's toolset defines without the hook, from `resolved` if the step's
     tools were resolved without the capability, or else resolved here. An unload from `before_run`, made before any
     step resolved its tools, resolves them as if the capability were still loaded, which is how the model was last
-    given them.
+    given them. For a capability with a toolset that has to be entered to list its tools, which a later run doesn't
+    enter, the record holds the definitions the model was last given instead.
     """
     queue = ctx.state.pending_messages
     assert isinstance(queue, _enqueue.PendingMessageQueue)
@@ -8114,7 +8116,9 @@ async def _record_prepared_tools_of_unloads(
                 unloaded,
             )
         )
-        record._prepared_tools = prepared_tools_record(raw, prepared)  # pyright: ignore[reportPrivateUsage]
+        record._prepared_tools = prepared_tools_record(  # pyright: ignore[reportPrivateUsage]
+            raw, prepared, store_definitions=lists_only_once_entered(toolset, run_context, unloaded)
+        )
 
 
 async def _capability_tool_defs(

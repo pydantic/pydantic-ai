@@ -406,15 +406,20 @@ def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, 
 
 
 def prepared_tools_record(
-    raw: Sequence[ToolDefinition], prepared: Sequence[ToolDefinition]
+    raw: Sequence[ToolDefinition], prepared: Sequence[ToolDefinition], *, store_definitions: bool = False
 ) -> _PreparedToolsRecord | None:
     """What a capability's `prepare_tools` made of its tools' `raw` definitions to give the model `prepared`.
 
     `None` if it has no tools. The fields of each tool it changed, the tools it hid, and a hash of `prepared`, which
-    `rebuild_prepared_tools` checks what it rebuilds against.
+    `rebuild_prepared_tools` checks what it rebuilds against. With `store_definitions`, for a toolset that has to be
+    entered to list its tools, `prepared` itself instead of what changed.
     """
     if not raw and not prepared:
         return None
+    if store_definitions:
+        return _PreparedToolsRecord(
+            definitions=[_tool_def_json(tool_def) for tool_def in prepared], hash=_tool_defs_hash(prepared)
+        )
     raw_by_name = {tool_def.name: _tool_def_json(tool_def) for tool_def in raw}
     changed: dict[str, dict[str, pydantic.JsonValue]] = {}
     for tool_def in prepared:
@@ -433,8 +438,14 @@ def rebuild_prepared_tools(raw: Sequence[ToolDefinition], record: _PreparedTools
     """The definitions `record` was made from, rebuilt from the tools' `raw` definitions now, or `None` if they differ.
 
     They differ if the tools changed since, as when a deploy changed one, or if the change the record holds can't
-    express what `prepare_tools` did, as when it reordered them.
+    express what `prepare_tools` did, as when it reordered them. A record that holds the definitions themselves gives
+    those, with the `metadata` of the tool of the same name in `raw`, if any.
     """
+    if record.definitions:
+        if (stored := stored_tool_definitions(record)) is None:
+            return None
+        metadata = {tool_def.name: tool_def.metadata for tool_def in raw}
+        return [replace(tool_def, metadata=metadata.get(tool_def.name, tool_def.metadata)) for tool_def in stored]
     hidden = set(record.hidden)
     rebuilt = [
         tool_def if (fields := record.changed.get(tool_def.name)) is None else _with_fields(tool_def, fields)
@@ -442,6 +453,15 @@ def rebuild_prepared_tools(raw: Sequence[ToolDefinition], record: _PreparedTools
         if tool_def.name not in hidden
     ]
     return rebuilt if _tool_defs_hash(rebuilt) == record.hash else None
+
+
+def stored_tool_definitions(record: _PreparedToolsRecord) -> list[ToolDefinition] | None:
+    """The definitions `record` holds, or `None` if it holds none, or ones that don't hash to its `hash`."""
+    if not record.definitions:
+        return None
+    adapter = _tool_def_adapter()
+    tool_defs = [adapter.validate_python(definition) for definition in record.definitions]
+    return tool_defs if _tool_defs_hash(tool_defs) == record.hash else None
 
 
 @cache

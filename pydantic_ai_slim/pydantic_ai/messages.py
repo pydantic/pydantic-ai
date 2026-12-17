@@ -4163,6 +4163,10 @@ class _PreparedToolsRecord:
     ones the capability's toolset defines then: it applies `changed` and leaves out `hidden`. If the rebuilt
     definitions don't hash to `hash`, as when a deploy changed a tool, the capability's tools are left out of the
     request instead of being offered with different definitions.
+
+    A toolset that has to be entered to list its tools, like an MCP server, isn't entered for a capability that
+    isn't loaded, so there's nothing to rebuild from: for one, the record holds the definitions themselves, in
+    `definitions`, which later requests offer as they are.
     """
 
     changed: Annotated[
@@ -4174,6 +4178,11 @@ class _PreparedToolsRecord:
         default_factory=lambda: []
     )
     """The names of the tools the hook hid. Left out of the serialized record while empty."""
+
+    definitions: Annotated[
+        list[dict[str, pydantic.JsonValue]], pydantic.Field(exclude_if=lambda definitions: not definitions)
+    ] = field(default_factory=lambda: [])
+    """The definitions the model was last given, as JSON without their `metadata`, for a capability whose toolset has to be entered to list its tools; `changed` and `hidden` are then empty. Left out of the serialized record while empty."""
 
     hash: str
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Self
 
@@ -11,6 +11,7 @@ from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import CombinedToolset
+from .external import TOOL_SCHEMA_VALIDATOR
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
@@ -132,10 +133,30 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
                 if not self._was_unloaded(ctx):
                     return {}
                 if self._gate.toolset is None and not self._lists_without_entering_any():
-                    return {}
+                    return self._stored_tools(ctx)
                 return await self.list_tools(ctx)
             await self._activate(ctx)
         return await self.list_tools(ctx)
+
+    def _stored_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """The definitions the unload stored for a toolset that has to be entered to list them, which it isn't.
+
+        Calls to them are refused before they reach the toolset, so they only need a definition.
+        """
+        from .._deferred_capabilities import code_unloaded_prepared_tools, stored_tool_definitions
+
+        record = code_unloaded_prepared_tools(ctx.messages).get(resolve_capability_id(ctx, self.capability))
+        tool_defs = stored_tool_definitions(record) if record is not None else None
+        return {
+            tool_def.name: ToolsetTool(
+                toolset=self,
+                tool_def=tool_def,
+                # The agent's default, which a refusal of the tool counts against like a refusal of an unknown one.
+                max_retries=1,
+                args_validator=TOOL_SCHEMA_VALIDATOR,
+            )
+            for tool_def in tool_defs or ()
+        }
 
     def _was_unloaded(self, ctx: RunContext[AgentDepsT]) -> bool:
         from .._deferred_capabilities import context_code_unloaded_capability_ids
@@ -255,6 +276,29 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     raise RuntimeError(  # pragma: no cover
         f'Capability {capability!r} is not registered in this run; this is an internal error in Pydantic AI.'
     )
+
+
+def lists_only_once_entered(
+    toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT], capability_ids: Collection[str]
+) -> bool:
+    """Whether a toolset of a deferred capability in `capability_ids` has to be entered to list its tools.
+
+    The unload of one stores the definitions the model was last given, which a later run offers without entering it.
+    """
+    found = False
+
+    def visit(owned: AbstractToolset[AgentDepsT]) -> None:
+        nonlocal found
+        if (
+            isinstance(owned, CapabilityOwnedToolset)
+            and owned._gate is not None  # pyright: ignore[reportPrivateUsage]
+            and resolve_capability_id(ctx, owned.capability) in capability_ids
+            and not owned._lists_without_entering_any()  # pyright: ignore[reportPrivateUsage]
+        ):
+            found = True
+
+    toolset.apply(visit)
+    return found
 
 
 def is_gated_by_deferred_capability(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
