@@ -70,14 +70,23 @@ _CALL_PATHS: ContextVar[_CallPaths | None] = ContextVar('_CALL_PATHS', default=N
 _TRACED_METHODS: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
 
 
-def _sending(operation: str, path: str) -> str:
-    """Note that the traced call is sending `operation` to the backend with `path`, and return `path`.
+def _note_path(operation: str, path: str) -> None:
+    """Note that the traced call sent `operation` to a backend with `path`.
 
     Other operations it makes on the way, such as `move` removing its source, don't count.
     """
     call = _CALL_PATHS.get()
     if call is not None and call.operation == operation:
         call.paths.add(path)
+
+
+def _sending(workspace: Workspace, operation: str, path: str) -> str:
+    """Return `path`, noting it if `workspace` sends it to its backend, not to a workspace it wraps.
+
+    The workspace it wraps resolves the path again, and maybe differently, with its own `resolve`.
+    """
+    if not isinstance(workspace._backend, Workspace):  # pyright: ignore[reportPrivateUsage]
+        _note_path(operation, path)
     return path
 
 
@@ -123,6 +132,22 @@ def _command_content(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[s
     return {}
 
 
+def _given_by_the_tool(workspace: Workspace, run: RunContext[Any]) -> bool:
+    """Whether `workspace` is the run's own workspace, under layers that leave tracing to it.
+
+    A call that opens its span lower down came through a layer that wasn't traced, such as a `staticmethod`
+    override, which may have rewritten its command: `BubblewrapWorkspace` moves `env` into the argv it passes on.
+    """
+    layer: object = run.workspace
+    while isinstance(layer, Workspace):
+        if layer is workspace:
+            return True
+        if layer._traces_own_calls:  # pyright: ignore[reportPrivateUsage]
+            return False
+        layer = layer._backend  # pyright: ignore[reportPrivateUsage]
+    return False
+
+
 def _record_result(
     span: Span, result: object, operation: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
 ) -> None:
@@ -148,10 +173,11 @@ async def _call_in_span(
     call_paths: _CallPaths | None = None
     if core_span_records_content(run):
         if operation == 'run':
-            # An argument it can't read, such as one an override's default fills in, records nothing: telemetry
-            # never fails the call.
-            with suppress(Exception):
-                content = _command_content(args, kwargs)
+            if _given_by_the_tool(workspace, run):
+                # An argument it can't read, such as one an override's default fills in, records nothing:
+                # telemetry never fails the call.
+                with suppress(Exception):
+                    content = _command_content(args, kwargs)
         else:
             call_paths = _CallPaths(operation)
     token = _IN_TRACED_CALL.set(True)
@@ -883,32 +909,32 @@ class Workspace(WorkspaceBackend):
     @_traced('read_bytes')
     async def read_bytes(self, path: str) -> bytes:
         """Read a file's contents as bytes."""
-        return await self._filesystem.read_bytes(_sending('read_bytes', await self.resolve(path)))
+        return await self._filesystem.read_bytes(_sending(self, 'read_bytes', await self.resolve(path)))
 
     @_traced('write_bytes')
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes to a file, creating missing parents and replacing existing contents."""
-        await self._filesystem.write_bytes(_sending('write_bytes', await self.resolve(path)), data)
+        await self._filesystem.write_bytes(_sending(self, 'write_bytes', await self.resolve(path)), data)
 
     @_traced('stat')
     async def stat(self, path: str) -> FileEntry:
         """Return metadata for a file or directory."""
-        return await self._filesystem.stat(_sending('stat', await self.resolve(path)))
+        return await self._filesystem.stat(_sending(self, 'stat', await self.resolve(path)))
 
     @_traced('list_dir')
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         """List the entries of a directory (non-recursive)."""
-        return await self._filesystem.list_dir(_sending('list_dir', await self.resolve(path)))
+        return await self._filesystem.list_dir(_sending(self, 'list_dir', await self.resolve(path)))
 
     @_traced('make_dir')
     async def make_dir(self, path: str) -> None:
         """Create a directory, including missing parents."""
-        await self._filesystem.make_dir(_sending('make_dir', await self.resolve(path)))
+        await self._filesystem.make_dir(_sending(self, 'make_dir', await self.resolve(path)))
 
     @_traced('remove')
     async def remove(self, path: str) -> None:
         """Remove a file, or a directory and its contents."""
-        await self._filesystem.remove(_sending('remove', await self.resolve(path)))
+        await self._filesystem.remove(_sending(self, 'remove', await self.resolve(path)))
 
     @_traced('move')
     async def move(self, src: str, dst: str) -> None:
@@ -930,13 +956,14 @@ class Workspace(WorkspaceBackend):
         `src` gone and raises `FileNotFoundError`, though the move worked.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
-        _sending('move', source)
         backend = self._backend
         if isinstance(backend, Workspace):
             if not self._transfers_through_file_methods():
                 # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
                 return await backend.move(source, destination)
             self._refuse_bypassing_a_transfer_policy('move')
+        # Here, not before: a call refused above, or passed on to the workspace this wraps, is noted where it's sent.
+        _note_path('move', source)
         source_is_dir = await self._check_transfer(source, destination, 'move')
         native = None if isinstance(backend, Workspace) else backend
         if isinstance(native, SupportsMove):
@@ -972,13 +999,14 @@ class Workspace(WorkspaceBackend):
         anything is written. If a tree copy fails partway, the part of `dst` it wrote is removed.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
-        _sending('copy', source)
         backend = self._backend
         if isinstance(backend, Workspace):
             if not self._transfers_through_file_methods():
                 # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
                 return await backend.copy(source, destination)
             self._refuse_bypassing_a_transfer_policy('copy')
+        # Here, not before: a call refused above, or passed on to the workspace this wraps, is noted where it's sent.
+        _note_path('copy', source)
         source_is_dir = await self._check_transfer(source, destination, 'copy')
         native = None if isinstance(backend, Workspace) else backend
         if isinstance(native, SupportsCopy):
@@ -1215,7 +1243,7 @@ class Workspace(WorkspaceBackend):
     @_traced('exists')
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
-        return await self._filesystem.exists(_sending('exists', await self.resolve(path)))
+        return await self._filesystem.exists(_sending(self, 'exists', await self.resolve(path)))
 
     @_traced('realpath')
     async def realpath(self, path: str) -> str:
@@ -1234,12 +1262,12 @@ class Workspace(WorkspaceBackend):
         if not self._is_absolute(path):
             # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
             path = paths.join(await self.working_dir(), path)
-        _sending('realpath', path)
         backend = self._backend
         if isinstance(backend, SupportsRealpath):
-            return await backend.realpath(path)
+            return await backend.realpath(_sending(self, 'realpath', path))
         if isinstance(backend, SupportsCommands):
-            return await _ShellFilesystem(backend).realpath(path)
+            return await _ShellFilesystem(backend).realpath(_sending(self, 'realpath', path))
+        # Only normalized as text: no backend is asked.
         return paths.normpath(path)
 
     async def read_text(self, path: str, *, encoding: str = 'utf-8') -> str:

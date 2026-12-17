@@ -304,7 +304,10 @@ class _MappedWorkspace(WrapperWorkspace):
 
 
 async def test_file_path_is_the_path_the_backend_got(tmp_path: Path, instrumented: Instrumented) -> None:
-    """`file.path` is the path the backend was asked for, after a `resolve` override, relative or absolute."""
+    """`file.path` is the path the backend was asked for, after a `resolve` override, relative or absolute.
+
+    Also under another wrapper, whose own `resolve` finds a path that never reaches the backend.
+    """
     for name in ('a', 'b'):
         (tmp_path / name).mkdir()
         (tmp_path / name / 'f.txt').write_text(name)
@@ -317,15 +320,18 @@ async def test_file_path_is_the_path_the_backend_got(tmp_path: Path, instrumente
         contents.extend(
             [await ctx.workspace.read_bytes('a/f.txt'), await ctx.workspace.read_bytes(f'{tmp_path}/a/f.txt')]
         )
+        await ctx.workspace.move('a/f.txt', 'moved.txt')
         return 'read'
 
-    await agent.run('go', workspace=_MappedWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+    await agent.run('go', workspace=WrapperWorkspace(_MappedWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))))
 
     assert contents == [b'b', b'b']
+    assert (tmp_path / 'moved.txt').read_text() == 'b'
     assert workspace_spans(exporter, tmp_path) == snapshot(
         [
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 1, 'file.path': '<root>/b/f.txt'},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 1, 'file.path': '<root>/b/f.txt'},
+            {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/b/f.txt'},
         ]
     )
 
@@ -420,6 +426,47 @@ async def test_every_override_form_works_uninstrumented(
 
     assert answers == [True, False]
     assert await workspace.exists('yes')
+
+
+class _EnvInArgvAsync(WrapperWorkspace):
+    async def run(self, command: WorkspaceCommand, *, env: Mapping[str, str] | None = None) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return await self.wrapped.run(['env', *(f'{k}={v}' for k, v in (env or {}).items()), *command])
+
+
+class _EnvInArgvDecorated(WrapperWorkspace):
+    @_passed_through
+    async def run(self, command: WorkspaceCommand, *, env: Mapping[str, str] | None = None) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return await self.wrapped.run(['env', *(f'{k}={v}' for k, v in (env or {}).items()), *command])
+
+
+class _EnvInArgvSync(WrapperWorkspace):
+    def run(self, command: WorkspaceCommand, *, env: Mapping[str, str] | None = None) -> Awaitable[CommandResult]:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return self.wrapped.run(['env', *(f'{k}={v}' for k, v in (env or {}).items()), *command])
+
+
+@pytest.mark.parametrize(
+    ('workspace_class', 'recorded'),
+    [(_EnvInArgvAsync, ('true',)), (_EnvInArgvDecorated, None), (_EnvInArgvSync, None)],
+)
+async def test_a_command_a_wrapper_rewrote_is_never_recorded(
+    workspace_class: type[WrapperWorkspace],
+    recorded: tuple[str, ...] | None,
+    tmp_path: Path,
+    instrumented: Instrumented,
+) -> None:
+    """A wrapper that moves `env` into the argv: the span records the tool's command, or none if it can't tell which."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['check']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def check(ctx: RunContext[object]) -> int:
+        return (await ctx.workspace.run(['true'], env={'TOKEN': 'secret-token'})).exit_code
+
+    await agent.run('go', workspace=workspace_class(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    [span] = [span for span in exporter.get_finished_spans() if span.name == 'workspace run']
+    assert (span.attributes or {}).get('process.command_args') == recorded
+    assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
 
 
 class _UnreachableWorkingDir(LocalWorkspaceBackend):

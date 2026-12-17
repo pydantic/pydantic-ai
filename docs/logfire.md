@@ -638,13 +638,13 @@ The span goes on the run that made the call, even when several runs share one wo
 | Attribute | Value |
 |-----------|-------|
 | `pydantic_ai.workspace.provider`, `pydantic_ai.workspace.id` | The workspace the call reached, as on the agent run span. Recorded with `include_content=False` too |
-| `process.command_args` | On `workspace run` given a list: the list, as the tool or hook gave it. Only with `include_content=True` |
-| `process.command_line` | On `workspace run` given a string, as with `shell=True`: the string, as given. Only with `include_content=True` |
-| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset. The command's `env` is never recorded, and neither is the command a wrapper such as a sandbox runs in its place, which can carry `env` values as arguments. With content on, an error the call raises is recorded with its message, as the backend wrote it |
+| `process.command_args` | On `workspace run` given a list: the list, as the tool or hook gave it. Never the command's `env`, nor the command a wrapper such as a sandbox runs in its place, which can carry `env` values as arguments: when the span can't tell the two apart, it records neither. Only with `include_content=True` |
+| `process.command_line` | On `workspace run` given a string, as with `shell=True`: the string, as given, under the same rules as `process.command_args`. Only with `include_content=True` |
+| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset |
 | `file.path` | On file calls, the source for `move` and `copy`: the full path the backend was asked for. Unset when the call never reached the backend, or sent it more than one path. Only with `include_content=True` |
 | `file.size` | On `read_bytes` and `write_bytes` |
 
-An exception sets `error.type` and an error status. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
+An exception sets `error.type` and an error status, and with content on its message, as the backend wrote it. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
 
 ### Adding Custom Metadata
 
