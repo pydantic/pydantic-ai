@@ -3,7 +3,7 @@
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -19,6 +19,7 @@ from .model import RealtimeError
 if TYPE_CHECKING:
     import httpx
 
+_T = TypeVar('_T')
 _ToolT = TypeVar('_ToolT')
 
 # REST preflight transport failures, mapped to `RealtimeError` so a preflight that cannot reach the API
@@ -26,24 +27,35 @@ _ToolT = TypeVar('_ToolT')
 REST_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
     (httpx2.HTTPError,) if legacy_httpx is None else (httpx2.HTTPError, legacy_httpx.HTTPError)
 )
+# Non-ASCII characters in bearer headers raise `UnicodeEncodeError` inside `httpx`/`httpx2` before an
+# `HTTPError` is built; include it when redacting so raw header values never escape.
+REDACTED_REST_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (*REST_TRANSPORT_ERRORS, UnicodeEncodeError)
 
 
 @contextmanager
-def map_rest_errors(model_name: str, provider_label: str, *, redact: bool = False) -> Generator[None]:
-    """Map REST transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError].
-
-    When `redact=True`, omits the raw exception text and cause chain so HTTP client errors (e.g.
-    invalid header values containing bearer tokens) cannot leak credentials into error messages.
-    """
+def map_rest_errors(model_name: str, provider_label: str) -> Generator[None]:
+    """Map REST transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError]."""
     try:
         yield
     except REST_TRANSPORT_ERRORS as e:
-        if redact:
-            raise RealtimeError(
-                model_name=model_name,
-                message=f'Could not reach the {provider_label} API ({type(e).__name__}).',
-            ) from None
         raise RealtimeError(model_name=model_name, message=f'Could not reach the {provider_label} API: {e}') from e
+
+
+async def call_redacted_rest(model_name: str, provider_label: str, make_request: Callable[[], Awaitable[_T]]) -> _T:
+    """Execute an async REST request and map failures to a redacted [`RealtimeError`][pydantic_ai.realtime.RealtimeError].
+
+    Catches [`REDACTED_REST_TRANSPORT_ERRORS`][pydantic_ai.realtime._rest.REDACTED_REST_TRANSPORT_ERRORS]
+    and raises outside the `except` block (and outside any `with` handler frame) so both `__cause__` and
+    `__context__` are `None` and raw exception text (e.g. invalid bearer headers) cannot leak.
+    """
+    try:
+        return await make_request()
+    except REDACTED_REST_TRANSPORT_ERRORS as e:
+        error_type = type(e).__name__
+    raise RealtimeError(
+        model_name=model_name,
+        message=f'Could not reach the {provider_label} API ({error_type}).',
+    ) from None
 
 
 def http_status_error(

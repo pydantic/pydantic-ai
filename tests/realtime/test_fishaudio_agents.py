@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 import anyio
+import httpx
 import httpx2
 import pytest
 from inline_snapshot import snapshot
@@ -26,7 +27,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai._http import AsyncHTTPClient
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
     AudioUrl,
     BinaryAudio,
@@ -3309,22 +3310,54 @@ async def test_recorded_model_settings_scrubs_dataclass_llm_fallback() -> None:
 
 
 async def test_rest_transport_error_redacts_header_details() -> None:
-    """REST transport failures omit raw exception text so invalid header values cannot leak API keys."""
+    """REST transport and encoding failures omit raw exception text and chains so bearer keys never leak."""
 
     def _raise_connect_error(_request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError('Illegal header value b"Bearer fish-secret-token\\n"')
 
-    provider = FishAudioProvider(
-        api_key='fish-test-key',
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_raise_connect_error)),
-    )
-    model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=provider)
-    with pytest.raises(RealtimeError, match=r'Could not reach the Fish Audio API \(ConnectError\)\.') as rest_exc:
-        async with Agent().realtime(model).session():
-            pass  # pragma: no cover
-    assert 'fish-secret-token' not in str(rest_exc.value)
-    assert rest_exc.value.__cause__ is None
-    assert rest_exc.value.__suppress_context__ is True
+    def _raise_protocol_error(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError('Illegal header value b"Bearer fish-secret-crlf\\r\\nX-Injected: 1"')
+
+    ok_transport = httpx2.MockTransport(lambda _request: httpx2.Response(200, json={}))
+    for client, api_key, exc_name in (
+        (
+            httpx2.AsyncClient(transport=httpx2.MockTransport(_raise_connect_error)),
+            'fish-test-key',
+            'ConnectError',
+        ),
+        (
+            httpx2.AsyncClient(transport=httpx2.MockTransport(_raise_protocol_error)),
+            'fish-secret-crlf\r\nX-Injected: 1',
+            'LocalProtocolError',
+        ),
+        (
+            httpx2.AsyncClient(transport=ok_transport),
+            'fish-secret-nonascii-\u2014',
+            'UnicodeEncodeError',
+        ),
+        (
+            httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={}))),
+            'fish-secret-nonascii-\u2014',
+            'UnicodeEncodeError',
+        ),
+    ):
+        async with client:
+            if isinstance(client, httpx.AsyncClient):
+                with pytest.warns(PydanticAIDeprecationWarning, match='httpx2.AsyncClient'):
+                    provider = FishAudioProvider(api_key=api_key, http_client=client)
+            else:
+                provider = FishAudioProvider(api_key=api_key, http_client=client)
+            model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=provider)
+            with pytest.raises(
+                RealtimeError, match=rf'Could not reach the Fish Audio API \({exc_name}\)\.'
+            ) as rest_exc:
+                async with Agent().realtime(model).session():
+                    pass  # pragma: no cover
+            assert 'fish-secret' not in str(rest_exc.value)
+            assert 'fish-secret' not in repr(rest_exc.value)
+            assert rest_exc.value.__cause__ is None
+            assert rest_exc.value.__context__ is None
+            assert rest_exc.value.__suppress_context__ is True
 
 
 async def test_plaintext_livekit_url_rejected() -> None:
@@ -4646,6 +4679,83 @@ async def test_livekit_transport_pins_first_agent_kind_and_drops_others(
         room.remote_participants.pop('agent_primary')
         room.handlers['participant_disconnected'](primary_agent)
         assert await transport.next_event() == _DisconnectEvent(reason='agent_hangup')
+    finally:
+        await transport.close()
+
+
+async def test_livekit_transport_rejects_unattributed_and_non_agent_transcriptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty identities before local participant resolution and non-agent `lk.transcription` imposters are dropped."""
+    primary_agent = _FakeParticipant(
+        'agent_primary',
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
+        attributes={'fish.agent.ready': '1', 'lk.agent.state': 'listening'},
+    )
+
+    class _PreJoinRoom(_FakeRoom):
+        def __init__(self, *, remote_participants: dict[str, _FakeParticipant]) -> None:
+            self._joined = True
+            super().__init__(remote_participants=remote_participants)
+            self._joined = False
+
+        @property
+        def local_participant(self) -> _FakeParticipant:
+            if not self._joined:
+                raise Exception('cannot access local participant before connecting')
+            return self._pre_join_local
+
+        @local_participant.setter
+        def local_participant(self, value: _FakeParticipant) -> None:
+            self._pre_join_local = value
+
+        async def connect(self, url: str, token: str, options: rtc.RoomOptions | None = None) -> None:
+            # While `local_participant` is unavailable (`_resolve_local_identity() == ''`), neither an
+            # unattributed stream nor an unpinned remote identity may slip through.
+            self.text_handlers['lk.transcription'](
+                _FakeReader(['SPOOF_EMPTY'], {'lk.segment_id': 's_empty'}, {'lk.transcription_final': 'true'}),
+                '',
+            )
+            self.text_handlers['lk.transcription'](
+                _FakeReader(['EARLY_REMOTE'], {'lk.segment_id': 's_early'}, {'lk.transcription_final': 'true'}),
+                'user_1',
+            )
+            await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
+            self.remote_participants['agent_primary'] = primary_agent
+            self._joined = True
+            self.connected_args = (url, token, options)
+
+    room = _PreJoinRoom(remote_participants={})
+    _patch_livekit_sdk(monkeypatch, room)
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    try:
+        await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+        assert await transport.next_event() == _AgentStateEvent(state='listening')
+
+        # During reconnect, a STANDARD participant reusing the pinned agent identity is rejected on `lk.transcription`.
+        room.handlers['reconnecting']()
+        assert await transport.next_event() == _ReconnectEvent(phase='reconnecting')
+        imposter = _FakeParticipant('agent_primary', kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD)
+        room.remote_participants['agent_primary'] = imposter
+        room.text_handlers['lk.transcription'](
+            _FakeReader(['SPOOF_IMP'], {'lk.segment_id': 's_imp'}, {'lk.transcription_final': 'true'}),
+            'agent_primary',
+        )
+        await anyio.lowlevel.checkpoint()
+        await anyio.lowlevel.checkpoint()
+
+        # Restoring the genuine `PARTICIPANT_KIND_AGENT` delivers real transcripts cleanly.
+        room.remote_participants['agent_primary'] = primary_agent
+        room.handlers['reconnected']()
+        assert await transport.next_event() == _ReconnectEvent(phase='reconnected')
+        assert await transport.next_event() == _AgentStateEvent(state='listening')
+        room.text_handlers['lk.transcription'](
+            _FakeReader(['REAL'], {'lk.segment_id': 's_real'}, {'lk.transcription_final': 'true'}),
+            'agent_primary',
+        )
+        ev = await transport.next_event()
+        assert isinstance(ev, _TranscriptionEvent) and ev.participant_identity == 'agent_primary' and ev.text == 'REAL'
     finally:
         await transport.close()
 

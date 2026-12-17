@@ -37,8 +37,8 @@ import contextlib
 import json
 import math
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 
@@ -88,11 +88,11 @@ from ..usage import RequestUsage
 from ._inferred_lifecycle import InferredLifecycle
 from ._lifecycle import LifecycleEvent, RealtimeFrame, ResponseEnded
 from ._rest import (
-    REST_TRANSPORT_ERRORS as _REST_TRANSPORT_ERRORS,
+    REDACTED_REST_TRANSPORT_ERRORS as _REDACTED_REST_TRANSPORT_ERRORS,
     RemoteClientTool,
+    call_redacted_rest as _shared_call_redacted_rest,
     deep_merge as _deep_merge,
     loads_obj as _loads_obj,
-    map_rest_errors as _shared_map_rest_errors,
     partition_workspace_tools as _partition_workspace_tools,
     raise_for_status as _raise_for_status,
     set_override as _set_override,
@@ -124,6 +124,9 @@ from .profiles import RealtimeModelProfile, RealtimeModelProfileSpec, merge_real
 from .settings import RealtimeModelSettings
 
 if TYPE_CHECKING:
+    import httpx
+    import httpx2
+
     from .._http import AsyncHTTPClient
     from ..providers.fishaudio import FishAudioProvider
 
@@ -858,11 +861,17 @@ class _LiveKitRoomTransport:
         self._spawn(self._pump_transcription_stream(reader, participant_identity))
 
     async def _pump_transcription_stream(self, reader: rtc.TextStreamReader, participant_identity: str) -> None:
+        if not participant_identity:
+            return
+        local_identity = self._resolve_local_identity()
+        is_user = bool(local_identity) and participant_identity == local_identity
+        if not is_user and (
+            self._agent_identity is None
+            or not self._is_pinned_agent(self._room.remote_participants.get(participant_identity))
+        ):
+            return
         attrs = reader.info.attributes or {}
         segment_id = attrs.get(_SEGMENT_ID_ATTR)
-        is_user = participant_identity == self._resolve_local_identity()
-        if not is_user and (self._agent_identity is None or participant_identity != self._agent_identity):
-            return
         if is_user:
             await self._read_user_transcription(reader, participant_identity, segment_id)
         else:
@@ -1102,14 +1111,7 @@ async def _connect_livekit(
         await transport.close()
 
 
-# --- REST & schema helpers -----------------------------------------------------------------------
-
-
-@contextmanager
-def _map_rest_errors(model_name: str) -> Generator[None]:
-    """Map REST transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError]."""
-    with _shared_map_rest_errors(model_name, 'Fish Audio', redact=True):
-        yield
+# --- Schema helpers ---------------------------------------------------------------------------
 
 
 class _FishAudioSchemaTransformer(JsonSchemaTransformer):
@@ -1334,11 +1336,30 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         inject_trace_context(headers)
         return headers
 
+    async def _rest_get(
+        self, path: str, *, params: Mapping[str, Any] | None = None
+    ) -> httpx.Response | httpx2.Response:
+        return await _shared_call_redacted_rest(
+            self.agent_id,
+            'Fish Audio',
+            lambda: self._http_client.get(
+                f'{self._provider.base_url}{path}', params=params, headers=self._rest_headers()
+            ),
+        )
+
+    async def _rest_post(self, path: str, payload: Mapping[str, Any]) -> httpx.Response | httpx2.Response:
+        return await _shared_call_redacted_rest(
+            self.agent_id,
+            'Fish Audio',
+            lambda: self._http_client.post(
+                f'{self._provider.base_url}{path}',
+                headers=self._rest_headers(json_body=True),
+                content=to_json(payload).decode(),
+            ),
+        )
+
     async def _fetch_agent(self) -> _AgentSummary:
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.get(
-                f'{self._provider.base_url}/v1/agent/agents/{self.agent_id}', headers=self._rest_headers()
-            )
+        response = await self._rest_get(f'/v1/agent/agents/{self.agent_id}')
         _raise_for_status(response, self.agent_id)
         return _AgentSummary.model_validate_json(response.content)
 
@@ -1350,12 +1371,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             params: dict[str, Any] = {'page_size': 100}
             if cursor is not None:
                 params['cursor'] = cursor
-            with _map_rest_errors(self.agent_id):
-                response = await self._http_client.get(
-                    f'{self._provider.base_url}/v1/agent/agents/{self.agent_id}/versions',
-                    params=params,
-                    headers=self._rest_headers(),
-                )
+            response = await self._rest_get(f'/v1/agent/agents/{self.agent_id}/versions', params=params)
             _raise_for_status(response, self.agent_id)
             page = _AgentVersionsResponse.model_validate_json(response.content)
             for version in page.versions:
@@ -1380,27 +1396,17 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         )
 
     async def _fetch_version_detail(self, version_number: int) -> _AgentVersionDetail:
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.get(
-                f'{self._provider.base_url}/v1/agent/agents/{self.agent_id}/versions/{version_number}',
-                headers=self._rest_headers(),
-            )
+        response = await self._rest_get(f'/v1/agent/agents/{self.agent_id}/versions/{version_number}')
         _raise_for_status(response, self.agent_id)
         return _AgentVersionDetail.model_validate_json(response.content)
 
     async def _fetch_draft_config(self) -> _AgentDraftConfig:
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.get(
-                f'{self._provider.base_url}/v1/agent/agents/{self.agent_id}/config', headers=self._rest_headers()
-            )
+        response = await self._rest_get(f'/v1/agent/agents/{self.agent_id}/config')
         _raise_for_status(response, self.agent_id)
         return _AgentDraftConfig.model_validate_json(response.content)
 
     async def _fetch_tool_detail(self, tool_id: str) -> _WorkspaceToolDetail | None:
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.get(
-                f'{self._provider.base_url}/v1/agent/tools/{tool_id}', headers=self._rest_headers()
-            )
+        response = await self._rest_get(f'/v1/agent/tools/{tool_id}')
         if response.status_code == 404:
             return None
         _raise_for_status(response, self.agent_id)
@@ -1420,10 +1426,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             params: dict[str, Any] = {'page_size': 100}
             if cursor is not None:
                 params['cursor'] = cursor
-            with _map_rest_errors(self.agent_id):
-                response = await self._http_client.get(
-                    f'{self._provider.base_url}/v1/agent/tools', params=params, headers=self._rest_headers()
-                )
+            response = await self._rest_get('/v1/agent/tools', params=params)
             _raise_for_status(response, self.agent_id)
             page = _WorkspaceToolsResponse.model_validate_json(response.content)
             workspace_tools.update({tool.tool_id: tool for tool in page.tools})
@@ -1439,22 +1442,14 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         return workspace_tools
 
     async def _tool_used_elsewhere(self, tool_id: str) -> bool:
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.get(
-                f'{self._provider.base_url}/v1/agent/tools/{tool_id}/agents', headers=self._rest_headers()
-            )
+        response = await self._rest_get(f'/v1/agent/tools/{tool_id}/agents')
         _raise_for_status(response, self.agent_id)
         page = _ToolDependentAgentsResponse.model_validate_json(response.content)
         return page.total > len(page.agents) or any(agent.agent_id != self.agent_id for agent in page.agents)
 
     async def _create_client_tool(self, owned_payload: dict[str, Any]) -> str:
         body = {'tool_type': 'client', **owned_payload}
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.post(
-                f'{self._provider.base_url}/v1/agent/tools',
-                headers=self._rest_headers(json_body=True),
-                content=to_json(body).decode(),
-            )
+        response = await self._rest_post('/v1/agent/tools', body)
         _raise_for_status(response, self.agent_id)
         return _WorkspaceToolDetail.model_validate_json(response.content).tool_id
 
@@ -1470,12 +1465,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             'version_title': 'Sync client tools from Pydantic AI',
             'config': {'tools': {'tool_ids': target_tool_ids}},
         }
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.post(
-                f'{self._provider.base_url}/v1/agent/agents/{self.agent_id}/publish',
-                headers=self._rest_headers(json_body=True),
-                content=to_json(payload).decode(),
-            )
+        response = await self._rest_post(f'/v1/agent/agents/{self.agent_id}/publish', payload)
         if response.status_code == 409:
             raise UserError(
                 f'Cannot publish synced tools for Fish Audio agent {self.agent_id!r}: the agent draft changed '
@@ -1485,12 +1475,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         _raise_for_status(response, self.agent_id)
 
     async def _create_session(self, payload: dict[str, Any]) -> _LiveKitSession:
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.post(
-                f'{self._provider.base_url}/v1/agent/sessions',
-                headers=self._rest_headers(json_body=True),
-                content=to_json(payload).decode(),
-            )
+        response = await self._rest_post('/v1/agent/sessions', payload)
         _raise_for_status(response, self.agent_id)
         try:
             session = _SessionCreateResponse.model_validate_json(response.content)
@@ -1737,7 +1722,10 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
 
     async def _end_session_rest(self, session_id: str) -> None:
         """Best-effort server-side session teardown via REST when LiveKit join or hangup could not complete."""
-        with anyio.move_on_after(_SESSION_END_REST_TIMEOUT, shield=True), contextlib.suppress(*_REST_TRANSPORT_ERRORS):
+        with (
+            anyio.move_on_after(_SESSION_END_REST_TIMEOUT, shield=True),
+            contextlib.suppress(*_REDACTED_REST_TRANSPORT_ERRORS),
+        ):
             await self._http_client.post(
                 f'{self._provider.base_url}/v1/agent/sessions/{session_id}/end',
                 headers=self._rest_headers(),
