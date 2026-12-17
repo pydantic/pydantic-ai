@@ -152,6 +152,8 @@ and `model_facing=False` alongside `calls=...` to keep backgrounding strictly ho
 background instructions, auto-backgrounding marked tools, or exposing `run_in_background` arguments:
 
 ```python
+import asyncio
+
 from pydantic_ai import Agent
 from pydantic_ai_harness import BackgroundTools, RunningCalls
 
@@ -161,10 +163,19 @@ agent = Agent(
     capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
 )
 
-# While a foreground tool runs:
-for call in calls.live():
-    if not call.backgrounded:
-        calls.background(call)
+
+async def background_running_calls() -> None:
+    # Call from the event loop running the agent, e.g. a key handler or a timer.
+    for call in calls.live():
+        if not call.backgrounded:
+            calls.background(call)
+
+
+async def main() -> None:
+    run = asyncio.create_task(agent.run('Run the slow build'))
+    await asyncio.sleep(5)
+    await background_running_calls()
+    print((await run).output)
 ```
 
 `calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`, `run_id`)

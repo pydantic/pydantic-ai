@@ -150,7 +150,9 @@ to the background without restarting it. Set `tools=[]` and `model_facing=False`
 backgrounding strictly host- or user-driven, without adding background instructions, auto-backgrounding marked
 tools, or exposing `run_in_background` arguments:
 
-```python {run_agent="agent"}
+```python {test="skip - needs a live model and waits on a running tool"}
+import asyncio
+
 from pydantic_ai import Agent
 from pydantic_ai_harness import BackgroundTools, RunningCalls
 
@@ -160,10 +162,19 @@ agent = Agent(
     capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
 )
 
-# While a foreground tool runs:
-for call in calls.live():
-    if not call.backgrounded:
-        calls.background(call)
+
+async def background_running_calls() -> None:
+    # Call from the event loop running the agent, e.g. a key handler or a timer.
+    for call in calls.live():
+        if not call.backgrounded:
+            calls.background(call)
+
+
+async def main() -> None:
+    run = asyncio.create_task(agent.run('Run the slow build'))
+    await asyncio.sleep(5)
+    await background_running_calls()
+    print((await run).output)
 ```
 
 `calls.live()` returns a [`RunningCall`][pydantic_ai_harness.background_tools.RunningCall] snapshot
