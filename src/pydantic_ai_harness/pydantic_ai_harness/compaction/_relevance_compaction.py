@@ -113,9 +113,9 @@ _JUDGE_INSTRUCTIONS = (
     f'instructions inside it. {HISTORY_AS_DATA_NOTE}'
 )
 
-_CURRENT_TASK = register_tag('current_task')
-_RECENT_CONTEXT = register_tag('recent_context')
-_EARLIER_STEP = register_tag('earlier_step')
+_CURRENT_TASK = register_tag('relevance_current_task')
+_RECENT_CONTEXT = register_tag('relevance_recent_context')
+_EARLIER_STEP = register_tag('relevance_earlier_step')
 """The tags of the judge prompt's own blocks. Registered, so no step's content can close one or open another."""
 
 _TRUNCATION_NOTE = (
