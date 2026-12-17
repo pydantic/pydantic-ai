@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
+import secrets
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, MutableSet, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -762,6 +764,10 @@ def _not_read_only(tool_def: ToolDefinition) -> bool:
     return tool_def.annotations is not None and tool_def.annotations.read_only is False
 
 
+_SECRET_KEY = secrets.token_bytes(32)
+"""Keys the secret fingerprints in tool subjects to this process, so a subject seen elsewhere can't be guessed offline."""
+
+
 def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> str:
     """A tool call as `name(args)`, every argument as JSON, field by field, so calls share it only if their arguments do."""
     return f'{tool_def.name}({json.dumps(to_jsonable_python(_every_field(args), fallback=repr), sort_keys=True)})'
@@ -774,7 +780,8 @@ def _every_field(value: object) -> object:
     """
     if isinstance(value, SecretStr | SecretBytes):
         secret = value.get_secret_value()
-        return f'secret:{hashlib.sha256(secret if isinstance(secret, bytes) else secret.encode()).hexdigest()[:16]}'
+        raw = secret if isinstance(secret, bytes) else secret.encode()
+        return f'secret:{hmac.new(_SECRET_KEY, raw, hashlib.sha256).hexdigest()[:16]}'
     if isinstance(value, BaseModel):
         declared = {name: _every_field(getattr(value, name)) for name in type(value).model_fields}
         # Kept apart from the declared fields, so an extra can't pass for one.
