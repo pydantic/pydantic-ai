@@ -57,6 +57,7 @@ from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from .function_models import without_working_directory
 
 REUSED_ID = '0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
 
@@ -84,10 +85,9 @@ class Script:
         self.tools: list[list[str]] = []
 
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        request = messages[-1]
+        request = without_working_directory(messages[-1:])[0]
         assert isinstance(request, ModelRequest)
-        # The prompt or tool return comes first: in an untrusted folder the working directory line follows it as data.
-        part = next(part for part in request.parts if isinstance(part, UserPromptPart | ToolReturnPart))
+        part = request.parts[-1]
         if isinstance(part, UserPromptPart):
             self.tools.append([tool.name for tool in info.function_tools])
             assert isinstance(part.content, str)
