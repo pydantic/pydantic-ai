@@ -39,6 +39,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 [DECLARATION] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'memory']
 [COMPACTION] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction']
@@ -522,6 +523,7 @@ def request_outline(messages: list[ModelMessage]) -> list[str]:
     return outline
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_resumed_session_knows_its_work_after_automatic_compaction(
     tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
