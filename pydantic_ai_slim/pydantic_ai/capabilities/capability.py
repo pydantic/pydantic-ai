@@ -577,9 +577,10 @@ class Capability(AbstractCapability[AgentDepsT]):
                 state your own code decides. Required: who the state comes from is the one thing the framework can't
                 tell.
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
-            description: What the value is, for the model: written on a line before the value, as a
-                [`StructuredContent`][pydantic_ai.messages.StructuredContent]'s `description` is, so the model knows what
-                it's reading, such as `'The items in the user's cart.'`.
+            description: What the value is, such as `'The items in the user's cart.'`, which the model is told in
+                the application's voice with each full value. Stored as the statement's
+                [`description`][pydantic_ai.messages.StatePart.description], not in the value; a `StatePart` the
+                function returns keeps a description of its own.
             render: How to render the value as text, in place of compact JSON: a function from the value to a
                 [`StructuredContent`][pydantic_ai.messages.StructuredContent]. A change to a value rendered this way is
                 sent as a unified diff of its text rather than as a JSON Patch.
@@ -633,6 +634,11 @@ class Capability(AbstractCapability[AgentDepsT]):
                 )
             )
         return sources
+
+    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
+        # `get_state` only relays the `@capability.state` functions, so it's a hook only when there are some.
+        hooks = super()._realtime_uncalled_hooks()
+        return hooks if self._state else tuple(hook for hook in hooks if hook != 'get_state')
 
     @property
     def _state_authority(self) -> Authority:
