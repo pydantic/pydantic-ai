@@ -274,37 +274,67 @@ async def test_gateway_reported_cost_google_stream(
 
 
 @pytest.mark.parametrize(
-    'model_name, headers, expected_cost',
+    'model_name, headers, expected_cost, response_fields, expected_details',
     [
         pytest.param(
             'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
             {'logfire-ai-gateway-cost': '0.00013875USD'},
             Decimal('0.00013875'),
+            None,
+            {'finish_reason': 'end_turn'},
             id='cost',
         ),
         pytest.param(
             'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
             {'logfire-ai-gateway-cost': '0USD'},
             Decimal('0'),
+            None,
+            {'finish_reason': 'end_turn'},
             id='cache-hit',
+        ),
+        # Gateway-only fields on the non-stream path expose nothing, like the stream cases below.
+        pytest.param(
+            'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+            {'logfire-ai-gateway-cost': '0.00013875USD'},
+            Decimal('0.00013875'),
+            GATEWAY_COST_BLOCKS,
+            {'finish_reason': 'end_turn'},
+            id='gateway-only-fields',
+        ),
+        # A user-requested field beside the gateway blocks is exposed without them.
+        pytest.param(
+            'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+            {'logfire-ai-gateway-cost': '0.00013875USD'},
+            Decimal('0.00013875'),
+            {'stop_sequence': 'four', **GATEWAY_COST_BLOCKS},
+            {'finish_reason': 'end_turn', 'additional_model_response_fields': {'stop_sequence': 'four'}},
+            id='mixed-fields',
         ),
     ],
 )
 async def test_gateway_header_cost_bedrock(
-    allow_model_requests: None, model_name: str, headers: dict[str, str], expected_cost: Decimal
+    allow_model_requests: None,
+    model_name: str,
+    headers: dict[str, str],
+    expected_cost: Decimal,
+    response_fields: dict[str, Any] | None,
+    expected_details: dict[str, Any],
 ):
-    body = {
+    body: dict[str, Any] = {
         'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
         'stopReason': 'end_turn',
         'usage': {'inputTokens': 1000, 'outputTokens': 1000, 'totalTokens': 2000},
         'metrics': {'latencyMs': 10},
     }
+    if response_fields is not None:
+        body['additionalModelResponseFields'] = response_fields
     provider = _mock_bedrock_provider(
         'Converse', json.dumps(body).encode(), {'content-type': 'application/json', **headers}
     )
     agent = Agent(BedrockConverseModel(model_name, provider=provider), model_settings={'max_tokens': 100})
     result = await agent.run('hello')
     assert result.usage.cost == expected_cost
+    assert result.response.provider_details == expected_details
 
 
 def _bedrock_stream_event(event_type: str, payload: dict[str, Any]) -> bytes:
@@ -361,7 +391,11 @@ async def test_gateway_reported_cost_bedrock_stream(
     expected_cost: Decimal,
     expected_details: dict[str, Any],
 ):
-    """The gateway reports a stream's cost in `messageStop`, before the `metadata` event that carries the tokens."""
+    """The gateway reports a stream's cost in `messageStop`, before the `metadata` event that carries the tokens.
+
+    Per the AWS API reference, `MessageStopEvent` carries `additionalModelResponseFields`:
+    https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_MessageStopEvent.html
+    """
     content = b''.join(
         _bedrock_stream_event(event_type, payload)
         for event_type, payload in [

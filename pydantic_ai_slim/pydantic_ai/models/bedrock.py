@@ -683,7 +683,7 @@ def _citations_provider_details(citations: Sequence[CitationOutputTypeDef | Cita
     return {'citations': [dict(citation) for citation in citations]}
 
 
-def _exposed_additional_model_response_fields(fields: Any) -> Any:
+def _exposed_additional_model_response_fields(fields: object) -> object | None:
     """The `additionalModelResponseFields` to expose in `provider_details`, or `None` when there is nothing to expose.
 
     The gateway reports a stream's cost inside this dict (see `gateway_reported_cost`); those blocks are the
