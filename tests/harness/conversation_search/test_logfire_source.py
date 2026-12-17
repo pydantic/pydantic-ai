@@ -295,6 +295,31 @@ class TestTraceMessages:
             ),
         ]
 
+    async def test_a_recorded_run_reads_a_none_result_and_no_arguments_as_recorded(self) -> None:
+        # With content included, instrumentation still leaves out `arguments` and `result` when they were `None`.
+        raw: list[object] = [
+            {'role': 'user', 'parts': [{'type': 'text', 'content': 'look it up'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': 'c1', 'name': 'lookup'}]},
+            {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'c1', 'name': 'lookup'}]},
+        ]
+        _, response, returned = await _history(raw)
+        assert response.parts == [ToolCallPart(tool_name='lookup', args=None, tool_call_id='c1')]
+        assert returned.parts == [
+            ToolReturnPart(tool_name='lookup', content=None, tool_call_id='c1', timestamp=IsDatetime())
+        ]
+
+    async def test_a_run_that_left_content_out_is_judged_on_all_its_messages(self) -> None:
+        # The run's own messages hold no text, but an inherited one shows `include_content=False`.
+        raw: list[object] = [
+            {'role': 'user', 'parts': [{'type': 'text'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': 'c1', 'name': 'lookup'}]},
+        ]
+        client = FakeClient([{'messages': raw, 'new_index': 1}])
+        (response,) = await LogfireHistorySource(client, service_name='svc').run_history(run_id=RUN)
+        assert response.parts == [
+            ToolCallPart(tool_name='lookup', args={'arguments': '[content not recorded]'}, tool_call_id='c1')
+        ]
+
     async def test_leaves_out_records_of_state_changes(self) -> None:
         change = {'type': 'text', 'content': 'Tool availability changed: +lookup', 'kind': 'tool-availability-delta'}
         raw: list[object] = [{'role': 'user', 'parts': [change, {'type': 'text', 'content': 'ship it'}]}]

@@ -167,15 +167,32 @@ def _str_or_none(value: object) -> str | None:
     return None if value is None or value == '' else str(value)
 
 
+def _content_left_out(entries: list[object]) -> bool:
+    """Whether the run was recorded with `include_content=False`.
+
+    Instrumentation always records a text or thinking part's `content` when content is included, so one without it
+    says the run left content out. A tool call's `arguments` or a tool's `result` is also absent when it was `None`,
+    so those alone don't say so.
+    """
+    return any(
+        part.get('type') in ('text', 'thinking') and 'content' not in part
+        for message in _dicts(entries)
+        for part in _dicts(message.get('parts'))
+    )
+
+
 def _content(part: dict[str, object]) -> str:
+    # A text or thinking part without `content` only comes from a run that left content out.
     return _text(part['content']) if 'content' in part else _NOT_RECORDED
 
 
-def _result(part: dict[str, object]) -> object:
-    return part['result'] if 'result' in part else _NOT_RECORDED
+def _result(part: dict[str, object], left_out: bool) -> object:
+    if 'result' in part:
+        return part['result']
+    return _NOT_RECORDED if left_out else None
 
 
-def _response_part(part: dict[str, object]) -> ModelResponsePart:
+def _response_part(part: dict[str, object], left_out: bool) -> ModelResponsePart:
     kind = part.get('type')
     if kind == 'text':
         return TextPart(content=_content(part))
@@ -185,27 +202,29 @@ def _response_part(part: dict[str, object]) -> ModelResponsePart:
         call_type = NativeToolCallPart if part.get('builtin') else ToolCallPart
         return call_type(
             tool_name=str(part.get('name', '')),
-            args=_arguments(part),
+            args=_arguments(part, left_out),
             tool_call_id=str(part.get('id', '')),
         )
     if kind == 'tool_call_response':
         # A native tool's result (web search, code execution) is part of the model's response.
         return NativeToolReturnPart(
-            tool_name=str(part.get('name', '')), content=_result(part), tool_call_id=str(part.get('id', ''))
+            tool_name=str(part.get('name', '')),
+            content=_result(part, left_out),
+            tool_call_id=str(part.get('id', '')),
         )
     return TextPart(content=f'[{kind}]')
 
 
-def _arguments(part: dict[str, object]) -> dict[str, object] | str | None:
+def _arguments(part: dict[str, object], left_out: bool) -> dict[str, object] | str | None:
     if 'arguments' not in part:
-        return {'arguments': _NOT_RECORDED}
+        return {'arguments': _NOT_RECORDED} if left_out else None
     value = part['arguments']
     if isinstance(value, dict):
         return cast(dict[str, object], value)
     return value if isinstance(value, str) else None
 
 
-def _request_part(part: dict[str, object], role: object) -> ModelRequestPart | None:
+def _request_part(part: dict[str, object], role: object, left_out: bool) -> ModelRequestPart | None:
     kind = part.get('type')
     if 'kind' in part:
         # A record of a change between requests (tool availability, loaded capabilities, model settings), not
@@ -213,7 +232,9 @@ def _request_part(part: dict[str, object], role: object) -> ModelRequestPart | N
         return None
     if kind == 'tool_call_response':
         return ToolReturnPart(
-            tool_name=str(part.get('name', '')), content=_result(part), tool_call_id=str(part.get('id', ''))
+            tool_name=str(part.get('name', '')),
+            content=_result(part, left_out),
+            tool_call_id=str(part.get('id', '')),
         )
     if kind == 'text' and role == 'system':
         return SystemPromptPart(content=_content(part))
@@ -222,24 +243,27 @@ def _request_part(part: dict[str, object], role: object) -> ModelRequestPart | N
     return UserPromptPart(content=f'[{kind}]')
 
 
-def otel_to_messages(otel_messages: object) -> list[ModelMessage]:
+def otel_to_messages(otel_messages: object, *, start: int = 0) -> list[ModelMessage]:
     """Rebuild `ModelMessage`s from the gen_ai message format of `pydantic_ai.all_messages`.
 
     The format keeps the text, tool calls, tool results and thinking of each message, not every field of the original
     parts, so the result is for reading and searching, not for continuing a run. Parts the format holds by reference
     (images, files) become a short text placeholder, as does content a run recorded with `include_content=False` left
-    out, and records of state changes between requests are left out. Every stored entry yields one message, an empty
-    one if it holds no parts, so a message's position matches its position in the stored history.
+    out, and records of state changes between requests are left out. Every stored entry from `start` on yields one
+    message, an empty one if it holds no parts, so a message's position matches its position in the stored history.
+    Whether the run left content out is judged from all of its entries, not only those from `start`.
     """
+    entries = _list(otel_messages)
+    left_out = _content_left_out(entries)
     messages: list[ModelMessage] = []
-    for entry in _list(otel_messages):
+    for entry in entries[start:]:
         message = cast(dict[str, object], entry) if isinstance(entry, dict) else {}
         role = message.get('role')
         parts = _dicts(message.get('parts'))
         if role == 'assistant':
-            messages.append(ModelResponse(parts=[_response_part(part) for part in parts]))
+            messages.append(ModelResponse(parts=[_response_part(part, left_out) for part in parts]))
         else:
-            request_parts = [_request_part(part, role) for part in parts]
+            request_parts = [_request_part(part, role, left_out) for part in parts]
             messages.append(ModelRequest(parts=[part for part in request_parts if part is not None]))
     return messages
 
@@ -531,7 +555,7 @@ class LogfireHistorySource:
         if not rows:
             return []
         new_index = int(str(rows[0].get('new_index') or 0))
-        return otel_to_messages(_list(_json(rows[0].get('messages')))[new_index:])
+        return otel_to_messages(_json(rows[0].get('messages')), start=new_index)
 
 
 def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
