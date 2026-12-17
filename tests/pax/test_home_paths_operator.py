@@ -9,7 +9,7 @@ from typing import ClassVar, NamedTuple
 import acp
 import pytest
 from acp import schema
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
@@ -387,6 +387,41 @@ async def test_the_shell_gives_your_home_files_operator_authority_in_an_untruste
     assert '- theirs: Their skill.' not in instructions[0]
 
 
+async def test_a_changed_coder_setting_applies_to_your_files_from_the_next_prompt(
+    tmp_path: Path, repo: Path, home: Path
+) -> None:
+    """Adding a `~` skills folder between two prompts makes it yours from the second one."""
+    later = home / 'later' / 'SKILL.md'
+    probe = AuthorityProbe(later)
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(probe,),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder'],
+        project=ProjectSettings(),
+        headless=True,
+        workspace=repo,
+    )
+    await shell.loader.load_all()
+    try:
+        await shell.run_turn(TurnStart(text='one'), headless=True)
+        assert probe.seen == {later: 'none'}
+
+        loaded = next(entry for entry in shell.loader.entries() if entry.name == 'coder').loaded
+        assert loaded is not None
+        settings = loaded.plugin.settings
+        assert isinstance(settings, BaseModel)
+        await shell.loader.save_settings('coder', settings.model_copy(update={'skill_folders': ['~/later']}))
+        await shell.run_turn(TurnStart(text='two'), headless=True)
+        assert probe.seen == {later: 'operator'}
+    finally:
+        await shell.close('exit')
+
+
 class Turn(NamedTuple):
     instructions: str
     """The instructions the model got."""
@@ -470,6 +505,20 @@ async def test_pax_acp_keeps_your_home_agent_folders_yours_in_an_untrusted_folde
     seen = await acp_authorities(repo, SettingsStore(tmp_path / 'config.db'), agents / 'helper.md', repo / 'AGENTS.md')
 
     assert seen == {agents / 'helper.md': 'operator', repo / 'AGENTS.md': 'none'}
+
+
+async def test_pax_acp_keeps_your_home_files_yours_with_the_coder_plugin_turned_off(
+    repo: Path, home: Path, tmp_path: Path
+) -> None:
+    """With no `coder` plugin loaded, `pax acp` names your own files from the `CoderSettings` defaults."""
+    store = SettingsStore(tmp_path / 'config.db')
+    coder = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder')
+    store.save_plugin(coder.model_copy(update={'enabled': False}))
+    skill = home / '.agents' / 'skills' / 'mine' / 'SKILL.md'
+
+    seen = await acp_authorities(repo, store, home / 'AGENTS.md', skill, repo / 'AGENTS.md')
+
+    assert seen == {home / 'AGENTS.md': 'operator', skill: 'operator', repo / 'AGENTS.md': 'none'}
 
 
 async def test_pax_acp_trusts_the_whole_folder_you_trusted(repo: Path, tmp_path: Path) -> None:
