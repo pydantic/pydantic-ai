@@ -86,7 +86,8 @@ class Script:
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        part = request.parts[-1]
+        # The prompt or tool return comes first: in an untrusted folder the working directory line follows it as data.
+        part = next(part for part in request.parts if isinstance(part, UserPromptPart | ToolReturnPart))
         if isinstance(part, UserPromptPart):
             self.tools.append([tool.name for tool in info.function_tools])
             assert isinstance(part.content, str)
