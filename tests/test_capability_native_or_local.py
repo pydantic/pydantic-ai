@@ -744,6 +744,23 @@ class TestWebFetchDomainFiltersBesideLocal:
         sent = safe_download.call_args.kwargs
         assert (sent['allowed_domains'], sent['blocked_domains']) == (allowed_domains, blocked_domains)
 
+    async def test_bundled_tool_applies_total_timeout(self, allow_model_requests: None) -> None:
+        """`WebFetch(local=True, total_timeout=...)` forwards the deadline to the bundled tool's download."""
+
+        def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('web_fetch', {'url': 'https://a.com'})])
+
+        response = httpx2.Response(200, text='Hello', headers={'content-type': 'text/plain'})
+        model = FunctionModel(respond, profile=ModelProfile(supported_native_tools=frozenset()))
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=response
+        ) as safe_download:
+            await Agent(model, capabilities=[WebFetch(native=False, local=True, total_timeout=12)]).run('fetch')
+
+        assert safe_download.call_args.kwargs['total_timeout'] == 12
+
     def test_raises_without_web_fetch_group(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, 'pydantic_ai.common_tools.web_fetch', None)
         with pytest.raises(UserError, match='requires `local=True`'):

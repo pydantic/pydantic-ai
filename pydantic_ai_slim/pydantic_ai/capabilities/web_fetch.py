@@ -51,6 +51,12 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
     max_content_tokens: int | None
     """Maximum content length in tokens. Native-only; ignored by local tools."""
 
+    total_timeout: float | None
+    """Timeout in seconds for the whole fetch when the bundled local tool downloads it, every redirect
+    hop and the body read included. `None` means no total limit. Ignored by native fetching and by a
+    `local` tool of your own, which download in their own way.
+    """
+
     id: str | None = 'web_fetch'
     """One-off: an agent searches, fetches or generates one way, so the id is fixed.
 
@@ -70,6 +76,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         max_uses: int | None = None,
         enable_citations: bool | None = None,
         max_content_tokens: int | None = None,
+        total_timeout: float | None = 300,
         id: str | None = 'web_fetch',
         defer_loading: bool = False,
         description: str | None = None,
@@ -84,6 +91,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         self.max_uses = max_uses
         self.enable_citations = enable_citations
         self.max_content_tokens = max_content_tokens
+        self.total_timeout = total_timeout
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -153,7 +161,9 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
                 # A filter set only on the native tool applies to the bundled tool that stands in for it too.
                 allowed_domains = self.native.allowed_domains if allowed_domains is None else allowed_domains
                 blocked_domains = self.native.blocked_domains if blocked_domains is None else blocked_domains
-            return web_fetch_tool(allowed_domains=allowed_domains, blocked_domains=blocked_domains)
+            return web_fetch_tool(
+                allowed_domains=allowed_domains, blocked_domains=blocked_domains, total_timeout=self.total_timeout
+            )
         raise UserError(
             f'WebFetch(local={name!r}) is not a known strategy. '
             'Pass `local=True` for the default markdownify-based tool, or a Tool/callable directly.'

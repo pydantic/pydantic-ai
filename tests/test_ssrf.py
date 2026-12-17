@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover
 from pydantic_ai import _ssrf, models
 from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
+    _DEFAULT_TOTAL_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
     DEFAULT_MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
@@ -910,6 +911,21 @@ def chunked_stream_response(chunks: list[bytes], *, content_encoding: str | None
                 yield chunk
 
         return httpx2.Response(200, content=stream(), headers=headers, request=request)
+
+    return handle_request
+
+
+def gated_stream_response(first: bytes, rest: bytes, *, started: anyio.Event, release: anyio.Event) -> RequestHandler:
+    """Serves `first`, signals `started`, then serves `rest` once `release` is set."""
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        async def stream() -> AsyncIterator[bytes]:
+            yield first
+            started.set()
+            await release.wait()
+            yield rest
+
+        return httpx2.Response(200, content=stream(), request=request)
 
     return handle_request
 
@@ -2023,6 +2039,65 @@ class TestSafeDownload:
         await safe_download('https://example.com/file.txt')
 
         mock_ssrf_client.assert_called_once_with(timeout=httpx2.Timeout(_DEFAULT_TIMEOUT, connect=5))
+
+    def test_default_total_timeout(self) -> None:
+        assert _DEFAULT_TOTAL_TIMEOUT == 300
+        assert inspect.signature(safe_download).parameters['total_timeout'].default is _DEFAULT_TOTAL_TIMEOUT
+
+    async def test_negative_total_timeout_rejected(self) -> None:
+        with pytest.raises(ValueError, match='total_timeout must be non-negative'):
+            await safe_download('https://example.com/file.txt', total_timeout=-1)
+
+    async def test_total_timeout_cuts_off_trickling_body(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """A body held open past `total_timeout` is cut off with a request error, however small its chunks."""
+        started, release = anyio.Event(), anyio.Event()
+        serve_requests(gated_stream_response(b'first', b' rest', started=started, release=release))
+
+        with pytest.raises(httpx2.RequestError, match=r'total timeout of 0\.05 seconds') as exc_info:
+            await safe_download('https://example.com/file.txt', total_timeout=0.05)
+
+        assert started.is_set()
+        assert exc_info.value.request is not None
+        if httpx is not None:
+            assert isinstance(exc_info.value, httpx.RequestError)
+
+    async def test_total_timeout_covers_redirect_hop(self, serve_requests: Callable[[RequestHandler], None]) -> None:
+        """The deadline runs across a redirect into the body it lands on, not per hop."""
+        started, release = anyio.Event(), anyio.Event()
+        final = gated_stream_response(b'first', b' rest', started=started, release=release)
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == '/file.txt':
+                return httpx2.Response(302, headers={'location': 'https://example.com/final.txt'}, request=request)
+            return final(request)
+
+        serve_requests(handle_request)
+
+        with pytest.raises(httpx2.RequestError, match=r'total timeout of 0\.1 seconds'):
+            await safe_download('https://example.com/file.txt', total_timeout=0.1)
+
+        assert started.is_set()
+
+    async def test_total_timeout_none_leaves_download_unbounded(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """With `total_timeout=None`, a body held open by the server still completes when it resumes."""
+        started, release = anyio.Event(), anyio.Event()
+        serve_requests(gated_stream_response(b'first', b' rest', started=started, release=release))
+
+        responses: list[httpx2.Response] = []
+
+        async def download() -> None:
+            responses.append(await safe_download('https://example.com/file.txt', total_timeout=None))
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(download)
+            await started.wait()
+            release.set()
+
+        assert responses[0].content == b'first rest'
 
     async def test_safe_download_closes_http_client(self, mock_dns: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
         """`safe_download` closes the HTTP client it creates, even on success.

@@ -20,7 +20,7 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
-from pydantic_ai._ssrf import OutgoingRequest, PerRequestHeadersFunc, safe_download
+from pydantic_ai._ssrf import _DEFAULT_TOTAL_TIMEOUT, OutgoingRequest, PerRequestHeadersFunc, safe_download  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
@@ -116,7 +116,10 @@ class WebFetchLocalTool:
     """Whether to allow fetching from private/local IP addresses."""
 
     timeout: int
-    """Request timeout in seconds."""
+    """Timeout in seconds for each connect, read and write, not for the whole fetch."""
+
+    total_timeout: float | None = field(default=_DEFAULT_TOTAL_TIMEOUT)
+    """Timeout in seconds for the whole fetch, every redirect hop and the body read included. None for no total limit."""
 
     max_download_bytes: int | None = field(default=_MAX_DOWNLOAD_BYTES)
     """Maximum size in bytes of the response body to download. None for no limit."""
@@ -170,6 +173,7 @@ class WebFetchLocalTool:
                 url,
                 allow_local=self.allow_local_urls,
                 timeout=self.timeout,
+                total_timeout=self.total_timeout,
                 headers=request_headers,
                 allowed_domains=self.allowed_domains,
                 blocked_domains=self.blocked_domains,
@@ -821,6 +825,7 @@ def web_fetch_tool(
     max_content_length: int | None = 50_000,
     allow_local_urls: bool = False,
     timeout: int = 30,
+    total_timeout: float | None = _DEFAULT_TOTAL_TIMEOUT,
     max_download_bytes: int | None = _MAX_DOWNLOAD_BYTES,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
@@ -841,7 +846,10 @@ def web_fetch_tool(
             Defaults to 50,000 (~12,500 tokens). Use `None` for no limit.
         allow_local_urls: Whether to allow fetching from private/local IP addresses.
             Defaults to `False`.
-        timeout: Request timeout in seconds. Defaults to 30.
+        timeout: Timeout in seconds for each connect, read and write, not for the whole fetch.
+            Defaults to 30.
+        total_timeout: Timeout in seconds for the whole fetch, every redirect hop and the body read
+            included. Defaults to 300. Use `None` for no total limit.
         max_download_bytes: Maximum size in bytes of the response body to download, applied
             before the body is buffered. Defaults to 50 MiB. Use `None` for no limit, which
             lets a response of any size be read into memory.
@@ -877,6 +885,7 @@ def web_fetch_tool(
             max_content_length=max_content_length,
             allow_local_urls=allow_local_urls,
             timeout=timeout,
+            total_timeout=total_timeout,
             max_download_bytes=max_download_bytes,
             allowed_domains=allowed_domains,
             blocked_domains=blocked_domains,
