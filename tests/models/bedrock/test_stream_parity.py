@@ -152,8 +152,6 @@ def _fold(events: list[dict[str, Any]], *, keeps_whitespace_blocks: bool) -> dic
                         reasoning_text['signature'] = reasoning_text.get('signature', '') + reasoning['signature']
         elif message_stop := event.get('messageStop'):
             response['stopReason'] = message_stop['stopReason']
-            if 'additionalModelResponseFields' in message_stop:
-                response['additionalModelResponseFields'] = message_stop['additionalModelResponseFields']
         elif metadata := event.get('metadata'):
             response |= {key: metadata[key] for key in ('usage', 'metrics', 'trace') if key in metadata}
     for index, tool_input in tool_inputs.items():

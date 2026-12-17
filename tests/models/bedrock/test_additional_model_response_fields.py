@@ -114,7 +114,7 @@ class _GatewayFieldsProvider(Provider[Any]):
         return 'bedrock-stub'
 
     @property
-    def base_url(self) -> str:
+    def base_url(self) -> str:  # pragma: lax no cover
         return 'https://bedrock.stub'
 
     @property
