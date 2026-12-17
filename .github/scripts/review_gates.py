@@ -12,6 +12,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
@@ -397,7 +398,9 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list
 
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
     """A person with write access, or an allowlisted bot."""
-    return user is not None and (user.login in GITHUB_DIR_BOTS or _maintainer(github, user))
+    return user is not None and (
+        user.login in GITHUB_DIR_BOTS or (user.type == 'User' and _has_write_access(github, user.login))
+    )
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
@@ -474,7 +477,7 @@ def compliance_lock(
             )
             for review in decisions
         ],
-        is_maintainer=lambda login: github.permission(login) in {'write', 'admin'},
+        is_maintainer=partial(_has_write_access, github),
         head_pushes=lambda: [
             push.timestamp
             for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref)
@@ -486,8 +489,8 @@ def compliance_lock(
     )
 
 
-def _maintainer(github: ReviewGitHub, user: ReviewUser) -> bool:
-    return user.type == 'User' and github.permission(user.login) in {'write', 'admin'}
+def _has_write_access(github: ReviewGitHub, login: str) -> bool:
+    return github.permission(login) in {'write', 'admin'}
 
 
 def _douwebot_body_failures(review: Review, marker: re.Match[str]) -> list[str]:
