@@ -2152,6 +2152,20 @@ def test_from_schema_top_level_additional_properties_ref_target() -> None:
     assert [t.name for t in signature.referenced_types] == ['Item']
 
 
+def test_from_schema_top_level_additional_properties_kwargs_name_collisions() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'kwargs': {'type': 'string'}, 'kwargs_': {'type': 'integer'}},
+        'additionalProperties': {'type': 'boolean'},
+    }
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    rendered = signature.render('...', name='search')
+    assert (
+        rendered
+        == 'def search(*, kwargs: str | None = None, kwargs_: int | None = None, **kwargs__: bool) -> Any:\n    ...'
+    )
+
+
 def test_from_schema_nested_open_object_unchanged() -> None:
     schema: dict[str, Any] = {
         'type': 'object',

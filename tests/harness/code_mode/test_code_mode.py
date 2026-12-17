@@ -4155,7 +4155,8 @@ class TestDynamicCatalog:
             'additionalProperties': {'type': 'integer'},
         }
 
-        def _search(a: str, **kwargs: int) -> Any: ...
+        def _search(a: str, **kwargs: int) -> Any:
+            return None  # pragma: no cover - only the signature reaches the model here
 
         tool = Tool.from_schema(function=_search, name='search', description='A search.', json_schema=json_schema)
         toolset = CodeModeToolset(wrapped=FunctionToolset([tool]), tool_selector='all', dynamic_catalog=True)

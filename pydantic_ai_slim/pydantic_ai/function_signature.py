@@ -698,7 +698,9 @@ def _build_params_from_schema(
         )
 
     taken_names = {param.name for params in (required_params, optional_params) for param in params.values()}
-    kwargs_name = 'kwargs' if 'kwargs' not in taken_names else 'kwargs_'
+    kwargs_name = 'kwargs'
+    while kwargs_name in taken_names:
+        kwargs_name += '_'
     return {
         **required_params,
         **optional_params,
