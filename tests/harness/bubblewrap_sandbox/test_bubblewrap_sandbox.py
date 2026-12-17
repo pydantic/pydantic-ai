@@ -126,6 +126,27 @@ async def test_a_command_is_one_span_recording_the_command_the_tool_gave(
     assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
 
 
+async def test_a_file_call_records_the_path_the_sandbox_read(
+    tools: FakeRemoteTools, tmp_path: Path, instrumented: Instrumented
+) -> None:
+    """File calls go through the sandbox's own workspace, and still record the full path it read."""
+    del tools
+    (tmp_path / 'f.txt').write_text('hi')
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['read']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def read(ctx: RunContext[object]) -> str:
+        return (await ctx.workspace.read_bytes('f.txt')).decode()
+
+    await agent.run('go', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    spans = [span for span in exporter.get_finished_spans() if span.name.startswith('workspace ')]
+    assert [(span.name, (span.attributes or {}).get('file.path')) for span in spans] == [
+        ('workspace read_bytes', str(tmp_path / 'f.txt'))
+    ]
+
+
 class _FailedHome:
     """A backend whose home probe fails, so the sandbox refuses to start."""
 

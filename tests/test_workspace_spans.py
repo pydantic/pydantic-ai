@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import ParamSpec, Protocol, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
@@ -24,6 +24,7 @@ from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     UnavailableWorkspace,
     Workspace,
+    WorkspaceCommand,
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
@@ -35,6 +36,9 @@ from .workspace_fakes import FakeWorkspace, RunOnlyWorkspaceBackend
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the slim install.
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
 
 pytestmark = [
     pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed'),
@@ -221,18 +225,32 @@ async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, ins
             assert 'exception.message' not in (event.attributes or {})
 
 
+class _Wrapping(Protocol):
+    @property
+    def wrapped(self) -> Workspace: ...
+
+
 class _NiceRun:
     """A mixin that brings in a `run` override: it runs the command under `nice`."""
 
-    async def run(self, command: Sequence[str], **kwargs: Any) -> CommandResult:
-        return await cast(WrapperWorkspace, self).wrapped.run(['nice', *command], **kwargs)
+    async def run(
+        self: _Wrapping,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        assert not isinstance(command, str)
+        return await self.wrapped.run(['nice', *command], shell=shell, env=env, timeout=timeout, cwd=cwd)
 
 
 class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
     audit: Workspace
 
     async def exists(self, path: str) -> bool:
-        # The same name looked up in another workspace first: that path is not the call's.
+        # The same name looked up in another workspace first: the call sends two paths, so its span records neither.
         await self.audit.exists(path)
         return await self.wrapped.exists(path)
 
@@ -243,31 +261,77 @@ class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
 async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Path, instrumented: Instrumented) -> None:
     """An `async def` override a mixin brings in is traced too.
 
-    A command or path the span can't read without changing the call, an iterator or a default argument, records none.
+    A command the span can't read without using it up, an iterator, records none. A path is the one the backend got,
+    so a default argument's is recorded.
     """
     (tmp_path / 'status').write_text('ok')
+    (tmp_path / 'audit').mkdir()
+    workspace = _MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+    workspace.audit = Workspace(LocalWorkspaceBackend(tmp_path / 'audit'))
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
 
     @agent.tool
     async def use(ctx: RunContext[object]) -> str:
-        workspace = cast(_MixedInWorkspace, ctx.workspace)
+        assert ctx.workspace is workspace
         await workspace.run(['true'])
         await workspace.run(iter(['true']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
         return (await workspace.read_bytes()).decode()
 
-    (tmp_path / 'audit').mkdir()
-    workspace = _MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
-    workspace.audit = Workspace(LocalWorkspaceBackend(tmp_path / 'audit'))
     await agent.run('go', workspace=workspace)
 
     assert workspace_spans(exporter, tmp_path) == snapshot(
         [
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
             {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 0},
-            {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/status'},
-            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2},
+            {'name': 'workspace exists', 'status': 'UNSET'},
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2, 'file.path': '<root>/status'},
+        ]
+    )
+
+
+class _MappedWorkspace(WrapperWorkspace):
+    """Maps `a/` to `b/` in `resolve`, the policy hook a wrapper can override."""
+
+    async def resolve(self, path: str, *, base: str | None = None) -> str:
+        return (await super().resolve(path, base=base)).replace('/a/', '/b/')
+
+    async def read_bytes(self, path: str) -> bytes:
+        # A `realpath` on the way is its own operation: its path is not the read's.
+        await self.realpath(f'a/../{path}')
+        return await super().read_bytes(path)
+
+
+async def test_file_path_is_the_path_the_backend_got(tmp_path: Path, instrumented: Instrumented) -> None:
+    """`file.path` is the path the backend was asked for, after a `resolve` override, relative or absolute.
+
+    Also under another wrapper, whose own `resolve` finds a path that never reaches the backend.
+    """
+    for name in ('a', 'b'):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'f.txt').write_text(name)
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['read']), capabilities=[instrumentation])
+    contents: list[bytes] = []
+
+    @agent.tool
+    async def read(ctx: RunContext[object]) -> str:
+        contents.extend(
+            [await ctx.workspace.read_bytes('a/f.txt'), await ctx.workspace.read_bytes(f'{tmp_path}/a/f.txt')]
+        )
+        await ctx.workspace.move('a/f.txt', 'moved.txt')
+        return 'read'
+
+    await agent.run('go', workspace=WrapperWorkspace(_MappedWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))))
+
+    assert contents == [b'b', b'b']
+    assert (tmp_path / 'moved.txt').read_text() == 'b'
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 1, 'file.path': '<root>/b/f.txt'},
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 1, 'file.path': '<root>/b/f.txt'},
+            {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/b/f.txt'},
         ]
     )
 
@@ -276,10 +340,10 @@ async def _is_yes(path: str) -> bool:
     return path == 'yes'
 
 
-def _passed_through(method: Callable[..., Any]) -> Callable[..., Any]:
+def _passed_through(method: Callable[_P, _R]) -> Callable[_P, _R]:
     """A decorator that wraps an async override in a plain function, as a logging or retry decorator can."""
 
-    def call(*args: Any, **kwargs: Any) -> Any:
+    def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         return method(*args, **kwargs)
 
     return call
@@ -364,6 +428,77 @@ async def test_every_override_form_works_uninstrumented(
     assert await workspace.exists('yes')
 
 
+class _EnvInArgvAsync(WrapperWorkspace):
+    async def run(self, command: WorkspaceCommand, *, env: Mapping[str, str] | None = None) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return await self.wrapped.run(['env', *(f'{k}={v}' for k, v in (env or {}).items()), *command])
+
+
+class _EnvInArgvDecorated(WrapperWorkspace):
+    @_passed_through
+    async def run(self, command: WorkspaceCommand, *, env: Mapping[str, str] | None = None) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return await self.wrapped.run(['env', *(f'{k}={v}' for k, v in (env or {}).items()), *command])
+
+
+class _EnvInArgvSync(WrapperWorkspace):
+    def run(self, command: WorkspaceCommand, *, env: Mapping[str, str] | None = None) -> Awaitable[CommandResult]:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return self.wrapped.run(['env', *(f'{k}={v}' for k, v in (env or {}).items()), *command])
+
+
+@pytest.mark.parametrize(
+    ('workspace_class', 'recorded'),
+    [(_EnvInArgvAsync, ('true',)), (_EnvInArgvDecorated, None), (_EnvInArgvSync, None)],
+)
+async def test_a_command_a_wrapper_rewrote_is_never_recorded(
+    workspace_class: type[WrapperWorkspace],
+    recorded: tuple[str, ...] | None,
+    tmp_path: Path,
+    instrumented: Instrumented,
+) -> None:
+    """A wrapper that moves `env` into the argv: the span records the tool's command, or none if it can't tell which."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['check']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def check(ctx: RunContext[object]) -> int:
+        return (await ctx.workspace.run(['true'], env={'TOKEN': 'secret-token'})).exit_code
+
+    await agent.run('go', workspace=workspace_class(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    [span] = [span for span in exporter.get_finished_spans() if span.name == 'workspace run']
+    assert (span.attributes or {}).get('process.command_args') == recorded
+    assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
+
+
+class _LeavesTracingToWhatItWraps(WrapperWorkspace):
+    """Opts out, as `DurableWorkspace` does: the workspace it wraps traces the call."""
+
+    _traces_own_calls = False
+
+    async def run(self, command: WorkspaceCommand) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return await self.wrapped.run(command)
+
+
+async def test_the_command_is_recorded_from_the_runs_own_workspace(tmp_path: Path, instrumented: Instrumented) -> None:
+    """Under a layer that leaves tracing to it, too; a workspace the run wasn't given records no command."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['check']), capabilities=[instrumentation])
+    other = Workspace(LocalWorkspaceBackend(tmp_path))
+
+    @agent.tool
+    async def check(ctx: RunContext[object]) -> int:
+        await ctx.workspace.run(['true'])
+        return (await other.run(['false'])).exit_code
+
+    await agent.run('go', workspace=_LeavesTracingToWhatItWraps(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
+            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 1},
+        ]
+    )
+
+
 class _UnreachableWorkingDir(LocalWorkspaceBackend):
     """A backend that can't find its working directory, as a sandbox that fails to start."""
 
@@ -402,7 +537,6 @@ async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, 
             {
                 'name': 'workspace write_bytes',
                 'status': 'ERROR',
-                'file.path': '<root>/notes.txt',
                 'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceReadOnlyError',
             },
             {
