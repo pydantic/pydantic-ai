@@ -50,9 +50,11 @@ flowchart TB
 
 - It records the content hash of every file a [`FileSystem`](../file_system/) tool reads or writes, from the
   `FileReadEvent` and `FileWrittenEvent` it emits. A file tool of your own takes part by emitting the same events.
-  The model's own writes and edits refresh the record, so they are not reported. So do its own deletes, moves and
-  copies, from `FileDeletedEvent`, `FileMovedEvent` and `FileCopiedEvent`: a moved or copied file whose source
-  wasn't read to announce the change, such as one past the diff bound, is forgotten until the model reads it again.
+  The model's own writes and edits refresh the record, so they are not reported. Its own deletes, moves and copies,
+  from `FileDeletedEvent`, `FileMovedEvent` and `FileCopiedEvent`, are not reported either: a delete forgets the
+  file, a move forgets its source and records its destination, and a copy records its destination. A moved or copied
+  file whose source wasn't read to announce the change, such as one past the diff bound, is forgotten until the model
+  reads it again.
 - Before each model request, it reads the recorded files through the run's workspace (`ctx.workspace`), so it works
   the same on a local directory, a remote sandbox, or a filesystem-only workspace. A file whose bytes no longer
   match its record is named in a request-scoped `StaleFilesPart`, a
