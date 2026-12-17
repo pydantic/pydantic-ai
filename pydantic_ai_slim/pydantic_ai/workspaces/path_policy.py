@@ -159,7 +159,10 @@ class PathPolicyWorkspace(WrapperWorkspace):
         """Check both ends of a move or copy, and every path under a directory at both its places."""
         source, destination = await self.resolve(src), await self.resolve(dst)
         source_locations, destination_locations = await self._locations(source), await self._locations(destination)
-        source_is_dir = (await self.stat(source)).is_dir
+        await self.stat(source)
+        # A link to a directory is moved or copied as a link, but a backend without its own copy reads through it.
+        # Checked as a file, `allowed` applies to the link and to where it leads.
+        source_is_dir = await self._is_real_dir(source)
         self._check(source_locations, write=write_source, is_dir=source_is_dir)
         self._check(destination_locations, write=True, is_dir=source_is_dir)
         if source_is_dir:
@@ -212,11 +215,11 @@ class PathPolicyWorkspace(WrapperWorkspace):
     async def _tree(self, directory: str) -> list[tuple[str, bool, str]]:
         """Every path under `directory`: relative to it, whether it is a directory, and where it leads.
 
-        Where it leads is relative to the working directory, as `_locations` gives it. Symlinks to directories are
-        listed but not followed, as removing, moving or copying the tree treats them as links. Reads the wrapped
+        Where it leads is relative to the working directory, as `_locations` gives it. A link to a directory, at the
+        top or below it, is listed but not followed, as removing, moving or copying the tree treats them as links. Reads the wrapped
         workspace, so paths this policy hides are included.
         """
-        if not (await self.wrapped.stat(directory)).is_dir:
+        if not await self._is_real_dir(directory):
             return []
         paths = self.paths
         real_root = await self.wrapped.realpath(await self.working_dir())
