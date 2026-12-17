@@ -26,11 +26,14 @@ from pydantic_ai.messages import (
     AudioUrl,
     CachePoint,
     DocumentUrl,
+    InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     RetryFeedbackPart,
     RetryInfo,
+    SpeechPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -481,6 +484,25 @@ async def test_unprepared_history_part_is_refused_before_http():
     ]
     with pytest.raises(UserError, match=r'Call `model\.prepare_messages'):
         await captured.model.request(history, None, params({'type': 'object', 'properties': {'x': {'type': 'string'}}}))
+    assert captured.requests == []
+
+
+@pytest.mark.parametrize(
+    ('part', 'error'),
+    [
+        (InstructionBaselinePart(instructions=[]), 'must be projected'),
+        (SpeechPart(speaker='user', transcript='hello'), 'SpeechPart'),
+    ],
+)
+async def test_unprojected_history_part_is_refused_before_http(part: ModelRequestPart, error: str):
+    """Instruction state and realtime speech reach the adapter only when a caller skipped `prepare_messages`."""
+    captured = mock_model({})
+    with pytest.raises(UserError, match=error):
+        await captured.model.request(
+            [ModelRequest(parts=[part, UserPromptPart('x')])],
+            None,
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
     assert captured.requests == []
 
 
