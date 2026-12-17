@@ -22,8 +22,10 @@ from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
+    SupportsCommands,
     UnavailableWorkspace,
     Workspace,
+    WorkspaceBackend,
     WorkspaceCommand,
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
@@ -157,6 +159,44 @@ async def test_a_ref_made_by_the_call_is_recorded(instrumented: Instrumented) ->
     ] == snapshot(
         [('workspace exists', {'pydantic_ai.workspace.provider': 'fake', 'pydantic_ai.workspace.id': 'fake-lazy'})]
     )
+
+
+class _NoRefBackend(WorkspaceBackend, SupportsCommands):
+    """A backend with no ref, as one with no environment of its own to name."""
+
+    @property
+    def ref(self) -> None:
+        return None
+
+    async def working_dir(self) -> str:
+        raise NotImplementedError
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        return CommandResult(exit_code=0, stdout='', stderr='')
+
+
+async def test_a_workspace_with_no_ref_names_none(instrumented: Instrumented) -> None:
+    instrumentation, exporter = instrumented(False)
+    agent = Agent(TestModel(call_tools=['go']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def go(ctx: RunContext[object]) -> int:
+        return (await ctx.workspace.run(['true'])).exit_code
+
+    await agent.run('go', workspace=_NoRefBackend())
+
+    assert [
+        (span.name, dict(span.attributes or {}))
+        for span in exporter.get_finished_spans()
+        if span.name.startswith('workspace ')
+    ] == snapshot([('workspace run', {'process.exit.code': 0})])
 
 
 async def test_an_unavailable_workspace_records_nothing(instrumented: Instrumented) -> None:
