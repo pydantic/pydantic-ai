@@ -480,7 +480,7 @@ It runs when compaction is requested, and leaves a note in a `CompactionPart` as
 
 ## `SlidingWindowCompaction`: keep only the recent tail
 
-When compaction is requested, `SlidingWindowCompaction` discards the oldest whole messages down to a tail, keeping tool calls paired. In their place, right after the standing system prompt, it leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] saying "N earlier messages (~T tokens) were left out.", which models receive in the same frame as a [summary](#summarizingcompaction-compress-do-not-discard).
+When compaction is requested, `SlidingWindowCompaction` discards the oldest whole messages down to a tail, keeping tool calls paired. In their place, right after the standing system prompt, it leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] saying "N earlier messages (~T tokens) were left out.", which models receive in the same frame as a [summary](#summarizingcompaction-compress-do-not-discard), followed by a note saying that earlier messages were left out and the frame records that.
 
 ```python
 from pydantic_ai import Agent

@@ -861,7 +861,8 @@ When compaction is requested, `SlidingWindowCompaction` discards the oldest whol
 the last `keep_messages`; pass `keep_tokens` instead to retain a minimum amount of original text
 rather than a message count. In their place, right after the standing system prompt, it leaves a
 `CompactionPart` saying "N earlier messages (~T tokens) were left out.", which models receive in the
-same frame as a summary. `preserve_first_user_message=True` (the default) keeps what the user wrote
+same frame as a summary, followed by a note saying that earlier messages were left out and the frame
+records that. `preserve_first_user_message=True` (the default) keeps what the user wrote
 in the first user turn, right after the note, even outside the window, so the agent keeps the
 original task. `keep_messages=0` still keeps the newest message, the request being answered.
 

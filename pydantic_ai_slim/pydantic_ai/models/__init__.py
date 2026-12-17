@@ -146,6 +146,7 @@ from ..exceptions import DeprecatedModelWarning, ModelAPIError, ModelFeatureUnsu
 from ..messages import (
     _CONVERSATION_SUMMARY_RENDERING,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    _TRUNCATION_NOTE_RENDERING,  # pyright: ignore[reportPrivateUsage]
     STANDING_PROMPT_PLANTED_KEY,
     BaseToolCallPart,
     BaseToolReturnPart,
@@ -5066,7 +5067,8 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
     """`messages` with each local compaction summary as data from the summarizing model, or `messages` itself with none.
 
     The part it becomes goes through the capability-part path, which gives it its note, its lookalike notes and its
-    place; a summary a provider produced is left for that provider. With `render` off, for a model that renders the
+    place; a `kind='truncation'` part's note says earlier messages were left out instead of that a summary stands in
+    for them. A summary a provider produced is left for that provider. With `render` off, for a model that renders the
     summary itself, `messages` comes back as it is.
     """
     if not render or not any(
@@ -5079,7 +5081,11 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
             message,
             parts=[
                 _ConversationSummaryPart(
-                    content=part.content or '', source=_SUMMARIZER, rendering=_CONVERSATION_SUMMARY_RENDERING
+                    content=part.content or '',
+                    source=_SUMMARIZER,
+                    rendering=_TRUNCATION_NOTE_RENDERING
+                    if part.kind == 'truncation'
+                    else _CONVERSATION_SUMMARY_RENDERING,
                 )
                 if _is_local_summary(part)
                 else part
