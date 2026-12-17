@@ -944,6 +944,40 @@ async def test_hooks_takes_the_pair_as_constructor_arguments() -> None:
     assert log == ['activate', 'model request', 'deactivate']
 
 
+async def test_a_hooks_instance_whose_activate_callback_fails_runs_none_of_its_deactivate_callbacks() -> None:
+    """Callbacks don't come in pairs, so only a separate `Hooks` instance that activated is deactivated again."""
+    log: list[str] = []
+    paired = Hooks[None]()
+    failing = Hooks[None]()
+
+    @paired.on.activate
+    def open_paired(ctx: RunContext[None]) -> None:
+        log.append('paired: open')
+
+    @paired.on.deactivate
+    def close_paired(ctx: RunContext[None]) -> None:
+        log.append('paired: close')
+
+    @failing.on.activate
+    def open_first(ctx: RunContext[None]) -> None:
+        log.append('failing: open first')
+
+    @failing.on.activate
+    def open_second(ctx: RunContext[None]) -> None:
+        raise RuntimeError('cannot open second')
+
+    @failing.on.deactivate
+    def close_failing(ctx: RunContext[None]) -> None:
+        log.append('failing: close')  # pragma: no cover
+
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[paired, failing], deps_type=type(None))
+
+    with pytest.raises(RuntimeError, match='cannot open second'):
+        await agent.run('hi')
+
+    assert log == ['paired: open', 'failing: open first', 'paired: close']
+
+
 async def test_a_capability_loaded_from_a_per_step_dynamic_capability_activates_at_the_load() -> None:
     log: list[str] = []
     billing = _recorder('billing', log, deferred=True)
