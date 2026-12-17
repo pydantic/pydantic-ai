@@ -126,7 +126,7 @@ Under [durable execution](../durable_execution/overview.md), the tool hooks that
 
 ## Telemetry
 
-Each redirect records a zero-duration `verification required` span with `require_verification.attempt`. A run that ends unverified records a `completion unverified` span with `require_verification.attempts`. Neither carries command text.
+Each redirect records a zero-duration `verification required` span with `pydantic_ai.require_verification.attempt`. A run that ends unverified records a `completion unverified` span with `pydantic_ai.require_verification.attempts`. Neither carries command text.
 
 ## Composition
 
