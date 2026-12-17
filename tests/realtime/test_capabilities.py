@@ -431,28 +431,32 @@ def _audit_capability(shape: Literal['adds', 'relocates']) -> AbstractCapability
     return Audit()
 
 
-@pytest.mark.parametrize('shape', ['adds', 'relocates'])
-async def test_deferred_capability_wrapping_tools_raises_before_connect(shape: Literal['adds', 'relocates']) -> None:
-    """A deferred capability whose wrapper toolset changes the tools fails at session open on a model that keeps them.
+@pytest.mark.parametrize(
+    ('shape', 'opening_tools'),
+    [
+        ('adds', ['load_capability', 'public', 'audit_log']),
+        ('relocates', ['load_capability', 'audit_log']),
+    ],
+)
+async def test_deferred_capability_wrapper_applies_from_the_start_on_a_model_that_keeps_its_tools(
+    shape: Literal['adds', 'relocates'], opening_tools: list[str]
+) -> None:
+    """A deferred capability's wrapper toolset applies when the session opens on a model that keeps its opening tools.
 
-    Its wrapper only applies once it's loaded, and the model would keep the tools the session opened with, so the
-    load could never deliver what the capability contributes.
+    The model could never be given what the wrapper changes once the capability loads, so it's applied from the
+    start, as it was before wrappers were gated on the load.
     """
     agent = Agent()
 
-    # The session raises before any tool can run.
     @agent.tool_plain
-    def public() -> str:  # pragma: no cover
+    def public() -> str:  # pragma: no cover — not called
         return 'Public.'
 
     model = _RecordingModel()
+    await _drain(agent, model, capabilities=[_audit_capability(shape)])
 
-    with pytest.raises(
-        UserError, match=r"The 'gpt-realtime' realtime model keeps the tools a session opened with.*'audit'"
-    ):
-        await _drain(agent, model, capabilities=[_audit_capability(shape)])
-
-    assert model.tools is None
+    assert model.tools is not None
+    assert [tool.name for tool in model.tools] == opening_tools
 
 
 async def test_deferred_instruction_capability_loads_through_the_tool() -> None:

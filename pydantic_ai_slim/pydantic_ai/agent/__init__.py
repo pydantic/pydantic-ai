@@ -4632,7 +4632,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Used as `ctx.max_retries` for the `prepare_output_tools` capability hook so it sees the
                 same budget the run will actually enforce. Falls back to the agent-level default.
             gates_deferred_wrappers: Whether a deferred capability's wrapper toolset is gated on its load, which a
-                durable run recorded before the gate replays without.
+                durable run recorded before the gate replays without, and a realtime session on a model that keeps
+                its opening tools opens without.
         """
         toolsets = list(self._build_toolset_list(cap_toolsets=cap_toolsets))
         # Don't add additional toolsets if the toolsets have been overridden
@@ -4914,9 +4915,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         run_context.discovered_tool_names.update(parse_discovered_tools(message_history or ()))
         model_profile = model.profile
-        deferred_capability_ids = _realtime_deferred_capability_ids(
-            run_context, model, gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers
-        )
+        deferred_capability_ids = _realtime_deferred_capability_ids(run_context, model)
         _warn_realtime_uncalled_hooks(run_capability)
         # `_resolve_run_capabilities` already registered `run_context.capabilities` for the toolset/connect
         # `for_run` below, exactly as the graph run relies on. The root of that chain has to be published
@@ -4952,7 +4951,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             additional_toolsets=toolsets,
             cap_toolsets=resolved_caps.toolsets,
             run_capability=run_capability,
-            gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers,
+            # A model that keeps the tools a session opened with could never be given what a wrapper gated on its
+            # capability's load changes, so there the wrapper applies from the start, as it did before the gate.
+            gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers
+            and model_profile.get('supports_tool_updates', False),
         )
         with _run_user.bind_user_id(user_id):
             toolset = await toolset.for_run(run_context)
@@ -5059,9 +5061,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             run_context.discovered_tool_names.update(parse_discovered_tools(seeded_history))
             # Re-checked against what the processed seed loads: a model that keeps its opening tools can't be given
             # those of a capability the processors unloaded.
-            deferred_capability_ids = _realtime_deferred_capability_ids(
-                run_context, model, gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers
-            )
+            deferred_capability_ids = _realtime_deferred_capability_ids(run_context, model)
 
             tool_manager = await ToolManager[AgentDepsT](
                 toolset,
@@ -6095,9 +6095,7 @@ async def _process_realtime_seed(
     return list(processed)
 
 
-def _realtime_deferred_capability_ids(
-    run_context: RunContext[Any], model: RealtimeModel, *, gates_deferred_wrappers: bool
-) -> set[str]:
+def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: RealtimeModel) -> set[str]:
     """The ids of a session's deferred capabilities, raising for one whose loading the session couldn't deliver.
 
     Deferred capabilities load in a session the same way they do in a graph run: the catalog renders into the
@@ -6105,7 +6103,6 @@ def _realtime_deferred_capability_ids(
     which every provider supports. The tools a load reveals reach the model mid-session only where its profile sets
     `supports_tool_updates`, and no provider turns on a native tool mid-session, so a deferred capability whose
     loading couldn't deliver what it contributes fails up front rather than silently loading less than it promised.
-    That includes one that can wrap the toolset while `gates_deferred_wrappers` holds its wrapper back until the load.
     One the history already loaded is exempt: its tools go out when the session opens. The direct hook calls probe
     the same contributions extraction reads; their results are discarded.
     """
@@ -6127,9 +6124,7 @@ def _realtime_deferred_capability_ids(
     if tool_capability_ids := [
         capability_id
         for capability_id, capability in deferred.items()
-        # A wrapper toolset the gate holds back until the load changes the tools only then, as a toolset reveals its own.
-        if (capability.get_toolset() is not None or (gates_deferred_wrappers and capability._can_wrap_toolset))  # pyright: ignore[reportPrivateUsage]
-        and capability_id not in run_context.loaded_capability_ids
+        if capability.get_toolset() is not None and capability_id not in run_context.loaded_capability_ids
     ]:
         formatted_ids = ', '.join(repr(capability_id) for capability_id in tool_capability_ids)
         raise exceptions.UserError(

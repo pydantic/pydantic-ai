@@ -1495,7 +1495,8 @@ _gates_deferred_wrappers: ContextVar[bool] = ContextVar(
 )
 """Whether `CombinedCapability.get_wrapper_toolset` gates a deferred capability's wrapper toolset on its load.
 
-`False` only while building the toolset of a durable run recorded before the gate, see `_gating_deferred_wrappers`.
+`False` only while building the toolset of a durable run recorded before the gate, or of a realtime session on a model
+that keeps the tools it opened with, see `_gating_deferred_wrappers`.
 """
 
 
