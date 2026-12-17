@@ -580,10 +580,13 @@ async def test_every_operation_needs_asyncio(fake_e2b: FakeE2B, anyio_backend: s
     assert not fake_e2b.connect_calls
 
 
-async def test_creating_and_attaching_are_traced_under_the_call_that_needed_them(
+async def test_creating_and_attaching_are_traced_before_the_call_that_needed_them(
     fake_e2b: FakeE2B, instrumented: Instrumented
 ) -> None:
-    """Starting a sandbox is slow setup, so it gets its own span under the workspace call that waited for it."""
+    """Starting a sandbox is slow setup, so it gets its own span, ended before the call's span starts.
+
+    Then the call's span times only the call, and both sit under the tool call that made it.
+    """
     instrumentation, exporter = instrumented(False)
     agent = Agent(TestModel(call_tools=['run_command']), capabilities=[instrumentation])
 
@@ -601,43 +604,58 @@ async def test_creating_and_attaching_are_traced_under_the_call_that_needed_them
     with pytest.raises(WorkspaceError):
         await agent.run('go', workspace=E2BSandboxBackend())
 
-    spans = exporter.get_finished_spans()
+    spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
     names: dict[int, str] = {}
     for span in spans:
         context = span.get_span_context()
         assert context is not None
         names[context.span_id] = span.name
-    assert [
-        (
-            span.name,
-            names[span.parent.span_id] if span.parent is not None else None,
-            span.status.status_code.name,
-            dict(span.attributes or {}),
+    # Each startup span, then the next span opened under the same parent: the call that waited for it.
+    shapes: list[tuple[str, str | None, str, dict[str, object], str | None, bool]] = []
+    for index, span in enumerate(spans):
+        if span.name not in ('workspace create', 'workspace attach'):
+            continue
+        assert span.parent is not None
+        after = next((later for later in spans[index + 1 :] if later.parent == span.parent), None)
+        ended_first = after is not None and (span.end_time or 0) <= (after.start_time or 0)
+        shapes.append(
+            (
+                span.name,
+                names[span.parent.span_id],
+                span.status.status_code.name,
+                dict(span.attributes or {}),
+                after.name if after is not None else None,
+                ended_first,
+            )
         )
-        for span in sorted(spans, key=lambda span: span.start_time or 0)
-        if span.name in ('workspace create', 'workspace attach')
-    ] == snapshot(
+    assert shapes == snapshot(
         [
             (
                 'workspace create',
-                'workspace run',
+                'execute_tool run_command',
                 'UNSET',
                 {'pydantic_ai.workspace.provider': 'e2b', 'pydantic_ai.workspace.id': 'sbx-1'},
+                'workspace run',
+                True,
             ),
             (
                 'workspace attach',
-                'workspace run',
+                'execute_tool run_command',
                 'UNSET',
                 {'pydantic_ai.workspace.provider': 'e2b', 'pydantic_ai.workspace.id': 'sbx-1'},
+                'workspace run',
+                True,
             ),
             (
                 'workspace create',
-                'workspace run',
+                'execute_tool run_command',
                 'ERROR',
                 {
-                    'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceError',
                     'pydantic_ai.workspace.provider': 'e2b',
+                    'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceError',
                 },
+                None,
+                False,
             ),
         ]
     )

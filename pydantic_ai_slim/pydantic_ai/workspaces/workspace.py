@@ -21,7 +21,11 @@ from typing_extensions import get_protocol_members
 
 from pydantic_ai._media_types import media_type_for_file_name
 from pydantic_ai._run_context import RunContext, get_current_run_context
-from pydantic_ai._telemetry import core_span_records_content, open_core_span
+from pydantic_ai._telemetry import (
+    _traced_run_of,  # pyright: ignore[reportPrivateUsage]
+    core_span_records_content,
+    open_core_span,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
@@ -64,6 +68,9 @@ _TRACED_OPERATIONS = (
     'realpath',
 )
 """The operations a call on a workspace is traced as, each as one `workspace {operation}` span."""
+
+_READ_OPERATIONS = ('read_bytes', 'stat', 'list_dir', 'exists', 'realpath')
+"""The operations a read-only workspace still makes: it refuses the rest without reaching the backend."""
 
 _W = TypeVar('_W', bound='Workspace')
 _P = ParamSpec('_P')
@@ -125,6 +132,26 @@ def _record_result(span: Span, result: object) -> None:
         span.set_attribute('file.size', len(result))
 
 
+async def _start_backend(workspace: Workspace, operation: str, run: RunContext[Any]) -> None:
+    """Have a sandbox backend get its sandbox ready, in a span of its own, before the call's span opens.
+
+    Then the call's span times the call alone, with startup beside it. Only in a traced run, so an untraced run starts
+    its sandbox inside the operation, as it always has; and not for a call a read-only workspace refuses, which never
+    reaches the backend. `_pydantic_ai_start` is private to the harness sandbox backends: other backends don't have it.
+    A wrapper that doesn't trace its own calls, `DurableWorkspace`, ends the search: its durable unit gets the sandbox
+    ready, and its `backend` refuses in workflow code.
+    """
+    if _traced_run_of(run) is None or (workspace.read_only and operation not in _READ_OPERATIONS):
+        return
+    backend: WorkspaceBackend = workspace
+    while isinstance(backend, Workspace):
+        if not backend._traces_own_calls:  # pyright: ignore[reportPrivateUsage]
+            return
+        backend = backend._backend  # pyright: ignore[reportPrivateUsage]
+    if (start := getattr(backend, '_pydantic_ai_start', None)) is not None:
+        await start()
+
+
 async def _call_in_span(
     workspace: Workspace,
     operation: str,
@@ -139,6 +166,7 @@ async def _call_in_span(
     )
     token = _IN_TRACED_CALL.set(True)
     try:
+        await _start_backend(workspace, operation, run)
         with open_core_span(run, f'workspace {operation}', content=content) as span:
             if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
                 span.set_attribute('file.size', len(data))

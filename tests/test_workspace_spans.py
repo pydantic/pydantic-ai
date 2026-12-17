@@ -280,3 +280,44 @@ async def test_nothing_is_traced_without_instrumentation_or_outside_the_run(
     assert not await result.workspace.exists('docs')
 
     assert [span['name'] for span in workspace_spans(exporter, tmp_path)] == ['workspace exists']
+
+
+class _StartedEarly(FakeWorkspace):
+    """A backend with the harness sandboxes' private startup hook, counting the calls it gets."""
+
+    started = 0
+
+    async def _pydantic_ai_start(self) -> None:
+        self.started += 1
+        await self.ensure_ready()
+
+
+async def test_startup_runs_before_the_call_only_in_a_traced_run_that_reaches_the_backend(
+    instrumented: Instrumented,
+) -> None:
+    """The hook runs only when the run is traced, and not for a call a read-only workspace refuses.
+
+    An untraced run, or a refused write, must not start a sandbox the call itself would not start.
+    """
+    instrumentation, _ = instrumented(False)
+
+    def agent(*capabilities: AbstractCapability[object]) -> Agent[object, str]:
+        agent = Agent(TestModel(call_tools=['use']), capabilities=capabilities)
+
+        @agent.tool
+        async def use(ctx: RunContext[object]) -> str:
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_text('notes.txt', 'data')
+            assert backend.started == 0
+            await ctx.workspace.exists('notes.txt')
+            return 'done'
+
+        return agent
+
+    backend = _StartedEarly('untraced')
+    await agent().run('go', workspace=ReadOnlyWorkspace(Workspace(backend)))
+    assert (backend.started, backend.create_calls) == (0, 1)
+
+    backend = _StartedEarly('traced')
+    await agent(instrumentation).run('go', workspace=ReadOnlyWorkspace(Workspace(backend)))
+    assert (backend.started, backend.create_calls) == (1, 1)
