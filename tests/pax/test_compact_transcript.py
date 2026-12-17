@@ -4,6 +4,7 @@ import gc
 import io
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,7 @@ from pydantic_ai_pax.ui.rendering import compact_renderer, theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.history import render_history
+from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
 from pydantic_ai_pax.ui.rendering.rendering import print_prompt, render_markdown
 from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName
 from tests.pax.menu_script import make_context
@@ -1848,3 +1850,71 @@ async def test_non_tty_monochrome_failure_and_reused_tool_call_ids() -> None:
     ]
     surf_keep.transcript.toggle_details()
     assert '+ kept_line' in '\n'.join(_rows(surf_keep, width=100))
+
+
+async def test_expanded_diffs_render_again_when_diff_blocks_or_the_background_change() -> None:
+    blocks = False
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (40, 30))
+    con = Console(file=surf, force_terminal=True, color_system='truecolor', width=40)
+    compact = CompactTranscript(con, render_markdown=render_markdown)
+    compact.add_tool_call(_call('edit_file', 'e1', path='a.py'))
+    compact.handle_capability(
+        FileEditedEvent(
+            path='a.py', root_dir='/tmp', content_hash='h', diff='-old\n+new', truncated=False, tool_call_id='e1'
+        )
+    )
+    compact.add_tool_result(_result('edit_file', 'e1'))
+    compact.close(trailing_blank=True)
+    surf.transcript.toggle_details()
+
+    def frame() -> tuple[str, ...]:
+        return surf.transcript.frame(width=40, height=50).rows
+
+    with theme.use(lambda: 'default', diff_blocks=lambda: blocks):
+        lines = frame()
+        blocks = True
+        assert frame() != lines
+        blocks = False
+        assert frame() == lines
+    with theme.use(lambda: 'default', background='#FFFFFF'):
+        assert frame() != lines
+
+
+async def test_evicting_an_expanded_blocks_rows_releases_its_entries_renders() -> None:
+    renders = 0
+
+    def counting_render(*, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str:
+        nonlocal renders
+        renders += 1
+        return render_markdown(source=source, width=width, thinking=thinking, colors=colors)
+
+    transcript = TranscriptBuffer(max_lines=5)
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (80, 30), transcript=transcript)
+    con = Console(file=surf, force_terminal=True, color_system=None, width=80)
+    compact = CompactTranscript(con, render_markdown=counting_render)
+    compact.add_note('\n\n'.join('abcdefgh'))
+    compact.close(trailing_blank=False)
+    transcript.toggle_details()
+    item = transcript.ids()[0]
+    assert len(transcript.rows(item, width=80)) == transcript.max_lines
+    before = renders
+
+    other = surf.markdown(render=partial(render_markdown, thinking=False, colors=None), width=80)
+    other.write('ok\n')
+    assert transcript.rows(transcript.ids()[-2], width=80) == ('ok',)
+    transcript.rows(item, width=80)
+    assert renders == before + 1
+
+
+@pytest.mark.parametrize('native', [False, True])
+async def test_evicted_tool_entries_release_their_charged_chars(native: bool) -> None:
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (80, 30), transcript=TranscriptBuffer(max_chars=1_000))
+    con = Console(file=surf, force_terminal=True, color_system=None, width=80)
+    con.print('earlier output')
+    compact = CompactTranscript(con, render_markdown=render_markdown, max_entries=1)
+    for index in range(8):
+        compact.add_tool_call(_call('lookup', f'f{index}'))
+        result = _result('lookup', f'f{index}', 'boom ' * 40, outcome='success' if native else 'failed')
+        compact.add_tool_result(NativeToolResultEvent(result.part) if native else result)
+    # Charged for one retained entry, the block leaves the transcript's budget room for earlier output.
+    assert 'earlier output' in _rows(surf, width=80)

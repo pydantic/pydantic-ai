@@ -127,8 +127,10 @@ These tools stay regular tool calls:
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
+- Tools whose metadata sets `NATIVE_IN_CODE_MODE` to `True`, such as `Shell`'s `check_command` and `stop_command`, so a background command is started, checked, and stopped the same way.
+- Every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they match only its own class.
 
-To fold a code-execution tool anyway, set `FOLD_INTO_CODE_MODE` (from `pydantic_ai_harness.code_mode`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so instrumentation and other capabilities still treat it as code.
+To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE` (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so instrumentation and other capabilities still treat it as code.
 
 ### Metadata-based selection
 
@@ -221,6 +223,8 @@ A file reaches the model natively when a tool returned it and the snippet return
 When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
 A nested tool that raises [`ToolFailed`](../tools-advanced.md#tool-failed) the snippet doesn't catch ends `run_code` with a failed tool result instead of a retry, as for a direct call, and doesn't spend `run_code`'s retries. The result is the tool's message, after any printed output and followed by a summary of the other nested calls, if the snippet made any. A hook on the nested tool receives the tool's exception; the `ToolFailed` that `run_code` raises is a new one carrying the extra text, with the tool's exception as its `__cause__`, so a hook around `run_code` that needs a `ToolFailed` subclass's attributes walks the `__cause__` chain one step further than for a direct call. An uncaught nested `ModelRetry` is still a retry.
+
+A nested tool that raises [`ToolBlocked`](guardrails.md#tool-calls) from a tool guardrail ends the run with it, as for a direct call, even if the snippet catches it. The snippet sees only a short error naming the tool, and any further call it makes fails.
 
 Printed output over 10 MiB makes `run_code` return a model retry.
 
@@ -564,6 +568,8 @@ Errors the model can act on are returned as model retries:
 - A worker crash, lost connection, or unexpected execution failure reports the session reset. Remote host-side error details, which can contain pool URLs or credentials, are left out of model retries; the original exception stays the retry's cause.
 
 After a reset, the model must re-run imports and recreate state. The retry lists nested calls already started, so the model can avoid repeating side effects; Code Mode doesn't replay them.
+
+Only remote host-side error details are withheld. Sandbox diagnostics and nested tool results reach the model as they are, so a secret in what a snippet prints or raises, or in what a nested tool returns, reaches the model and its provider too.
 
 ## Temporal durability
 

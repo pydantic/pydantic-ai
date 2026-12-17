@@ -127,6 +127,8 @@ ArgsValidatorFunc: TypeAlias = (
 
 The validator receives the same typed parameters as the tool function,
 with [`RunContext`][pydantic_ai.tools.RunContext] as the first argument for dependency access.
+For a function tool with positional-only or `*args` parameters, the validator can mirror them: it is called
+the way the tool function is, unless it also accepts the arguments by keyword (for example through `**kwargs`).
 
 Raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and try
 again, or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a terminal failure the model should

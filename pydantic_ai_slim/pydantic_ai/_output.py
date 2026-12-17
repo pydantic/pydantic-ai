@@ -1171,7 +1171,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         validation_context: Any | None = None,
     ) -> dict[str, Any]:
         if isinstance(data, str):
-            data = _utils.strip_markdown_fences(data)
+            data = _utils.strip_markdown_fences(data, allow_partial=allow_partial)
         pyd_allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if allow_partial else 'off'
         token = VALIDATING_PARTIAL_OUTPUT.set(allow_partial)
         try:

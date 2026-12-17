@@ -32,6 +32,7 @@ from pydantic_ai_harness._shell_command import (
     starts_background_command,
 )
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
+from pydantic_ai_harness._warn import warn_deferred_control
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
@@ -171,6 +172,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
     _command_args: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        warn_deferred_control('RequireVerification', self.defer_loading)
         if self.max_attempts < 0:
             raise ValueError(f'`max_attempts` must be at least 0, got {self.max_attempts}.')
         try:

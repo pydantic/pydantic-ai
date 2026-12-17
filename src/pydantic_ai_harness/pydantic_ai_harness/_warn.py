@@ -101,3 +101,17 @@ def tools_from_flag(
     if unknown := sorted(set(tools) - set(available)):
         raise ValueError(f'Unknown {owner} tools: {", ".join(unknown)}. Available: {", ".join(available)}.')
     return tools if isinstance(tools, tuple) else tuple(tools)
+
+
+def warn_deferred_control(owner: str, defer_loading: bool, *, stacklevel: int = 4) -> None:
+    """Emit a `UserWarning` when the safety control `owner` is deferred on its own.
+
+    Its hooks do not run until the model loads it, so the model can avoid the control by never loading it.
+    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
+    """
+    if defer_loading:
+        warnings.warn(
+            f'`{owner}(defer_loading=True)` does nothing until the model loads it, so the run goes unchecked '
+            'until then. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.',
+            stacklevel=stacklevel,
+        )

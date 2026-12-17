@@ -173,6 +173,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     `ConversationSearchToolset` used directly still warns once per instance.
     """
 
+    _toolset: _OperationToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The one search toolset, so a run that re-collects toolsets returns the leaf durable execution registered."""
+
     def __post_init__(self) -> None:
         check_scope(self.scope)
         check_search_when(self.search_when)
@@ -187,10 +190,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Provide the `search_conversation_history` tool over the source."""
-        toolset = self._build_toolset(_OperationToolset[AgentDepsT])
-        toolset.operation = self._search
-        return toolset
+        """Provide the `search_conversation_history` tool over the source, built once."""
+        if self._toolset is None:
+            self._toolset = self._build_toolset(_OperationToolset[AgentDepsT])
+            self._toolset.operation = self._search
+        return self._toolset
 
     @durable_operation('search')
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:

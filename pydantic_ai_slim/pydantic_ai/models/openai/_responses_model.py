@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from random import random
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Self, assert_never, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
 
 import anyio
 from httpx2 import URL as HTTPX2URL, HTTPStatusError, Timeout as HTTPX2Timeout
@@ -56,15 +56,16 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._file_input import NamedToolFiles
+from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
-from ..._instrumentation import current_model_request_span, get_instructions
+from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
     is_str_dict as _is_str_dict,
+    is_str_mapping as _is_str_mapping,
     now_utc as _now_utc,
     number_to_datetime,
 )
@@ -73,6 +74,7 @@ from ...durable_exec._operation_backend import in_durable_unit
 from ...exceptions import (
     ModelConnectionError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     SuspendedResponseExpired,
     UnsupportedSettingWarning,
     UserError,
@@ -157,7 +159,7 @@ from .. import (
     get_user_agent,
 )
 from .._decode_errors import check_json_response, map_decode_errors
-from .._history_digest import Hasher, continuation_digest, history_hasher
+from .._history_digest import Hasher, continuation_digest, history_hasher, with_history_digest
 from .._sdk_retries import with_max_retries
 from .._tool_call_ids import stored_tool_call_id
 from .._tool_choice import ResolvedToolChoice, resolve_tool_choice
@@ -200,7 +202,6 @@ from ._errors import (
     response_error_type,
     status_error,
 )
-from ._history_digest import with_history_digest
 from ._model_names import OpenAIModelName
 from ._model_response_streaming import ModelResponseStreamedResponse
 from ._native_tools import (
@@ -218,6 +219,7 @@ from ._native_tools import (
     map_web_search_tool_param,
     web_search_results_for_replay,
 )
+from ._persistent import add_clock, persistent_reasoning, timing_input, timing_part
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
     map_reasoning_item,
@@ -356,6 +358,21 @@ def batch_module():
     return _batch
 
 
+class ResponseInputAudioParam(TypedDict):
+    """An `input_audio` content part, from a data URL or an uploaded file. `openai<3.67` doesn't type it."""
+
+    type: Literal['input_audio']
+    audio_url: NotRequired[str]
+    file_id: NotRequired[str]
+
+
+ResponseInputMediaParam = ResponseInputImageContentParam | ResponseInputFileContentParam | ResponseInputAudioParam
+"""A file in a Responses user message or tool result."""
+
+_INPUT_AUDIO_MEDIA_TYPES = frozenset({'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/webm', 'audio/ogg'})
+"""The audio `input_audio` reads without a `format`. Raw PCM needs a sample rate that a file part doesn't carry."""
+
+
 @dataclass(init=False)
 class OpenAIResponsesModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI Responses API.
@@ -387,8 +404,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     # post-compaction replies without being re-sent (live-verified).
     compaction_retains_standing_prompt = True
     _honors_compaction_boundaries = True
-    # Audio content goes nowhere the API reads it and video has no input type, so neither is sent.
-    _unsupported_file_inputs = frozenset({'audio', 'video'})
+    # Video has no input type. Audio goes as `input_audio`, on the models the profile says take it.
+    _unsupported_file_inputs = frozenset({'video'})
+    _supported_media_types = {'audio': _INPUT_AUDIO_MEDIA_TYPES}
 
     _model_name: OpenAIModelName = field(repr=False)
     _provider: Provider[AsyncOpenAI] = field(repr=False)
@@ -766,9 +784,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
+        Audio files follow `openai_responses_supports_audio_input`.
+
         Every model resolves this, so it reads only the client's type and the provider's identity, never client state
         such as URLs, which a mocked or partly built client may not have yet.
         """
+        # The profile is shared with Chat Completions, which takes audio on other models.
+        profile = merge_profile(
+            profile,
+            ModelProfile(supports_audio_file_input=profile.get('openai_responses_supports_audio_input', False)),
+        )
         if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
             profile = merge_profile(profile, ModelProfile(deprecation=None))
         if is_azure(self._provider.client, self._provider.name) or is_gateway_provider(self._provider):
@@ -1127,13 +1152,22 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
 
         extra_headers, timeout = self._build_request_options(settings)
+        # The SDK types `count`'s `input` and `tools` as narrower unions than `create`'s (no media user message,
+        # no `clock` tool), but the endpoint accepts the `clock` tool of a persistent reasoning request, which
+        # `tests/models/test_openai_persistent.py::test_persistent_reasoning_count_tokens` pins. Sending both in the
+        # body keeps the request identical to what `create` sends; the user's `extra_body` still wins.
+        body: dict[str, object] = {'input': request_params.input}
+        if not isinstance(request_params.tools, Omit):
+            body['tools'] = request_params.tools
+        if (user_body := settings.get('extra_body')) is not None:
+            if not _is_str_mapping(user_body):
+                raise UserError('Responses `count_tokens` `extra_body` must have string keys.')
+            body = {**body, **user_body}
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             response = await with_max_retries(self.client, settings).responses.input_tokens.count(
                 model=request_params.model,
-                input=request_params.input,
                 instructions=request_params.instructions,
                 parallel_tool_calls=request_params.parallel_tool_calls,
-                tools=request_params.tools,
                 tool_choice=request_params.tool_choice,
                 previous_response_id=request_params.previous_response_id,
                 conversation=request_params.conversation,
@@ -1141,7 +1175,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text=request_params.text,
                 truncation=request_params.truncation,
                 extra_headers=extra_headers,
-                extra_body=settings.get('extra_body'),
+                extra_body=body,
                 timeout=timeout,
             )
 
@@ -1330,6 +1364,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         items: list[ModelResponsePart] = []
         for item in response.output:
             match item:
+                case _ if timing := timing_part(item, self.system):
+                    items.append(timing)
                 case responses.ResponseReasoningItem():
                     items.extend(map_reasoning_item(item, self.system))
                 case responses.ResponseOutputMessage():
@@ -1641,6 +1677,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         tools: list[responses.ToolParam] = (
             self._get_native_tools(wire_request_parameters) + list(extra_native_tools) + function_tools
         )
+        if model_settings.get('openai_reasoning_deadline'):
+            add_clock(tools)
         if not tools and not history_declared_tool_names:
             tool_choice = None
 
@@ -2393,7 +2431,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         reasoning: Reasoning = {}
-        if reasoning_effort:
+        if deadline := model_settings.get('openai_reasoning_deadline'):
+            # The deadline replaces effort, so an explicit effort would be dropped from the request.
+            if model_settings.get('openai_reasoning_effort') is not None:
+                raise UserError('`openai_reasoning_effort` cannot be combined with `openai_reasoning_deadline`.')
+            # A stateless continuation replays the reasoning by its IDs; without them it would lose the turn's state.
+            if model_settings.get('openai_send_reasoning_ids') is False:
+                raise UserError('`openai_reasoning_deadline` needs `openai_send_reasoning_ids` to replay its history.')
+            reasoning = persistent_reasoning(deadline)
+        elif reasoning_effort:
             reasoning['effort'] = reasoning_effort
         if reasoning_mode and self.profile.get('openai_responses_supports_reasoning_mode', False):
             reasoning['mode'] = reasoning_mode
@@ -2415,14 +2461,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
         # `_translate_thinking` sends an explicit effort instead of the one unified `thinking` maps to.
-        return ('openai_reasoning_effort',) if model_settings.get('openai_reasoning_effort') is not None else ()
+        return tuple(
+            k for k in ('openai_reasoning_effort', 'openai_reasoning_deadline') if model_settings.get(k) is not None
+        )
 
     def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
         # `_translate_thinking` sends an explicit summary instead of the one `thinking_summary` asks for.
         return ('openai_reasoning_summary',) if model_settings.get('openai_reasoning_summary') else ()
 
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
-        return model_settings.get('openai_reasoning_effort') is not None
+        return bool(self._settings_overriding_thinking(model_settings))
 
     def _get_responses_tool_choice(
         self,
@@ -3020,6 +3068,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context = _ResponsesMapMessagesContext(
             messages=messages,
             model_request_parameters=model_request_parameters,
+            persistent=bool(model_settings.get('openai_reasoning_deadline')),
             send_item_ids=model_settings.get(
                 'openai_send_reasoning_ids', profile.get('openai_supports_encrypted_reasoning_content', False)
             ),
@@ -3043,7 +3092,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             else:
                 assert_never(message)
         move_leading_cache_breakpoints(context.openai_messages, text_type='input_text')
-        instructions = get_instructions(messages, model_request_parameters) or OMIT
+        # From `_get_instruction_parts`, not `get_instructions`, so the framing announcement opens the field.
+        instructions = (
+            InstructionPart.join(self._get_instruction_parts(messages, model_request_parameters) or []) or OMIT
+        )
         return instructions, context.openai_messages
 
     async def _map_model_request(self, message: ModelRequest, context: _ResponsesMapMessagesContext) -> None:
@@ -3166,7 +3218,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             item = FunctionCallOutput(
                 type='function_call_output',
                 call_id=call_id,
-                output=output,
+                # The SDK doesn't type `input_audio` in a tool output, which the API reads (live-verified 2026-12-12).
+                output=cast('str | responses.ResponseFunctionCallOutputItemListParam', output),
             )
             context.openai_messages.append(item)
             if (
@@ -3284,6 +3337,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         from_same_provider = self._from_same_provider(
             response_context.message, item, same_endpoint=response_context.same_endpoint
         )
+        if isinstance(item, (ThinkingPart, NativeToolCallPart, NativeToolReturnPart)) and (
+            timing := timing_input(item.provider_details)
+        ):
+            # OpenAI's guide only describes timing items inside a persistent turn; dropping them without the
+            # deadline is our choice, so the model doesn't see a stale clock, not a documented API rejection.
+            if from_same_provider and context.persistent:
+                context.openai_messages.append(timing)
+            return
         # Two distinct gates. For native tool items whose state lives server-side
         # (web search, code interpreter, image generation, MCP), the item ID *is*
         # the replay payload, so `should_send_item_id` decides whether those items
@@ -3852,10 +3913,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text = item if isinstance(item, str) else item.content
                 content.append(responses.ResponseInputTextParam(text=text, type='input_text'))
             elif isinstance(item, UploadedFile):
+                self._check_audio_input(item)
                 content.append(self._map_uploaded_file_to_response_content(item))  # pyright: ignore[reportArgumentType]
             elif isinstance(item, CachePoint):
                 self._map_user_prompt_cache_point(content)
             elif is_multi_modal_content(item):
+                self._check_audio_input(item)
                 content.append(
                     await OpenAIResponsesModel._map_file_to_response_content(
                         item,  # pyright: ignore[reportArgumentType]
@@ -3867,6 +3930,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 raise RuntimeError(f'Unsupported content type: {type(item)}')  # pragma: no cover
         return responses.EasyInputMessageParam(role='user', content=content)
 
+    def _check_audio_input(self, item: MultiModalContent | UploadedFile) -> None:
+        """Refuse audio this model can't take as `input_audio`, before it's downloaded."""
+        profile = self.profile
+        if isinstance(item, UploadedFile):
+            if not item.media_type.startswith('audio/'):
+                return
+            supported = profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
+            if not profile.get('supports_audio_file_input', True):
+                unsupported = 'audio files'
+            elif registered_media_type(item.media_type) not in supported:
+                unsupported = f'{item.media_type} files'
+            else:
+                return
+        elif isinstance(item, AudioUrl) or (isinstance(item, BinaryContent) and item.is_audio):
+            unsupported = unsupported_file_input(item, profile)
+        else:
+            return
+        if unsupported:
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'audio_input', f'OpenAI Responses model {self.model_name!r} cannot read {unsupported}.'
+            )
+
     def _map_user_prompt_cache_point(self, content: list[responses.ResponseInputContentParam]) -> None:
         if self.profile.get('openai_supports_prompt_cache_breakpoints', False):
             if not content:
@@ -3876,15 +3961,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_uploaded_file_to_response_content(
         self,
         item: UploadedFile,
-    ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+    ) -> ResponseInputMediaParam:
         """Map an `UploadedFile` to its OpenAI Responses API content param.
 
         Raises `UserError` if the file was uploaded to a different provider (`provider_name != self.system`).
 
         Image uploads (an `image/*` media type) map to `input_image`, carrying `detail` from
-        `vendor_metadata` (default `'auto'`); everything else maps to `input_file`. Opaque OpenAI
-        Files-API ids (e.g. `file-...`) report `application/octet-stream`, so an image referenced by
-        such an id without an explicit `image/*` media type also maps to `input_file`.
+        `vendor_metadata` (default `'auto'`), and audio uploads to `input_audio`; everything else maps to
+        `input_file`. Opaque OpenAI Files-API ids (e.g. `file-...`) report `application/octet-stream`, so an
+        image or audio file referenced by such an id without an explicit media type also maps to `input_file`.
         """
         self._validate_uploaded_file_provider(item)
         return uploaded_file_to_response_content(item)
@@ -3895,7 +3980,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: str,
         *,
         model_name: str,
-    ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+    ) -> ResponseInputMediaParam:
         """Map a multimodal file item to its OpenAI Responses API content param."""
         if isinstance(item, BinaryContent):
             return binary_content_to_response_content(item, context, model_name=model_name)
@@ -3912,7 +3997,18 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 type='input_image',
                 detail=detail,
             )
-        elif isinstance(item, (AudioUrl, DocumentUrl)):
+        elif isinstance(item, AudioUrl):
+            # `input_audio` takes data URLs only. The server's content type can differ from the URL's extension.
+            downloaded = await _download_item(item, data_format='base64')
+            media_type = registered_media_type(downloaded['data_type'])
+            if media_type not in _INPUT_AUDIO_MEDIA_TYPES:
+                raise UserError(
+                    f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from an `AudioUrl`.'
+                )
+            return ResponseInputAudioParam(
+                type='input_audio', audio_url=f'data:{media_type};base64,{downloaded["data"]}'
+            )
+        elif isinstance(item, DocumentUrl):
             if item.force_download:
                 downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 return ResponseInputFileContentParam(
@@ -3932,7 +4028,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     async def _map_tool_return_output(
         self,
         part: ToolReturnPart,
-    ) -> str | list[ResponseInputTextContentParam | ResponseInputImageContentParam | ResponseInputFileContentParam]:
+    ) -> str | list[ResponseInputTextContentParam | ResponseInputMediaParam]:
         """Map a `ToolReturnPart` to OpenAI Responses API output format, supporting multimodal content.
 
         Iterates content directly to preserve order of mixed file/data content.
@@ -3940,14 +4036,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not part.files:
             return part.model_response_str()
 
-        output: list[
-            ResponseInputTextContentParam | ResponseInputImageContentParam | ResponseInputFileContentParam
-        ] = []
+        output: list[ResponseInputTextContentParam | ResponseInputMediaParam] = []
 
         for item in part.content_items(mode='str'):
             if isinstance(item, UploadedFile):
+                self._check_audio_input(item)
                 output.append(self._map_uploaded_file_to_response_content(item))
             elif is_multi_modal_content(item):
+                self._check_audio_input(item)
                 output.append(
                     await OpenAIResponsesModel._map_file_to_response_content(
                         item,  # pyright: ignore[reportArgumentType]
@@ -3967,6 +4063,7 @@ class _ResponsesMapMessagesContext:
     messages: list[ModelMessage]
     model_request_parameters: ModelRequestParameters
     send_item_ids: bool
+    persistent: bool
     store_disabled: bool
     client_tool_search_active: bool
     client_replay_call_ids: set[str] = field(default_factory=set[str])
@@ -4115,19 +4212,21 @@ def split_combined_tool_call_id(combined_id: str) -> tuple[str, str | None]:
 
 def uploaded_file_to_response_content(
     item: UploadedFile,
-) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+) -> ResponseInputMediaParam:
     """Map an `UploadedFile` whose provider has already been checked to its OpenAI Responses API content param."""
     if item.media_type.startswith('image/'):
         detail: Literal['auto', 'low', 'high'] = 'auto'
         if metadata := item.vendor_metadata:
             detail = metadata.get('detail', 'auto')
         return ResponseInputImageContentParam(type='input_image', file_id=item.file_id, detail=detail)
+    if item.media_type.startswith('audio/'):
+        return ResponseInputAudioParam(type='input_audio', file_id=item.file_id)
     return ResponseInputFileContentParam(type='input_file', file_id=item.file_id)
 
 
 def binary_content_to_response_content(
     item: BinaryContent, context: str, *, model_name: str
-) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+) -> ResponseInputMediaParam:
     """Map a `BinaryContent` to its OpenAI Responses API content param."""
     if item.is_image:
         detail: Literal['auto', 'low', 'high'] = 'auto'
@@ -4145,9 +4244,9 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        raise _FeatureUnsupportedNotImplementedError(
-            model_name, 'audio_input', f'BinaryContent with audio is not supported in OpenAI Responses {context}'
-        )
+        # `input_audio` reads the registered media type, such as `audio/wav` for `audio/x-wav`.
+        media_type = registered_media_type(item.media_type)
+        return ResponseInputAudioParam(type='input_audio', audio_url=f'data:{media_type};base64,{item.base64}')
     elif item.is_video:
         raise _FeatureUnsupportedNotImplementedError(
             model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'
