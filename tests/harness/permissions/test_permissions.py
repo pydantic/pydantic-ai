@@ -557,6 +557,7 @@ _NON_STRING_PROPERTIES = {
     'count': {'type': ['integer', 'null']},
     'size': {'oneOf': [{'type': 'integer'}, {'type': 'number'}]},
     'never': False,
+    'mixed': {'anyOf': [{'type': 'integer'}, {'type': 'number'}]},
 }
 """Hand-written parameter schemas that never take a string."""
 
@@ -959,6 +960,16 @@ class TestPermissionRules:
             (
                 PermissionRule('deny', tools=['raw'], args={'never': '1*'}),
                 'A permission rule that denies calls to `raw` globs `never`, which `raw` takes as something '
+                'other than a string, so the rule would match none of its calls.',
+            ),
+            (
+                PermissionRule('deny', tools=['raw'], args={'mixed': '1*'}),
+                'A permission rule that denies calls to `raw` globs `mixed`, which `raw` takes as something '
+                'other than a string, so the rule would match none of its calls.',
+            ),
+            (
+                PermissionRule('deny', tools='refund', args={'amount': '5*'}),
+                'A permission rule that denies calls to `refund` globs `amount`, which `refund` takes as something '
                 'other than a string, so the rule would match none of its calls.',
             ),
         ],
