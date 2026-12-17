@@ -340,6 +340,37 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
         return CapabilityOrdering(position='outermost')
 
 
+def _prompt_content(text: str, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
+    """Build a `UserPromptPart`'s content from resolved text and images, omitting blank text beside images."""
+    return [*([text] if text else []), *images] if images else text
+
+
+@dataclass
+class _BatchedPrompts(AbstractCapability[DepsT]):
+    """Append batched follow-up `UserPromptPart`s to the run's opening request, keeping each entry's boundary."""
+
+    parts: list[UserPromptPart]
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if not self.parts:
+            return request_context
+        extra = tuple(self.parts)
+        self.parts.clear()
+        request = request_context.messages[-1]
+        assert isinstance(request, ModelRequest)
+        updated = replace(request, parts=[*request.parts, *extra])
+        request_context.messages = [*request_context.messages[:-1], updated]
+        # Mirror into persisted history so `all_messages()`, replay, and `/rewind` keep every batched entry.
+        if ctx.messages and ctx.messages[-1] is request:  # pragma: no branch
+            ctx.messages[-1] = updated
+        return request_context
+
+
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
@@ -2693,6 +2724,7 @@ class Session(Generic[DepsT, OutputT]):
         text: str | None,
         *,
         images: Sequence[BinaryContent] = (),
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
         model: str | None = None,
         model_settings: AgentModelSettings[DepsT] | None = None,
     ) -> AgentRunResult[OutputT]:
@@ -2708,7 +2740,13 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('A conversation can only run one prompt at a time')
         previous = self._messages
         try:
-            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+            result = await self._prompt(
+                text,
+                images=images,
+                extra_prompts=extra_prompts,
+                model=model,
+                model_settings=model_settings,
+            )
         except BaseException:
             with move_on_after(5, shield=True):
                 await self._replaced_since(previous)
@@ -2726,6 +2764,7 @@ class Session(Generic[DepsT, OutputT]):
         text: str | None,
         *,
         images: Sequence[BinaryContent],
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
         model: str | None,
         model_settings: AgentModelSettings[DepsT] | None,
     ) -> AgentRunResult[OutputT]:
@@ -2735,8 +2774,11 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
-            submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+            content: str | Sequence[UserContent] | None = _prompt_content(text, images) if text is not None else None
+            extra_parts = tuple(
+                UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
+            )
+            submitted = [ModelRequest(parts=[UserPromptPart(content), *extra_parts])] if content is not None else []
             pending = self._checkpoint.take()
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
@@ -2748,6 +2790,7 @@ class Session(Generic[DepsT, OutputT]):
                     previous=self._messages,
                     submitted=submitted,
                     content=content,
+                    extra_parts=extra_parts,
                     model=model,
                     override_active=model is not None,
                     model_settings=model_settings,
@@ -2774,6 +2817,7 @@ class Session(Generic[DepsT, OutputT]):
         previous: Sequence[ModelMessage],
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
+        extra_parts: tuple[UserPromptPart, ...],
         model: str | None,
         override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
@@ -2810,6 +2854,8 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    if content is not None and extra_parts:
+                        capabilities.insert(0, _BatchedPrompts[DepsT](list(extra_parts)))
                     if content is not None and self._monty_notes:
                         # Monty holds what the user's cells did; tell the model before this prompt.
                         capabilities.append(MontyCellNotes(self._take_monty_notes))

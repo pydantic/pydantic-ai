@@ -1211,6 +1211,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether input, a turn or a command, is being handled."""
     _reading: CancelScope | None = field(default=None, init=False, repr=False)
     """Cancelled to read again from where input comes now, as when the terminal starts or stops showing it."""
+    _batch_after_interrupt: bool = field(default=False, init=False, repr=False)
+    """Whether the next read may batch consecutive plain queued follow-ups after an interrupted turn."""
 
     @property
     def prompt(self) -> PromptSession[str] | None:
@@ -1235,6 +1237,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _queued_prompts(self) -> list[QueuedPrompt]:
         """What waits where input comes from now: the terminal's editor while it shows this session, else the inbox."""
         return self.editor.queued_prompts() if self.editor is not None else self._inbox.entries
+
+    def _runnable_queued(self) -> list[QueuedPrompt]:
+        """Queued prompts that can run now, leaving out any entry currently held for editing."""
+        return self.editor.runnable_prompts() if self.editor is not None else self._inbox.entries
 
     @property
     def queue(self) -> list[QueuedInput]:
@@ -1443,11 +1449,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.session.runs_task = self.tasks.runs
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
-        def runnable() -> list[QueuedPrompt]:
-            return self.editor.runnable_prompts() if self.editor is not None else self._queued_prompts()
-
-        self.status.queued = lambda: len(runnable())
-        self.status.queued_at = lambda: next((entry.queued_at for entry in runnable()), None)
+        self.status.queued = lambda: len(self._runnable_queued())
+        self.status.queued_at = lambda: next((entry.queued_at for entry in self._runnable_queued()), None)
         self.status.updates = self.updates.segment
         self.status.live = self._live_segment
         self.forks = Forks(
@@ -2171,6 +2174,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 return reason
 
     async def _read_once(self) -> SessionEndReason | None:
+        batch = self._batch_after_interrupt
+        self._batch_after_interrupt = False
         try:
             text = await self._next_input()
         except PromptRewind:
@@ -2182,7 +2187,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return self._input_interrupted()
         except EOFError:
             return 'eof'
-        return await self._handle_submission(text)
+        return await self._handle_submission(text, batch=batch)
 
     def _has_resumable_pending(self) -> bool:
         return self.session.pending_deferred is not None and (
@@ -2223,7 +2228,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         return None
 
-    async def _handle_submission(self, text: str) -> SessionEndReason | None:
+    async def _handle_submission(self, text: str, *, batch: bool = False) -> SessionEndReason | None:
         """Echo and run a line submitted at the prompt, skipping an empty one; `'exit'` ends the session."""
         self.images.notice = ''
         if not text:
@@ -2234,11 +2239,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self.console.print()
         with self._handling_input():
-            if await self._dispatch_input(text):
+            if await self._dispatch_input(text, batch=batch):
                 return 'exit'
         return None
 
-    async def _dispatch_input(self, text: str) -> bool:
+    async def _dispatch_input(self, text: str, *, batch: bool = False) -> bool:
         if (command := shell_command(text)) is not None:
             async with self.forks.busy(), self._released():
                 parts = await self._shell_line(command)
@@ -2247,7 +2252,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return self.interrupts.exit_requested
         if is_command_input(text):
             return await self._command(text)
-        return await self._prompt(text)
+        return await self._prompt(text, batch=batch)
 
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
@@ -2303,20 +2308,69 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
-    async def _prompt(self, text: str) -> bool:
+    def _peek_plain_followup(self) -> QueuedPrompt | None:
+        return self.editor.peek_plain_followup() if self.editor is not None else self._inbox.peek_plain_followup()
+
+    def _pop_followup(self, entry: QueuedPrompt) -> bool:
+        if self.editor is not None:
+            return self.editor.pop_followup(entry)
+        if not self._inbox.pop_followup(entry):
+            return False
+        self.live_session.changed()
+        return True
+
+    async def _has_prompt_override(self, text: str) -> bool:
+        """Whether `text` carries a one-turn `$MODEL`/`+EFFORT` override or an invalid override token."""
+        if '$' not in text and '+' not in text:
+            return False
+        session_model = self.session.model or _model_label(self.agent)
+        try:
+            override = await parse_prompt_overrides(
+                text,
+                session_model=session_model,
+                expand_model=self.session.expand_model,
+                resolve_model=self.session.resolve_model,
+                settings_model=self.context.settings_model,
+                known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+                saved_settings=self.context.store.model_settings,
+            )
+        except Exception:  # noqa: BLE001 -- invalid overrides run alone so their error reports on their own turn.
+            return True
+        return override.active
+
+    async def _take_batched_followups(self, first_text: str) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
+        """Drain consecutive plain queued follow-ups after an interrupt, stopping at commands or overrides."""
+        if await self._has_prompt_override(first_text):
+            return ()
+        extra: list[tuple[str, Sequence[BinaryContent]]] = []
+        while (candidate := self._peek_plain_followup()) is not None:
+            try:
+                next_text, next_images = self.images.resolve(candidate.text)
+            except ValueError:
+                break
+            if await self._has_prompt_override(next_text):
+                break
+            if not self._pop_followup(candidate):
+                break
+            print_prompt(self.console, candidate.text)
+            extra.append((next_text, next_images))
+        return tuple(extra)
+
+    async def _prompt(self, text: str, *, batch: bool = False) -> bool:
         if self.session.model is None and self.agent.model is None:
             self.images.retry_text = text
             self.console.print('Choose a model first: /set model <Tab>', style=theme.color(theme.WARNING))
             return False
         try:
             # Before waiting for the terminal: once the prompt left the queue, only this holds its images.
-            text, images = self.images.resolve(text)
+            resolved_text, images = self.images.resolve(text)
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
+        extra_prompts = await self._take_batched_followups(resolved_text) if batch and self.prompt is None else ()
         try:
             async with self.forks.busy():
-                return await self._turn(text, images)
+                return await self._turn(resolved_text, images, extra_prompts=extra_prompts)
         finally:
             if self.editor is not None:
                 await self.editor.output.drain()
@@ -2392,7 +2446,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         return completed
 
-    async def _turn(self, text: str | None, images: Sequence[BinaryContent] = ()) -> bool:
+    async def _turn(
+        self,
+        text: str | None,
+        images: Sequence[BinaryContent] = (),
+        *,
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
+    ) -> bool:
         """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`."""
         # Any pending plugin wake-up is drained by this turn's capabilities; clear the flag so a queued
         # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
@@ -2403,7 +2463,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         async def run_turn() -> None:
             nonlocal ended
-            ended = await self.run_turn(start, images=images, automated=automated)
+            ended = await self.run_turn(start, images=images, extra_prompts=extra_prompts, automated=automated)
 
         previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
         started = time.monotonic()
@@ -2432,17 +2492,28 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
         await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
+        self._batch_after_interrupt = (
+            not completed and not self.interrupts.exit_requested and bool(self._runnable_queued())
+        )
         return self.interrupts.exit_requested
 
     async def run_turn(
-        self, start: TurnStart, *, images: Sequence[BinaryContent] = (), headless: bool = False, automated: bool = False
+        self,
+        start: TurnStart,
+        *,
+        images: Sequence[BinaryContent] = (),
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
+        headless: bool = False,
+        automated: bool = False,
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
         self.turning = True
         self.live_session.changed()
         try:
-            ended = await self._run_turn(start, images=images, headless=headless, automated=automated)
+            ended = await self._run_turn(
+                start, images=images, extra_prompts=extra_prompts, headless=headless, automated=automated
+            )
         finally:
             self.turning = False
             self.live_session.changed()
@@ -2452,7 +2523,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return ended
 
     async def _run_turn(
-        self, start: TurnStart, *, images: Sequence[BinaryContent], headless: bool, automated: bool
+        self,
+        start: TurnStart,
+        *,
+        images: Sequence[BinaryContent],
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
+        headless: bool,
+        automated: bool,
     ) -> TurnEnd:
         try:
             await self.loader.fire(start)
@@ -2490,6 +2567,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             model_settings=override_settings,
             session_model=session_model,
             images=images,
+            extra_prompts=extra_prompts,
             automated=automated,
         )
 
@@ -2615,6 +2693,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         model_settings: ModelSettings | None,
         session_model: str,
         images: Sequence[BinaryContent],
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
         automated: bool,
     ) -> TurnEnd:
         if override.active:
@@ -2644,6 +2723,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             model_settings=model_settings,
                             turn_text=start.text,
                             images=images,
+                            extra_prompts=extra_prompts,
                             console=self.console,
                             settings=self.context.settings,
                             status=self.status,
@@ -2747,6 +2827,7 @@ async def _prompt_with_steering(
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
     *,
+    extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     model: str | None = None,
     model_settings: ModelSettings | None = None,
 ) -> AgentRunResult[OutputT]:
@@ -2763,7 +2844,12 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await session.prompt(text, images=images, model=model, model_settings=model_settings)
+            if extra_prompts:
+                result = await session.prompt(
+                    text, images=images, extra_prompts=extra_prompts, model=model, model_settings=model_settings
+                )
+            else:
+                result = await session.prompt(text, images=images, model=model, model_settings=model_settings)
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
@@ -2840,6 +2926,7 @@ async def _run_prompt(
     spinner: Callable[[], Spinner],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     images: Sequence[BinaryContent] = (),
+    extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
     turn_text: str | None = None,
 ) -> TurnEnd:
@@ -2886,7 +2973,14 @@ async def _run_prompt(
             with screen.bound(take_screen):
                 async with status_line:
                     result = await _prompt_with_steering(
-                        session, text, images, steering, echo_steering, model=model, model_settings=model_settings
+                        session,
+                        text,
+                        images,
+                        steering,
+                        echo_steering,
+                        extra_prompts=extra_prompts,
+                        model=model,
+                        model_settings=model_settings,
                     )
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens

@@ -9,7 +9,7 @@ from typing import Literal, TypeGuard
 from uuid import uuid4
 
 from pydantic_ai_pax.cli.shell_passthrough import shell_command
-from pydantic_ai_pax.commands import is_command_input
+from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 
 NOT_QUEUED = 'That message is no longer queued: it was sent or removed.'
 
@@ -27,6 +27,15 @@ def input_kind(text: str) -> InputKind:
 def can_steer(text: str) -> bool:
     """Whether `text` may join a running turn: `/commands` and `!` shell lines never steer."""
     return input_kind(text) == 'prompt'
+
+
+def is_plain_followup(item: object) -> TypeGuard['QueuedPrompt']:
+    """Whether `item` is a non-empty plain prompt eligible for post-interrupt batching."""
+    return (
+        isinstance(item, QueuedPrompt)
+        and bool(stripped := item.text.strip())
+        and input_kind(expand_bare_command(stripped)) == 'prompt'
+    )
 
 
 @dataclass(eq=False)
@@ -143,3 +152,16 @@ class PromptInbox:
             self._ready.clear()
             await self._ready.wait()
         return self._entries.popleft().text
+
+    def peek_plain_followup(self) -> QueuedPrompt | None:
+        """The next queued entry if it is a plain prompt, without removing it."""
+        return self._entries[0] if self._entries and is_plain_followup(self._entries[0]) else None
+
+    def pop_followup(self, entry: QueuedPrompt) -> bool:
+        """Consume `entry` if it is still the next plain follow-up."""
+        if self.peek_plain_followup() is not entry:
+            return False
+        self._entries.popleft()
+        if not self._entries and not self._wake_pending:
+            self._ready.clear()
+        return True

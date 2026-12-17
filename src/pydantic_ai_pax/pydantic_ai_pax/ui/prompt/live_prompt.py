@@ -42,6 +42,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     QueuedPrompt,
     can_steer,
     input_kind,
+    is_plain_followup,
     queue_index,
     requeue_index,
 )
@@ -463,6 +464,24 @@ class LivePrompt:
         if isinstance(value, BaseException):
             raise value
         return value.text
+
+    def peek_plain_followup(self) -> QueuedPrompt | None:
+        """The next runnable entry if it is a plain prompt ahead of any held edit, without removing it."""
+        if not self._submissions or (self._editing is not None and self._return_index() == 0):
+            return None
+        head = self._submissions[0]
+        return head if is_plain_followup(head) else None
+
+    def pop_followup(self, entry: QueuedPrompt) -> bool:
+        """Consume `entry` if it is still the next runnable plain follow-up."""
+        if self.peek_plain_followup() is not entry:
+            return False
+        self._submissions.popleft()
+        if not self._submissions and not self._wake_pending:
+            self._submitted.clear()
+        self.queue_changed()
+        self.paint()
+        return True
 
     def paste(self, text: str | None) -> None:
         """Attach clipboard/path images, or insert a literal bracketed paste.

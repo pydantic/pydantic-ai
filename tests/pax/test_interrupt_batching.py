@@ -1,0 +1,711 @@
+"""Post-interrupt batching of consecutive plain composer follow-ups."""
+
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from io import StringIO
+from pathlib import Path
+
+import anyio
+import pytest
+from rich.console import Console
+from rich.text import Text
+
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_live_prompt import editor
+
+
+def _shell(
+    agent: Agent[None, str],
+    tmp_path: Path,
+    transcript: StringIO,
+    *,
+    headless: bool = False,
+) -> SessionRuntime[None, str]:
+    return create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, force_terminal=not headless, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=headless,
+    )
+
+
+def _queue(live: LivePrompt, *texts: str) -> None:
+    for text in texts:
+        live.buffer.replace(text)
+        live.feed('enter')
+
+
+@asynccontextmanager
+async def _bound_editor(shell: SessionRuntime[None, str]) -> AsyncGenerator[LivePrompt]:
+    async with editor() as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            yield live
+        finally:
+            shell.bind(None)
+
+
+def _last_user_parts(messages: Sequence[ModelMessage]) -> list[UserPromptPart]:
+    """The `UserPromptPart`s of the final `ModelRequest` in `messages`."""
+    request = next(m for m in reversed(messages) if isinstance(m, ModelRequest))
+    return [part for part in request.parts if isinstance(part, UserPromptPart)]
+
+
+def _all_user_contents(messages: Sequence[ModelMessage]) -> list[object]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+
+
+async def test_three_queued_plain_prompts_after_escape_deliver_in_one_request(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    second_done = anyio.Event()
+    seen_requests: list[list[UserPromptPart]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        parts = _last_user_parts(messages)
+        seen_requests.append(parts)
+        if len(seen_requests) == 1:
+            yield 'streaming first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'batched reply'
+        second_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'marker-one', 'marker-two', 'marker-three')
+            await anyio.sleep(0)
+            assert len(seen_requests) == 1, 'no subsequent request before Escape'
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_done.wait()
+            # Give `_read_loop` a tick to return to idle read before closing with EOF.
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert len(seen_requests) == 2
+    assert [part.content for part in seen_requests[1]] == ['marker-one', 'marker-two', 'marker-three']
+    output = Text.from_ansi(transcript.getvalue()).plain
+    assert output.count('> marker-one') == output.count('> marker-two') == output.count('> marker-three') == 1
+    assert output.index('> marker-one') < output.index('> marker-two') < output.index('> marker-three')
+    batched_request = next(
+        m
+        for m in shell.session.messages
+        if isinstance(m, ModelRequest)
+        and any(isinstance(p, UserPromptPart) and p.content == 'marker-one' for p in m.parts)
+    )
+    assert [p.content for p in batched_request.parts if isinstance(p, UserPromptPart)] == [
+        'marker-one',
+        'marker-two',
+        'marker-three',
+    ]
+
+
+async def test_batched_turn_with_tool_call_does_not_duplicate_prompts(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    turn_done = anyio.Event()
+    requests: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(list(messages))
+        if len(requests) == 1:
+            yield 'hold '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            yield 'after tool'
+            turn_done.set()
+            return
+        yield {0: DeltaToolCall(name='ping', json_args='{}', tool_call_id='call-1')}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def ping() -> str:
+        return 'pong'
+
+    transcript = StringIO()
+    shell = _shell(agent, tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'alpha', 'beta', 'gamma')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await turn_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert len(requests) == 3
+    assert [p.content for p in _last_user_parts(requests[1])] == ['alpha', 'beta', 'gamma']
+    final_contents = _all_user_contents(shell.session.messages)
+    assert final_contents.count('alpha') == 1
+    assert final_contents.count('beta') == 1
+    assert final_contents.count('gamma') == 1
+
+
+async def test_normal_completion_keeps_queued_prompts_as_separate_turns(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    release_first = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await release_first.wait()
+            yield 'done'
+            return
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 4:
+            all_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'one', 'two', 'three')
+            release_first.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [['start'], ['one'], ['two'], ['three']]
+
+
+async def test_interrupt_batching_stops_at_commands_and_shell_lines(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    ran_commands: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 3:
+            all_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    shell.commands.register(
+        Command(
+            name='ping', description='Ping test command', handler=lambda args: ran_commands.append('ping') or 'pong'
+        )
+    )
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'alpha', 'beta', '/ping', 'gamma')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [['start'], ['alpha', 'beta'], ['gamma']]
+    assert ran_commands == ['ping']
+
+
+async def test_interrupt_batching_stops_at_shell_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    ran_shell: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 3:
+            all_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+
+    async def fake_shell_line(command: str) -> None:
+        ran_shell.append(command)
+
+    monkeypatch.setattr(shell, '_shell_line', fake_shell_line)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'alpha', '!git status', 'beta')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [['start'], ['alpha'], ['beta']]
+    assert ran_shell == ['git status']
+
+
+async def test_command_at_head_after_interrupt_does_not_batch_later_prompts(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    ran_commands: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 3:
+            all_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    shell.commands.register(
+        Command(
+            name='ping', description='Ping test command', handler=lambda args: ran_commands.append('ping') or 'pong'
+        )
+    )
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, '/ping', 'alpha', 'beta')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert ran_commands == ['ping']
+    assert seen_requests == [['start'], ['alpha'], ['beta']]
+
+
+async def test_interrupt_batching_stops_at_prompt_overrides_and_keeps_literal_symbols(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[tuple[str, list[object]]] = []
+
+    def make_stream(label: str) -> Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str]]:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_requests.append((label, [part.content for part in _last_user_parts(messages)]))
+            if len(seen_requests) == 1:
+                yield 'first '
+                first_streaming.set()
+                await anyio.sleep_forever()
+            yield f'reply {len(seen_requests)}'
+            if len(seen_requests) == 4:
+                all_done.set()
+
+        return stream
+
+    default_model = FunctionModel(stream_function=make_stream('default'), model_name='default')
+    alt_model = FunctionModel(stream_function=make_stream('alt'), model_name='alt')
+
+    def resolve_model(name: str) -> str | Model:
+        if name == 'custom:alt':
+            return alt_model
+        if name == 'openai:broken':
+            raise UserError('missing credentials')
+        return name
+
+    transcript = StringIO()
+    shell = _shell(Agent(default_model), tmp_path, transcript)
+    shell.session.resolve_model = resolve_model
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(
+                live,
+                'alpha',
+                'cost is $5 + $10 and $foo:bar',
+                '$custom:alt on alt',
+                '$openai:broken nope',
+                'gamma',
+            )
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [
+        ('default', ['start']),
+        ('default', ['alpha', 'cost is $5 + $10 and $foo:bar']),
+        ('alt', ['on alt']),
+        ('default', ['gamma']),
+    ]
+    assert 'missing credentials' in transcript.getvalue()
+
+
+async def test_interrupt_batching_stops_at_broken_override_without_losing_earlier_prompts(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 3:
+            all_done.set()
+
+    def resolve_model(name: str) -> str:
+        assert name == 'openai:broken'
+        raise UserError('missing credentials')
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    shell.session.resolve_model = resolve_model
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'alpha', 'beta', '$openai:broken nope', 'after broken')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [['start'], ['alpha', 'beta'], ['after broken']]
+    assert 'missing credentials' in transcript.getvalue()
+
+
+async def test_override_at_head_after_interrupt_does_not_absorb_plain_followups(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[tuple[str, list[object]]] = []
+
+    def make_stream(label: str) -> Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str]]:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_requests.append((label, [part.content for part in _last_user_parts(messages)]))
+            if len(seen_requests) == 1:
+                yield 'first '
+                first_streaming.set()
+                await anyio.sleep_forever()
+            yield f'reply {len(seen_requests)}'
+            if len(seen_requests) == 3:
+                all_done.set()
+
+        return stream
+
+    default_model = FunctionModel(stream_function=make_stream('default'), model_name='default')
+    alt_model = FunctionModel(stream_function=make_stream('alt'), model_name='alt')
+
+    transcript = StringIO()
+    shell = _shell(Agent(default_model), tmp_path, transcript)
+    shell.session.resolve_model = lambda name: alt_model if name == 'custom:alt' else name
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, '$custom:alt only me', 'stay default')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [
+        ('default', ['start']),
+        ('alt', ['only me']),
+        ('default', ['stay default']),
+    ]
+
+
+async def test_interrupt_batching_never_promotes_peer_data_to_user_instructions(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    second_done = anyio.Event()
+    captured_second: list[ModelMessage] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        if not first_streaming.is_set():
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        captured_second.extend(messages)
+        yield 'done'
+        second_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'user-one', 'user-two', 'user-three')
+            assert shell.send_message('peer note only', sender='worker') == 'queued'
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    # In conversation history, user follow-ups stay separate `UserPromptPart`s and peer data stays `PeerMessagePart`.
+    history_user_parts = [
+        part.content
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    history_peer_parts = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert history_user_parts == ['start', 'user-one', 'user-two', 'user-three']
+    assert history_peer_parts == [('worker', 'peer note only')]
+
+    # On the wire (after `prepare_messages`), the three user parts stay plain and in order, while the peer
+    # message is framed as peer data rather than merged into user instructions.
+    wire_user_parts = [
+        part.content
+        for message in captured_second
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert wire_user_parts[1:4] == ['user-one', 'user-two', 'user-three']
+    assert 'peer note only' not in wire_user_parts[:4]
+    assert any(
+        isinstance(content, str) and '<peer_message' in content and 'not by the user' in content
+        for content in wire_user_parts[4:]
+    )
+
+
+async def test_interrupt_batching_with_images_and_stops_at_expired_image(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 3:
+            all_done.set()
+
+    image = BinaryContent(data=b'png', media_type='image/png')
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            marker = shell.images.attach([image]).strip()
+            _queue(live, 'first', f'second {marker}', '[image:deadbeef]', 'after expired')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [
+        ['start'],
+        ['first', ['second', image]],
+        ['after expired'],
+    ]
+    assert 'expired' in transcript.getvalue()
+
+
+async def test_interrupt_batching_via_inbox_without_editor(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    second_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'batched inbox'
+        second_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript, headless=True)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.loop)
+        shell.send_input('start')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await first_streaming.wait()
+        shell.send_input('inbox-1')
+        shell.send_input('inbox-2')
+        shell.send_input('inbox-3')
+        assert shell.interrupts.cancel(exit_on_repeat=False)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await second_done.wait()
+        await anyio.sleep(0)
+        tasks.cancel_scope.cancel()
+    await shell.close('exit')
+
+    assert seen_requests == [['start'], ['inbox-1', 'inbox-2', 'inbox-3']]
+
+
+async def test_interrupt_batching_stops_if_candidate_vanishes_during_override_check(tmp_path: Path) -> None:
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=_noop_stream)), tmp_path, transcript, headless=True)
+    shell.send_input('$unknown:not-a-model still plain')
+    entry = shell._inbox.entries[0]  # pyright: ignore[reportPrivateUsage]
+
+    def vanish(name: str) -> str:
+        shell._inbox.remove(entry)  # pyright: ignore[reportPrivateUsage]
+        return name
+
+    shell.session.resolve_model = vanish
+    assert await shell._take_batched_followups('first') == ()  # pyright: ignore[reportPrivateUsage]
+    await shell.close('exit')
+
+
+async def _noop_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'ok'  # pragma: no cover
+
+
+async def test_queue_helpers_respect_held_edits_control_signals_and_explicit_steering() -> None:
+    assert not is_plain_followup(QueuedPrompt('   '))
+    assert not is_plain_followup(QueuedPrompt('/help'))
+    assert not is_plain_followup(QueuedPrompt('clear'))
+    assert not is_plain_followup(QueuedPrompt('!ls'))
+    assert not is_plain_followup(KeyboardInterrupt())
+    assert is_plain_followup(QueuedPrompt('plain'))
+
+    inbox = PromptInbox()
+    assert inbox.peek_plain_followup() is None
+    e1, e2, cmd = QueuedPrompt('one'), QueuedPrompt('two'), QueuedPrompt('/help')
+    inbox.put(e1)
+    inbox.put(e2)
+    inbox.put(cmd)
+    assert inbox.peek_plain_followup() is e1
+    assert not inbox.pop_followup(e2)
+    assert inbox.pop_followup(e1)
+    inbox.wake()
+    assert inbox.pop_followup(e2)
+    assert inbox.peek_plain_followup() is None
+
+    # Explicit steering and held-edit boundaries on LivePrompt.
+    steered: list[str] = []
+
+    def accept_steer(text: str) -> bool:
+        steered.append(text)
+        return True
+
+    async with editor() as (live, _, _):
+        live.steer = accept_steer
+        _queue(live, 'a', 'b', 'c')
+        # Ctrl+N promotes only the single oldest entry.
+        live.feed('ctrl-n')
+        assert steered == ['a']
+        assert live.queued_messages == ('b', 'c')
+
+        # Re-queue three and recall the middle one for editing: batching stops before the held edit.
+        assert await live.read() == 'b'
+        assert await live.read() == 'c'
+        _queue(live, 'first', 'middle', 'last')
+        live.feed('up')
+        live.feed('up')
+        head = live.peek_plain_followup()
+        assert head is not None and head.text == 'first'
+        assert not live.pop_followup(QueuedPrompt('other'))
+        assert live.pop_followup(head)
+        # `middle` is being edited right ahead of `last`, so `last` is not popped ahead of it.
+        assert live.peek_plain_followup() is None
+        live.feed('escape')
+        assert live.queued_messages == ('middle', 'last')
+        # Pop remaining two, checking both wake-pending and empty clear paths.
+        mid = live.peek_plain_followup()
+        assert mid is not None and mid.text == 'middle'
+        assert live.pop_followup(mid)
+        last = live.peek_plain_followup()
+        assert last is not None and last.text == 'last'
+        assert live.pop_followup(last)
+        assert live.peek_plain_followup() is None
+        # Control signal at head stops batching.
+        live.submit(KeyboardInterrupt())
+        assert live.peek_plain_followup() is None
