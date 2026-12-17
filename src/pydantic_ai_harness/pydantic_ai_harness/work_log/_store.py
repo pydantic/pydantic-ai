@@ -307,7 +307,8 @@ async def _written_seq(workspace: Workspace, directory: _LogDirectory, seqs: dic
     seq = seqs.get(digest)
     if seq is None or digest not in directory.unchecked:
         return seq
-    if not (await workspace.stat(posixpath.join(directory.path, f'{seq:08d}-{digest}.json'))).size:
+    # A size `stat` doesn't give either leaves the entry counted as written, so it is never overwritten.
+    if (await workspace.stat(posixpath.join(directory.path, f'{seq:08d}-{digest}.json'))).size == 0:
         return None
     directory.unchecked.discard(digest)
     return seq
@@ -323,9 +324,9 @@ class WorkspaceWorkLogStore:
     each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
     `PermissionError` or, when `work-log` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also
     refuses it when reading. The `Workspace` protocol has no append, so each entry is its own file, named after its
-    `seq` and its key's digest: idempotency is checked from file names alone. An entry file left empty, as a crash
-    between creating and writing it can leave it, counts as not written: `read` skips it, and the next append of its
-    key writes it again under the same `seq`.
+    `seq` and its key's digest: idempotency is checked from file names, and from sizes for an entry that may be
+    empty. An entry file left empty, as a crash between creating and writing it can leave it, counts as not written:
+    `read` skips it, and the next append of its key writes it again under the same `seq`.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
     per workspace: `read` loads the files it returns, so a search reads every entry file, one round

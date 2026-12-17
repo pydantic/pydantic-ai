@@ -1549,6 +1549,7 @@ class TestWorkLogStores:
         assert [entry['key'] for entry in await cold.read(workspace, 'log')] == ['k1']
         assert await cold.append(workspace, 'log', _record('k2', 'retried')) == 2
         assert await cold.append(workspace, 'log', _record('k2', 'again')) == 2
+        assert await cold.append(workspace, 'log', _record('k1', 'again')) == 1
         assert [(entry['key'], entry['content']) for entry in await cold.read(workspace, 'log')] == [
             ('k1', 'result'),
             ('k2', 'retried'),
