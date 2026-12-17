@@ -5412,7 +5412,10 @@ async def _workspace_authority(workspace: Workspace, path: str, configured_roots
     That's [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], asked when the file is read, so
     the level stays with the text.
     """
-    return await workspace.authority_of(path, configured_roots=configured_roots)
+    if configured_roots:
+        return await workspace.authority_of(path, configured_roots=configured_roots)
+    # An override of `authority_of` written before `configured_roots` existed keeps working.
+    return await workspace.authority_of(path)
 
 
 class OperatorText(str):

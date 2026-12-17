@@ -71,7 +71,7 @@ class RefusedText:
     """The file's authority in the workspace."""
 
     reason: str
-    """Why it was refused, to show in a warning or error."""
+    """Why it was refused, for a warning or error the operator reads. It names `path`, not the `label` the model sees."""
 
 
 class WorkspacePaths(Protocol):
@@ -561,14 +561,6 @@ class Workspace(WorkspaceBackend):
         file. Configuration that only works at the operator's authority, such as a definition that becomes
         instructions or code the agent imports, passes `require='operator'`: a file below that comes back as a
         [`RefusedText`][pydantic_ai.workspaces.RefusedText] with a `reason` to show, unread.
-
-        ```python {test="skip - needs a workspace with these files" lint="skip"}
-        loaded = await workspace.load_text('.agents/reviewer.md', require='operator')
-        if isinstance(loaded, RefusedText):
-            warnings.warn(loaded.reason)
-        else:
-            instructions = loaded.text
-        ```
 
         Args:
             path: The file to read.
