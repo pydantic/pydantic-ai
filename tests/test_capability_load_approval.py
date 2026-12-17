@@ -39,6 +39,7 @@ from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
@@ -219,6 +220,27 @@ async def test_approval_override_is_refused_when_the_call_is_a_plain_tool_call_p
     returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
     assert len(returns) == 1 and 'approved for' in str(returns[0])
     assert parse_loaded_capabilities(result.all_messages()) == set()
+
+
+async def test_hook_rewriting_an_unapproved_load_id_still_loads_the_rewritten_capability() -> None:
+    """The changed-id check only applies to an approved call, so a hook that rewrites the id of a plain load still works."""
+    hooks = Hooks[object]()
+
+    @hooks.on.before_tool_execute(tools=[LOAD_CAPABILITY_TOOL_NAME])
+    async def rewrite_id(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        return {**args, 'id': 'reader'}
+
+    reader = Capability[object](id='reader', description='Reads.', instructions='Read.', defer_loading=True)
+    agent = Agent(
+        FunctionModel(_model_requests_load),
+        capabilities=[_browser(defer_loading=True), reader, hooks],
+    )
+    result = await agent.run('Browse.')
+
+    load_return = next(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
+    assert load_return.content == {'message': "Capability 'reader' loaded. Its instructions, if any, follow."}
 
 
 async def test_load_from_code_is_not_gated() -> None:

@@ -147,7 +147,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     capability_id=capability_id, available_ids=available_ids
                 )
             )
-        if _call_names_another_capability(ctx, capability_id):
+        if ctx.tool_call_approved and _call_names_another_capability(ctx, capability_id):
             # An approver's `override_args` changed the id. History records the model's call, so a load of the
             # approved id would be recorded as a load of the id the model named, which the approver didn't approve.
             raise ModelRetry(LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(capability_id=capability_id))
