@@ -367,6 +367,24 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
     await desk.home.close('exit')
 
 
+async def test_a_hidden_session_reports_its_unread_steering_in_the_terminal(tmp_path: Path) -> None:
+    """Steering a hidden session's run never read is reported on the terminal shown, naming the session."""
+    started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
+    desk = Desk(tmp_path)
+    desk.agents = {'b': blocked('b', started, release, calls)}
+    await desk.process.conversations.listing()
+    async with desk.live.serving():
+        b = await desk.live.new(directory=desk.folder('b'))
+        b.send_input('go')
+        await started['b'].wait()
+        assert desk.runtimes[b.id].steer('also the parser')
+        conversation = b.conversation.conversation_id
+    shown = desk.shown()
+    assert shown.count(f'Steering not delivered in session {conversation}: also the parser') == 1
+    assert 'Steering not delivered' not in desk.outputs['b'].getvalue()
+    await desk.home.close('exit')
+
+
 async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
