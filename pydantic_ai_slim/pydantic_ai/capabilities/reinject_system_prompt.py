@@ -37,7 +37,9 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     `dataclasses.replace` does, is replaced too, even with its content changed. `SystemPromptPart`s
     added during the run (by a capability, a history processor, or
     [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]) are kept, including a new part a
-    processor builds in place of one it removes.
+    processor builds in place of one it removes. It works in `before_model_request`, which runs after
+    every capability's `process_history`, so it sees the history the processors left, wherever it's
+    listed.
 
     The UI adapters automatically add this capability in `manage_system_prompt='server'` mode
     with `replace_existing=True`. They strip the client's system prompts themselves, so their

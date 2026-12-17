@@ -190,6 +190,8 @@ While `process_history` runs, `ctx.model`, `ctx.model_settings` and the read-onl
 
     A processor now also runs before a `before_model_request` guard that raises [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest], so a processor that sends history elsewhere (such as to an external summarizer) runs even when the request is then skipped. Authorization checks that must gate everything belong in `wrap_model_request`.
 
+    A `before_model_request` now sees the processed `ctx.messages` even when its capability is listed before the processor, as every `process_history` has run by then.
+
     To migrate: if a processor relied on what an earlier capability's `before_model_request` added, do that work in `before_model_request` instead, which runs after all processors and sees their result; if a message should persist, add it to `ctx.messages` there or enqueue it. If a `before_model_request` relied on running before a later capability's `process_history`, move the work into that capability's own `process_history`.
 
 !!! warning "Message objects may still be shared"
