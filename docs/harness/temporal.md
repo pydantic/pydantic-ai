@@ -2,9 +2,15 @@
 description: "Make Pydantic AI agents durable with Temporal, running model requests and tool calls as activities so agents recover from crashes and resume long-running work."
 ---
 
-# Durable Execution with Temporal
+# Temporal Durability
 
 [Temporal](https://temporal.io) is a popular [durable execution](https://docs.temporal.io/evaluate/understanding-temporal#durable-execution) platform that's natively supported by Pydantic AI.
+
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/temporal/)
+
+Import [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] and its supporting types from `pydantic_ai_harness.temporal`, and install the `pydantic-ai-harness[temporal]` extra. The code lives in `pydantic_ai.durable_exec.temporal` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.temporal` keep working until v3, and switching between them doesn't change any recorded activity name. The deprecated `TemporalAgent` is not re-exported here; it stays importable from the core path until v3.
+
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
 ## Durable Execution
 
@@ -77,16 +83,10 @@ Add durable execution to any [`Agent`][pydantic_ai.agent.Agent] by attaching the
 !!! warning "A run is durable only inside a workflow"
     Attaching `TemporalDurability` does not by itself make runs durable — durability comes from executing the run inside a Temporal workflow that your application starts (via a Temporal client, as in the example below). Calling `agent.run()` or a streaming method from ordinary code — including indirectly, e.g. through a [UI adapter](../ui/overview.md) in a web endpoint — is a plain, non-durable agent run. To serve a durable agent behind an API, have the endpoint start (or signal) a workflow and bridge its results or events back to the client, rather than running the agent in the endpoint itself.
 
-Here is a simple but complete example of attaching durable execution to an agent, creating a Temporal workflow with durable execution logic, connecting to a Temporal server, and running the workflow from non-durable code. All it requires is to install Pydantic AI with the `temporal` optional group:
+Here is a simple but complete example of attaching durable execution to an agent, creating a Temporal workflow with durable execution logic, connecting to a Temporal server, and running the workflow from non-durable code. All it requires is to install Pydantic AI Harness with the `temporal` extra, which brings in the Temporal SDK, and the model provider you use:
 
 ```bash
-pip/uv-add pydantic-ai[temporal]
-```
-
-Or if you're using the slim package, you can install it with the `temporal` optional group:
-
-```bash
-pip/uv-add pydantic-ai-slim[temporal]
+pip/uv-add "pydantic-ai-harness[temporal]" "pydantic-ai-slim[openai]"
 ```
 
 You'll also need a Temporal server to be [running locally](https://github.com/temporalio/temporal#download-and-start-temporal-server-locally):
@@ -104,7 +104,7 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import (
+from pydantic_ai_harness.temporal import (
     PydanticAIPlugin,
     PydanticAIWorkflow,
     TemporalDurability,
@@ -253,7 +253,7 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
-A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Temporal stores the value in the workflow history in plaintext, as it already stores the model response that requested the call. A secret that isn't in the model response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, is stored there too. Encrypt history with a [payload codec](https://docs.temporal.io/develop/python/converters-and-encryption#custom-payload-codec), and give the tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) rather than tool arguments, so the model never sees or chooses them. Temporal stores `deps` in history as well, so the payload codec covers both. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, and a warning says so: see [Secrets in tool arguments](./overview.md#secrets-in-tool-arguments).
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Temporal stores the value in the workflow history in plaintext, as it already stores the model response that requested the call. A secret that isn't in the model response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, is stored there too. Encrypt history with a [payload codec](https://docs.temporal.io/develop/python/converters-and-encryption#custom-payload-codec), and give the tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) rather than tool arguments, so the model never sees or chooses them. Temporal stores `deps` in history as well, so the payload codec covers both. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, and a warning says so: see [Secrets in tool arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 
 ### Agent Run Context and Dependencies
 
@@ -299,7 +299,7 @@ secrets as workflow-side arguments; use a [payload codec](#large-payloads) to pr
 
 ### Harness Workspace Capabilities {#harness-workspace-capabilities}
 
-[Harness](../harness/index.md) workspace capabilities such as `Coder`, `Shell` and `FileSystem` work in a
+[Harness](index.md) workspace capabilities such as `Coder`, `Shell` and `FileSystem` work in a
 Temporal workflow, as they do on DBOS and Prefect. Three things are specific to Temporal.
 
 **Events.** Tools that write files ask for approval and report the write from the workflow, so
@@ -332,12 +332,12 @@ shorter timeout too. A `run_command` given a longer timeout, through
 ```python
 from datetime import timedelta
 
-from pydantic_ai_harness.coder import Coder
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace, SetToolMetadata
-from pydantic_ai.durable_exec.temporal import TemporalDurability
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.temporal import TemporalDurability
 
 agent = Agent(
     '{{ openai:medium }}',
@@ -356,9 +356,9 @@ running.
 
 ### Capabilities at Runtime
 
-Attach [capabilities](../capabilities/overview.md) that need registering when the agent is constructed, so `TemporalDurability.for_agent()` can register their activities before the worker starts. A per-run capability (`agent.run(capabilities=[...])`) that only adds hooks, instructions or settings is allowed inside a workflow. One that contributes an executing toolset or [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods raises a `UserError`, since it has no registered activities, as does one that wraps the run's toolsets (`get_wrapper_toolset`), since its wrapper runs outside the durable wrapping, one that supplies a workspace (`get_workspace`), since activities rebuild it from the agent's own capabilities, and one that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`), since only the model ID reaches the model request activity. A contributed toolset counts as non-executing only if it's an [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset] or a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] whose tools all opt out with `metadata={'temporal': False}`, or are async and set [`durable=False`](overview.md#running-a-tool-outside-the-durable-unit). This applies to capabilities, not raw per-run `toolsets=` entries, whose restrictions are unchanged. A capability whose [`durable_traits()`][pydantic_ai.capabilities.AbstractCapability.durable_traits] sets `safe_at_runtime=True`, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], skips this check. Outside a workflow the durability capability is transparent, so per-run capabilities are fine there.
+Attach [capabilities](../capabilities/overview.md) that need registering when the agent is constructed, so `TemporalDurability.for_agent()` can register their activities before the worker starts. A per-run capability (`agent.run(capabilities=[...])`) that only adds hooks, instructions or settings is allowed inside a workflow. One that contributes an executing toolset or [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods raises a `UserError`, since it has no registered activities, as does one that wraps the run's toolsets (`get_wrapper_toolset`), since its wrapper runs outside the durable wrapping, one that supplies a workspace (`get_workspace`), since activities rebuild it from the agent's own capabilities, and one that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`), since only the model ID reaches the model request activity. A contributed toolset counts as non-executing only if it's an [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset] or a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] whose tools all opt out with `metadata={'temporal': False}`, or are async and set [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit). This applies to capabilities, not raw per-run `toolsets=` entries, whose restrictions are unchanged. A capability whose [`durable_traits()`][pydantic_ai.capabilities.AbstractCapability.durable_traits] sets `safe_at_runtime=True`, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], skips this check. Outside a workflow the durability capability is transparent, so per-run capabilities are fine there.
 
-Inside a workflow, the deprecated `TemporalAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](../harness/playwright.md), [`CDPBrowser`](../harness/cdp-browser.md), [`Peers`](../harness/peers.md) or [`IPythonCodeMode`](../harness/ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
+Inside a workflow, the deprecated `TemporalAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](playwright.md), [`CDPBrowser`](cdp-browser.md), [`Peers`](peers.md) or [`IPythonCodeMode`](ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
 
 [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.effective_root_capability.capabilities` to keep the bound [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a workflow, the capabilities the list adds are held to the same rule as `agent.run(capabilities=[...])`.
 
@@ -375,7 +375,7 @@ from temporalio import workflow
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability, durable_operation
-from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow, TemporalDurability
+from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability
 
 
 async def fetch_user_name(user_id: int) -> str:
@@ -423,7 +423,7 @@ Run the workflow as in the [example above](#durable-agent). Outside a workflow, 
 
 ### Waiting for approvals and answers
 
-A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](../harness/ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `TemporalDurability`, the workflow records the wait and holds no worker while it lasts, so a person can take days and a worker restart doesn't lose it. [The same agent on Temporal](../capabilities/handle-deferred-tool-calls.md#the-same-agent-on-temporal) shows an approval flow end to end.
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `TemporalDurability`, the workflow records the wait and holds no worker while it lasts, so a person can take days and a worker restart doesn't lose it. [The same agent on Temporal](../capabilities/handle-deferred-tool-calls.md#the-same-agent-on-temporal) shows an approval flow end to end.
 
 - **With an `id`, the handler runs in the capability's own activity**, `agent__<name>__capability__<id>__ask`, from the worker's agent, with the worker-side [`RunContext`][pydantic_ai.tools.RunContext] a tool gets: `deps` are serialized and deserialized, and `messages` and `prompt` aren't on it (see [`TemporalRunContext`][pydantic_ai.durable_exec.temporal.TemporalRunContext]). `AskUser` has one by default, `'ask_user'`; give a `HandleDeferredToolCalls` one with `id='approvals'`. Keep the `id` stable, since the history records it. The history records the activity's result, so a replay doesn't call it again, and an answer it returns in place is reused. It takes the timeouts, retry policy and cancellation type from `activity_config`. Temporal retries it when it fails, so keep it quick and idempotent, for example by keying the message it sends on the token.
 - **Without an `id`, and for an `ask` you pass to `wait_for_external_event` directly, the handler runs in a local activity**, `agent__<name>__external_event_ask`, on the worker running the workflow. It gets the run's own `RunContext`, and the same timeouts, retries and replay behavior apply.
@@ -464,7 +464,7 @@ import dataclasses
 from temporalio.client import Client
 from temporalio.converter import DataConverter, ExternalStorage
 
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
+from pydantic_ai_harness.temporal import PydanticAIPlugin
 
 from my_app.storage import my_storage_driver  # your `StorageDriver` implementation
 
@@ -545,7 +545,7 @@ from temporalio import workflow
 
 with workflow.unsafe.imports_passed_through():
     from pydantic_ai import Agent
-    from pydantic_ai.durable_exec.temporal import (
+    from pydantic_ai_harness.temporal import (
         AgentEventStream,
         PydanticAIWorkflow,
         TemporalDurability,
@@ -704,8 +704,8 @@ Offsets run over the whole stream rather than per topic, so a topic-filtered sub
 A model stream emits a [`PartDeltaEvent`][pydantic_ai.messages.PartDeltaEvent] per token, and every published event stays in the workflow's state for the life of the run. To keep both cost and workflow size down, pass a [`WorkflowStreamTopic`][pydantic_ai.durable_exec.temporal.WorkflowStreamTopic] instead of a bare name and filter:
 
 ```python {title="temporal_workflow_streams_filter.py"}
-from pydantic_ai.durable_exec.temporal import TemporalDurability, WorkflowStreamTopic
 from pydantic_ai.messages import PartDeltaEvent
+from pydantic_ai_harness.temporal import TemporalDurability, WorkflowStreamTopic
 
 TemporalDurability(
     event_stream_topic=WorkflowStreamTopic(
@@ -752,7 +752,7 @@ A signal handler runs on the workflow event loop and is recorded in history, so 
 from temporalio import workflow
 
 from pydantic_ai import CancellationToken, RunCancelled
-from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow
+from pydantic_ai_harness.temporal import PydanticAIWorkflow
 
 with workflow.unsafe.imports_passed_through():
     from temporal_durability import agent
@@ -792,7 +792,7 @@ from datetime import timedelta
 from temporalio.workflow import ActivityCancellationType, ActivityConfig
 
 from pydantic_ai import Agent, CancellationToken, ModelResponse, RunCancelled
-from pydantic_ai.durable_exec.temporal import TemporalDurability
+from pydantic_ai_harness.temporal import TemporalDurability
 
 agent = Agent(
     '{{ openai:medium }}',
@@ -873,14 +873,14 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import (
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.temporal import (
     PydanticAIPlugin,
     PydanticAIWorkflow,
     TemporalDurability,
 )
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RunUsage, UsageLimits
 
 
 def continue_as_new(ctx: RunContext) -> None:
@@ -940,7 +940,7 @@ Carrying `usage` and `usage_limits` across the boundary keeps [usage limits](../
 from temporalio import workflow
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow, TemporalDurability
+from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability
 
 summarizer = Agent(
     '{{ openai:medium }}',
@@ -978,8 +978,8 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai_harness.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 
 model = OpenAIResponsesModel(
     '{{ openai:medium.name }}',
@@ -1040,12 +1040,12 @@ from temporalio import workflow
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ResolveModelId
-from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow, TemporalDurability
 from pydantic_ai.models import Model, ModelResolutionContext, infer_model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability
 
 # Create models from different providers
 default_model = OpenAIResponsesModel('{{ openai:medium.name }}')
@@ -1098,7 +1098,7 @@ class MultiModelWorkflow(PydanticAIWorkflow):
 
 Pass every executing toolset that needs durable wrapping to the agent constructor so its activities can be registered with the worker before the workflow runs. This includes [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]: give it an explicit `id` and pass it to `Agent(toolsets=[...])`. The [`@agent.toolset`][pydantic_ai.agent.Agent.toolset] decorator registers after the engine's durable units were created, so under [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] using it inside a workflow raises a `UserError`. The deprecated `TemporalAgent` doesn't run this check: inside a workflow it runs the toolset list frozen at wrap time, so a toolset registered that late is silently left out of the run.
 
-Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but only toolsets that don't need durable wrapping are supported: non-executing toolsets like [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], whose tools are executed outside the agent run, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset]s whose tools all opt out of activity wrapping with [`metadata={'temporal': False}`](#per-tool-activity-config), or are async and set [`durable=False`](overview.md#running-a-tool-outside-the-durable-unit). Other executing toolsets ([`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] and [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) and dynamic toolsets must be set when constructing the agent so their activities can be registered with the worker before the workflow runs; passing them at runtime raises a `UserError`.
+Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but only toolsets that don't need durable wrapping are supported: non-executing toolsets like [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], whose tools are executed outside the agent run, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset]s whose tools all opt out of activity wrapping with [`metadata={'temporal': False}`](#per-tool-activity-config), or are async and set [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit). Other executing toolsets ([`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] and [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) and dynamic toolsets must be set when constructing the agent so their activities can be registered with the worker before the workflow runs; passing them at runtime raises a `UserError`.
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a workflow are held to the same rule, as they also arrive after the agent's activities were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's activity a tool call is dispatched to.
 
@@ -1109,7 +1109,7 @@ scheduled concurrently by each workflow:
 
 ```python {title="temporal_tool_concurrency.py"}
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import TemporalDurability
+from pydantic_ai_harness.temporal import TemporalDurability
 
 agent = Agent(
     'openai:gpt-5',
@@ -1157,8 +1157,8 @@ from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness.temporal import TemporalDurability
 
 toolset = FunctionToolset(id='research')
 
@@ -1197,7 +1197,7 @@ their Temporal activity, so `metadata={'temporal': False}` on an MCP tool raises
 A tool that [submits the run's output](../output.md#submit-output) with `ctx.submit_output()` needs this opt-out, as it can't submit from its own activity.
 
 To keep an async function tool out of its activity on any engine, set the engine-neutral
-[`durable=False`](overview.md#running-a-tool-outside-the-durable-unit) instead. A `'temporal'`
+[`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) instead. A `'temporal'`
 key on the same tool wins.
 
 !!! tip "Configuring third-party tools"
@@ -1220,8 +1220,8 @@ from temporalio import workflow
 from temporalio.workflow import ChildWorkflowConfig
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow, TemporalDurability
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability
 
 researcher = Agent(
     '{{ openai:medium }}',
@@ -1328,10 +1328,10 @@ from temporalio.workflow import ChildWorkflowConfig
 
 from pydantic_ai import Agent, RunContext, ToolCallPart, ToolDefinition
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
-from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow, TemporalDurability
 from pydantic_ai.exceptions import ToolFailed, UsageLimitExceeded
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability
 
 
 @dataclass
@@ -1462,13 +1462,13 @@ A list you pass replaces the default, so include the default classes you still w
 
 ```python {title="temporal_non_retryable_model_errors.py"}
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.exceptions import (
     ModelQuotaExceededError,
     ModelRequestRejectedError,
     ModelRequestTimeout,
     ModelUnavailableError,
 )
+from pydantic_ai_harness.temporal import TemporalDurability
 
 agent = Agent(
     '{{ openai:medium }}',
@@ -1497,6 +1497,10 @@ A [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup], whi
 
     Adding `RetryOnModelErrors` to an agent changes the commands its workflows issue, with a timer and an activity for each retry, so treat it like any other change to workflow code: workflows already in flight need [Temporal worker versioning](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning) or a [patch](https://python.temporal.io/temporalio.workflow.html#patched).
 
+## Telemetry
+
+`TemporalDurability` emits no spans of its own: Pydantic AI's agent run, model request, and tool spans come from core, and Temporal records the workflow and activity history. Passing core's [`LogfirePlugin`](#observability-with-logfire) to `Client.connect()` also traces Temporal's workflows and activities and exports Temporal metrics, and makes tracing replay-safe, so replaying workflow history doesn't emit duplicate spans. The integration is the one in [`pydantic_ai.durable_exec.temporal`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/), re-exported here.
+
 ## Observability with Logfire
 
 Temporal generates telemetry events and metrics for each workflow and activity execution, and Pydantic AI generates events for each agent run, model request and tool call. These can be sent to [Pydantic Logfire](../logfire.md) to get a complete picture of what's happening in your application.
@@ -1506,7 +1510,7 @@ To use Logfire with Temporal, you need to pass a [`LogfirePlugin`][pydantic_ai.d
 ```py {title="logfire_plugin.py" test="skip - connects to a Temporal server" noqa="F841"}
 from temporalio.client import Client
 
-from pydantic_ai.durable_exec.temporal import LogfirePlugin, PydanticAIPlugin
+from pydantic_ai_harness.temporal import LogfirePlugin, PydanticAIPlugin
 
 
 async def main():
