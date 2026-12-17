@@ -251,8 +251,9 @@ def _foreground(engine: Engine) -> bool:
 
 
 def _gate_for(scenario: Scenario, engine: Engine) -> _Gate:
-    # A foreground engine runs `research` before the model answers again, so the gate can't wait for that. Nor can Azure's in-memory worker, which runs one activity at a time: a held call would block
-    # the whole orchestration.
+    # A foreground engine runs `research` before the model answers again, so the gate can't wait for that.
+    # Nor can Azure's in-memory worker, which runs one activity at a time: a held call would block the whole
+    # orchestration.
     held = scenario != 'BackgroundTools.runs_in_background'
     return _Gate(open=not held or _foreground(engine) or engine == 'azure_durable_task')
 

@@ -1214,9 +1214,6 @@ class DelegationTasks:
                 # Its run never started to read steering sent meanwhile.
                 self._unsteered.pop(task_id, None)
                 self._settle_unstarted(record)
-                self._withhold_cancelled_report(record)
-                # It may have held back the reports of the tasks the model called after it.
-                self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
                 await self.notify(record)
             await self.save(record)
         if cleanup.cancel_called:
@@ -1502,6 +1499,9 @@ class DelegationTasks:
         """Settle a task that was stopped before it got a worker, and wake whoever waits for it."""
         record.status, record.outcome = 'finished', 'cancelled'
         record.output, record.finished_at = UNSTARTED_OUTPUT, time.time()
+        self._withhold_cancelled_report(record)
+        # It may have held back the reports of the tasks the model called after it.
+        self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
         self._wake()
 
     def _wake(self) -> None:
