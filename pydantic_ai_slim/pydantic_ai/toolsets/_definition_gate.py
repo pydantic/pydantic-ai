@@ -192,12 +192,15 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await self.wrapped.get_tools(ctx)
+        if all(tool.tool_def.description_authority == 'operator' for tool in tools.values()):
+            # Nothing to gate, and dropping superseded tools never lowers one, so they pass through as listed and
+            # `ToolManager` drops what steps aside, as it does without the gate.
+            self._groups, self._groups_step = {}, ctx.run_step
+            return tools
         # A tool that steps aside for another, loaded or not yet, is neither offered nor callable, as `ToolManager`
         # leaves it out, so it's dropped before the gate takes the rest.
         kept = _drop_superseded_tools(tools, await _unloaded_tool_kinds(self.wrapped, ctx))
         self._groups, self._groups_step = self._group(ctx, kept), ctx.run_step
-        if all(tool.tool_def.description_authority == 'operator' for tool in tools.values()):
-            return tools
         # Below-operator definitions are never offered as they are, loaded or not: a hidden one is left out too, so its
         # text isn't sent as a deferred tool definition either.
         offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
