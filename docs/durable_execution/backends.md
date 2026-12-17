@@ -395,15 +395,15 @@ An engine that installs its waiter itself with `external_event_scope` around
 `ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
 `external_event_waiter()` instead.
 
-The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+The in-process waiter and the Temporal, Azure Durable Task and Hatchet ones announce the wait once `ask` returned `None` and before they
 suspend the run, so a stream consumer sees a
 [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
 lasts. Other waiters, including the DBOS, Prefect, AWS Lambda, Absurd and pgtask ones, can't yet
 ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
 
-AWS Lambda, Absurd and pgtask park a run by ending it, which cancels any task the run still has
+AWS Lambda, Absurd, pgtask and Hatchet park a run by ending it, which cancels any task the run still has
 running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
-is `False` on them. It reads a private spec field set on those three engines, so it's `True` for an
+is `False` on them. It reads a private spec field set on those four engines, so it's `True` for an
 engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
 the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
 [`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is

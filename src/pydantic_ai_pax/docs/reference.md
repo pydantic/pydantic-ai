@@ -2233,9 +2233,12 @@ With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
 
 When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
-`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
-rather than run it here, where the agent's commands don't. A workspace that only a capability function
-returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+`SSHWorkspace` or `DaytonaSandbox`, a `!` line runs there. Pax asks the agent for the workspace its next run
+would continue in, from the conversation and the agent's capabilities, calling its capability functions but
+none of a run's hooks. A line never creates an environment: a sandbox that your first prompt sets up refuses
+`!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
+of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
+capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
 another workspace capability is registered after the function.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
@@ -2984,9 +2987,13 @@ calls for approval outside `full` mode and while plan mode is on; other tools, s
 `auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
-never tool results: it runs what it clears, and the rest asks you as above. A command you denied earlier, or one a
-cell computes, asks again; a command a cell runs while the model is still writing it is reviewed with the cell as
-written so far. A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
+never tool results. In an interactive session, Pax runs commands the reviewer clears and asks you about the
+rest, including when a decision no longer applies. For commands that would go to review, Pax asks you directly
+if the same tool retries one you denied in this conversation during this session, even after compaction. A
+matching approval remembered for this session still takes precedence. In code mode, Pax asks you if it can't
+find the command text in the cell, either literally or with string escapes. When the reviewer checks a command
+before the model finishes writing a cell, it sees the code written so far.
+A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
 follows the rule-based `auto` when the session's model can't review. Reviews count toward the session's cost. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in

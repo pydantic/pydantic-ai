@@ -509,6 +509,13 @@ def test_agent_from_spec_mcp():
     assert cap.defer_loading is True
 
 
+@pytest.mark.parametrize('url', ['./server.py', 'server.js', '/opt/mcp/server', 'server'])
+def test_agent_from_spec_mcp_url_must_be_http_url(url: str):
+    """A spec's `MCP` `url` that isn't an `http(s)://` URL is refused, as a string `local=` is, so it can't start a local server."""
+    with pytest.raises(ValueError, match=rf"MCP\(url='{re.escape(url)}'\) must be an `http\(s\)://` URL"):
+        Agent.from_spec({'model': 'test', 'capabilities': [{'MCP': {'url': url}}]})
+
+
 def test_agent_from_spec_unknown_capability():
     """Test Agent.from_spec with an unknown capability name."""
     with pytest.raises(ValueError, match="Capability 'Unknown' is not in the provided"):
