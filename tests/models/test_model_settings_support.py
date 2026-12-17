@@ -509,14 +509,14 @@ def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     return probe
 
 
-async def claude_agent_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+async def claude_agent_probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
     """Probe `ClaudeAgentModel` by what reaches Claude Code: the options its session starts with and the frames it's
     sent. Its Messages API request never leaves the process, and the transport keeps only what Claude Code takes, so
     a diff of the HTTP body would credit it with settings it drops."""
     fake = FakeClaudeCode([FakeResponse(error='invalid_request')])
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-    observed = await run_probe_request(ClaudeAgentModel('claude-sonnet-4-5', provider=provider), settings, prompt)
+    observed = await run_probe_request(ClaudeAgentModel('claude-sonnet-4-5', provider=provider), settings, shape)
     recorder = Recorder()
     for session in fake.sessions:
         options = session.options
@@ -528,6 +528,14 @@ async def claude_agent_probe(settings: ModelSettings, prompt: ProbePrompt = PROB
                 'thinking': options.thinking,
                 'effort': options.effort,
                 'env': options.env,
+                # Function and output tools reach Claude Code only as the tools Pydantic AI's MCP server lists, and
+                # native output only as the session's output format. The server and hooks hold callables, whose
+                # `repr` would differ on every probe, so the tool names stand in for them.
+                'tool_names': session.tool_names,
+                'tools': options.tools,
+                'allowed_tools': options.allowed_tools,
+                'disallowed_tools': options.disallowed_tools,
+                'output_format': options.output_format,
                 'frames': session.frames,
             }
         )
