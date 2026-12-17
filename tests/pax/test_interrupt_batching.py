@@ -239,7 +239,7 @@ async def test_normal_completion_keeps_queued_prompts_as_separate_turns(tmp_path
     assert seen_requests == [['start'], ['one'], ['two'], ['three']]
 
 
-async def test_interrupt_batching_stops_at_commands_and_shell_lines(tmp_path: Path) -> None:
+async def test_interrupt_batching_stops_at_commands(tmp_path: Path) -> None:
     first_streaming = anyio.Event()
     all_done = anyio.Event()
     seen_requests: list[list[object]] = []

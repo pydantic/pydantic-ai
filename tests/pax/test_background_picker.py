@@ -326,6 +326,8 @@ async def test_request_background_picker_returns_unavailable_outside_turn(tmp_pa
         load_plugins=False,
     )
     assert shell.tasks.calls is not None
+    assert shell.tasks.request_picker is not None
+    assert shell.tasks.request_picker() == 'unavailable'
     # Outside an active turn the picker cannot open, so `promote()` falls back to backgrounding both foreground tools.
     async with live_tools(
         ('c1', 'run_command'),
