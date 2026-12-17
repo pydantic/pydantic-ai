@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from uuid import uuid4
 
 import pytest
@@ -52,6 +53,13 @@ _RAN: dict[str, list[StepKey]] = {}
 """The steps whose body ran in a task's latest attempt, by task id: a step pgtask served from its checkpoint isn't one."""
 
 
+_STORED: dict[str, dict[StepKey, int]] = {}
+"""The order each of a task's checkpoints was stored in, by task id, read when its step first returns. A checkpoint's
+`created_at` can't tell two stored within the clock's resolution apart, nor can the transaction id that wrote it."""
+
+_ORDER = count()
+
+
 @pytest.fixture(scope='module', autouse=True)
 def _record_steps() -> Iterator[None]:
     step = Task.step
@@ -67,13 +75,16 @@ def _record_steps() -> Iterator[None]:
                 _FAILED.setdefault(self.id, []).append(name)
                 raise
 
-        return await step(self, name, body, occurrence)
+        result = await step(self, name, body, occurrence)
+        _STORED.setdefault(self.id, {}).setdefault((name, occurrence), next(_ORDER))
+        return result
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(Task, 'step', recording)
         yield
     _FAILED.clear()
     _RAN.clear()
+    _STORED.clear()
 
 
 class _Recover(Exception):
@@ -158,6 +169,8 @@ class PGTaskEngine:
                         'DELETE FROM pgtask.checkpoints WHERE task_id = %s AND step_name = %s AND occurrence = %s',
                         (started.task_id, name, occurrence),
                     )
+                    # The retry stores it again, after the steps kept.
+                    _STORED[started.task_id].pop((name, occurrence))
         retained = set(await self._checkpoints(started))
         await self._attempt(started)
         return await self._engine_run(started, retained=retained)
@@ -192,18 +205,13 @@ class PGTaskEngine:
         return row == (attempt, 'pending')
 
     async def _checkpoints(self, run: _Run) -> list[StepKey]:
-        """The task's stored checkpoints in the order they were stored.
-
-        `created_at` is each insert's statement time, which two checkpoints stored within the clock's resolution share,
-        so the transaction that wrote each row breaks the tie, rather than the step's name.
-        """
+        """The task's stored checkpoints in the order they were stored."""
         async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
             cursor = await conn.execute(
-                'SELECT step_name, occurrence FROM pgtask.checkpoints WHERE task_id = %s '
-                'ORDER BY created_at, xmin::text::bigint, step_name, occurrence',
-                (run.task_id,),
+                'SELECT step_name, occurrence FROM pgtask.checkpoints WHERE task_id = %s', (run.task_id,)
             )
-            return [(name, occurrence) for name, occurrence in await cursor.fetchall()]
+            stored = [(name, occurrence) for name, occurrence in await cursor.fetchall()]
+        return sorted(stored, key=_STORED.get(run.task_id, {}).__getitem__)
 
     async def _engine_run(self, run: _Run, *, retained: set[StepKey]) -> EngineRun:
         """The steps whose result pgtask checkpointed, and the ones that raised, after the task's latest attempt.
