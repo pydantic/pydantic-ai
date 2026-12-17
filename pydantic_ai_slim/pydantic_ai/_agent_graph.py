@@ -5680,7 +5680,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             raise _Compacted
         if compaction.error is None:
             compaction.restore(request_context, prepared)
-            await self._prepare_attempt(ctx, run_context, request_context, prepared)
+            try:
+                await self._prepare_attempt(ctx, run_context, request_context, prepared)
+            except BaseException:
+                # Like an attempt that fails once sent: history keeps nothing this unsent compaction recorded.
+                compaction.discard(request_context)
+                raise
         return request_context, attempt_model, compaction, prepared
 
     async def _prepare_attempt(

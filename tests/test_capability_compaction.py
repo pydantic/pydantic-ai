@@ -39,6 +39,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
     _agent_graph,
+    capture_run_messages,
 )
 from pydantic_ai._compaction_requests import RequestedCompaction
 from pydantic_ai.agent import AgentRunResult
@@ -2461,7 +2462,8 @@ async def test_a_compacting_request_opens_the_new_instruction_window(stream: boo
     assert baselines(history) == [(0, ['STATUS=v2'])]
 
 
-async def test_a_discarded_compaction_leaves_the_steps_instruction_window():
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_discarded_compaction_leaves_the_steps_instruction_window(stream: bool):
     """An attempt that isn't sent its compaction is sent the window the step recorded, which history keeps."""
     instructions: list[str | None] = []
     sent: list[list[ModelMessage]] = []
@@ -2472,15 +2474,24 @@ async def test_a_discarded_compaction_leaves_the_steps_instruction_window():
         sent.append(messages)
         return ModelResponse(parts=[TextPart('ok')])
 
+    async def answer_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        answer(messages, info)
+        yield 'ok'
+
     def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if down.pop(0):
             raise ModelAPIError('primary', 'down')
         return answer(messages, info)
 
+    async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        primary(messages, info)
+        yield 'ok'
+
     history = await run_status_turns(
-        FunctionModel(primary, model_name='primary'),
-        ModelFallback(FunctionModel(answer, model_name='fallback')),
+        FunctionModel(primary, stream_function=primary_stream, model_name='primary'),
+        ModelFallback(FunctionModel(answer, stream_function=answer_stream, model_name='fallback')),
         turns=3,
+        stream=stream,
     )
 
     # The primary's compacted attempt failed, and the fallback isn't compacted for: it answers request 3 with the
@@ -2488,6 +2499,74 @@ async def test_a_discarded_compaction_leaves_the_steps_instruction_window():
     assert not any(isinstance(part, CompactionPart) for message in sent[2] for part in message.parts)
     assert instructions[2] == instructions[0]
     assert baselines(history) == [(0, ['STATUS=v1'])]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_compaction_retrying_a_context_overflow_opens_the_new_instruction_window(stream: bool):
+    """A compacted attempt the model rejects for its size is compacted again, and the resend opens the window.
+
+    The first compaction is discarded for the second, which records the window again on the request it's sent with.
+    """
+    instructions: list[str | None] = []
+    overflowed: list[bool] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, CompactionPart) for message in messages for part in message.parts) and not overflowed:
+            overflowed.append(True)
+            raise ModelContextWindowExceededError('primary', 'context_length_exceeded')
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        respond(messages, info)
+        yield 'ok'
+
+    history = await run_status_turns(
+        FunctionModel(respond, stream_function=respond_stream, model_name='primary'), turns=3, stream=stream
+    )
+
+    # Request 3's compacted attempt overflowed, and its resend, compacted again, has the block's current value.
+    assert overflowed == [True]
+    assert 'STATUS=v2' in (instructions[2] or '')
+    # The window opens on the resent request, after the summary, which the retry's compaction keeps as its own message.
+    assert [[type(part).__name__ for part in message.parts] for message in history] == snapshot(
+        [['CompactionPart'], ['UserPromptPart', 'InstructionBaselinePart'], ['TextPart']]
+    )
+    assert baselines(history) == [(1, ['STATUS=v2'])]
+
+
+async def test_a_compacted_attempt_that_fails_before_it_is_sent_leaves_the_steps_instruction_window():
+    """A compacted attempt that fails while it's prepared for sending leaves history with the window the step recorded.
+
+    The request isn't sent the compaction's window, so the history the run leaves doesn't record it.
+    """
+
+    class CountingModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            compacted = any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+            return RequestUsage(input_tokens=100 if compacted else 1)
+
+    model = CountingModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), model_name='primary')
+    history = await run_status_turns(model, turns=2)
+    agent = Agent(model, deps_type=type(None), instructions='Be brief.', capabilities=[CompactPastFour()])
+
+    @agent.instructions(name='status', on_change='append')
+    def status_block() -> str:
+        return 'STATUS=v2'
+
+    limits = UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=10)
+    with capture_run_messages() as messages:
+        with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit'):
+            await agent.run('hi', message_history=history, usage_limits=limits)
+
+    # The compaction was never committed, and the request it would have been sent with keeps the step's window.
+    assert not any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+    assert baselines(messages) == [(0, ['STATUS=v1'])]
 
 
 async def add_redaction(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
