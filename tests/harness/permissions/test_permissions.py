@@ -17,7 +17,7 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, Secret, SecretStr
 from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
@@ -4094,6 +4094,8 @@ def _post(message: _Message) -> str:
 
 class _Credentials(BaseModel):
     password: SecretStr
+    pin: Secret[int]
+    tokens: dict[SecretStr, str] = Field(default_factory=dict[SecretStr, str])
     account: str = Field(exclude=True)
     scopes: set[str] = Field(default_factory=set[str])
     ids: list[int] = Field(default_factory=list[int])
@@ -4271,13 +4273,16 @@ class TestNotReadOnlyTools:
     async def test_remembering_covers_only_the_same_secret_and_excluded_field(self) -> None:
         """Serialization masks a secret and drops an excluded field; the subject still tells such calls apart."""
         person = _Person(PermissionDecision(approved=True, remember=True))
-        login = {'password': 'hunter2', 'account': 'a', 'scopes': ['write', 'read'], 'ids': [1]}
+        login = {'password': 'hunter2', 'account': 'a', 'scopes': ['write', 'read'], 'ids': [1], 'pin': 0}
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(
                 ('login', {'credentials': login}),
                 ('login', {'credentials': {**login, 'scopes': ['read', 'write']}}),
                 ('login', {'credentials': {**login, 'password': 'swordfish'}}),
                 ('login', {'credentials': {**login, 'account': 'b'}}),
+                ('login', {'credentials': {**login, 'pin': 1}}),
+                ('login', {'credentials': {**login, 'tokens': {'t1': 'x'}}}),
+                ('login', {'credentials': {**login, 'tokens': {'t2': 'x'}}}),
             ),
             deps_type=type(None),
             output_type=[str, DeferredToolRequests],
@@ -4288,8 +4293,11 @@ class TestNotReadOnlyTools:
         await agent.run('go')
 
         subjects = [request.subject for request in person.asked]
-        assert len(subjects) == 3 and len(set(subjects)) == 3
-        assert not any('hunter2' in subject or 'swordfish' in subject for subject in subjects)
+        assert len(subjects) == 6 and len(set(subjects)) == 6
+        assert not any(
+            secret in subject for subject in subjects for secret in ('hunter2', 'swordfish', 't1', 't2', '"b"')
+        )
+        assert all(subject.startswith('login({"credentials": {') for subject in subjects)
 
     async def test_remembering_covers_only_the_same_extra_model_field(self) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True))
@@ -4307,10 +4315,9 @@ class TestNotReadOnlyTools:
 
         await agent.run('go')
 
-        assert [request.subject for request in person.asked] == [
-            'post({"message": {"__pydantic_extra__": {"recipient": "alice"}, "body": "hi"}})',
-            'post({"message": {"__pydantic_extra__": {"recipient": "bob"}, "body": "hi"}})',
-        ]
+        [alice, bob] = [request.subject for request in person.asked]
+        assert alice.startswith('post({"message": {"body": "hi", "recipient": "alice"}}) [fingerprint ')
+        assert bob.startswith('post({"message": {"body": "hi", "recipient": "bob"}}) [fingerprint ')
 
     async def test_protected_paths_do_not_apply_to_a_tool_call(self) -> None:
         """A tool call whose arguments name a protected path is still reviewed, not held for a person only."""

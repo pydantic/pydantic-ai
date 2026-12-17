@@ -14,7 +14,7 @@ from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from typing import Any, ClassVar, Literal, NamedTuple, NotRequired, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import NoOpTracer, get_current_span
-from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
@@ -765,44 +765,49 @@ def _not_read_only(tool_def: ToolDefinition) -> bool:
 
 
 _SECRET_KEY = secrets.token_bytes(32)
-"""Keys the secret fingerprints in tool subjects to this process, so a subject seen elsewhere can't be guessed offline."""
+"""Keys tool-subject fingerprints to this process, so one seen elsewhere can't be checked against guesses offline."""
 
 
 def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> str:
-    """A tool call as `name(args)`, every argument as JSON, field by field, so calls share it only if their arguments do."""
-    return f'{tool_def.name}({json.dumps(to_jsonable_python(_every_field(args), fallback=repr), sort_keys=True)})'
+    """A tool call as `name(args)`, the arguments as they serialize, so secrets stay masked and excluded fields out.
 
-
-def _every_field(value: object) -> object:
-    """`value` with models and dataclasses as dicts of all their fields and extras, and each secret as a digest of its value.
-
-    Serialization would mask a secret and drop excluded fields, so two calls differing only there would share a subject.
+    When serialization hides a difference -- a secret's value, an excluded field, an extra apart from the declared
+    fields -- a fingerprint keyed to this process follows, so two calls share a subject only when their arguments do.
     """
-    if isinstance(value, SecretStr | SecretBytes):
-        secret = value.get_secret_value()
-        raw = secret if isinstance(secret, bytes) else secret.encode()
-        return f'secret:{hmac.new(_SECRET_KEY, raw, hashlib.sha256).hexdigest()[:16]}'
+    shown = json.dumps(to_jsonable_python(args, fallback=repr), sort_keys=True)
+    every = json.dumps(to_jsonable_python(_every_value(args), fallback=repr), sort_keys=True)
+    if every == shown:
+        return f'{tool_def.name}({shown})'
+    return f'{tool_def.name}({shown}) [fingerprint {hmac.new(_SECRET_KEY, every.encode(), hashlib.sha256).hexdigest()[:16]}]'
+
+
+def _every_value(value: object) -> object:
+    """`value` with each secret unmasked and models and dataclasses as dicts of all their fields and extras.
+
+    Only ever fingerprinted, never shown.
+    """
+    if callable(get_secret_value := getattr(value, 'get_secret_value', None)):
+        return _every_value(get_secret_value())
     if isinstance(value, BaseModel):
-        declared = {name: _every_field(getattr(value, name)) for name in type(value).model_fields}
+        declared = {name: _every_value(getattr(value, name)) for name in type(value).model_fields}
         # Kept apart from the declared fields, so an extra can't pass for one.
-        return (
-            declared | {'__pydantic_extra__': _every_field(value.__pydantic_extra__)}
-            if value.__pydantic_extra__
-            else declared
-        )
+        extra = value.__pydantic_extra__
+        return declared | {'__pydantic_extra__': _every_value(extra)} if extra else declared
     if is_dataclass(value) and not isinstance(value, type):
-        return {item.name: _every_field(getattr(value, item.name)) for item in fields(value)}
+        return {item.name: _every_value(getattr(value, item.name)) for item in fields(value)}
     return _every_item(value)
 
 
 def _every_item(value: object) -> object:
-    """`value` with each item of a container passed through `_every_field`, a set's in a stable order."""
+    """`value` with each key and item of a container passed through `_every_value`, a set's in a stable order."""
     if isinstance(value, dict):
-        return {key: _every_field(item) for key, item in cast(dict[object, object], value).items()}
+        items = cast(dict[object, object], value).items()
+        # A key that isn't a string, such as a secret, by its unmasked `repr`, which JSON keys allow.
+        return {key if isinstance(key, str) else repr(_every_value(key)): _every_value(item) for key, item in items}
     if isinstance(value, set | frozenset):
-        return sorted((_every_field(item) for item in cast('set[object]', value)), key=repr)
+        return sorted((_every_value(item) for item in cast('set[object]', value)), key=repr)
     if isinstance(value, list | tuple):
-        return [_every_field(item) for item in cast('list[object]', value)]
+        return [_every_value(item) for item in cast('list[object]', value)]
     return value
 
 
