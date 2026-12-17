@@ -139,7 +139,8 @@ class ConversationRecord:
     """The tool calls each branch in `branches` was waiting on when the conversation left it, by the branch's last entry.
 
     [`branch`][pydantic_ai.conversation_store.ConversationStore.branch] back to that entry with
-    `from_entry` restores them, so the conversation waits on those calls again.
+    `from_entry` restores them, and [`fork`][pydantic_ai.conversation_store.ConversationStore.fork] from it
+    copies them to the new conversation, so it waits on those calls again.
     """
 
     revision: str = dataclasses.field(default_factory=lambda: str(uuid7()))
