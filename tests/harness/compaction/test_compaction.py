@@ -9,7 +9,6 @@ import dataclasses
 import json
 import re
 import time
-import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -109,7 +108,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settin
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
+from pydantic_ai_harness import BackgroundTools, Memory
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.compaction import (
@@ -1424,27 +1423,8 @@ class TestCompaction:
         ],
     )
     def test_validation_summary_prompt_fields(self, summary_prompt: str | None):
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'
-        ) as warned:
+        with pytest.raises(ValueError, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'):
             SummarizingCompaction(model='test', summary_prompt=summary_prompt)  # pyright: ignore[reportArgumentType]
-        assert warned[0].filename == __file__
-
-    async def test_focusing_an_invalid_summary_prompt_does_not_warn_again(self):
-        prompts: list[str] = []
-
-        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            prompts.append(_request_texts(messages)[-1])
-            return ModelResponse(parts=[TextPart('summary')])
-
-        with pytest.warns(HarnessDeprecationWarning):
-            comp = SummarizingCompaction(
-                model=FunctionModel(summarize), summary_prompt='Summarize the conversation.', keep_messages=1
-            )
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            await compacted(comp, [_user('first'), _assistant(_LONG_REPLY), _user('next')], focus='the deploy plan')
-        assert prompts[0].endswith('\n\nGive particular weight to: the deploy plan')
 
     async def test_summary_prompt_with_escaped_braces_is_accepted(self):
         prompts: list[str] = []
@@ -1827,8 +1807,8 @@ class TestCompaction:
         [
             pytest.param(
                 None,
-                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
-                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                ModelSettings(extra_headers={'X-Route': 'primary'}),
+                ModelSettings(extra_headers={'X-Route': 'primary'}),
                 id='from-primary-model-settings',
             ),
             pytest.param(
@@ -1870,10 +1850,8 @@ class TestCompaction:
             fallback_observed.append(info.model_settings)
             return ModelResponse(parts=[TextPart(content='Fallback summary.')])
 
-        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary'}))
-        fallback_model = FunctionModel(
-            fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback'})
-        )
+        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Route': 'primary'}))
+        fallback_model = FunctionModel(fallback_respond, settings=ModelSettings(extra_headers={'X-Route': 'fallback'}))
         agent = Agent(
             primary_model,
             name='durable_summary_settings',
@@ -1894,7 +1872,7 @@ class TestCompaction:
         )
 
         assert primary_observed == [expected_primary_summary, expected_primary_run]
-        assert fallback_observed == [ModelSettings(extra_headers={'X-Api-Key': 'fallback'})]
+        assert fallback_observed == [ModelSettings(extra_headers={'X-Route': 'fallback'})]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
     async def test_durable_summary_preserves_provider_model_settings_across_boundary(self):
@@ -3684,22 +3662,39 @@ class TestSummarizingCompactionModel:
         assert MockAgent.call_args.args[0] is rc.model
         assert mock_agent_instance.run.call_args.kwargs['event_stream_handler'] is None
 
-    async def test_nested_summary_reserves_parent_usage_limits(self):
-        comp = SummarizingCompaction(keep_messages=1)
-        messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
-        ctx = _make_ctx(messages, usage_limits=UsageLimits(request_limit=5, tool_calls_limit=2))
+    async def test_nested_summary_leaves_the_parents_pending_request(self):
+        """Compaction runs in the request step, so the summary run's limits hold back the parent's pending request."""
 
-        mock_result = AsyncMock()
-        mock_result.output = 'Bounded summary.'
-        with patch('pydantic_ai.Agent') as MockAgent:
-            mock_agent_instance = AsyncMock()
-            mock_agent_instance.run.return_value = mock_result
-            MockAgent.return_value = mock_agent_instance
-            await _handle(comp, ctx, _make_request_context(messages))
+        @dataclasses.dataclass
+        class RecordLimits(AbstractCapability[None]):
+            limits: list[UsageLimits | None] = dataclasses.field(default_factory=list[UsageLimits | None])
 
-        assert mock_agent_instance.run.call_args.kwargs['usage_limits'] == UsageLimits(
-            request_limit=4, tool_calls_limit=2
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                self.limits.append(ctx.usage_limits)
+                return request_context
+
+        summary = RecordLimits()
+        history: list[ModelMessage] = []
+        for i in range(5):
+            history += [_user(f'q{i}'), _assistant(f'a{i}')]
+        agent = Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(
+                    FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')])),
+                    keep_messages=1,
+                    summarization_capabilities=[summary],
+                ),
+            ],
         )
+
+        await agent.run('next', message_history=history, usage_limits=UsageLimits(request_limit=5, tool_calls_limit=2))
+
+        assert summary.limits == [UsageLimits(request_limit=4, tool_calls_limit=2)]
 
     async def test_summarizer_agent_gets_the_default_instructions(self):
         comp = SummarizingCompaction(keep_messages=1)

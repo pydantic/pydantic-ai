@@ -3954,6 +3954,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
         '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
+        '_capability_resolutions',  # live capability instances for the run span's record; no effect on a task result
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
         # input the task's own resolution wouldn't reach, so they must not fork the key.
@@ -3961,6 +3962,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        # Live contexts of the runs this one was started in, read only for the settings a request is sent with,
+        # which are never part of a task's inputs.
+        '_enclosing_runs',
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.

@@ -37,7 +37,7 @@ from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 
-from ._deactivation import raise_deactivation_errors
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
     AbstractCapability,
@@ -1053,12 +1053,15 @@ class Hooks(AbstractCapability[AgentDepsT]):
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
         # A failing callback doesn't stop the others, which may release resources of their own: what failed is raised
-        # once they all ran, several together as an `ExceptionGroup`.
+        # once they all ran, several together as an `ExceptionGroup`. The error a durable engine suspends the run with
+        # stops the others and is raised unwrapped, as `suspends_run` says.
         errors: list[Exception] = []
         for entry in self._get('on_deactivate'):
             try:
                 await _call_entry(entry, 'on_deactivate', ctx)
             except Exception as error:
+                if suspends_run(ctx, error):
+                    raise
                 errors.append(error)
         raise_deactivation_errors(errors)
 
