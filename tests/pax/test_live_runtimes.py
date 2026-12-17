@@ -16,6 +16,7 @@ import anyio
 import anyio.lowlevel
 import httpx
 import pytest
+from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
@@ -39,6 +40,7 @@ from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime,
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.live_registry import (
     ControlProtocolError,
+    Hello,
     LiveProcess,
     LiveRegistry,
     discovery_directories,
@@ -259,6 +261,26 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
         assert {line.split('\t')[0] for line in lines[1:]} == {'deadbeef0', 'deadbeef1'}
         expected_name = name.replace('\u001b', '\\x1b').replace('\u0007', '\\x07')
         assert {line.split('\t')[1] for line in lines[1:]} == {expected_name}
+
+
+def test_a_hello_from_an_older_build_reads_as_nothing_queued() -> None:
+    """An older build's `hello` reply has no `queued`; a newer `pax sessions` reads it as 0 instead of failing."""
+    reply = {
+        'op': 'hello_reply',
+        'instance': 'older',
+        'sessions': [
+            {
+                'id': 'a' * 32,
+                'name': 'home',
+                'conversation_id': 'c',
+                'title': '',
+                'workspace': '/w',
+                'model': 'test',
+                'status': 'idle',
+            }
+        ],
+    }
+    assert TypeAdapter(Hello).validate_python(reply).sessions[0].queued == 0
 
 
 async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
