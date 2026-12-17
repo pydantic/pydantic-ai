@@ -264,7 +264,10 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
 
 
 def test_a_hello_from_an_older_build_reads_as_nothing_queued() -> None:
-    """An older build's `hello` reply has no `queued`; a newer `pax sessions` reads it as 0 instead of failing."""
+    """An older build's `hello` reply has no `queued`; a newer `pax sessions` reads it as 0 instead of failing.
+
+    Not a VCR test: it makes no model request; it pins how a control frame from an older build is read.
+    """
     reply = {
         'op': 'hello_reply',
         'instance': 'older',
