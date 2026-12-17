@@ -8,7 +8,7 @@ allowlist. The scan only parses source files. It finds two kinds of site:
 - a frame match: a comparison, `match` case, string method or regex over a frame tag, or a call to one of core's
   frame detectors. A frame tag is a literal naming a `pyai:` frame or the `<system>` voice tag, a tag renderer's
   result such as `open_tag(...)`, or a name holding one anywhere in the module: imported from core's framing
-  modules, assigned such a literal, a collection of them, a `register_tag` result or a renderer's result, or a loop
+  modules or read off one (`_framing.TOOL_RESULT_TAG`), assigned such a literal, a collection of them, a `register_tag` result or a renderer's result, or a loop
   variable over a collection of tags.
 
 It reads one module at a time, so a tag that reaches a comparison through another module's constant or a function's
@@ -91,12 +91,26 @@ class _ModuleNames:
         self.tags: set[str] = set()
         self.re_modules: set[str] = {'re'}
         self.re_functions: set[str] = set()
+        self.framing_modules: set[str] = set()
+        """Local names bound to one of core's framing modules, so an uppercase attribute read off one is a tag."""
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 self.re_modules.update(alias.asname or alias.name for alias in node.names if alias.name == 're')
             elif isinstance(node, ast.ImportFrom) and node.module == 're':
                 self.re_functions.update(
                     alias.asname or alias.name for alias in node.names if alias.name in _REGEX_FUNCTIONS
+                )
+            if isinstance(node, ast.Import):
+                self.framing_modules.update(
+                    alias.asname or alias.name.rpartition('.')[2]
+                    for alias in node.names
+                    if alias.name in _FRAMING_MODULES
+                )
+            elif isinstance(node, ast.ImportFrom) and node.module == 'pydantic_ai':
+                self.framing_modules.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if f'pydantic_ai.{alias.name}' in _FRAMING_MODULES
                 )
             if isinstance(node, ast.ImportFrom) and node.module in _FRAMING_MODULES:
                 self.tags.update(alias.asname or alias.name for alias in node.names if alias.name.isupper())
@@ -135,6 +149,12 @@ class _Visitor(SiteVisitor):
             if isinstance(sub, (ast.Name, ast.Attribute)) and call_name(sub) in self.names.tags:
                 return True
             if isinstance(sub, ast.Call) and call_name(sub.func) in _TAG_RENDERERS:
+                return True
+            if (
+                isinstance(sub, ast.Attribute)
+                and sub.attr.isupper()
+                and call_name(sub.value) in self.names.framing_modules
+            ):
                 return True
         return False
 
