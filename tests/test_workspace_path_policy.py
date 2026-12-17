@@ -1,3 +1,5 @@
+"""`PathPolicyWorkspace` against a real local directory: no model request is made, so these are not VCR tests."""
+
 from __future__ import annotations
 
 import os
@@ -108,6 +110,15 @@ async def test_only_allowed_files_are_seen(root: Path) -> None:
         await workspace.read_bytes(str(root.parent / 'outside.py'))
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.remove('src')
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.remove('src/notes.txt')
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.remove('src/missing.md')
+    assert (root / 'src' / 'notes.txt').exists()
+    (root / 'src' / 'pkg' / 'docs_link').symlink_to(root / 'vendor')
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.remove('src/pkg/docs_link')
+    assert sorted(path.name for path in (root / 'src' / 'pkg').iterdir()) == ['app.py', 'docs_link']
     await workspace.make_dir('src/other')
     await workspace.write_bytes('src/other/new.py', b'new')
     await workspace.remove('src/other')

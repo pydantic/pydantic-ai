@@ -124,6 +124,9 @@ class PathPolicyWorkspace(WrapperWorkspace):
         resolved = await self.resolve(path)
         locations = await self._locations(resolved)
         self._check(locations, write=True, is_dir=True)
+        if not await self._is_real_dir(resolved):
+            # A file, link or missing path is checked against `allowed` too.
+            self._check(locations, write=True)
         for suffix, is_dir, _ in await self._tree(resolved):
             self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
         await self.wrapped.remove(resolved)
@@ -168,6 +171,17 @@ class PathPolicyWorkspace(WrapperWorkspace):
                 self._check([target], is_dir=is_dir)
                 self._check([_child(location, suffix) for location in destination_locations], write=True, is_dir=is_dir)
         return source, destination
+
+    async def _is_real_dir(self, resolved: str) -> bool:
+        """Whether `resolved` is a directory itself, not a link to one (removing a link removes only the link)."""
+        try:
+            if not (await self.wrapped.stat(resolved)).is_dir:
+                return False
+        except OSError:
+            return False
+        paths = self.paths
+        parent = await self.wrapped.realpath(paths.dirname(resolved))
+        return await self.wrapped.realpath(resolved) == paths.join(parent, paths.basename(resolved))
 
     def _check(self, locations: Sequence[str], *, write: bool = False, is_dir: bool = False) -> None:
         """Raise unless the patterns permit this access to each spelling of a path.
