@@ -768,11 +768,13 @@ class _AttemptBaseline:
 
 @dataclasses.dataclass
 class _StepRecording:
-    """The instructions and model settings changes the step recorded on its request, to record again for another model.
+    """The instructions and model settings changes the step recorded on its request, to record again for an attempt.
 
     An attempt at another model than the step's is sent the instructions and settings resolved for that model, so
     history records those instead: the changes recorded for the step's model are replaced by the ones recorded, the
-    same way, for the model serving the attempt. Whichever attempt is accepted, history holds what it was sent.
+    same way, for the model serving the attempt. An attempt a compaction is applied to records its instructions again
+    against the compacted messages (see `record_compacted`), since the compaction opens a new instruction window.
+    Whichever attempt is accepted, history holds what it was sent.
     """
 
     messages: list[_messages.ModelMessage]
