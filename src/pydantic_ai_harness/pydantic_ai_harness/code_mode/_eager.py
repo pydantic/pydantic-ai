@@ -125,8 +125,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
 
         Once scanning halts, dict updates can still invalidate work that has already started.
         """
-        # A pump abandoned past its cancel budget never reaches its `CancelledError` handler, and may still be feeding.
-        if call.halted or (call.pump is not None and call.pump.state == 'cancelled'):
+        if call.halted:
             if isinstance(args, dict) and self._invalidates_fed_prefix(call, args, replace_dict=replace_dict):
                 await self.discard(call)
             return False

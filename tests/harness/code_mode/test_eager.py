@@ -1327,7 +1327,8 @@ class TestEagerCodeMode:
     async def test_a_delta_for_a_call_whose_pump_was_abandoned_runs_nothing_more(self, monkeypatch: pytest.MonkeyPatch):
         """Code streamed after a pump was abandoned past its cancel budget is neither run nor given a new pump.
 
-        The abandoned pump never reached its cancellation handler, so the call isn't marked halted.
+        While the abandoned pump is still running it holds the call's pump slot, and once it ends its
+        cancellation handler halts the call.
         """
         monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0)
         started = asyncio.Event()
@@ -1377,6 +1378,23 @@ class TestEagerCodeMode:
             assert ctx.in_flight.live() == ()
             release.set()
             await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await asyncio.sleep(0)
+            assert (ctx.in_flight.live(), calls) == ((), ['stubborn'])
+
+            # Once the abandoned pump has finished, nothing is left to hold a new one back.
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': f'{code}\nawait stubborn()\nawait stubborn()\n"ok"'},
+                            tool_call_id='c1',
+                        ),
+                    )
+                ],
+            )
             await asyncio.sleep(0)
             assert (ctx.in_flight.live(), calls) == ((), ['stubborn'])
 
