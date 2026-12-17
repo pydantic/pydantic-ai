@@ -532,6 +532,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
         '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {

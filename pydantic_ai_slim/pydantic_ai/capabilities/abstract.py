@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from pydantic_ai.output import OutputContext
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
+    from pydantic_ai.settings import ModelSettings
     from pydantic_graph import End
 
 
@@ -167,6 +168,7 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'on_model_request_error',
     'compact_history',
     'get_wrapper_model',
+    'resolve_model_settings',
     'before_output_validate',
     'after_output_validate',
     'wrap_output_validate',
@@ -1125,6 +1127,43 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         is passed to [`infer_model`][pydantic_ai.models.infer_model]. The context provides
         the agent and actual run dependencies, so resolution can configure tenant-specific
         providers or look up models in a registry.
+        """
+        return None
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        """Settings to add to each request this model makes, computed where the request runs and never recorded.
+
+        For credentials such as an `Authorization` header in `extra_headers`, derived from `ctx.deps`.
+        Return `None` to add nothing.
+
+        It's called once per model request, where the request is sent: in the run's own process, or, under
+        [durable execution](../durable_execution/overview.md#credentials), inside the durable unit on the worker,
+        once the settings the unit records are fixed. The result is merged over the request's settings:
+        `extra_headers` header by header, other keys replaced. Capabilities are asked in order, and a later one wins
+        a conflict. It's not recorded in a durable unit's input or output, in
+        [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], or on spans, and a replayed
+        request, whose response is recorded, doesn't call it, except on Prefect, where it's called in the flow before
+        each model request task, cached or not. The token-counting request `count_tokens_before_request` sends and
+        native compaction's request don't get the settings yet
+        ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
+
+        Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
+        or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check
+        `model` before adding a credential that only one provider should see. A run a tool or an output function
+        starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing run's
+        capabilities, whichever toolset runs it: it may send its requests to another model or provider, so a
+        sub-agent that should get the same settings is passed them explicitly, with its own capability or
+        `model_settings`. `model` is the model the request is handed to: a
+        [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
+        to each of its models it tries, in order, until one serves the request.
+
+        A capability with `defer_loading=True` isn't asked, loaded or not, as with
+        [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id].
         """
         return None
 
