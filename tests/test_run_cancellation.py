@@ -3231,7 +3231,6 @@ async def test_cancel_from_before_model_request_is_delivered_at_the_hooks_next_a
                 raise
             # The regression this test pins: never reached once the cancellation is delivered.
             hook_awaits_raised.append(False)  # pragma: no cover
-            # The regression this test pins: never reached once the cancellation is delivered.
             return request_context  # pragma: no cover
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
