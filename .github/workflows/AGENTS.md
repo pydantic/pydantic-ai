@@ -295,8 +295,9 @@ dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` e
 window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
 
 - **Triggers.** The gate parses, never greps, the cutoffs uv applies in every directory with a changed
-  `pyproject.toml` or `uv.toml`, the `[options]` table of every changed `uv.lock`, and the inline `[tool.uv]` metadata
-  of every changed script in `COOLDOWN_SCRIPTS`, at the merge base and at the head. A frozen install reads the lock
+  `pyproject.toml` or `uv.toml`, the `[options]` table of every changed `uv.lock` and of
+  `.github/scripts/pydantic-ai-runner.lock`, and the inline `[tool.uv]` metadata of every changed script in
+  `COOLDOWN_SCRIPTS`, at the merge base and at the head. A frozen install reads the lock
   alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the other files. A
   directory with both files uses `uv.toml`, so adding a `uv.toml` without the global cutoff lifts it. uv skips a
   `pyproject.toml` that has no `[tool.uv]` and reads the nearest parent directory's file, so a nested project that
@@ -313,7 +314,12 @@ window. An exemption lets a release that is hours old into the lock, and from th
   gate cannot tell from a good one, so any change to a key of a `[tool.uv]` table other than the cutoffs also triggers
   it (removing keys does not). A bare date counts as its latest possible instant on the new side and its earliest on
   the old one, because uv reads it in the machine's time zone. A changed file that does not parse fails this gate
-  only, and the job. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds)
+  only, and the job. Every other file under `.github/` (workflows, composite actions, scripts, prompts) is matched as
+  text, not parsed: a diff that adds, changes or removes a line mentioning `exclude-newer` or `exclude_newer`, which
+  covers the `--exclude-newer*` flags and the `UV_EXCLUDE_NEWER*` variables, in any case, triggers the approval, a
+  comment edit included. A rewrite that drops the cutoffs, such as the one in `latest-versions-canary.yml`, is caught
+  the same way. Where GitHub sends no diff (a binary file, a pure rename, a very large diff), the gate compares the
+  lines that mention the settings at the merge base and at the head. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds)
   are in the docstrings and tests of `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
@@ -337,7 +343,12 @@ window. An exemption lets a release that is hours old into the lock, and from th
   still excluded, so two accounts are still needed. Each file is read once per commit, and the gate fails when it must
   read more than 200 files or 64 MiB of them, or more than 50 changed files set a cutoff, so a pull request cannot
   spend the repository's API budget at will. A retry of the evaluation reads again. In a merge group it is judged
-  live, on the pull request's current base and head, and fails for a pull request that no longer targets `main`.
+  live, on the pull request's current base and head, and fails for a pull request that no longer targets `main`. The
+  text rule does not see a value assembled indirectly (a variable built from pieces, a downloaded script). It skips
+  `review_gates.py`, `test_pr_gates.py` and this file (`GATE_FILES`), which name the settings throughout, so an edit to
+  the gate would otherwise trigger itself; those files are guarded only by the `Gate: .github changes by a maintainer`
+  one-maintainer rule, like every gate here. Main judges every pull request with main's copy of the gate, so a change
+  to the gate takes effect only after it merges.
 - **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
   from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
   a status nothing posts.

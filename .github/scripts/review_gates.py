@@ -62,7 +62,17 @@ MAX_COOLDOWN_READS = 200
 MAX_COOLDOWN_BYTES = 64 * 1024 * 1024
 # The contents API lists at most this many entries of a directory.
 MAX_LISTED_ENTRIES = 1000
+# The lockfile of the runner script; its `[options]` table has the shape of a `uv.lock`'s.
+RUNNER_LOCK = '.github/scripts/pydantic-ai-runner.lock'
 COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
+# Any other file under `.github/` that mentions the cooldown settings, in any spelling of `exclude-newer`: a workflow
+# flag, a `UV_EXCLUDE_NEWER*` variable, a script that rewrites a pyproject. The text is matched, not parsed.
+COOLDOWN_TEXT = re.compile(r'exclude[-_]newer', re.IGNORECASE)
+TEXT_KEY = 'lines that mention exclude-newer'
+# The gate's own code, tests and documentation name the settings throughout, so an edit to them would trigger itself.
+GATE_FILES = frozenset(
+    {'.github/scripts/review_gates.py', '.github/scripts/test_pr_gates.py', '.github/workflows/AGENTS.md'}
+)
 # Scripts that CI runs with `uv run --script`. An inline `[tool.uv]` block in one overrides the project's cutoffs.
 # `test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate` keeps this list whole.
 COOLDOWN_SCRIPTS = frozenset(
@@ -703,7 +713,7 @@ def _uv_config(path: str, text: str) -> _Uv | None:
         document = tomllib.loads(text)
         if name == 'uv.toml':
             return _Uv.model_validate(document)
-        if name == COOLDOWN_LOCK:
+        if _is_lock(path):
             options = _Lock.model_validate(document).options
             return _Uv.model_validate(
                 {
@@ -782,7 +792,11 @@ def _cooldown_text(github: _CooldownReads, path: str, ref: str) -> str | None:
 
 def _own_source(path: str) -> bool:
     """Whether `path` sets cutoffs by itself, not for the directory it is in: a lockfile or a script."""
-    return PurePosixPath(path).name == COOLDOWN_LOCK or path in COOLDOWN_SCRIPTS
+    return _is_lock(path) or path in COOLDOWN_SCRIPTS
+
+
+def _is_lock(path: str) -> bool:
+    return PurePosixPath(path).name == COOLDOWN_LOCK or path == RUNNER_LOCK
 
 
 def _cooldown_config(github: _CooldownReads, directory: str, ref: str) -> tuple[str, dict[str, Cutoff]] | None:
@@ -822,7 +836,7 @@ def _effective_cooldown(github: _CooldownReads, directory: str, ref: str) -> dic
 
 def _candidate_files(source: str) -> set[str]:
     """Every file whose change can change the cutoffs of `source`."""
-    if PurePosixPath(source).name == COOLDOWN_LOCK:
+    if _is_lock(source):
         return {source}
     if source in COOLDOWN_SCRIPTS:
         return {source, *_candidate_files('.')}
@@ -834,7 +848,49 @@ def _candidate_files(source: str) -> set[str]:
 
 
 def _is_cooldown_file(path: str) -> bool:
-    return PurePosixPath(path).name in COOLDOWN_FILES or path in COOLDOWN_SCRIPTS
+    return PurePosixPath(path).name in COOLDOWN_FILES or path in COOLDOWN_SCRIPTS or path == RUNNER_LOCK
+
+
+def _text_judged(path: str) -> bool:
+    """Whether a changed `path` is judged by its mentions of the cooldown settings: a `.github/` file nothing parses."""
+    return (
+        path.startswith('.github/')
+        and path not in GATE_FILES
+        and PurePosixPath(path).name not in COOLDOWN_FILES
+        and path != RUNNER_LOCK
+    )
+
+
+def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
+    """The lines of `path` at `ref` that mention the cooldown settings; a file that is not UTF-8 reads as its bytes' digest."""
+    try:
+        text = github.file_text(path, ref)
+    except UnicodeDecodeError as error:
+        return (f'unreadable {hashlib.sha256(error.object).hexdigest()}',)
+    return tuple(sorted(line for line in (text or '').splitlines() if COOLDOWN_TEXT.search(line)))
+
+
+def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]) -> list[str]:
+    """The changed `.github/` files whose diff adds, changes or removes a line that mentions the cooldown settings.
+
+    The diff decides. GitHub sends none for a binary file, a pure rename or a very large diff, so those are compared
+    by the lines that mention the settings at the merge base and at the head.
+    """
+    found: list[str] = []
+    for file in files:
+        old_path = file.previous_filename or file.filename
+        if not (_text_judged(file.filename) or _text_judged(old_path)):
+            continue
+        if file.patch is not None:
+            hit = any(line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines())
+        else:
+            merge_base = github.merge_base(pull.base.sha, pull.head.sha)
+            hit = _mentions(github, old_path, merge_base) != (
+                () if file.status == 'removed' else _mentions(github, file.filename, pull.head.sha)
+            )
+        if hit:
+            found.append(file.filename)
+    return found
 
 
 def _cooldown_source(path: str) -> str:
@@ -914,14 +970,16 @@ def cooldown_exemption(
     author nor an account that pushed a change to a widened key that the head still carries. A review's `commit_id`
     ties an approval to the head.
     """
+    everything = github.changed_files() if changed is None else changed
     files = [
         file
-        for file in (github.changed_files() if changed is None else changed)
+        for file in everything
         if _is_cooldown_file(file.filename) or (file.previous_filename and _is_cooldown_file(file.previous_filename))
     ]
-    if len(files) > MAX_COOLDOWN_FILES:
-        raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set a dependency cooldown.')
     reads = _CachedReads(github)
+    mentioning = _mentioning_paths(reads, pull, everything)
+    if len(files) > MAX_COOLDOWN_FILES or len(mentioning) > MAX_COOLDOWN_FILES:
+        raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set or mention a dependency cooldown.')
     for file in files:
         merge_base = reads.merge_base(pull.base.sha, pull.head.sha)
         for path, ref in (
@@ -933,7 +991,7 @@ def cooldown_exemption(
                     f'{path} is a symbolic link at {ref[:10]}, and uv reads its target, which this gate does not judge.'
                 )
     widened, sources = _widened_directories(reads, pull, files)
-    if not widened:
+    if not widened and not mentioning:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
 
     def keys_at(sha: str) -> dict[str, str]:
@@ -957,12 +1015,20 @@ def cooldown_exemption(
             for name in names:
                 cutoff = config.get(name)
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
+        for path in mentioning:
+            state[f'{path}:{TEXT_KEY}'] = json.dumps(_mentions(reads, path, sha))
         return state
 
     sources_read = {
         read
         for source in (*widened, *(src for found in sources.values() for src in found))
         for read in _candidate_files(source)
+    } | {
+        path
+        for file in everything
+        if file.filename in mentioning
+        for path in (file.filename, file.previous_filename)
+        if path
     }
 
     def unchanged(before: str, after: str) -> bool:
@@ -973,14 +1039,20 @@ def cooldown_exemption(
     pushed = head_pushers(
         github,
         pull,
-        [f'{directory}:{name}' for directory, names in widened.items() for name in names],
+        [
+            *(f'{directory}:{name}' for directory, names in widened.items() for name in names),
+            *(f'{path}:{TEXT_KEY}' for path in mentioning),
+        ],
         keys_at,
         lambda login, actor: True,
         unchanged,
     )
     exempted = ', '.join(
-        f'{directory if _own_source(directory) else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
-        for directory, names in sorted(widened.items())
+        [
+            f'{directory if _own_source(directory) else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
+            for directory, names in sorted(widened.items())
+        ]
+        + [f'{path}: a line that mentions `exclude-newer`' for path in mentioning]
     )
     if pushed is None:
         return Verdict(

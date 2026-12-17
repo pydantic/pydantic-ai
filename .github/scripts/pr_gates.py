@@ -37,6 +37,8 @@ class ChangedFile(BaseModel):
     previous_filename: str | None = None
     # GitHub's file status (`added`, `removed`, `modified`, `renamed`, ...).
     status: str | None = None
+    # The unified diff of the file; GitHub omits it for a binary file, a pure rename and a very large diff.
+    patch: str | None = None
 
 
 class Label(BaseModel):

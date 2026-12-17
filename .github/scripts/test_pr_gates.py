@@ -3226,6 +3226,7 @@ def cooldown_github(
     pushes: list[review_gates.Push] | None = None,
     pushed: dict[str, str | None] | None = None,
     extra: dict[tuple[str, str], str] | None = None,
+    patch: str | None = None,
 ) -> ReviewGitHub:
     """A pull request by a maintainer that changes `path` from `base` to `head` text, at the base and at the head."""
     texts = {(path, commit): text for commit, text in {OLD_HEAD: base, HEAD: head, **(pushed or {})}.items() if text}
@@ -3234,7 +3235,7 @@ def cooldown_github(
         author=(author.login, 'User'),
         author_permission='write',
         writers={MAINTAINER.login, WRITER.login, author.login},
-        files=[ChangedFile(filename=path, status=status)],
+        files=[ChangedFile(filename=path, status=status, patch=patch)],
         texts=texts,
         pushes=pushes,
         current_reviews=[review(user=MAINTAINER)] if reviews is None else reviews,
@@ -3445,6 +3446,98 @@ def test_a_script_with_two_metadata_blocks_is_unreadable() -> None:
     github = cooldown_github(script(), script() + script(), path=INLINE_SCRIPT, reviews=[])
     with pytest.raises(GateError, match='Cannot read the dependency cooldown keys'):
         verdicts(github)
+
+
+COOLDOWN_WORKFLOW = '.github/workflows/ci.yml'
+
+
+@pytest.mark.parametrize(
+    ('patch', 'triggers'),
+    [
+        ('@@ -1,2 +1,3 @@\n run: uv lock\n+run: uv lock --exclude-newer-package foo=2026-12-01', True),
+        ('@@ -1,2 +1,3 @@\n env:\n+  UV_EXCLUDE_NEWER: "2026-12-01"', True),
+        ('@@ -1,2 +1,3 @@\n-  UV_EXCLUDE_NEWER_PACKAGE: foo=2026-12-01', True),
+        ("@@ -1 +1 @@\n-sed -i '/exclude-newer/d' pyproject.toml\n+sed -i '/Exclude_Newer/d' pyproject.toml", True),
+        ("@@ -1,2 +1,3 @@\n+import re; text = re.sub(r'exclude-newer.*', '', text)", True),
+        ('@@ -3,3 +3,4 @@\n # exclude-newer stays\n+run: uv lock', False),
+        ('@@ -1 +1 @@\n-run: uv sync\n+run: uv sync --locked', False),
+    ],
+    ids=['flag', 'env', 'removed-env', 'canary-rewrite', 'script-rewrite', 'context-line', 'unrelated'],
+)
+def test_the_cooldown_gate_triggers_on_a_changed_line_that_mentions_the_settings_under_dot_github(
+    patch: str, triggers: bool
+) -> None:
+    github = cooldown_github('run: uv lock', 'run: uv lock', path=COOLDOWN_WORKFLOW, patch=patch, reviews=[])
+    result = verdicts(github)['cooldown']
+    assert bool(result.failures) is triggers
+    if triggers:
+        assert result.failures[0].startswith(
+            f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions `exclude-newer`)'
+        )
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        ('run: uv lock', 'run: uv lock --exclude-newer 0', True),
+        ('run: uv lock --exclude-newer 0', 'run: uv lock', True),
+        ('run: uv lock --exclude-newer 0', 'run: uv lock --exclude-newer 0', False),
+        ('run: uv lock', 'run: uv sync', False),
+    ],
+)
+def test_without_a_diff_the_cooldown_gate_compares_the_lines_that_mention_the_settings(
+    base: str, head: str, triggers: bool
+) -> None:
+    github = cooldown_github(base, head, path=COOLDOWN_WORKFLOW, reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+@pytest.mark.parametrize('path', sorted(review_gates.GATE_FILES))
+def test_the_cooldown_gate_does_not_judge_its_own_code_tests_or_documentation(path: str) -> None:
+    github = cooldown_github('', '', path=path, patch='@@ -1 +1 @@\n+exclude-newer = 1', reviews=[])
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_second_maintainer_approves_a_line_that_mentions_the_settings() -> None:
+    github = cooldown_github(
+        'x', 'uv lock --exclude-newer 0', path=COOLDOWN_WORKFLOW, patch='@@ -1 +1 @@\n+--exclude-newer 0'
+    )
+    assert verdicts(github)['cooldown'].summary == [
+        f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions `exclude-newer`); approved by @maintainer.'
+    ]
+
+
+RUNNER_LOCK_TEXT = """version = 1
+
+[options]
+exclude-newer = "0001-01-01T00:00:00Z"
+exclude-newer-span = "{span}"
+
+[options.exclude-newer-package]
+{packages}
+"""
+
+
+def runner_lock(span: str = 'P7D', **packages: str | bool) -> str:
+    entries = '\n'.join(f'{name} = {json.dumps(cutoff)}' for name, cutoff in packages.items())
+    return RUNNER_LOCK_TEXT.format(span=span, packages=entries)
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (runner_lock(), runner_lock(boxd=LATER), True),
+        (runner_lock(boxd=EARLIER), runner_lock(boxd=False), True),
+        (runner_lock(boxd=EARLIER), runner_lock(boxd=LATER), True),
+        (runner_lock('P7D'), runner_lock('P1D'), True),
+        (runner_lock(boxd=LATER), runner_lock(boxd=EARLIER), False),
+        (runner_lock(boxd=EARLIER), runner_lock(), False),
+        (runner_lock(boxd=EARLIER), runner_lock(boxd=EARLIER), False),
+    ],
+)
+def test_the_cooldown_gate_judges_the_options_of_the_runner_lockfile(base: str, head: str, triggers: bool) -> None:
+    github = cooldown_github(base, head, path=review_gates.RUNNER_LOCK, patch='@@ -1 +1 @@\n+exclude-newer', reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
 
 
 def test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate() -> None:
