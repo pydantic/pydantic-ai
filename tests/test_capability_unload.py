@@ -1095,6 +1095,60 @@ async def test_a_revocation_a_history_processor_strips_is_recorded_after_the_wit
     assert all(message.parts for message in messages)
 
 
+def _revocation_records(messages: list[ModelMessage]) -> list[ModelRequestPart]:
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+    ]
+
+
+def _revocations_in_a_first_request(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that moves each revocation's record to a request of their own at the start."""
+    return [ModelRequest(parts=_revocation_records(messages)), *_without_revocation_parts(messages)]
+
+
+def _revocations_ahead_of_the_prompt(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that moves each revocation's record ahead of the first prompt, in its request."""
+    first, *rest = _without_revocation_parts(messages)
+    assert isinstance(first, ModelRequest)
+    return [replace(first, parts=[*_revocation_records(messages), *first.parts]), *rest]
+
+
+@pytest.mark.parametrize('processor', [_revocations_in_a_first_request, _revocations_ahead_of_the_prompt])
+async def test_a_revocation_a_history_processor_keeps_moving_ahead_of_the_load_is_recorded_once(
+    processor: Callable[[list[ModelMessage]], list[ModelMessage]],
+) -> None:
+    """A processor that moves the revocation ahead of the load it ended gets it moved back after the load, on every step.
+
+    Ahead of the load, the history reads as loaded again, so the revocation is recorded again after it. The record the
+    processor moved goes, rather than staying ahead of the load: otherwise the processor would move the new record too,
+    and one more would be kept on each step.
+    """
+    first = Script(['load_capability', 'close_for_good'])
+    agent = first.agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+
+    resumed = Script(['load_capability', 'refund_status', 'refund_status'], skip=3)
+    second = await resumed.agent(ProcessHistory[object](processor=processor)).run('Again?', message_history=history)
+
+    returns = _tool_returns(second.new_messages())
+    assert returns['load_capability'] == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert returns['refund_status'] == _REFUSED_FOR_GOOD
+    assert [_tells_of_the_withdrawal_then_the_revocation(seen) for seen in resumed.seen] == [True] * 4
+    messages = second.all_messages()
+    assert parse_loaded_capabilities(messages) == set()
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert _records(messages) == [_REVOKE]
+    assert messages[_after_the_load_or_withdrawal(messages)].parts == [_REVOKE]
+    assert len(messages) == len(history) + len(second.new_messages()) + 1
+    assert all(message.parts for message in messages)
+
+
 def test_a_revocation_a_history_processor_keeps_stripping_fills_the_request_it_emptied() -> None:
     """Recorded at the start, the revocation fills the empty request the processor left there on the step before.
 

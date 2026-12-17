@@ -308,10 +308,41 @@ def keep_revocations_after_processing(
     revocations = _lost_revocations(original, processed, deferred_ids=deferred_ids)
     if not revocations:
         return processed
+    processed = _without_records_of(
+        processed, {capability_id for part in revocations for capability_id in part.unloaded}
+    )
     compaction = latest_compaction_index(processed)
     return _record_revocations(
         processed, revocations, index=0 if compaction is None else compaction + 1, fill_empty=True
     )
+
+
+def _without_records_of(messages: list[ModelMessage], capability_ids: set[str]) -> list[ModelMessage]:
+    """*messages* without the records of a revocation of one of *capability_ids* that a later load ended.
+
+    Those are the ones a processor moved ahead of the load they ended, which no longer revoke anything: the record
+    placed after the load replaces them, or the processor would move that one too on the next step, and one more
+    record would be kept on each. A request left empty without them goes too.
+    """
+
+    def ended(part: ModelRequestPart) -> bool:
+        return (
+            isinstance(part, CapabilityLoadDeltaPart)
+            and not part.loaded
+            and part.reloadable is False
+            and len(part.unloaded) == 1
+            and part.unloaded[0] in capability_ids
+        )
+
+    kept: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(ended(part) for part in message.parts):
+            parts = [part for part in message.parts if not ended(part)]
+            if parts:
+                kept.append(replace(message, parts=parts))
+        else:
+            kept.append(message)
+    return kept
 
 
 def _record_revocations(
