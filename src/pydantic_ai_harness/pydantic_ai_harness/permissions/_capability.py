@@ -51,8 +51,8 @@ from pydantic_ai_harness.permissions._rules import (
     PermissionRule,
     PermissionRuleSpec,
     PermissionVerdict,
-    command_matches,
     decide,
+    matching_rule,
 )
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -100,6 +100,7 @@ class _Asked(BaseModel):
     reason: str
     person_only: bool = False
     protected_matches: tuple[ProtectedMatch, ...] = ()
+    protected_command: str | None = None
 
 
 class _PersonOnly(BaseModel):
@@ -202,6 +203,9 @@ class PermissionRequest:
     Empty for a call held for another reason, for one of `protected_commands`, for a command whose paths can't be
     checked, which counts as protected, or for one naming an environment variable, which may hold a secret.
     """
+
+    protected_command: str | None = None
+    """The one of `protected_commands` this command matched, as given; `None` for any other call."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -577,26 +581,34 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
         action, text = subject
+        matches, command = ((), matched) if isinstance(matched, str) else (matched, None)
         return _Asked(
-            action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, protected_matches=matched
+            action=action,
+            subject=text,
+            reason=_PROTECTED_REASONS[action],
+            person_only=True,
+            protected_matches=matches,
+            protected_command=command,
         )
 
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
-    ) -> tuple[ProtectedMatch, ...] | None:
+    ) -> tuple[ProtectedMatch, ...] | str | None:
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
-        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
-        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
+        For one of `protected_commands`, that command, as given. Empty for a command that can't be checked and so
+        counts as protected, or one naming a variable, whose value, maybe a secret, the request's metadata would
+        otherwise hold.
         """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
             return None
-        if action == 'command' and (
+        if action == 'command':
             # Too long to check in reasonable time: it counts as protected.
-            len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
-        ):
-            return ()
+            if len(text) > COMMAND_LIMIT:
+                return ()
+            if (rule := matching_rule(self._protected_rules, text, posix=posix)) is not None:
+                return rule.command
         if not self.protected_paths:
             return None
         durable = ctx.durability.active
@@ -850,6 +862,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 reason=asked.reason,
                 person_only=asked.person_only,
                 protected_matches=asked.protected_matches,
+                protected_command=asked.protected_command,
             )
         )
     return found

@@ -1145,7 +1145,9 @@ class TestProtectedPaths:
         person = await _protected_run(
             tmp_path, *(('run_command', {'command': c}) for c in commands), protected_commands=['settings set']
         )
-        assert [(asked.subject, asked.person_only) for asked in person.asked] == [(commands[0], True)]
+        assert [(asked.subject, asked.person_only, asked.protected_command) for asked in person.asked] == [
+            (commands[0], True, 'settings set')
+        ]
 
     async def test_protected_commands_alone_leave_paths_unchecked(self, tmp_path: Path) -> None:
         """With no `protected_paths`, only the protected command asks; a write the paths would cover runs."""

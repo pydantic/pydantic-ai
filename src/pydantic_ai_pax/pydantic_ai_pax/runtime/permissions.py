@@ -13,7 +13,6 @@ import copy
 import difflib
 import glob
 import inspect
-import os
 import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
@@ -77,7 +76,6 @@ from pydantic_ai_harness.permissions import (
     permission_requests,
     person_only_request,
 )
-from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_matches
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -118,8 +116,8 @@ LIVE_PROTECTED = (
 """The reason a command held for naming one of `discovery_directories`, or a folder holding one, gives."""
 ORCHESTRATOR_PROTECTED = "This may change the web orchestrator's state, which only you can approve."
 """The reason a call held for the orchestrator's chat file or workspace registry gives."""
-UNCHECKED = "Pax couldn't check which files this command changes, so only you can approve it."
-"""The reason a command held because its paths couldn't be checked gives: too long, or one naming a variable."""
+UNCHECKED = "This command may change a protected file, and Pax can't show which, so only you can approve it."
+"""The reason a command held with no known protected file gives: too long or complex to check, or naming a variable."""
 PROTECTED_REASONS = frozenset(
     {
         'This command may change a protected path, so only a person can approve it.',
@@ -1025,8 +1023,8 @@ def approval_reason(request: PermissionRequest) -> str:
     """Why `request` asks, as the terminal and the web UI show it.
 
     For a call held for a protected path, what kind of path it matched, without the path, which the question shows
-    anyway; for a command that matched none, whether it is a `pax` or `git` command that changes them or one whose
-    paths couldn't be checked. A managed rule or the managed ceiling, though also for a person only, says its own
+    anyway; for one of `PROTECTED_COMMANDS`, whether it is a `git` or a `pax` one; else that Pax can't show which
+    protected file it may change. A managed rule or the managed ceiling, though also for a person only, says its own
     reason.
     """
     if not (request.person_only and request.reason in PROTECTED_REASONS):
@@ -1034,12 +1032,8 @@ def approval_reason(request: PermissionRequest) -> str:
     if request.protected_matches:
         # Without the session's store: the globs only it adds are its settings database's own files.
         return _reasons_by_glob().get(request.protected_matches[0].glob, PROTECTED)
-    if len(request.subject) > COMMAND_LIMIT:
-        return UNCHECKED  # Harness `Permissions` doesn't parse a command this long, so neither does this.
-    for commands, reason in ((_GIT_COMMANDS, GIT_PROTECTED), (_PAX_COMMANDS, PROTECTED)):
-        rules = [PermissionRule[Any]('ask', command=command) for command in commands]
-        if command_matches(rules, request.subject, posix=os.name != 'nt'):
-            return reason
+    if request.protected_command is not None:
+        return GIT_PROTECTED if request.protected_command in _GIT_COMMANDS else PROTECTED
     return UNCHECKED
 
 

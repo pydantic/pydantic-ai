@@ -3016,8 +3016,9 @@ a sandbox. `full` lets these run too.
 
 The question says what held the call: Pax's own settings or session records, a repository's Git config, hooks or
 remotes, the web orchestrator's state, or the folders `pax sessions` finds running sessions through, which a
-command naming the folder that holds them, as `cd` into it does, matches too. A command whose paths Pax couldn't
-check, such as one too long to read or one naming a variable, says so instead.
+command naming the folder that holds them, as `cd` into it does, matches too. A command held without a known
+file, such as one too long to check or one naming a variable, says that it may change a protected file Pax can't
+show.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
