@@ -9,7 +9,6 @@ import re
 import stat
 import tempfile
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Generic, Protocol
 
@@ -84,7 +83,7 @@ system cannot merge two of them."""
 
 
 @dataclass(frozen=True)
-class FileReplStore(Generic[AgentDepsT]):
+class FileReplStore:
     """A `CodeModeReplStore` that keeps each conversation's REPL in its own file in `directory`.
 
     The file is named after `ctx.conversation_id`. A conversation whose ID is not lowercase letters,
@@ -98,8 +97,8 @@ class FileReplStore(Generic[AgentDepsT]):
     """Where the states are kept, created owner-only on the first save.
 
     Monty does not authenticate a saved state, so the directory is the only check on who wrote it: one that
-    is a symbolic link or that another user owns is refused, with a warning, and the run starts fresh. One
-    that others can read or write is made owner-only.
+    is a symbolic link or that another user owns is refused, with a warning: nothing in it is read, written,
+    copied or removed, and the run starts fresh. One that others can read or write is made owner-only.
     """
     max_bytes: int = field(default=32 * 1024 * 1024, kw_only=True)
     """A larger state is not saved, and the conversation's previous one is removed, so a REPL holding a
@@ -111,7 +110,7 @@ class FileReplStore(Generic[AgentDepsT]):
         """Where `conversation_id`'s REPL is kept, or `None` when its ID cannot name a file."""
         return Path(self.directory) / f'{conversation_id}.bin' if _FILE_NAME_ID.fullmatch(conversation_id) else None
 
-    async def load(self, ctx: RunContext[AgentDepsT]) -> bytes | None:
+    async def load(self, ctx: RunContext[object]) -> bytes | None:
         """The REPL saved for this conversation; a missing or unreadable file starts a fresh REPL."""
         path = self._run_path(ctx)
         if path is None:
@@ -124,7 +123,7 @@ class FileReplStore(Generic[AgentDepsT]):
             _logger.warning('Could not read the saved REPL state %s: %s', path, exc)
             return None
 
-    async def save(self, ctx: RunContext[AgentDepsT], state: bytes | None) -> None:
+    async def save(self, ctx: RunContext[object], state: bytes | None) -> None:
         """Replace this conversation's REPL, or forget it when `state` is `None` or over `max_bytes`."""
         path = self._run_path(ctx)
         if path is None:
@@ -134,7 +133,7 @@ class FileReplStore(Generic[AgentDepsT]):
             state = None
         try:
             if state is None:
-                await run_sync(partial(path.unlink, missing_ok=True), abandon_on_cancel=True)
+                await run_sync(_unlink, path, abandon_on_cancel=True)
             else:
                 # Abandoned rather than awaited when `CodeMode` gives up on the save; the write is atomic.
                 deletions = self._deletions.get(path.stem, 0)
@@ -165,11 +164,11 @@ class FileReplStore(Generic[AgentDepsT]):
         # Counted on the event loop before the unlink starts, so a write in flight sees it once it lands.
         self._deletions[conversation_id] = self._deletions.get(conversation_id, 0) + 1
         try:
-            await run_sync(partial(path.unlink, missing_ok=True))
+            await run_sync(_unlink, path)
         except OSError as exc:
             _logger.warning('Could not delete the REPL state %s: %s', path, exc)
 
-    def _run_path(self, ctx: RunContext[AgentDepsT]) -> Path | None:
+    def _run_path(self, ctx: RunContext[object]) -> Path | None:
         conversation_id = ctx.conversation_id
         return None if conversation_id is None else self.path(conversation_id)
 
@@ -205,7 +204,23 @@ def _read_private(path: Path) -> bytes:
         return stream.read()
 
 
+def _private_dir_exists(directory: Path, purpose: str) -> bool:
+    """Whether `directory` exists, once it passes `check_private_dir`; a missing one leaves nothing to change."""
+    try:
+        check_private_dir(directory, 'REPL state directory', purpose)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _unlink(path: Path) -> None:
+    if _private_dir_exists(path.parent, 'remove the REPL state from it'):
+        path.unlink(missing_ok=True)
+
+
 def _link(source: Path, target: Path) -> None:
+    if not _private_dir_exists(target.parent, 'copy the REPL state there'):
+        return
     # Cleared even when `source` has no REPL, so a file left under `target` cannot reach the fork.
     target.unlink(missing_ok=True)
     if source.exists():

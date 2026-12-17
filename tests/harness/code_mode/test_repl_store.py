@@ -507,7 +507,7 @@ def context(conversation_id: str | None) -> RunContext[None]:
 
 class TestFileReplStore:
     async def test_state_carries_over_to_the_next_run_and_process(self, tmp_path: Path) -> None:
-        agent = agent_with(FileReplStore[None](str(tmp_path)), FILE_SCRIPTS)
+        agent = agent_with(FileReplStore(str(tmp_path)), FILE_SCRIPTS)
 
         await agent.run('set', conversation_id='c1')
         assert (await agent.run('get', conversation_id='c1')).output == '42'
@@ -518,11 +518,11 @@ class TestFileReplStore:
         assert saved.read_bytes().startswith(b'pydantic-ai-harness code-mode REPL v2\n')
         assert saved.stat().st_mode & 0o777 == 0o600
         # A new store on the same directory, as after a restart, restores the state.
-        restarted = agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS)
+        restarted = agent_with(FileReplStore(tmp_path), FILE_SCRIPTS)
         assert (await restarted.run('get', conversation_id='c1')).output == '42'
 
     async def test_restart_without_new_state_removes_the_file(self, tmp_path: Path) -> None:
-        agent = agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS)
+        agent = agent_with(FileReplStore(tmp_path), FILE_SCRIPTS)
         await agent.run('set', conversation_id='c1')
 
         assert (await agent.run('forget', conversation_id='c1')).output.startswith('retry: Type error')
@@ -531,8 +531,8 @@ class TestFileReplStore:
 
     async def test_oversized_state_is_not_saved(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         """An oversized state also removes the conversation's previous one, which no longer matches its REPL."""
-        await agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS).run('set', conversation_id='c1')
-        capped = agent_with(FileReplStore[None](tmp_path, max_bytes=10), FILE_SCRIPTS)
+        await agent_with(FileReplStore(tmp_path), FILE_SCRIPTS).run('set', conversation_id='c1')
+        capped = agent_with(FileReplStore(tmp_path, max_bytes=10), FILE_SCRIPTS)
 
         with caplog.at_level(logging.WARNING):
             await capped.run('bump', conversation_id='c1')
@@ -541,7 +541,7 @@ class TestFileReplStore:
         assert list(tmp_path.iterdir()) == []
 
     async def test_copy_and_delete(self, tmp_path: Path) -> None:
-        store = FileReplStore[None](tmp_path)
+        store = FileReplStore(tmp_path)
         agent = agent_with(store, FILE_SCRIPTS)
         await agent.run('set', conversation_id='c1')
 
@@ -557,7 +557,7 @@ class TestFileReplStore:
         assert list(tmp_path.iterdir()) == []
 
     async def test_ids_that_cannot_name_a_file_are_not_kept(self, tmp_path: Path) -> None:
-        store = FileReplStore[None](tmp_path / 'states')
+        store = FileReplStore(tmp_path / 'states')
         for conversation_id in ('../escape', 'C1', None):
             await store.save(context(conversation_id), b'state')
             assert await store.load(context(conversation_id)) is None
@@ -571,10 +571,10 @@ class TestFileReplStore:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         (tmp_path / 'file').write_text('not a directory')
-        blocked = FileReplStore[None](tmp_path / 'file')
-        unreadable = FileReplStore[None](tmp_path / 'dir')
+        blocked = FileReplStore(tmp_path / 'file')
+        unreadable = FileReplStore(tmp_path / 'dir')
         (tmp_path / 'dir' / 'c1.bin').mkdir(parents=True)
-        store = FileReplStore[None](tmp_path / 'states')
+        store = FileReplStore(tmp_path / 'states')
         await store.save(context('c1'), b'state')
 
         def no_links(source: Path, target: Path) -> None:
@@ -597,7 +597,7 @@ class TestFileReplStore:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Writes replace the file atomically, so an interrupted one leaves the previous state and no partial file."""
-        store = FileReplStore[None](tmp_path)
+        store = FileReplStore(tmp_path)
         await store.save(context('c1'), b'saved')
 
         def interrupted(source: str, target: Path) -> None:
@@ -615,7 +615,7 @@ class TestFileReplStore:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A save `CodeMode` abandoned to its thread may land after the delete; the delete still wins."""
-        store = FileReplStore[None](tmp_path)
+        store = FileReplStore(tmp_path)
         replace_file = os.replace
 
         def deleted_meanwhile(source: str, target: Path) -> None:
@@ -628,19 +628,32 @@ class TestFileReplStore:
         assert list(tmp_path.iterdir()) == []
 
     async def test_a_symlinked_directory_is_refused(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        """Monty does not authenticate a state, so a directory someone could swap is neither read nor written."""
+        """Monty does not authenticate a state, so nothing in a directory someone could swap is read or changed."""
         real = tmp_path / 'real'
         real.mkdir()
         (real / 'c1.bin').write_bytes(b'planted')
         (tmp_path / 'linked').symlink_to(real)
-        linked = FileReplStore[None](tmp_path / 'linked')
+        linked = FileReplStore(tmp_path / 'linked')
 
         with caplog.at_level(logging.WARNING):
             assert await linked.load(context('c1')) is None
             await linked.save(context('c2'), b'state')
+            await linked.save(context('c1'), None)
+            await linked.copy(source='c1', target='c2')
+            await linked.copy(source='c2', target='c1')
+            await linked.delete('c1')
 
-        assert caplog.text.count('is a symbolic link; refusing to use it') == 2
+        assert caplog.text.count('is a symbolic link; refusing to use it') == 6
         assert [path.name for path in real.iterdir()] == ['c1.bin']
+        assert (real / 'c1.bin').read_bytes() == b'planted'
+
+    async def test_copy_and_delete_in_a_missing_directory_do_nothing(self, tmp_path: Path) -> None:
+        store = FileReplStore(tmp_path / 'states')
+
+        await store.copy(source='c1', target='c2')
+        await store.delete('c1')
+
+        assert list(tmp_path.iterdir()) == []
 
     async def test_a_shared_directory_is_made_owner_only(self, tmp_path: Path) -> None:
         shared = tmp_path / 'shared'
@@ -648,7 +661,7 @@ class TestFileReplStore:
         shared.chmod(0o777)
         (shared / 'c1.bin').write_bytes(b'state')
         (shared / 'c1.bin').chmod(0o644)  # This user's file, which no one else can write: it still loads.
-        store = FileReplStore[None](shared)
+        store = FileReplStore(shared)
 
         assert await store.load(context('c1')) == b'state'
         assert shared.stat().st_mode & 0o777 == 0o700
@@ -670,7 +683,7 @@ class TestFileReplStore:
         else:
             (states / 'c1.bin').write_bytes(b'planted')
             (states / 'c1.bin').chmod(0o622)
-        store = FileReplStore[None](states)
+        store = FileReplStore(states)
 
         with caplog.at_level(logging.WARNING):
             assert await store.load(context('c1')) is None

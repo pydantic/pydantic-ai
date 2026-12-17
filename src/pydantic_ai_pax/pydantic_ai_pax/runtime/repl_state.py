@@ -18,7 +18,7 @@ from pydantic_ai_harness.code_mode import FileReplStore
 
 
 @dataclass(frozen=True, kw_only=True)
-class ReplStates(FileReplStore[object]):
+class ReplStates(FileReplStore):
     """REPL dumps in `directory`, one per conversation, for the conversation `session_id` names."""
 
     session_id: Callable[[], str | None]

@@ -320,7 +320,7 @@ Each agent run starts a fresh REPL. To keep it across a conversation's runs, pas
 
 [`FileReplStore`][pydantic_ai_harness.code_mode.FileReplStore] keeps each conversation's state in its own file in the directory you give it, so it also survives a restart of the process:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.code_mode import FileReplStore
@@ -330,7 +330,7 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(repl_store=repl_s
 ```
 
 - The file is named after the conversation ID, so only IDs made of lowercase letters, digits, `-` and `_` are kept, which includes the UUIDs Pydantic AI generates. A run under any other ID keeps its REPL to the run.
-- Monty does not authenticate a saved state, so the directory is refused, with a warning, when it is a symbolic link or another user owns it, and the run starts fresh. One that others can read or write is made owner-only. A state file itself loads only when it's a regular file this user owns and no one else can write, as the store's own saves leave it, since tightening a directory can't say who wrote a file already in it.
+- Monty does not authenticate a saved state, so the directory is refused, with a warning, when it is a symbolic link or another user owns it: nothing in it is read, written, copied or removed, and the run starts fresh. One that others can read or write is made owner-only. A state file itself loads only when it's a regular file this user owns and no one else can write, as the store's own saves leave it, since tightening a directory can't say who wrote a file already in it.
 - Each save replaces the file atomically, readable only by its owner. A state over `max_bytes` (32 MiB by default) isn't saved, and the conversation's previous state is removed.
 - Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one.
 - File errors are logged as warnings, not raised.
