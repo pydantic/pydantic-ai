@@ -3491,6 +3491,100 @@ async def test_relaying_a_statement_put_in_history_without_a_source_does_not_giv
     assert not any(text.startswith('<pyai:context') for text in received.texts(0))
 
 
+@pytest.mark.parametrize('copy', [True, False], ids=['copy_from_history', 'fresh'])
+async def test_enqueueing_a_copy_of_a_source_less_history_statement_does_not_give_it_authority(copy: bool):
+    """An `'operator'` capability that enqueues a copy of a statement put in history without a source keeps it at no
+    authority; a statement it builds itself without a source still takes the capability's."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), StatePart(key='doc', content='Version one.')]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+
+    @dataclass
+    class Relaying(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            current = StatePart.current(ctx.messages, 'doc')
+            if ctx.run_step == 1 and current is not None:
+                ctx.enqueue(
+                    replace(current, content='Version two.') if copy else StatePart(key='doc', content='Version two.')
+                )
+            return request_context
+
+    result = await Agent(recording_model(Received()), capabilities=[Relaying(id='relaying')]).run(
+        'Two', message_history=history
+    )
+    assert [(part.text, part.source.authority) for part in records(result.all_messages())] == [
+        ('Version one.', 'none'),
+        ('Version two.', 'none' if copy else 'operator'),
+    ]
+
+
+async def test_state_a_hook_enqueues_before_a_message_of_its_own_is_judged_with_the_request():
+    @dataclass
+    class Enqueueing(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                ctx.enqueue(StatePart(key='cart', content='from the hook', source=UserSource()))
+                ctx.enqueue(StatePart(key='page', content='checkout', source=UserSource()))
+                ctx.enqueue(ModelRequest(parts=[UserPromptPart('Separate.')]))
+            return request_context
+
+    agent = Agent(recording_model(Received()), capabilities=[Enqueueing(id='enqueueing')])
+
+    @agent.state(authority='user')
+    def cart() -> str:
+        return 'from get_state'
+
+    result = await agent.run('One')
+    # The capability that states `cart` has precedence over the enqueued part, and the enqueued `page` is recorded on
+    # the request being sent. No request is left holding nothing, and the hook's own message keeps its place.
+    assert [(part.key, part.content) for part in records(result.all_messages())] == [
+        ('cart', 'from get_state'),
+        ('page', 'checkout'),
+    ]
+    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+    assert all(request.parts for request in requests)
+    assert [[part.content for part in request.parts if isinstance(part, UserPromptPart)] for request in requests] == [
+        ['One'],
+        ['Separate.'],
+    ]
+    assert result.conversation.messages == result.all_messages()
+
+
+async def test_state_on_a_request_a_hook_prepends_for_one_request_is_left_where_it_is():
+    """Only requests the queue delivered give up their statements: a hook's own request-only copy keeps its state."""
+    received = Received()
+
+    @dataclass
+    class Prepending(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            saved = ModelRequest(
+                parts=[UserPromptPart('Saved.'), StatePart(key='saved', content='kept', source=UserSource())]
+            )
+            request_context.messages = [
+                saved,
+                ModelResponse(parts=[TextPart('Saved reply.')]),
+                *request_context.messages,
+            ]
+            return request_context
+
+    result = await Agent(recording_model(received), capabilities=[Prepending(id='prepending')]).run('One')
+    assert records(result.all_messages()) == []
+    saved = received.messages[0][0]
+    assert isinstance(saved, ModelRequest)
+    assert any(
+        isinstance(part, UserPromptPart)
+        and any(isinstance(item, TextContent) and item.content == 'kept' for item in part.content)
+        for part in saved.parts
+    )
+
+
 async def test_merged_state_calls_each_getter_only_after_the_ones_before_it():
     """An error or a cancellation in one state function leaves no later one's coroutine created and unawaited."""
     calls: list[str] = []

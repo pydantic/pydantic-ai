@@ -5591,13 +5591,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
         recording_targets = _history_recording_targets(ctx, messages)
         # Before the instruction changes, which are recorded from where each target's parts end now.
-        record_enqueued_state(
+        emptied = record_enqueued_state(
             messages,
             recording_targets,
             self._step_state[0],
             self._step_state_records,
             self._step_earlier_state_records,
+            _enqueue.run_queue(run_context).take_delivered(),
         )
+        # A request the queue delivered that held only state, now recorded on the targets, carries nothing else.
+        _drop_requests(ctx, messages, emptied)
         # A key whose latest statement the hooks dropped with its request is stated again, as after a compaction.
         restate_state_hooks_dropped(messages, recording_targets, self._step_state_dropped)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
@@ -8028,6 +8031,18 @@ def _resumed_instruction_parts(
     ) is not None:
         return prefix
     return [_messages.InstructionPart(content=instructions)]
+
+
+def _drop_requests(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    messages: list[_messages.ModelMessage],
+    requests: Sequence[_messages.ModelRequest],
+) -> None:
+    """Remove each of `requests` from `messages`, the run's history and its appended messages, by identity."""
+    for request in requests:
+        for kept in (messages, ctx.state.message_history):
+            kept[:] = [message for message in kept if message is not request]
+        ctx.state.appended_messages.replace(request, None)
 
 
 def _history_recording_targets(

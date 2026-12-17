@@ -496,6 +496,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._last_delivered_before_prompt: ModelRequestPart | None = None
         # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
         self._call_order: dict[str, tuple[int, int]] = {}
+        self._delivered_requests: list[ModelRequest] = []
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
@@ -637,6 +638,17 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             for pending in self:
                 pending.priority = 'asap'
+
+    def note_delivered(self, messages: Sequence[ModelMessage]) -> None:
+        """Remember the requests in `messages`, delivered as messages of their own, which `take_delivered` returns."""
+        with self._lock:
+            self._delivered_requests.extend(message for message in messages if isinstance(message, ModelRequest))
+
+    def take_delivered(self) -> list[ModelRequest]:
+        """The requests delivered as messages of their own since the last call, which this forgets."""
+        with self._lock:
+            delivered, self._delivered_requests = self._delivered_requests, []
+        return delivered
 
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]
@@ -924,6 +936,8 @@ def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestCon
     for enqueue_id, messages in appended:
         request_context.messages = [*request_context.messages, *messages]
         append_to_history(ctx, *messages)
+        # Their state is judged with the request being sent, though it's on its own request (`record_enqueued_state`).
+        queue.note_delivered(messages)
         events.append(EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=tuple(messages)))
     for event in events:
         ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]
