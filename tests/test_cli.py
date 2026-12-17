@@ -217,6 +217,7 @@ def test_intro_markup_model_name_prints_literally(
     capfd: CaptureFixture[str],
     mocker: MockerFixture,
     env: TestEnv,
+    tmp_path: Path,
     create_test_module: Callable[..., None],
 ):
     # A markup-shaped model name in the intro line prints literally, not `MarkupError`.
@@ -232,6 +233,21 @@ def test_intro_markup_model_name_prints_literally(
 
     assert cli(['--model', 'openai:gpt[/foo]', 'hello']) == 0
     assert 'with openai:gpt[/foo]' in capfd.readouterr().out.replace('\n', '')
+
+    # A markup-shaped agent path (a JSON spec file, so the path itself can carry the markup)
+    # prints literally in both intro branches that name it.
+    spec_dir = tmp_path / 'agent['
+    spec_dir.mkdir()
+    spec_path = spec_dir / 'bar].json'
+    spec_path.write_text('{"model": "test"}')
+
+    assert cli(['--agent', str(spec_path), '--model', 'openai:gpt[/foo]', 'hello']) == 0
+    out = capfd.readouterr().out.replace('\n', '')
+    assert 'agent[/bar].json' in out
+    assert 'openai:gpt[/foo]' in out
+
+    assert cli(['--agent', str(spec_path), 'hello']) == 0
+    assert 'agent[/bar].json' in capfd.readouterr().out.replace('\n', '')
 
 
 def test_agent_flag_non_agent(
@@ -811,7 +827,7 @@ async def test_run_chat_failed_turn_with_markup_error_text_prints_literally_and_
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise RuntimeError('boom [/red]markup[/red]')
+            raise RuntimeError('boom [/red]markup[/red]') from ValueError('cause [/dim]detail[/dim]')
         return ModelResponse(parts=[TextPart('recovered')])
 
     with create_pipe_input() as inp:
@@ -828,6 +844,7 @@ async def test_run_chat_failed_turn_with_markup_error_text_prints_literally_and_
 
     rendered = output.getvalue()
     assert 'boom [/red]markup[/red]' in rendered
+    assert 'Caused by: cause [/dim]detail[/dim]' in rendered
     assert 'recovered' in rendered
     assert attempts == snapshot(2)
 
