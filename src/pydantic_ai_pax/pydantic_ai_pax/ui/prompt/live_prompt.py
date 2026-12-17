@@ -1147,7 +1147,7 @@ class LivePrompt:
             room=room - (self._editing is not None),
             more=muted + '+{} more' + reset,
         )
-        # Only opt-in checkpoint delivery has two timings for a preview to tell apart.
+        # Only checkpoint delivery has two timings for a preview to tell apart.
         timing = ' (after turn)' if self.busy_delivery() == 'next-checkpoint' else ''
         queued = [
             muted

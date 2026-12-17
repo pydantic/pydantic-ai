@@ -1528,7 +1528,9 @@ class Session(Generic[DepsT, OutputT]):
         self._steering_ids: set[str] = set()
         self._delivered_steering = 0
         self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
+        """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
         self.steering_reported = False
+        """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
@@ -2445,7 +2447,11 @@ class Session(Generic[DepsT, OutputT]):
             await self._close_retired_models(all_of_them=True)
 
     def steering_status(self) -> str:
-        """Core delivery means inclusion in history, not an acknowledgement from the provider."""
+        """The footer divider's steering label: pending, not delivered after the turn, or delivered this turn.
+
+        Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
+        count stays after the turn ends, until the next prompt starts.
+        """
         if count := len(self._pending_steering) + len(self._steering_ids):
             return f'Steering at next checkpoint: {count}'
         if self.unread_steering and not self.running:

@@ -145,6 +145,7 @@ async def test_checkpoint_between_tool_and_request(retry: bool) -> None:
         sum(isinstance(p, UserPromptPart) and p.content == 'correction' for m in request for p in m.parts)
         for request in requests
     ] == ([0, 1, 1] if retry else [0, 1])
+    # Idle after the turn: the delivered count stays until the next prompt starts.
     assert session.steering_status() == 'Steering delivered: 1'
     assert session.unread_steering == []
     assert [
