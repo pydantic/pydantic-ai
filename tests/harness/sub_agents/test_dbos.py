@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, Tool
-from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import (
     DynamicCapability,
     PrefixTools,
@@ -32,7 +31,6 @@ from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
-from pydantic_ai_harness.sub_agents._toolset import PLAIN_DELEGATION_PATCH
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
@@ -344,13 +342,15 @@ async def test_plain_delegation_survives_recovery(dbos: DBOS) -> None:
 async def test_a_run_recorded_before_the_patch_keeps_its_plain_delegation_in_the_workflow(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A workflow recorded before plain delegations got a step of their own replays without that step."""
-    patched = RunDurability._patched  # pyright: ignore[reportPrivateUsage]
+    """A workflow recorded before plain delegations got a step of their own replays without that step.
 
-    async def old_run(self: RunDurability, patch_id: str) -> bool:
-        return False if patch_id == PLAIN_DELEGATION_PATCH else await patched(self, patch_id)
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never asked the patch.
+    """
 
-    monkeypatch.setattr(RunDurability, '_patched', old_run)
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
     calls: list[str] = []
     agent = Agent(
         delegate_each(('worker',), calls),
