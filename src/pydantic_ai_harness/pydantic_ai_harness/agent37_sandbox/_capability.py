@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
+import httpx2
 from pydantic import JsonValue
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -22,9 +22,6 @@ from pydantic_ai_harness._workspace_provider import (
 
 from ._api import Agent37API
 from ._backend import PROVIDER, Agent37SandboxBackend, CreateOptions
-
-if TYPE_CHECKING:
-    import httpx2
 
 
 @dataclass(kw_only=True)
@@ -52,13 +49,15 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
     """Application metadata stored with each new instance."""
 
     auto_sleep: bool = False
-    """Enable Agent37's idle sleep for newly created instances."""
+    """Enable [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep) on creation."""
 
     idle_timeout_seconds: int | None = None
-    """Idle time before sleep, from 300 to 259200 seconds. With auto-sleep enabled, `None` uses Agent37's default."""
+    """Idle time before sleep in seconds. With auto-sleep enabled, `None` uses the
+    [Agent37 default](https://www.agent37.com/docs/agents-api/instances/create#request-body)."""
 
     auto_delete_seconds: int | None = None
-    """Delete a new instance after it has been asleep or stopped for this long, from 3600 to 31536000 seconds."""
+    """Delay in seconds for [Agent37 auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete).
+    Applied on creation."""
 
     authority: Authority = 'operator'
     """Default [authority][pydantic_ai.messages.Authority] of files read from this workspace."""
@@ -119,7 +118,10 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
         )
 
     async def destroy(self, ref: WorkspaceRef) -> None:
-        """Delete an instance and end its billing. Return normally if it is already gone."""
+        """[Delete an Agent37 instance](https://www.agent37.com/docs/agents-api/instances/delete#what-deletion-does).
+
+        Return normally if the instance is already gone.
+        """
         check_provider(ref, PROVIDER)
         await Agent37API(self.api_key, self.http_client).destroy(ref.id)
 

@@ -87,7 +87,7 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
 
     Wrap the backend in [`Workspace`][pydantic_ai.workspaces.Workspace] for filesystem operations
     and relative path handling. The first operation prepares a fresh instance or attaches by
-    reference. The instance persists until explicitly deleted or removed by Agent37.
+    reference. When you're finished with the workspace, delete its instance with `Agent37Sandbox.destroy(ref)`.
     """
 
     def __init__(
@@ -133,7 +133,7 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
         return instance['status']
 
     async def working_dir(self) -> str:
-        """Return the canonical remote directory, waking an attached instance when needed."""
+        """Return the canonical remote directory, preparing the workspace on first use."""
         async with self._lock:
             if self._cwd is not None:
                 return self._cwd

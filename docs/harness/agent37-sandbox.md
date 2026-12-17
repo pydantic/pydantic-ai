@@ -17,7 +17,7 @@ Use an [Agent37](https://www.agent37.com/docs/) instance to keep project files a
 pip/uv-add "pydantic-ai-harness[coder,anthropic]"
 ```
 
-Set `AGENT37_API_KEY` to your Agent37 API key, or pass `api_key=` to the capability. Your Agent37 workspace must have funds to create instances. The example also uses the `coder` and `anthropic` extras and `ANTHROPIC_API_KEY`. Agent37 support itself requires no extra.
+Set `AGENT37_API_KEY` to your Agent37 API key, or pass `api_key=` when constructing the capability in Python. An agent spec reads the key from the environment. The base Harness package includes Agent37 support. The example also uses the `coder` and `anthropic` extras and `ANTHROPIC_API_KEY`. See [Agent37 API authentication](https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key).
 
 ## Run an agent
 
@@ -42,25 +42,25 @@ async def work_on_project() -> str:
 
 Use [`Shell`](shell.md) and [`FileSystem`](filesystem.md) for command and file tools without the full `Coder` capability. With `Coder`, repository context can access the workspace as the run starts. `Coder(repo_context=False)` skips that startup access.
 
-The first operation creates an `agent37-base` instance. Commands use the image's default user and home directory unless you set an absolute `working_dir`. A new instance creates that directory. An attached instance must already have it. `sandbox.backend()` also works before an agent run. Wrap it in [`Workspace`][pydantic_ai.workspaces.Workspace] to seed files.
+The first operation on a fresh workspace provisions an [`agent37-base` instance](https://www.agent37.com/docs/agents-api/templates#system-catalog). Check [Agent37's funding requirements](https://www.agent37.com/docs/agents-api/instances/create#funding-and-readiness) before starting the run. By default, commands start in the image user's home directory. Set an absolute `working_dir` to choose a different directory. Harness creates it on a fresh instance. For an existing instance, prepare the directory before attaching. `sandbox.backend()` also works before an agent run. Wrap it in [`Workspace`][pydantic_ai.workspaces.Workspace] to seed files.
 
 Store `result.workspace.ref` or continue from message history to reuse the instance. The ref contains the provider `agent37` and the instance ID. The attaching process needs credentials for the same Agent37 workspace. If Agent37 no longer has the instance, the run raises [`WorkspaceUnavailableError`][pydantic_ai.workspaces.WorkspaceUnavailableError].
 
 ## Instance lifecycle
 
-An instance persists and can accrue charges after the run. When you are done, `await sandbox.destroy(ref)` deletes it and ends its billing. Save any files you need before deletion. Agent37 keeps a recovery copy for seven days under its [privacy policy](https://www.agent37.com/privacy#data-retention).
+The instance stays available after the run. See [Agent37 usage metering](https://www.agent37.com/docs/agents-api/billing#per-minute-metering) for how charges accrue. Save any files you need, then call `await sandbox.destroy(ref)` when finished. See [what deletion does](https://www.agent37.com/docs/agents-api/instances/delete#what-deletion-does) and [Agent37's data retention policy](https://www.agent37.com/privacy#data-retention).
 
-To tag newly created instances, pass `metadata`. To sleep when idle, pass `auto_sleep=True` and optionally set `idle_timeout_seconds`. An exec request can wake a sleeping instance. A manually stopped instance needs an explicit start in Agent37. To delete an instance after it stays asleep or stopped for a period, set `auto_delete_seconds`. These options apply at creation.
+Set `metadata` to tag a new instance. Set `auto_sleep=True` and optionally `idle_timeout_seconds` for [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep). Set `auto_delete_seconds` for [Agent37 auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete). These options apply at creation. For existing instances, see [what wakes a sleeping instance](https://www.agent37.com/docs/agents-api/instance-auto-sleep#decide-what-wakes-an-instance) and [how to start a stopped instance](https://www.agent37.com/docs/agents-api/instances/start#behavior-and-errors).
 
 ## Command and file behavior
 
-Agent37 caps stdout and stderr at 512 KB each. Truncated results raise [`WorkspaceOutputLimitError`][pydantic_ai.workspaces.WorkspaceOutputLimitError]. Redirect large output to a file to read it in chunks. The base template's shell and utilities handle file operations, including binary transfers. An attached instance needs Python 3 and the standard Linux shell utilities. An optional caller-owned `http_client` handles requests to both Agent37 APIs.
+Harness raises [`WorkspaceOutputLimitError`][pydantic_ai.workspaces.WorkspaceOutputLimitError] when Agent37 reports [truncated output](https://www.agent37.com/docs/agents-api/exec#response). Redirect large output to a file to read it in chunks. Harness performs file operations, including binary transfers, through commands in the workspace. An attached instance needs Python 3, a writable `/tmp`, and standard Linux shell utilities. An optional caller-owned `http_client` handles requests to both [Agent37 API endpoints](https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key).
 
-When a command times out or its caller cancels, the backend asks the remote supervisor to stop the foreground process group. A failed stop or interrupted exec can leave a command running. Treat an interrupted command's outcome as unknown before running it again.
+When a command times out or its caller cancels, the backend asks the remote supervisor to stop the foreground process group. Check the command's outcome before resubmitting an interrupted exec. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
 
 ## Security model
 
-Commands run with the Agent37 instance user's permissions. The working directory chooses where commands start. Agent37 controls instance network access and isolation. Bind saved refs to the application user who owns them before reattaching. Use `authority` and `path_authority` to label workspace content by origin.
+Commands run with the Agent37 instance user's permissions. The working directory chooses where commands start. Bind saved refs to the application user who owns them before reattaching. Use `authority` and `path_authority` to label workspace content by origin. For network boundaries, see [what an Agent37 network policy covers](https://www.agent37.com/docs/agents-api/instance-network#what-a-policy-covers).
 
 ## Telemetry
 

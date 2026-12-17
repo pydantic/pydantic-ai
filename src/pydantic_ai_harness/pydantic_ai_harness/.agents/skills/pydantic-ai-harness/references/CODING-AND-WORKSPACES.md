@@ -407,14 +407,6 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 
 ## Sandbox workspaces
 
-Use [`Agent37Sandbox`](https://pydantic.dev/docs/ai/harness/agent37-sandbox/) with
-`AGENT37_API_KEY` or `api_key=`. It creates an `agent37-base` instance on first use.
-Save the ref to reattach and call `destroy(ref)` when finished. Set `metadata` at creation
-to label application-owned instances. Set `auto_sleep=True` to opt into idle sleep
-and `auto_delete_seconds` to expire a sleeping or stopped instance. Inspect timed-out
-commands before rerunning them because a failed stop can leave the command active.
-
-
 | | `ModalSandbox` | `E2BSandbox` | `RenderSandbox` | `SpritesSandbox` | `DaytonaSandbox` | `BoxdSandbox` | `BedrockAgentCoreSandbox` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Extra | `[modal]` | `[e2b]` | `[render]` | `[sprites]` | `[daytona]` | `[boxd]` | `[bedrock-agentcore]` |
@@ -556,6 +548,16 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
 - `SpritesSandbox(desktop=True)` gives the Sprite a 1280x800 screen for `ComputerUse()`, with a window manager, a
   panel and a terminal, whose programs the first use installs with `apt-get`. A cold wake closes the agent's windows. Within the same run, the display restarts on the next screenshot or action, and
   until then a program started from the shell can't open a window; a later run's first command starts it.
+
+### Agent37Sandbox
+
+Use [`Agent37Sandbox`](https://pydantic.dev/docs/ai/harness/agent37-sandbox/) with
+`AGENT37_API_KEY` or `api_key=`. It creates an `agent37-base` instance on first use.
+Save the ref to reattach and call `destroy(ref)` when finished. Set `metadata` at creation
+to label application-owned instances. See [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep)
+and [auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete)
+before setting `auto_sleep` or `auto_delete_seconds`. Inspect timed-out commands
+before rerunning them. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
 
 ### KubernetesSandbox
 
