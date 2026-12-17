@@ -645,11 +645,18 @@ non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`
 `backgrounded`, `run_id`) with a per-invocation `invocation` identity across concurrent runs and
 reused call IDs, `calls.background(call)` returns `True` only on the first accepted request, and
 `calls.cancel(call)` cancels a live foreground or backgrounded call (`False` for stale, foreign-handle,
-finished, or ineligible calls). Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
+finished, or ineligible calls). Omit `on_complete` (drain mode, `on_end='drain'`) to keep the run open until
+backgrounded calls finish. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
 the originating run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete`
 receives a `BackgroundCallCompletion` when it settles (including a failed `BackgroundToolResultPart`
 when cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any
-remaining detached calls.
+remaining detached calls. Detach mode is meant for tools that do not depend on run-scoped resources: a
+detached call's handler chain stays in the originating run's scopes, so a run-entered toolset (for example
+an `MCPToolset` session), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run` cleanup (such
+as `Shell(persist_cwd=True)` clearing the run cwd) can close resources or fail the call once the run ends.
+Such failures complete through `on_complete` with a failed `BackgroundToolResultPart` (`outcome='failed'` for
+tool-signalled failures, or `outcome='error'` with `Tool failed with <ExceptionType>.` for unhandled
+exceptions), and the detached call's `background_tools execute` span stays parented to the ended run span.
 
 Gotchas:
 

@@ -4,7 +4,7 @@ import asyncio
 import io
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 import anyio.lowlevel
 import pytest
@@ -1845,3 +1845,93 @@ async def test_flush_background_tools_retains_outcomes_when_persistence_fails(
         )
 
     await shell.close('exit')
+
+
+async def test_ctrl_b_detached_call_on_run_entered_toolset_delivers_failure_after_turn_ends(tmp_path: Path) -> None:
+    """When Ctrl+B detaches a tool on a run-entered toolset, turn-end teardown failure reaches `/tasks` and history."""
+
+    class _RunScopedToolset(FunctionToolset[None]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = asyncio.Event()
+
+        async def __aenter__(self) -> Self:
+            self.closed.clear()
+            return self
+
+        async def __aexit__(self, *args: object) -> bool | None:
+            self.closed.set()
+            return None
+
+    toolset = _RunScopedToolset()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @toolset.tool_plain
+    async def query_resource() -> str:
+        started.set()
+        await toolset.closed.wait()
+        await release.wait()
+        raise RuntimeError('session closed')
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _saw_bg_tool_result(messages, 'query_resource'):
+            yield 'saw-failure'
+            return
+        if any(
+            isinstance(part, ToolReturnPart) for msg in messages if isinstance(msg, ModelRequest) for part in msg.parts
+        ):
+            yield 'bg-started'
+            return
+        yield {0: DeltaToolCall(name='query_resource', json_args='{}', tool_call_id='c_scoped')}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(Capability[None](toolsets=[toolset]),),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+    cid = shell.session.summary.id
+
+    async with shell.process, agent:
+
+        async def promote() -> str:
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return shell.tasks.promote()
+
+        promoter = asyncio.create_task(promote())
+        out1 = await shell.run_turn(TurnStart(text='query'))
+        assert out1.outcome == 'completed', out1.error
+        assert (
+            await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT) == 'Moved `query_resource` to background.'
+        )
+        assert toolset.closed.is_set()
+        assert shell.tasks.waiting(cid) is False
+        release.set()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.tasks.waiting(cid):
+                await anyio.lowlevel.checkpoint()
+        [record] = shell.tasks.tool_records()
+        assert (record.status, record.outcome) == ('finished', 'error')
+
+        out2 = await shell.run_turn(TurnStart(text='', automated=True))
+        assert out2.outcome == 'completed', out2.error
+
+    await shell.close('exit')
+
+    [bg_part] = bg_result_parts(shell.session.messages)
+    assert bg_part.tool_call_id == 'c_scoped'
+    assert bg_part.outcome == 'failed'
+    assert bg_part.content == 'Tool failed with RuntimeError.'
+    assert shell.tasks.waiting(cid) is False

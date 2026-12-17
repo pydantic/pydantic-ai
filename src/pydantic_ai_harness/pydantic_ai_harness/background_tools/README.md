@@ -177,13 +177,23 @@ already-backgrounded, superseded, or ineligible calls (output tools, sequential 
 sessions, durable runs, and nested tool dispatches) return `False`. `calls.cancel(call)` cancels a live foreground
 or backgrounded call tracked by the handle and returns `True` when cancellation was requested.
 
-By default, backgrounded calls stay attached to the originating run (`on_end='drain'`): the same task transfers to
-`ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives once as a
-`BackgroundToolResultPart` before the run ends. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls
-from the originating run instead (`on_end='detach'`): the run can finish while the call keeps running, `on_complete`
-receives a `BackgroundCallCompletion` once it settles (including a failed `BackgroundToolResultPart` when cancelled),
-and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any detached calls still running when
-the owning session closes.
+By default, backgrounded calls stay attached to the originating run (`on_end='drain'`): the run stays open, the same
+task transfers to `ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives
+once as a `BackgroundToolResultPart` before the run ends. Pass `RunningCalls(on_complete=...)` to detach backgrounded
+calls from the originating run instead (`on_end='detach'`): the run can finish while the call keeps running,
+`on_complete` receives a `BackgroundCallCompletion` once it settles (including a failed `BackgroundToolResultPart` when
+cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any detached calls still
+running when the owning session closes.
+
+Detach mode is meant for tools that do not depend on run-scoped resources. Because a detached call's handler chain
+still runs inside the originating run's scopes, a toolset the run entered (for example an MCP session such as
+`MCPToolset`), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run` cleanup (such as
+[`Shell`](https://pydantic.dev/docs/ai/harness/shell/) with `persist_cwd=True` clearing the run cwd) can close resources or make the call fail after the turn ends. When
+that happens, the call settles through `on_complete` with a failed `BackgroundToolResultPart` -- `outcome='failed'` for
+tool-signalled failures (`ModelRetry`, `ToolFailed`), or `outcome='error'` with `Tool failed with <ExceptionType>.`
+for unhandled exceptions -- and its `background_tools execute` span remains parented to the originating run's span even
+after that span has ended. Use `RunningCalls()` without `on_complete` (drain mode) when backgrounded calls need
+run-scoped resources to stay open.
 
 ## What happens during a run
 
@@ -277,7 +287,8 @@ Pydantic AI's `execute_tool {tool_name}` span for a background call ends when th
 returned. `BackgroundTools` records the tool's actual work as a `background_tools execute {tool_name}`
 span. It goes under the run's span, as the work outlives the call's span, and links to the call's
 `execute_tool` span; `gen_ai.tool.call.id` also matches the two. Spans the tool opens are children
-of the new span.
+of the new span. For a call detached through `RunningCalls(on_complete=...)`, this span stays
+parented to the originating run's span even after that run's span has ended.
 
 | Attribute | Value |
 | --- | --- |

@@ -26,6 +26,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     CallToolsNode,
     CancellationToken,
+    FunctionToolset,
     RequestUsage,
     RunCancelled,
     ToolAnnotations,
@@ -4978,3 +4979,76 @@ class TestRunningCalls:
         assert all(part.tool_call_id == 'shared' for part in delivered)
         assert {str(part.content) for part in delivered} == {'val-default', 'val-named', 'val-anon', 'val-ctrl-b'}
         assert live_calls == 0
+
+    async def test_detached_call_fails_cleanly_when_run_entered_toolset_exits(self) -> None:
+        """A detached call whose run-entered toolset exits with the run settles via `on_complete` as `'error'`."""
+
+        class _RunScopedToolset(FunctionToolset[object]):
+            def __init__(self) -> None:
+                super().__init__()
+                self.entered = 0
+                self.exited = 0
+                self.closed = asyncio.Event()
+
+            async def __aenter__(self) -> _RunScopedToolset:
+                self.entered += 1
+                self.closed.clear()
+                return self
+
+            async def __aexit__(self, *args: object) -> bool | None:
+                self.exited += 1
+                self.closed.set()
+                return None
+
+        toolset = _RunScopedToolset()
+        started = asyncio.Event()
+
+        @toolset.tool_plain
+        async def query_resource() -> str:
+            started.set()
+            await toolset.closed.wait()
+            raise RuntimeError('run-scoped resource closed')
+
+        completions: list[BackgroundCallCompletion] = []
+        done = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            done.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        agent = Agent(
+            _model_calling('query_resource', tool_call_id='c_scoped'),
+            toolsets=[toolset],
+            capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
+        )
+
+        with no_leaked_tasks():
+            # Run without an outer `async with agent:` so the run itself enters and exits `toolset`.
+            run_task = asyncio.create_task(agent.run('go', conversation_id='c-scoped'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live()
+            assert calls.background(snap) is True
+
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'waiting'
+            assert toolset.entered == 1
+            assert toolset.exited == 1
+            assert toolset.closed.is_set()
+
+            await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert calls.live() == ()
+            await calls.aclose()
+
+        assert len(completions) == 1
+        completion = completions[0]
+        assert completion.call_id == 'c_scoped'
+        assert completion.tool_name == 'query_resource'
+        assert completion.conversation_id == 'c-scoped'
+        assert completion.invocation is snap.invocation
+        assert completion.outcome == 'error'
+        assert completion.part is not None
+        assert completion.part.outcome == 'failed'
+        assert completion.part.tool_name == 'query_resource'
+        assert completion.part.tool_call_id == 'c_scoped'
+        assert completion.part.content == 'Tool failed with RuntimeError.'

@@ -3464,7 +3464,12 @@ you cancel waits for your next prompt.
   that call directly; when multiple eligible tasks or tool calls are running,
   Ctrl+B opens a picker to move one or all of them. The foreground-tool hint
   appears once a call has been visible for 1.5 seconds so fast calls do not
-  flicker the panel (Ctrl+B itself works immediately). In tmux, send Ctrl+B
+  flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  tool call is detached when the turn finishes, tools that rely on run-scoped
+  resources (such as an MCP session entered only for that turn, a per-run
+  toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn
+  ends and report that failure in the follow-up result; detached calls also stay
+  parented to the ended turn's trace span. In tmux, send Ctrl+B
   through to the application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running

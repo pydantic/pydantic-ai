@@ -500,7 +500,14 @@ class RunningCall:
 
 @dataclass(frozen=True, kw_only=True)
 class BackgroundCallCompletion:
-    """Outcome of a tool call detached through `RunningCalls(on_complete=...)`."""
+    """Outcome of a tool call detached through `RunningCalls(on_complete=...)`.
+
+    `outcome` is `'ok'` on a normal return, `'failed'` on a tool-signalled failure (such as
+    `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and `'error'` on an unhandled
+    exception (including failures raised after the originating run ends when a run-scoped toolset
+    or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a failed
+    `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
+    """
 
     call_id: str
     tool_name: str
@@ -603,12 +610,22 @@ class RunningCalls:
     call gets a distinct `invocation` identity so concurrent runs and repeated call IDs within one
     run stay isolated.
 
-    By default, backgrounded calls stay owned by the run (`on_end='drain'`) and deliver their result
-    before the run ends. Pass `on_complete=...` to detach backgrounded calls from the originating run
-    instead (`on_end='detach'`): the run can finish while the call keeps running, and `on_complete`
-    receives a `BackgroundCallCompletion` once the call settles (including a failed
-    `BackgroundToolResultPart` when cancelled). Call `await calls.aclose()` when the owning session
-    closes to cancel and drain any detached calls still running.
+    By default, backgrounded calls stay owned by the run (`on_end='drain'`) and keep the run open
+    until they finish and deliver their result. Pass `on_complete=...` to detach backgrounded calls
+    from the originating run instead (`on_end='detach'`): the run can finish while the call keeps
+    running, and `on_complete` receives a `BackgroundCallCompletion` once the call settles
+    (including a failed `BackgroundToolResultPart` when cancelled). Call `await calls.aclose()` when
+    the owning session closes to cancel and drain any detached calls still running.
+
+    A detached call's handler chain still executes inside the originating run's scopes, so a toolset
+    the run entered (for example an `MCPToolset` session), a toolset `for_run` copy's `__aexit__`,
+    or a capability's `wrap_run` cleanup (such as `Shell(persist_cwd=True)` clearing the run cwd)
+    can end or fail the call once the run finishes. Such a failure is delivered through `on_complete`
+    with a failed `BackgroundToolResultPart` (`outcome='failed'` for tool-signalled failures, or
+    `outcome='error'` with `Tool failed with <ExceptionType>.` for unhandled exceptions), and the
+    detached call's `background_tools execute` span remains parented to the originating run's span
+    even after that span has ended. Detach mode is meant for tools that do not depend on run-scoped
+    resources; omit `on_complete` (drain mode) when backgrounded calls need the run to stay open.
 
     Not thread-safe: `live()`, `background()`, `cancel()`, and `aclose()` must be called from the
     event loop thread running the agent.
