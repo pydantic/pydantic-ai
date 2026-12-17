@@ -1067,13 +1067,26 @@ async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lower
     assert recorded_before.asked == [WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH]
 
 
+async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_that_relayed_then_too(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A wrapper at operator authority relayed the wrapped tree's lowered instructions then too, so it states the same."""
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received, messages = await _run_with(WrapperCapability[None](_children_with_instructions()))
+
+    assert recorded_before.asked == []
+    assert received.instructions == ['Be brief.\n\nFirst note.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(messages)] == [
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none')
+    ]
+
+
 @pytest.mark.parametrize(
     'capability',
     [
         pytest.param(
             lambda: WrapperCapability[None](_children_with_instructions()).with_authority('user'), id='lowered_wrapper'
         ),
-        pytest.param(lambda: WrapperCapability[None](_children_with_instructions()), id='unlowered_wrapper'),
         # The two lowerings can't be told apart afterwards, so this shape takes the new path even for an old recording.
         pytest.param(
             lambda: WrapperCapability[None](_children_with_instructions().with_authority('user')).with_authority(
@@ -1083,15 +1096,23 @@ async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lower
         ),
     ],
 )
-async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_that_relayed_then_too(
+async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_lowered_by_its_own_with_authority(
     capability: Callable[[], AbstractCapability[None]], monkeypatch: pytest.MonkeyPatch
 ):
-    """A wrapper whose own `with_authority` lowered the tree, or one at operator authority, stated the same then."""
+    """A wrapper whose own `with_authority` lowered the tree states each lowered child, even for an old recording.
+
+    Before, it stated only its own block, or nothing over a lowered container, and left out the separately lowered
+    child. The patch isn't asked, so a run recorded then states what a new run does.
+    """
     recorded_before = _RecordedBeforeTheRelay(monkeypatch)
-    _, messages = await _run_with(capability())
+    received, messages = await _run_with(capability())
 
     assert recorded_before.asked == []
-    assert statements(messages) != []
+    assert received.instructions == ['Be brief.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(messages)] == [
+        (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
+    ]
 
 
 async def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_the_prefix():

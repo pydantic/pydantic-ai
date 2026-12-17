@@ -8,10 +8,7 @@ from weakref import WeakKeyDictionary
 from dbos import DBOS
 from dbos._error import DBOSPatchNondeterminismError
 
-from pydantic_ai.durable_exec._base import (
-    CHILD_WORKFLOW_USAGE_PATCH,
-    REFUSE_OUTPUT_WHILE_PENDING_PATCH,
-)
+from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH, REFUSE_OUTPUT_WHILE_PENDING_PATCH
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset

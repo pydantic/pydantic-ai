@@ -1418,7 +1418,7 @@ async def test_durability_wrapper_relays_lowered_instructions_only_in_patched_hi
     """A history recorded before a wrapper relayed a wrapped container's lowered blocks replays without them.
 
     Relaying them asks the MCP server for its instructions in an activity, which that history doesn't have. A new run
-    relays them, and its history replays too.
+    relays them, and its history replays too. Not a VCR test: a FunctionModel isolates Temporal markers and activities.
     """
     if not record_patched:
         patched = workflow.patched
