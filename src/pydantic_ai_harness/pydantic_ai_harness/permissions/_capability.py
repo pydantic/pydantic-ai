@@ -603,14 +603,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
     ) -> _Asked | None:
-        # `protected_paths` and `protected_commands` don't reach a tool call's subject.
-        if (
-            subject is None
-            or subject[0] == 'tool'
-            or (matched := await self._protects(ctx, subject, posix=posix)) is None
-        ):
+        if subject is None:
             return None
-        action, text = cast("tuple[Literal['command', 'write'], str]", subject)
+        action, text = subject
+        # `protected_paths` and `protected_commands` don't reach a tool call's subject.
+        if action == 'tool' or (matched := await self._protects(ctx, subject, posix=posix)) is None:
+            return None
         return _Asked(
             action=action,
             subject=text,

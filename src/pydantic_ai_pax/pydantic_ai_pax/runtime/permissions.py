@@ -483,14 +483,29 @@ def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart, denials: _De
     denied command. Any other call, such as a tool that is not read-only, counts only with the same arguments, so a
     retry of the denied call goes back to the user instead of to the reviewer.
     """
-    args = call.args_as_dict()
+    args = _as_model_sent(ctx, call.tool_name, call.args_as_dict())
     command = _command(ctx, call.tool_name, args)
     if (ctx.conversation_id, call.tool_name, _denial_key(command, args)) in denials.remembered:
         return True
     return any(
-        name == call.tool_name and (_command(ctx, name, earlier) == command if command is not None else earlier == args)
+        name == call.tool_name
+        and (
+            _command(ctx, name, earlier) == command
+            if command is not None
+            else _as_model_sent(ctx, name, earlier) == args
+        )
         for name, earlier in denials.read(ctx.messages) + _denied_in_running_cell(ctx)
     )
+
+
+_UNSET = object()
+
+
+def _as_model_sent(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """`args` without the parameters a model may leave out at their defaults, so a call compares the same either way."""
+    tool_def = ctx.tool_manager.get_tool_def(tool_name) if ctx.tool_manager is not None else None
+    properties: dict[str, Any] = tool_def.parameters_json_schema.get('properties', {}) if tool_def is not None else {}
+    return {key: value for key, value in args.items() if properties.get(key, {}).get('default', _UNSET) != value}
 
 
 def _command(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> str | None:
@@ -782,7 +797,8 @@ def _remember_denial(ctx: RunContext[AgentDepsT], held: PermissionRequest) -> No
     """Remember a denied command or tool call as soon as the user denies it, before compaction can drop its return."""
     if held.action == 'write' or ctx.conversation_id is None:
         return
-    key = _denial_key(held.subject if held.action == 'command' else None, held.call.args_as_dict())
+    args = _as_model_sent(ctx, held.call.tool_name, held.call.args_as_dict())
+    key = _denial_key(held.subject if held.action == 'command' else None, args)
     for session in capabilities_of_type(ctx.capabilities.values(), _SessionPermissions):
         session.denials.remembered.add((ctx.conversation_id, held.call.tool_name, key))
 
@@ -959,7 +975,12 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
     if not isinstance(request, _ToolCallRequest) and not request.person_only:
         options.append(
-            QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
+            QuestionOption(
+                label=APPROVE_SESSION,
+                description='Run it with these arguments without asking again.'
+                if request.action == 'tool'
+                else f'Run it on this {noun} without asking again.',
+            )
         )
     options.append(
         QuestionOption(label=DENY, description='Do not run it. Type a reason instead to send it to the model.')

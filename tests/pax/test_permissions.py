@@ -980,7 +980,7 @@ async def test_auto_remembers_a_denied_tool_call_across_compaction(target: str, 
         events.append('ask')
         return PermissionDecision(approved=False)
 
-    def publish(target: str) -> str:
+    def publish(target: str, dry_run: bool = False) -> str:
         events.append('run')
         return 'published'
 
@@ -1585,7 +1585,7 @@ async def test_a_denied_tool_call_asks_again_without_a_review(target: str, asks:
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=[ToolCallPart('mutate', {'target': target})])
 
-    def mutate(target: str) -> str:
+    def mutate(target: str, force: bool = False) -> str:
         ran.append(target)
         return f'mutated {target}'
 
@@ -1603,7 +1603,7 @@ async def test_a_denied_tool_call_asks_again_without_a_review(target: str, asks:
     )
 
     assert ran == [target]
-    assert [held.subject for held in asked] == ([f'mutate({{"target": "{target}"}})'] if asks else [])
+    assert [held.subject for held in asked] == ([f'mutate({{"force": false, "target": "{target}"}})'] if asks else [])
     assert bool(reviewed) is not asks
 
 

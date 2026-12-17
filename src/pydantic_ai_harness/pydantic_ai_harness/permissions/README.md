@@ -125,7 +125,7 @@ await adapter.run_stream(deferred_tool_results=results)
 
 ## Reviewing what `'auto'` lets through
 
-`review` is an async function that decides, in `'auto'`, the calls no rule allows: the commands no `ask_commands` pattern matches, which otherwise run, and the tools annotated `ToolAnnotations(read_only=False)`, which otherwise ask the person. IPython cells aren't reviewed. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](approval-reviewer.md):
+`review` is an async function that decides, in `'auto'`, the calls no rule allows: the commands no `ask_commands` pattern matches, which otherwise run, and the tools annotated `ToolAnnotations(read_only=False)`, which otherwise ask the person. IPython cells aren't reviewed. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](https://pydantic.dev/docs/ai/harness/approval-reviewer/):
 
 ```python
 from pydantic_ai import Agent, RunContext
