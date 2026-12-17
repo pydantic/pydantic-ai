@@ -162,7 +162,7 @@ _CLOUD_METADATA_IPV6: frozenset[ipaddress.IPv6Address] = frozenset(
 
 _MAX_REDIRECTS = 10
 _DEFAULT_TIMEOUT = 30  # seconds
-_DEFAULT_TOTAL_TIMEOUT = 300  # seconds
+DEFAULT_TOTAL_TIMEOUT = 300  # seconds
 DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 """Default maximum response body size of a download, also the per-file limit for file URLs."""
 _SENSITIVE_HEADERS = frozenset(('authorization', 'cookie', 'proxy-authorization'))
@@ -787,7 +787,7 @@ async def safe_download(
     allow_local: bool = False,
     max_redirects: int = _MAX_REDIRECTS,
     timeout: int = _DEFAULT_TIMEOUT,
-    total_timeout: float | None = _DEFAULT_TOTAL_TIMEOUT,
+    total_timeout: float | None = DEFAULT_TOTAL_TIMEOUT,
     headers: dict[str, str] | None = None,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
@@ -879,6 +879,7 @@ async def safe_download(
         raise ValueError('total_timeout must be non-negative')
 
     deadline_request: list[httpx2.Request | None] = [None]
+    started_at = anyio.current_time()
     try:
         with ExitStack() as stack:
             if total_timeout is not None:
@@ -897,7 +898,9 @@ async def safe_download(
                 deadline_request=deadline_request,
             )
     except TimeoutError:
-        if total_timeout is None:
+        # Only the deadline's own scope expiry becomes a total timeout; a `TimeoutError` from
+        # inside the download before the deadline passes keeps its own type.
+        if total_timeout is None or anyio.current_time() - started_at < total_timeout:
             raise
         raise _compatible_request_error(
             httpx2.TimeoutException(

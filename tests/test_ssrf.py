@@ -31,9 +31,9 @@ except ImportError:  # pragma: no cover
 from pydantic_ai import _ssrf, models
 from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
-    _DEFAULT_TOTAL_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
     DEFAULT_MAX_DOWNLOAD_BYTES,
+    DEFAULT_TOTAL_TIMEOUT,
     DownloadTooLargeError,
     OutgoingRequest,
     PerRequestHeadersFunc,
@@ -2041,8 +2041,8 @@ class TestSafeDownload:
         mock_ssrf_client.assert_called_once_with(timeout=httpx2.Timeout(_DEFAULT_TIMEOUT, connect=5))
 
     def test_default_total_timeout(self) -> None:
-        assert _DEFAULT_TOTAL_TIMEOUT == 300
-        assert inspect.signature(safe_download).parameters['total_timeout'].default is _DEFAULT_TOTAL_TIMEOUT
+        assert DEFAULT_TOTAL_TIMEOUT == 300
+        assert inspect.signature(safe_download).parameters['total_timeout'].default is DEFAULT_TOTAL_TIMEOUT
 
     async def test_negative_total_timeout_rejected(self) -> None:
         with pytest.raises(ValueError, match='total_timeout must be non-negative'):

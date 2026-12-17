@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic_ai._ssrf import DEFAULT_TOTAL_TIMEOUT
 from pydantic_ai._warnings import suppress_provider_field_warnings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool
@@ -76,7 +77,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         max_uses: int | None = None,
         enable_citations: bool | None = None,
         max_content_tokens: int | None = None,
-        total_timeout: float | None = 300,
+        total_timeout: float | None = DEFAULT_TOTAL_TIMEOUT,
         id: str | None = 'web_fetch',
         defer_loading: bool = False,
         description: str | None = None,

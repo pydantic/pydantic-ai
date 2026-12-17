@@ -761,6 +761,13 @@ class TestWebFetchDomainFiltersBesideLocal:
 
         assert safe_download.call_args.kwargs['total_timeout'] == 12
 
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=response
+        ) as safe_download:
+            await Agent(model, capabilities=[WebFetch(native=False, local=True)]).run('fetch')
+
+        assert safe_download.call_args.kwargs['total_timeout'] == 300
+
     def test_raises_without_web_fetch_group(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, 'pydantic_ai.common_tools.web_fetch', None)
         with pytest.raises(UserError, match='requires `local=True`'):

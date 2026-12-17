@@ -20,7 +20,7 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
-from pydantic_ai._ssrf import _DEFAULT_TOTAL_TIMEOUT, OutgoingRequest, PerRequestHeadersFunc, safe_download  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._ssrf import DEFAULT_TOTAL_TIMEOUT, OutgoingRequest, PerRequestHeadersFunc, safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
@@ -118,7 +118,7 @@ class WebFetchLocalTool:
     timeout: int
     """Timeout in seconds for each connect, read and write, not for the whole fetch."""
 
-    total_timeout: float | None = field(default=_DEFAULT_TOTAL_TIMEOUT)
+    total_timeout: float | None = field(default=DEFAULT_TOTAL_TIMEOUT)
     """Timeout in seconds for the whole fetch, every redirect hop and the body read included. None for no total limit."""
 
     max_download_bytes: int | None = field(default=_MAX_DOWNLOAD_BYTES)
@@ -825,7 +825,7 @@ def web_fetch_tool(
     max_content_length: int | None = 50_000,
     allow_local_urls: bool = False,
     timeout: int = 30,
-    total_timeout: float | None = _DEFAULT_TOTAL_TIMEOUT,
+    total_timeout: float | None = DEFAULT_TOTAL_TIMEOUT,
     max_download_bytes: int | None = _MAX_DOWNLOAD_BYTES,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
