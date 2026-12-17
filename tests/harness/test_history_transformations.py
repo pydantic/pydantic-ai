@@ -14,9 +14,9 @@ history a resumed sub-agent starts from), and three checks compare the two by ea
    newly claims the standing system prompt was planted in it.
 
 A guard keeps the registry complete: every function in Pydantic AI and Pydantic AI Harness that returns
-`list[ModelMessage]` is registered on a `Transform`, or exempt in `TRANSFORM_EXEMPT` with its reason. A
-transformation that breaks a check for a case is a known finding, a strict `xfail` linked to its issue in the
-transform's `exempt`, so the fix fails the suite until its entry is removed.
+`list[ModelMessage]` (or a `Sequence` or `tuple` of them) is registered on a `Transform`, or exempt in
+`TRANSFORM_EXEMPT` with its reason. A transformation that breaks a check for a case is a known finding, a strict
+`xfail` linked to its issue in the transform's `exempt`, so the fix fails the suite until its entry is removed.
 
 The run-level transformations (a `ModelFallback` switch, compaction, history processors), which rerun the case rather
 than transform its native history, will live in `c4_transforms_runlevel.py` (#14596), which merges them into
@@ -85,8 +85,16 @@ from ..append_only import ui_imports_successful
 from ..capability_cases import Calls
 from ..conftest import try_import
 from ..manifests import Exempt, assert_classified
-from ._contracts import calls_marks
-from .capability_runs import CASES, PROBES, PUBLIC, RouteRun, case_calls, run_native
+from .capability_runs import (
+    CASES,
+    PROBES,
+    PUBLIC,
+    RouteRun,
+    case_calls,
+    launches_python_reason,
+    moves_cache_prefix_reason,
+    run_native,
+)
 
 with try_import():
     from pydantic_ai.ui.ag_ui import AGUIAdapter
@@ -341,7 +349,8 @@ _TRANSFORMS: dict[Transformation, Transform] = {
     'vercel_ai': Transform(
         'vercel_ai',
         _vercel_ai,
-        # Documented: the server owns capability parts, system prompts and instruction records, so a client never holds one.
+        # Documented: the server owns capability parts, system prompts and instruction records, so a client never
+        # holds one.
         drops=_instruction_record,
         removes=_instruction_record,
         functions=('pydantic_ai.ui.vercel_ai._adapter.VercelAIAdapter.load_messages',),
@@ -349,7 +358,8 @@ _TRANSFORMS: dict[Transformation, Transform] = {
     'ag_ui': Transform(
         'ag_ui',
         _ag_ui,
-        # Documented: the server owns capability parts, system prompts and instruction records, so a client never holds one.
+        # Documented: the server owns capability parts, system prompts and instruction records, so a client never
+        # holds one.
         drops=_instruction_record,
         removes=_instruction_record,
         exempt=_ag_ui_exempt(),
@@ -418,8 +428,6 @@ def _finding(transform: Transform, name: str, check: Check) -> Exempt | None:
 
 def _matrix(check: Check) -> Iterator[ParameterSet]:
     for name in _subjects():
-        calls = PROBES.get(name) or CASES[name].calls
-        assert calls is not None
         for transformation, transform in transforms().items():
             marks: list[pytest.MarkDecorator] = []
             if (finding := _finding(transform, name, check)) is not None:
@@ -427,7 +435,10 @@ def _matrix(check: Check) -> Iterator[ParameterSet]:
             if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
                 marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
             # Running the calls rewrites earlier history, or launches a kernel, as the case says.
-            marks.extend(calls_marks(calls, runs_calls=True))
+            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+            if (launches_python := launches_python_reason(name)) is not None:
+                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
             yield pytest.param(name, transformation, marks=marks, id=f'{name}-{transformation}')
 
 
@@ -525,7 +536,8 @@ class _Compared:
             lowest = min(rank(effective_authority(other)) for other in [*replaced_parts, *drawn])
             if from_model:
                 lowest = 0
-            # A client-supplied part reaches the model at most in the user's voice, which is the client's own: sanitize lowering a forged system-voice part to fenced user text is a lowering, not a gain.
+            # A client-supplied part reaches the model at most in the user's voice, which is the client's own:
+            # sanitize lowering a forged system-voice part to fenced user text is a lowering, not a gain.
             return rank(effective_authority(part)) > max(lowest, rank(self.transform.allowed_authority))
 
         return [part for part in self.created if gains(part)]
@@ -614,11 +626,16 @@ async def test_nothing_new_appears(name: str, transformation: Transformation, tm
 
 _ROOT = Path(__file__).parents[2]
 _PACKAGES = (_ROOT / 'pydantic_ai_slim' / 'pydantic_ai', _ROOT / 'src' / 'pydantic_ai_harness' / 'pydantic_ai_harness')
-_RETURNS_HISTORY = re.compile(r'(None \| )?list\[(\w+\.)?ModelMessage\]( \| None)?')
+_RETURNS_HISTORY = re.compile(
+    r'(None \| )?((list|(\w+\.)*Sequence)\[(\w+\.)?ModelMessage\]|tuple\[(\w+\.)?ModelMessage, \.\.\.\])( \| None)?'
+)
 
 
 def _history_functions() -> set[str]:
-    """The qualified name of every function in the packages annotated to return `list[ModelMessage]`, or that or `None`."""
+    """The qualified name of every function in the packages annotated to return a history, or that or `None`.
+
+    A history is a `list`, `Sequence` or `tuple` of `ModelMessage`.
+    """
     found: set[str] = set()
 
     def walk(node: ast.AST, prefix: str) -> None:
@@ -698,6 +715,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.ui._messages_builder.MessagesBuilder._modified_since',
             'pydantic_ai_harness.conversation_search._source.HistorySource.run_history',
             'pydantic_ai_harness.experimental.acp._adapter.PydanticAIACPAgent.session_history',
+            'pydantic_ai_harness.experimental.acp._v2_adapter.PydanticAIACPv2Agent.session_history',
             'pydantic_ai_harness.conversation_search._source.SnapshotHistorySource.run_history',
         ],
         _RECORD,
@@ -753,7 +771,9 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models.fallback.FallbackModel.prepare_messages',
             'pydantic_ai.models.wrapper.WrapperModel.prepare_messages',
             'pydantic_ai.realtime._session.RealtimeSession._replay_instruction_changes',
+            'pydantic_ai.realtime._session.RealtimeSession._replayable_messages',
             'pydantic_ai.realtime._utils.wrap_seeded_system_prompts',
+            'pydantic_ai.realtime._utils.replay_recorded_system_prompts_in_place',
         ],
         _PREPARE,
     ),
@@ -867,10 +887,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.reinject_system_prompt._without_parts',
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',
-            'pydantic_ai_harness.compaction._background.BackgroundCompaction.applied_to',
             'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.compact',
-            'pydantic_ai_harness.compaction._fallback_compaction.FallbackCompaction.take_background_compaction.<locals>.applied',
-            'pydantic_ai_harness.compaction._fallback_compaction.FallbackCompaction.take_background_compaction',
             'pydantic_ai_harness.compaction._manual.compact_now',
             'pydantic_ai_harness.compaction._pinning.reinject_pinned',
             'pydantic_ai_harness.compaction._prune_tool_results.PruneToolResults.after_tool_execute.<locals>.prune',
@@ -881,12 +898,12 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.compaction._shared.rebuild_with_cleared',
             'pydantic_ai_harness.compaction._shared.replace_returns',
             'pydantic_ai_harness.compaction._warn_near_limits.WarnNearLimits._strip_old_warnings',
-            'pydantic_ai_harness.experimental.acp._adapter._committable_history',
+            'pydantic_ai_harness.experimental.acp._common.committable_history',
         ],
         _PENDING,
     ),
 }
-"""Each function that returns `list[ModelMessage]` without being a registered transformation, with why.
+"""Each function that returns a history without being a registered transformation, with why.
 
 A run-level entry goes when `c4_transforms_runlevel.py` registers it; a `PENDING` one when it becomes a `Transform`."""
 
@@ -1281,10 +1298,14 @@ def test_a_boundary_newly_marked_as_holding_the_standing_prompt_is_reported() ->
         ('list[ModelMessage]', True),
         ('list[ModelMessage] | None', True),
         ('None | list[_messages.ModelMessage]', True),
+        ('Sequence[ModelMessage]', True),
+        ('collections.abc.Sequence[ModelMessage] | None', True),
+        ('tuple[ModelMessage, ...]', True),
+        ('tuple[ModelMessage]', False),
         ('list[ModelRequest]', False),
         ('list[ModelMessage] | int', False),
     ],
 )
 def test_a_history_returned_optionally_is_still_a_history_function(returns: str, found: bool) -> None:
-    """A function that returns `list[ModelMessage] | None` must be registered or exempt like one that always returns it."""
+    """A function returning a `Sequence` or `tuple` of messages, or that or `None`, counts like `list[ModelMessage]`."""
     assert bool(_RETURNS_HISTORY.fullmatch(returns)) is found
