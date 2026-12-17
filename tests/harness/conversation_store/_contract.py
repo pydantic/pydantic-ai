@@ -24,6 +24,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.conversation_store import (
@@ -391,7 +392,10 @@ class ConversationStoreContract:
 
     async def test_returning_to_a_left_paused_branch_waits_on_its_calls_again(self, backend: Backend) -> None:
         store = backend.store
-        requests = DeferredToolRequests(metadata={'call': {'reason': 'approval'}})
+        requests = DeferredToolRequests(
+            approvals=[ToolCallPart('delete_file', {'path': 'x'}, tool_call_id='call')],
+            metadata={'call': {'reason': 'approval'}},
+        )
         paused = Conversation(messages=[_prompt('first'), _prompt('paused')], deferred_tool_requests=requests)
         tip = (await store.save(paused))[-1].id
         current = await store.branch(paused.conversation_id, at=1, expected_revision=paused.revision)
