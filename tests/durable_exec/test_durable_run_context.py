@@ -43,7 +43,7 @@ from typing_extensions import TypeAliasType, TypedDict
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._capability_state import CapabilityStateWrite
 from pydantic_ai._enqueue import recording_unit_side_effects
-from pydantic_ai._function_schema import _secret_bytes_mode  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._function_schema import _secret_bytes_mode, function_schema  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import permission_layers, set_permission_layers
 from pydantic_ai.capabilities import AbstractCapability, Capability, CapabilityState, ValidatedToolArgs
@@ -63,14 +63,18 @@ from pydantic_ai.durable_exec import (
     durable_unit_scope,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._engine_support import dump_json_function_args
+from pydantic_ai.durable_exec._engine_support import (
+    dump_json_function_args,
+    revalidate_function_args,
+    without_rejected_computed_fields,
+)
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
 from pydantic_ai.durable_exec._toolset import guard_run_context
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import GenerateToolJsonSchema, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 
@@ -1206,6 +1210,96 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
         assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
 
 
+class StrictOrder(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field(alias='twice')
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2  # pragma: no cover
+
+
+class StrictTransfer(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    destination: int = Field(0, validation_alias='recipient')
+
+
+class Route(BaseModel):
+    @computed_field
+    @property
+    def destination(self) -> str:
+        return 'home'  # pragma: no cover
+
+
+async def test_without_rejected_computed_fields_keeps_a_field_named_like_a_computed_field():
+    """An extra input named like a computed field elsewhere, but also like an ordinary field, stays rejected.
+
+    Dumped by name, `StrictTransfer.destination` is an extra input to the model that takes it as `recipient`, so
+    leaving it out as `Route`'s computed field would run the tool with the default instead of the value it was
+    called with. Not a VCR test: no model request is involved.
+    """
+
+    def transfer(transfer: StrictTransfer, route: Route) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([transfer])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['transfer']
+
+    dumped = {'transfer': {'destination': 22}, 'route': {'destination': 'home'}}
+    with pytest.raises(ValidationError) as exc_info:
+        revalidate_function_args(toolset, tool, dumped)
+    assert without_rejected_computed_fields(toolset, tool, dumped, exc_info.value) is None
+
+
+async def test_without_rejected_computed_fields_leaves_out_only_those():
+    """Arguments dumped with their computed fields lose the ones `extra='forbid'` rejected, by name or alias.
+
+    Anything else the revalidation rejected, or a location that isn't a path into the arguments, leaves them as they
+    are, and so does a tool whose arguments `revalidate_function_args` doesn't validate with the function's schema.
+    Not a VCR test: no model request is involved.
+    """
+
+    def ship(orders: list[StrictOrder], label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([ship])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['ship']
+
+    def rejection(tool_args: dict[str, Any]) -> ValidationError:
+        with pytest.raises(ValidationError) as exc_info:
+            revalidate_function_args(toolset, tool, tool_args)
+        return exc_info.value
+
+    dumped = {'orders': [{'qty': 1, 'doubled': 2}, {'qty': 3, 'twice': 6}], 'label': 'x'}
+    stripped = without_rejected_computed_fields(toolset, tool, dumped, rejection(dumped))
+    assert stripped == {'orders': [{'qty': 1}, {'qty': 3}], 'label': 'x'}
+    assert dumped == {'orders': [{'qty': 1, 'doubled': 2}, {'qty': 3, 'twice': 6}], 'label': 'x'}
+    assert stripped is not None
+    assert revalidate_function_args(toolset, tool, stripped) == {
+        'orders': [StrictOrder(qty=1), StrictOrder(qty=3)],
+        'label': 'x',
+    }
+
+    invalid = {'orders': [{'qty': 'many', 'doubled': 2}], 'label': 'x'}
+    assert without_rejected_computed_fields(toolset, tool, invalid, rejection(invalid)) is None
+
+    # An extra input that isn't a computed field is the caller's, so it stays rejected.
+    unknown = {'orders': [{'qty': 1, 'bogus': 2}], 'label': 'x'}
+    assert without_rejected_computed_fields(toolset, tool, unknown, rejection(unknown)) is None
+
+    for loc in [('orders', 'StrictOrder', 'doubled'), ('orders', 0, 'doubled')]:
+        error = ValidationError.from_exception_data('ship', [{'type': 'extra_forbidden', 'loc': loc, 'input': 2}])
+        assert without_rejected_computed_fields(toolset, tool, {'orders': [{'qty': 1}], 'label': 'x'}, error) is None
+
+    unvalidated = replace(tool, args_validator=SchemaValidator(core_schema.dict_schema()))
+    assert without_rejected_computed_fields(toolset, unvalidated, dumped, rejection(dumped)) is None
+
+
 async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
     """With `round_trip`, an argument whose parameter has computed fields is dumped without them, `**kwargs` too.
 
@@ -2291,3 +2385,19 @@ async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_mode
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
+
+
+class FieldNamedComputedFields(BaseModel):
+    computed_fields: dict[str, int]
+
+
+def test_a_field_named_computed_fields_is_not_read_as_a_schemas_computed_fields():
+    """A tool argument model with an ordinary field named `computed_fields` registers, and isn't read as having any.
+
+    Not a VCR test: no model request is involved, only building the tool's schema.
+    """
+
+    def tool(named: FieldNamedComputedFields) -> int:
+        return len(named.computed_fields)  # pragma: no cover
+
+    assert function_schema(tool, GenerateToolJsonSchema).computed_field_names == frozenset()

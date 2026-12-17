@@ -25,7 +25,13 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext, _PermissionLayers, set_current_run_context  # pyright: ignore[reportPrivateUsage]
+from ._run_context import (
+    AgentDepsT,
+    RunContext,
+    _PermissionLayers,  # pyright: ignore[reportPrivateUsage]
+    set_current_run_context,
+    tool_function_scope,
+)
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -1647,10 +1653,12 @@ class ToolManager(Generic[AgentDepsT]):
         try:
             # The call works on its own copies of `tool_access='copy'` capability state, as it would inside a durable
             # unit, and writes back what it changed when it finishes. The user is bound per call, so a run a tool
-            # starts inherits the run the call belongs to, whichever task or interleaved run is driving.
+            # starts inherits the run the call belongs to, whichever task or interleaved run is driving. A run it
+            # starts isn't asked about by this run's `resolve_model_settings`, whichever toolset runs it.
             with (
                 run_state.tool_call_scope() if run_state is not None else nullcontext(),
                 _run_user.bind_user_id(validated.ctx.user_id),
+                tool_function_scope(),
             ):
                 tool_result = await self.toolset.call_tool(
                     name,

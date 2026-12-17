@@ -160,6 +160,7 @@ from ._instructions import (
     update_loaded_instruction_history,
     update_lowered_instruction_history,
 )
+from ._request_settings import merge_request_settings, resolve_request_settings, warn_recorded_credential_headers
 from ._run_context import (
     AnchoredEvidence,
     EventStreamBuffer,
@@ -1796,6 +1797,9 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     deadline: datetime | None = None
     """The run's deadline, from `timeout=` or inherited from an enclosing run; exposed as `RunContext.deadline`."""
 
+    enclosing_runs: tuple[RunContext[Any], ...] = ()
+    """The contexts of the agent runs this run was started in, outermost first; see `RunContext._enclosing_runs`."""
+
     pending_immediate_dispatches: dict[int, list[anyio.Event]] = dataclasses.field(
         default_factory=dict[int, list[anyio.Event]], repr=False
     )
@@ -3085,6 +3089,20 @@ def _check_continuation_usage(
             run_context.usage_limits.check_cost(provisional, warn_if_cost_unavailable=False)
 
 
+async def _sent_model_settings(
+    model: models.Model, model_settings: ModelSettings | None, run_context: RunContext[Any]
+) -> ModelSettings | None:
+    """The settings `model` is called with: the request's, plus what capabilities add with `resolve_model_settings`.
+
+    A model that hands its requests to a durable unit is called with the request's alone, which the unit records: the
+    unit adds the capabilities' settings itself, where the request is sent.
+    """
+    if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+        warn_recorded_credential_headers(model_settings)
+        return model_settings
+    return merge_request_settings(model_settings, await resolve_request_settings(run_context, model))
+
+
 async def model_request(  # noqa: C901
     model: models.Model,
     *,
@@ -3126,6 +3144,7 @@ async def model_request(  # noqa: C901
         The (merged) model response.
     """
     base_messages, seed = _split_resume_seed(request_context.messages, model)
+    model_settings = await _sent_model_settings(model, request_context.model_settings, run_context)
 
     # Two independent ceilings distinguished by the generic `merge_mode` signal, mirroring the
     # streamed composite in `_continuation`: every *fresh-generation* re-suspension (accumulate
@@ -3143,7 +3162,7 @@ async def model_request(  # noqa: C901
     requested = False
     # One `request_timeout` deadline covers the whole continuation chain, including the waits between segments. A
     # `FallbackModel` starts one per model it tries instead, and carries the picked model's on its suspended responses.
-    deadline = start_request_deadline(model, request_context.model_settings, stream=False)
+    deadline = start_request_deadline(model, model_settings, stream=False)
     with (
         set_current_run_context(run_context),
         set_current_request_attempt(request_context.attempt),
@@ -3195,9 +3214,7 @@ async def model_request(  # noqa: C901
                 return response
 
             try:
-                new_response = await model.request(
-                    messages, request_context.model_settings, request_context.model_request_parameters
-                )
+                new_response = await model.request(messages, model_settings, request_context.model_request_parameters)
                 requested = True
             except BaseException as error:
                 # The broad catch is deliberate: `BaseException` also covers `CancelledError`,
@@ -3279,11 +3296,12 @@ async def model_request_stream(
         A `StreamedResponse` to iterate inside the durable boundary.
     """
     base_messages, seed = _split_resume_seed(request_context.messages, model)
+    model_settings = await _sent_model_settings(model, request_context.model_settings, run_context)
     with set_current_run_context(run_context):
         sr = _ContinuationStreamedResponse(
             model_request_parameters=request_context.model_request_parameters,
             model=model,
-            model_settings=request_context.model_settings,
+            model_settings=model_settings,
             base_messages=base_messages,
             run_context=run_context,
             max_generation_continuations=MAX_GENERATION_CONTINUATIONS,
@@ -3303,7 +3321,7 @@ async def model_request_stream(
         # Started here, in the `wrap_model_request` task, so they also cover the wait for the first pull. The
         # `first_event_timeout` deadline covers the whole chain until its first event, through segments that
         # produce none, like a background job's polls before it has started.
-        if (deadline := start_request_deadline(model, request_context.model_settings, stream=True)) is not None:
+        if (deadline := start_request_deadline(model, model_settings, stream=True)) is not None:
             sr._enforce_request_deadline(deadline)  # pyright: ignore[reportPrivateUsage]
         try:
             yield sr
@@ -7382,6 +7400,7 @@ def build_run_context(
         _mcp_tool_defs_cache=ctx.state.mcp_tool_defs_cache,
         _appended_messages=ctx.state.appended_messages,
         _output_submitter=_GraphOutputSubmitter(weakref.ref(ctx.state), weakref.ref(ctx.deps)),
+        _enclosing_runs=ctx.deps.enclosing_runs,
         workspace=ctx.deps.workspace,
     )
     # Cleanup needs the final graph state, but must not invoke a user validation factory again.
