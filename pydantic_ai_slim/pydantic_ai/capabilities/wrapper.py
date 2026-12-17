@@ -365,8 +365,6 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # which stands in for the wrapped capability's; the wrapped tree's other lowered capabilities, such as a
         # container's children, which the relay leaves out, each state their own. One that took `get_instructions` over
         # decides what they say instead, but not what their toolsets say, which is still stated.
-        if self.defer_loading is True:
-            return []
         if not wrappers_relay and self._authority_ceiling is None and self._effective_authority != 'operator':
             # Before it relayed them, a wrapper below operator authority stated only its own block, so a run recorded
             # then left out what the wrapped tree's lowered capabilities say, and replays that way.
@@ -378,7 +376,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         ]
         if type(self).get_instructions is not WrapperCapability.get_instructions:
             sources = self._replace_lowered_instructions(sources)
-        return [*super()._lowered_instruction_sources(), *sources]
+        sources = [*super()._lowered_instruction_sources(), *sources]
+        if self.defer_loading is True:
+            # Like a deferred group's members, the wrapped tree's lowered capabilities stay classified as lowered, so
+            # loading the wrapper never promotes their text to its authority, but each states its block only once
+            # the wrapper is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> AgentModelSettings[AgentDepsT] | None:
         return self.wrapped.get_model_settings()
