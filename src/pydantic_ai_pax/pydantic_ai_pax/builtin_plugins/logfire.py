@@ -39,6 +39,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing, git_
 from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup, run_setup
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
@@ -204,10 +205,12 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         except BaseException:
             _shutdown(self.instance)
             raise
+        managed = load_managed_settings()
         self._session_tracing = SessionTracing(
             instance=self.instance,
             session_id=lambda: self.host.session_id,
             email=self._email,
+            attributes={} if managed is None else managed.span_attributes(),
         )
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
