@@ -147,7 +147,7 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
             {('m.py', 'f', FRAME_MATCH)},
         ),
         (
-            "_OPENERS = ('<pyai:tool_result', '<system>')\ndef f(text):\n    return any(t in text for t in _OPENERS)",
+            "_OPENERS = ['<pyai:tool_result', '<system>']\ndef f(text):\n    return any(t in text for t in _OPENERS)",
             {('m.py', 'f', FRAME_MATCH)},
         ),
         ("def f(text):\n    return re.search(pattern='<system', string=text)", {('m.py', 'f', FRAME_MATCH)}),
