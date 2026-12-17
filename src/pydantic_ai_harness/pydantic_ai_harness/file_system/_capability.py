@@ -222,7 +222,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         """
         if self.defer_loading:
             return self
-        return CombinedCapability([self, AnnounceWorkingDirectory()])
+        return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_toolset(self) -> FileSystemToolset[AgentDepsT] | FilteredToolset[AgentDepsT]:
         """The filesystem toolset, the same one for every run, so durable execution sees the leaf it registered."""

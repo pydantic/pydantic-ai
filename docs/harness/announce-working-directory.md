@@ -41,7 +41,9 @@ from pydantic_ai_harness import AnnounceWorkingDirectory
 agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirectory()])
 ```
 
-The model's instructions then include the line: The working directory is `/home/me/project`.
+The model's instructions then include the line: `The working directory is "/home/me/project".`
+
+The path is quoted as a JSON string, so a backtick, quote or newline in it can't end the value or add a line. A remote workspace reports the path itself, so under an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] below `'operator'`, the line leaves the instructions and is stated in the conversation as data from this capability, at the workspace's authority.
 
 ## Starting a sandbox
 

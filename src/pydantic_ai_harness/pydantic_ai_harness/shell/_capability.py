@@ -188,7 +188,7 @@ class Shell(AbstractCapability[AgentDepsT]):
         """
         if self.defer_loading:
             return self
-        return CombinedCapability([self, AnnounceWorkingDirectory()])
+        return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_toolset(self) -> ShellToolset[AgentDepsT]:
         """The shell toolset, built once; its `for_run` gives each run a fresh copy."""

@@ -615,7 +615,7 @@ class TestCoder:
         assert _DELEGATION_RULE not in '\n'.join(part.content for part in parts)
         assert 'delegation' not in {part.name for part in parts}
         # No model-specific block is registered; the one dynamic part is `AnnounceWorkingDirectory`'s line.
-        assert [part.content for part in parts if part.dynamic] == [f'The working directory is `{tmp_path.resolve()}`.']
+        assert [part.content for part in parts if part.dynamic] == [f'The working directory is "{tmp_path.resolve()}".']
 
     @pytest.mark.parametrize('autonomy', ['high', 'max'])
     @pytest.mark.parametrize('flag', [None, *_MAX_GUIDANCE_FLAGS])
@@ -645,7 +645,7 @@ class TestCoder:
             # Below `'max'` the blocks aren't registered, so `Coder`'s instructions stay all static. The one
             # dynamic part is `AnnounceWorkingDirectory`'s line, which asks the workspace.
             assert [part.content for part in parts if part.dynamic] == [
-                f'The working directory is `{tmp_path.resolve()}`.'
+                f'The working directory is "{tmp_path.resolve()}".'
             ]
         guidance = next(part.content for part in parts if 'software engineering agent' in part.content)
         assert (_MISREAD_MAX_TEXT in guidance) is is_max
@@ -660,7 +660,7 @@ class TestCoder:
         assert model.last_model_request_parameters is not None
         contents = [part.content for part in model.last_model_request_parameters.instruction_parts or []]
         # `AnnounceWorkingDirectory`'s line names the run's own directory, so it's checked on its own.
-        contents.remove(f'The working directory is `{tmp_path.resolve()}`.')
+        contents.remove(f'The working directory is "{tmp_path.resolve()}".')
         assert contents == snapshot(
             [
                 """\
@@ -809,7 +809,7 @@ Available sub-agents:
         assert model.last_model_request_parameters is not None
         parts = model.last_model_request_parameters.instruction_parts or []
         notes = [part.content for part in parts if 'working directory is' in part.content]
-        assert notes == [f'The working directory is `{tmp_path.resolve()}`.']
+        assert notes == [f'The working directory is "{tmp_path.resolve()}".']
 
     @pytest.mark.parametrize(
         ('config', 'loaded', 'nested'),

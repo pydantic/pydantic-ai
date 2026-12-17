@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 
@@ -34,8 +35,15 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         self.id = self.id or _ID
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        """A copy for this run, so the line is worked out once and stays the same on every request of the run."""
-        return replace(self)
+        """A copy for this run, so the line is worked out once and stays the same on every request of the run.
+
+        The workspace reports the path itself, so the line has no more authority than the workspace: below
+        `'operator'`, it's stated as data from this capability instead of in the instructions. The workspace's level is
+        read without I/O, as `for_run` mustn't start a sandbox.
+        """
+        run = replace(self)
+        authority = ctx.workspace.authority
+        return run if authority == 'operator' else run.with_authority(authority)
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]]:
         """Name the working directory, asking the workspace, which starts a sandbox that isn't running."""
@@ -46,7 +54,8 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         if not self._asked:
             self._asked = True
             try:
-                self._line = f'The working directory is `{await ctx.workspace.working_dir()}`.'
+                # A JSON string literal: a backtick, quote or newline in the path can't end the value or add a line.
+                self._line = f'The working directory is {json.dumps(await ctx.workspace.working_dir())}.'
             except WorkspaceUnavailableError:
                 # No workspace, or one that is gone: the first tool call reports why.
                 self._line = None
