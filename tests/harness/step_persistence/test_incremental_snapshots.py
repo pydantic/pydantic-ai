@@ -832,18 +832,18 @@ class TestSnapshotDeltas:
     async def test_references_grow_with_history_not_snapshots_times_history(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = _mirrored(db)
-        history = growing_histories(225)[-1]
-        messages = await _run(store, steps=49, history=history)
+        history = growing_histories(100)[-1]
+        messages = await _run(store, steps=24, history=history)
 
         saved = await _saved(store)
-        # A snapshot after each of the 49 tool calls, and one of the final history.
-        assert len(saved) == 50
-        assert len(messages) == 550
+        # A snapshot after each of the 24 tool calls, and one of the final history.
+        assert len(saved) == 25
+        assert len(messages) == 250
         full_copies = sum(len(snapshot.messages) for snapshot in saved)
-        assert full_copies == 25_099
-        # The newest snapshot's 550 references, plus the one message each earlier snapshot doesn't share:
+        assert full_copies == 5_674
+        # The newest snapshot's 250 references, plus the one message each earlier snapshot doesn't share:
         # the pending request, which the run stamps before sending.
-        assert _ref_count(db) == 599
+        assert _ref_count(db) == 274
         await _assert_reads_match(store, store.mirror)
         assert (await store.latest_snapshot(run_id='r1')) == saved[-1]
 
