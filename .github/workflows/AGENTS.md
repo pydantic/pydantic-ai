@@ -294,43 +294,47 @@ gate fails. It applies at every size.
 dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that
 window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
 
-- **Triggers.** The gate parses the cutoffs uv applies in every directory with a changed
-  `pyproject.toml` or `uv.toml`, the `[options]` table of every changed `uv.lock` and of
-  `.github/scripts/pydantic-ai-runner.lock`, and the inline `[tool.uv]` metadata of every changed script in
-  `COOLDOWN_SCRIPTS`, at the merge base and at the head. A frozen install reads the lock
-  alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the other files. A
-  directory with both files uses `uv.toml`, so adding a `uv.toml` without the global cutoff lifts it. uv skips a
-  `pyproject.toml` that has no `[tool.uv]` and reads the nearest parent directory's file, so a nested project that
-  gains a `[tool.uv]` table of its own stops inheriting the parent's cutoffs, and the gate compares what each
-  directory inherits. A script's inline `[tool.uv]` overrides the root's cutoffs key by key for `uv run --script`, so
-  the gate compares the root's cutoffs with the inline ones laid over them. It triggers on a new
-  `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global cutoff moving later,
-  to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry (its own and its `exclude-newer-package`)
-  count the same way, since they replace the global cutoff for that index. So do those of the `pip` table
-  (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`), which override the global cutoff for `uv pip` commands. Removing or
-  tightening an exemption does not trigger it. A cutoff it cannot order against the old one counts as later: that
-  includes every spelling uv rejects (a capitalized or misordered unit, a leading space, an ISO week date), because uv
-  then ignores the whole `[tool.uv]` table. uv also drops the whole table for an unknown key or a bad value, which the
-  gate cannot tell from a good one, so any change to a key of a `[tool.uv]` table other than the cutoffs also triggers
-  it (removing keys does not). A bare date counts as its latest possible instant on the new side and its earliest on
-  the old one, because uv reads it in the machine's time zone. A changed file that does not parse fails this gate
-  only, and the job. Every other file under `.github/` (workflows, composite actions, scripts, prompts) and the root
-  `Makefile`, which CI runs, is matched as text, not parsed, as a tripwire: a diff that adds, changes or removes a line
-  mentioning `exclude-newer` or `exclude_newer` (the `--exclude-newer*` flags, the `UV_EXCLUDE_NEWER*` variables),
-  `no-config` or `no_config` (`--no-config`, `UV_NO_CONFIG`) or `config-file` or `config_file` (`--config-file`,
-  `UV_CONFIG_FILE`), in any case, triggers the approval, a comment edit included. The last two make uv ignore the
-  files that hold the cutoffs. A rewrite that drops the cutoffs, such as the one in `latest-versions-canary.yml`, is
-  caught the same way. For every changed file whose diff has no such line the gate also compares the matching lines,
-  each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
-  diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
-  `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
-  needs the approval, unread. A renamed file that holds a matching line counts as changed. The pusher walk reads each
-  file at the path it had at that push, from the renames that git reports between the push and the head, so a push
-  before a later rename keeps its pusher excluded. A rename git does not detect (a heavily edited file) is not
-  followed. A commit that git cannot compare with the head (a force push dropped it, or 100 files or more changed
-  since, as after a merge of the base branch) has no known paths, so a push to or from it counts as a change to the
-  keys: its pusher is excluded and the approval must postdate it. Edge cases (renames, moves between directories,
-  non-UTF-8 text, durations no `timedelta` holds) are in the docstrings and tests of `cooldown_exemption`.
+- **Triggers.** The gate compares what uv applies at the merge base and at the head, and needs the approval for
+  any of these. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds) are in
+  the docstrings and tests of `cooldown_exemption`.
+  - **A widened cutoff.** The gate parses the cutoffs uv applies in every directory with a changed `pyproject.toml` or
+    `uv.toml`, the `[options]` table of every changed `uv.lock` and of `.github/scripts/pydantic-ai-runner.lock`, and
+    the inline `[tool.uv]` metadata of every changed script in `COOLDOWN_SCRIPTS`. A frozen install reads the lock
+    alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the other files. It
+    triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
+    cutoff moving later, to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry (its own and its
+    `exclude-newer-package`) and of the `pip` table (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`) count the same way.
+    Removing or tightening an exemption does not trigger it. A bare date counts as its latest possible instant on the
+    new side and its earliest on the old one, because uv reads it in the machine's time zone.
+  - **A cutoff the gate cannot order.** It counts as later. That includes every spelling uv rejects (a capitalized or
+    misordered unit, a leading space, an ISO week date), because uv then ignores the whole `[tool.uv]` table. A changed
+    file that does not parse fails this gate only, and the job.
+  - **Where uv looks.** uv takes `uv.toml` over `pyproject.toml`, skips a `pyproject.toml` with no `[tool.uv]` and reads
+    the nearest parent directory's file, so a nested project that gains a `[tool.uv]` table of its own stops
+    inheriting the parent's cutoffs; the gate compares what each directory inherits. A workspace member keeps no
+    cutoffs of its own: uv starts at the workspace root, so a member resolves to the root (`members` and `exclude`
+    globs without `**`; a glob it cannot read leaves the directory judging its own file). A script's inline
+    `[tool.uv]` overrides the root's cutoffs key by key for `uv run --script`, so the gate compares the root's cutoffs
+    with the inline ones laid over them.
+  - **A source outside the registry.** A new or changed `[tool.uv.sources]` entry (in a `pyproject.toml` or a script's
+    inline block) that takes its package from `git`, a `url` or a `path` outside the repository skips the registry's
+    cooldown, so it triggers like an exemption. A workspace, index or in-repository path source does not.
+  - **Text tripwire.** Every other file under `.github/` (workflows, composite actions, scripts, prompts) and the root
+    `Makefile`, which CI runs, is matched as text, not parsed: a diff that adds, changes or removes a line mentioning
+    `exclude-newer` or `exclude_newer` (the `--exclude-newer*` flags, the `UV_EXCLUDE_NEWER*` variables), `no-config`
+    or `no_config` (`--no-config`, `UV_NO_CONFIG`) or `config-file` or `config_file` (`--config-file`,
+    `UV_CONFIG_FILE`), in any case, triggers the approval, a comment edit included. The last two make uv ignore the
+    files that hold the cutoffs. A rewrite that drops the cutoffs, such as the one in `latest-versions-canary.yml`, is
+    caught the same way. For every changed file whose diff has no such line the gate also compares the matching lines,
+    each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
+    diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
+    `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
+    needs the approval, unread. A renamed file that holds a matching line counts as changed.
+  - **Pushes and renames.** The pusher walk reads each file at the path it had at that push, from the renames that git
+    reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git
+    does not detect (a heavily edited file) is not followed. A commit that git cannot compare with the head (a force
+    push dropped it, or 100 files or more changed since, as after a merge of the base branch) has no known paths, so a
+    push to or from it counts as a change to the keys: its pusher is excluded and the approval must postdate it.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
   requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
@@ -343,9 +347,12 @@ window. An exemption lets a release that is hours old into the lock, and from th
   the merge base or the head fails this gate only, and the job, because uv reads its target; the gate finds one in the
   listing of the file's directory, and does not check whether a parent directory is a link. The scripts that CI runs
   with `uv run --script` are listed in `COOLDOWN_SCRIPTS`, and a test fails when a tracked file with inline script
-  metadata is missing from it: add a new script there in the PR that adds it. Keys of a `[tool.uv]` table other than
-  the cutoffs are compared as a whole, not validated against uv's schema, so a PR that changes any of them (`sources`,
-  `index` entries, `pip` keys, unknown keys) needs the approval too, whether or not the change is harmless. The pusher
+  metadata is missing from it: add a new script there in the PR that adds it. A `[tool.uv]` table that uv
+  rejects (an unknown key, a bad value) lifts the cutoffs, and the gate does not validate uv's schema. In a
+  `pyproject.toml` the lock comparison catches it: the lock then needs a relock, `uv lock --check` and the
+  `uv sync --locked` of `test-pax-web` fail until one drops `exclude-newer-span` from `[options]`, and that edit
+  of `uv.lock` triggers. In a `uv.toml` or a script block uv stops with an error. A member of a workspace changed
+  into or out of the workspace by an edit to the root's `members` is not re-judged. The pusher
   walk compares each push's changed paths (one compare read, trusted only when the push's `before` is an ancestor of
   its `after`) and reads a cutoff file only when a push touched one, so a long branch costs a comparison per push. A
   push that merges the base branch and keeps a value the base has since narrowed is not attributed to its pusher,

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
 import subprocess
@@ -51,8 +53,6 @@ GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # In a directory with both files, uv reads `uv.toml` and ignores `[tool.uv]` in `pyproject.toml`.
 # Names the global cutoff apart from a package; no package name holds a space.
 GLOBAL_CUTOFF = 'global exclude-newer'
-# uv drops a whole `[tool.uv]` table for an unknown key or a bad value, so any change to the other keys counts too.
-OTHER_KEYS = '[tool.uv] keys other than the cutoffs'
 COOLDOWN_PROJECT = 'pyproject.toml'
 # uv installs from the lock when it is frozen, so the cutoffs it records in `[options]` apply without the other files.
 COOLDOWN_LOCK = 'uv.lock'
@@ -536,29 +536,48 @@ class _UvIndex(_Cutoffs):
     url: str | None = None
 
 
+class _Source(BaseModel):
+    """One `[tool.uv.sources]` entry. Registry (`index`) and workspace sources leave all three fields empty."""
+
+    model_config = ConfigDict(extra='allow')
+
+    git: str | None = None
+    url: str | None = None
+    path: str | None = None
+
+    def outside_registry(self, directory: str) -> bool:
+        """Whether the package comes from a git repository, a URL or a path outside the repository, not an index."""
+        if self.git is not None or self.url is not None:
+            return True
+        if self.path is None:
+            return False
+        resolved = posixpath.normpath(posixpath.join(directory, self.path))
+        return resolved.startswith('..') or posixpath.isabs(resolved)
+
+
 class _Uv(_Cutoffs):
     """The `[tool.uv]` keys that set a dependency cooldown. A value is a timestamp, a duration or `false`."""
 
     index: list[_UvIndex] = Field(default_factory=list[_UvIndex])
     pip: _Cutoffs = Field(default_factory=_Cutoffs)
+    sources: dict[str, _Source | list[_Source]] = Field(default_factory=dict[str, _Source | list[_Source]])
 
-    def other_keys(self) -> str:
-        """The table's keys other than the cutoffs, as canonical JSON."""
-        # By alias: an unknown key spelled `exclude_newer` is not a cutoff, and uv drops the table for it.
-        dumped = self.model_dump(mode='json', by_alias=True, exclude_defaults=True)
-        pip = dumped.get('pip', {})
-        for table in (dumped, pip, *dumped.get('index', [])):
-            table.pop('exclude-newer', None)
-            table.pop('exclude-newer-package', None)
-        if not pip:
-            dumped.pop('pip', None)
-        return json.dumps(dumped, sort_keys=True)
+    def cutoffs(self, directory: str = '.') -> dict[str, Cutoff]:
+        """Every cutoff set, by key, and each package source that skips the registry's cooldown.
 
-    def cutoffs(self) -> dict[str, Cutoff]:
-        """Every cutoff set, by key: the global one, each package's, and those of the `pip` table and of each index."""
+        The cutoffs are the global one, each package's, and those of the `pip` table and of each index. A git, URL or
+        out-of-repository path source takes its package from where no cutoff applies, so it is judged like an
+        exemption: `directory` is where the file sits, which relative paths start from.
+        """
         found: dict[str, Cutoff] = {_package_name(name): cutoff for name, cutoff in self.exclude_newer_package.items()}
-        if (other := self.other_keys()) != '{}':
-            found[OTHER_KEYS] = other
+        for package, source in self.sources.items():
+            external = [
+                entry.model_dump(mode='json', exclude_none=True)
+                for entry in (source if isinstance(source, list) else [source])
+                if entry.outside_registry(directory)
+            ]
+            if external:
+                found[f'source {_package_name(package)}'] = json.dumps(external, sort_keys=True)
         if self.exclude_newer is not None:
             found[GLOBAL_CUTOFF] = self.exclude_newer
         if self.pip.exclude_newer is not None:
@@ -580,6 +599,23 @@ class _Uv(_Cutoffs):
 
 class _UvTool(BaseModel):
     uv: _Uv | None = None
+
+
+class _Workspace(BaseModel):
+    members: list[str] = Field(default_factory=list[str])
+    exclude: list[str] = Field(default_factory=list[str])
+
+
+class _WorkspaceUv(BaseModel):
+    workspace: _Workspace | None = None
+
+
+class _WorkspaceTool(BaseModel):
+    uv: _WorkspaceUv = Field(default_factory=_WorkspaceUv)
+
+
+class _WorkspaceProject(BaseModel):
+    tool: _WorkspaceTool = Field(default_factory=_WorkspaceTool)
 
 
 class _Pyproject(BaseModel):
@@ -832,6 +868,39 @@ def _is_lock(path: str) -> bool:
     return PurePosixPath(path).name == COOLDOWN_LOCK or path == RUNNER_LOCK
 
 
+def _listed(parts: tuple[str, ...], patterns: list[str]) -> bool:
+    """Whether a workspace's `members` or `exclude` globs name the directory `parts`. A `**` glob is not read."""
+    return any(
+        '**' not in (segments := PurePosixPath(pattern).parts)
+        and len(segments) == len(parts)
+        and all(fnmatch.fnmatchcase(part, segment) for part, segment in zip(parts, segments, strict=True))
+        for pattern in patterns
+    )
+
+
+def _workspace_root(github: _CooldownReads, directory: str, ref: str) -> str | None:
+    """The workspace root that the project in `directory` is a member of at `ref`; `None`: it is not a member.
+
+    uv starts its settings search at the workspace root and ignores a member's own `[tool.uv]` cutoffs, because the
+    workspace locks as one unit (https://docs.astral.sh/uv/concepts/configuration-files/). A workspace or a glob this
+    cannot read is not matched, so the directory keeps judging its own file, which can only over-trigger.
+    """
+    here = PurePosixPath(directory)
+    if directory == '.' or _cooldown_text(github, str(here / COOLDOWN_PROJECT), ref) is None:
+        return None
+    for parent in here.parents:
+        if (text := _cooldown_text(github, str(parent / COOLDOWN_PROJECT), ref)) is None:
+            continue
+        try:
+            workspace = _WorkspaceProject.model_validate(tomllib.loads(text)).tool.uv.workspace
+        except ValueError:
+            continue
+        parts = here.relative_to(parent).parts
+        if workspace is not None and _listed(parts, workspace.members) and not _listed(parts, workspace.exclude):
+            return str(parent)
+    return None
+
+
 def _cooldown_config(github: _CooldownReads, directory: str, ref: str) -> tuple[str, dict[str, Cutoff]] | None:
     """The file uv reads in `directory` at `ref` and the cutoffs it applies; `None`: no file sets any.
 
@@ -843,19 +912,19 @@ def _cooldown_config(github: _CooldownReads, directory: str, ref: str) -> tuple[
     if _own_source(directory):
         if (text := _cooldown_text(github, directory, ref)) is None:
             return None
-        own = (_uv_config(directory, text) or _Uv()).cutoffs()
+        own = (_uv_config(directory, text) or _Uv()).cutoffs(str(PurePosixPath(directory).parent))
         if directory not in COOLDOWN_SCRIPTS:
             return directory, own
         root = _cooldown_config(github, '.', ref)
         return directory, {**(root[1] if root else {}), **own}
-    current = PurePosixPath(directory)
+    current = PurePosixPath(_workspace_root(github, directory, ref) or directory)
     while True:
         for name in ('uv.toml', COOLDOWN_PROJECT):
             path = str(current / name)
             if (text := _cooldown_text(github, path, ref)) is not None and (
                 config := _uv_config(path, text)
             ) is not None:
-                return path, config.cutoffs()
+                return path, config.cutoffs(str(current))
         if current == current.parent:
             return None
         current = current.parent
@@ -898,7 +967,8 @@ def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
     """The lines of `path` at `ref` that mention the cooldown settings, in order, each with the lines that enclose it.
 
     A line's enclosing lines are the less indented ones above it (its job and step in a workflow), so moving a line
-    to another step changes it. A file that is not UTF-8 reads as its bytes' digest.
+    to another step changes it. They are kept as a chain of digests, one per line, so a long enclosing line costs
+    nothing per match. A file that is not UTF-8 reads as its bytes' digest.
     """
     try:
         text = github.file_text(path, ref)
@@ -912,9 +982,10 @@ def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
         indent = len(line) - len(line.lstrip())
         while enclosing and enclosing[-1][0] >= indent:
             enclosing.pop()
+        above = enclosing[-1][1] if enclosing else ''
         if COOLDOWN_TEXT.search(line):
-            found.append(' > '.join([*(above for _, above in enclosing), stripped]))
-        enclosing.append((indent, stripped))
+            found.append(f'{above} > {stripped}')
+        enclosing.append((indent, hashlib.sha256(f'{above}\n{stripped}'.encode()).hexdigest()))
     return tuple(found)
 
 

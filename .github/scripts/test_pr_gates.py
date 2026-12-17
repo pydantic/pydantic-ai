@@ -3286,13 +3286,13 @@ def cooldown_github(
         # Python orders an ISO week date, but uv rejects it and then ignores the whole `[tool.uv]` table.
         (pyproject('2026-12-30'), pyproject('2026-W48-1'), True),
         (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-W48-1T00:00:00Z'), True),
-        # uv also drops the table for an unknown key or a bad value, so a change to any other key counts.
-        (pyproject(), pyproject() + '\nfoo = 1', True),
-        (pyproject() + '\nfoo = 1', pyproject() + '\nfoo = 2', True),
-        (pyproject() + '\ncompile-bytecode = true', pyproject() + '\ncompile-bytecode = "yes"', True),
-        (pyproject(), pyproject() + '\nexclude_newer = "1 second"', True),
-        (pyproject(), pyproject() + '\nexclude_newer_package = 1', True),
-        (pyproject(), pyproject() + '\n[tool.uv.pip]\nexclude_newer = 1', True),
+        # A table that uv rejects is caught by the lock comparison, not here: another key's change is no widening.
+        (pyproject(), pyproject() + '\nfoo = 1', False),
+        (pyproject() + '\nfoo = 1', pyproject() + '\nfoo = 2', False),
+        (pyproject() + '\ncompile-bytecode = true', pyproject() + '\ncompile-bytecode = "yes"', False),
+        (pyproject(), pyproject() + '\nexclude_newer = "1 second"', False),
+        (pyproject(), pyproject() + '\nexclude_newer_package = 1', False),
+        (pyproject(), pyproject() + '\n[tool.uv.pip]\nexclude_newer = 1', False),
         (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-11-23T00:00:00.1234567890Z'), True),
         (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-11-23T00:00:00.123456789Z'), False),
         (pyproject() + '\nfoo = 1', pyproject(), False),
@@ -3300,7 +3300,7 @@ def cooldown_github(
         (
             pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"',
             pyproject() + '\n[tool.uv.pip]\nindex-url = "x"',
-            True,
+            False,
         ),
         (pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"', pyproject(), False),
         # The keys decide, not the text: a reordered table, a comment and an unrelated edit leave the gate alone.
@@ -3397,6 +3397,92 @@ def test_a_nested_project_that_sets_its_own_uv_table_stops_inheriting_the_cutoff
     assert bool(verdicts(github)['cooldown'].failures) is triggers
 
 
+@pytest.mark.parametrize(
+    ('members', 'exclude', 'triggers'),
+    [
+        ('["packages/*"]', '[]', False),
+        ('["packages/x"]', '[]', False),
+        ('["packages/*"]', '["packages/x"]', True),
+        ('["other/*"]', '[]', True),
+        ('["packages/**"]', '[]', True),
+    ],
+    ids=['glob', 'named', 'excluded', 'not-listed', 'recursive-glob-unread'],
+)
+def test_a_workspace_member_uses_the_cutoffs_of_the_workspace_root(members: str, exclude: str, triggers: bool) -> None:
+    """uv ignores a member's own `[tool.uv]`, so its later cutoff widens nothing; a directory outside the workspace does."""
+    root = pyproject() + f'\n[tool.uv.workspace]\nmembers = {members}\nexclude = {exclude}\n'
+    github = cooldown_github(
+        '[project]\nname = "n"\n',
+        '[project]\nname = "n"\n[tool.uv]\nexclude-newer = "1 day"\n',
+        path='packages/x/pyproject.toml',
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): root, (PYPROJECT, HEAD): root},
+    )
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_long_enclosing_line_costs_nothing_per_matching_line() -> None:
+    text = 'x' * 500_000 + ':\n' + ''.join('  a: --exclude-newer\n' for _ in range(20_000))
+    github = cooldown_github(text, text + '  b: 1\n', path=COOLDOWN_WORKFLOW, reviews=[])
+    started = time.perf_counter()
+    assert not verdicts(github)['cooldown'].failures
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize(
+    ('before', 'after', 'triggers'),
+    [
+        ('', '[tool.uv.sources]\nx = { git = "https://example.com/x" }', True),
+        ('', '[tool.uv.sources]\nx = { url = "https://example.com/x.whl" }', True),
+        ('', '[tool.uv.sources]\nx = { path = "../x" }', True),
+        ('', '[tool.uv.sources]\nx = [{ git = "https://example.com/x", marker = "sys_platform == \'linux\'" }]', True),
+        (
+            '[tool.uv.sources]\nx = { git = "https://example.com/x", rev = "a" }',
+            '[tool.uv.sources]\nx = { git = "https://example.com/x", rev = "b" }',
+            True,
+        ),
+        ('', '[tool.uv.sources]\nx = { workspace = true }', False),
+        ('', '[tool.uv.sources]\nx = { path = "libs/x" }', False),
+        ('', '[tool.uv.sources]\nx = { index = "pytorch" }', False),
+        ('[tool.uv.sources]\nx = { git = "https://example.com/x" }', '', False),
+        (
+            '[tool.uv.sources]\nx = { git = "https://example.com/x" }',
+            '[tool.uv.sources]\nx = { git = "https://example.com/x" }',
+            False,
+        ),
+    ],
+    ids=[
+        'git',
+        'url',
+        'outside-path',
+        'marker-list',
+        'rev-changed',
+        'workspace',
+        'inside-path',
+        'index',
+        'removed',
+        'same',
+    ],
+)
+def test_the_cooldown_gate_judges_a_package_source_outside_the_registry(
+    before: str, after: str, triggers: bool
+) -> None:
+    """A git, URL or out-of-repository source takes its package from where no cutoff applies."""
+    github = cooldown_github(pyproject() + '\n' + before, pyproject() + '\n' + after, reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_script_source_outside_the_registry_triggers() -> None:
+    github = cooldown_github(
+        script(),
+        script('[tool.uv.sources]\nx = { git = "https://example.com/x" }'),
+        path=INLINE_SCRIPT,
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()},
+    )
+    assert verdicts(github)['cooldown'].failures
+
+
 INLINE_SCRIPT = 'src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py'
 
 
@@ -3417,7 +3503,7 @@ def script(inline: str = '') -> str:
         (script(), script() + 'print(2)\n', False),
         (script(), 'print(1)\n', False),
         ('print(1)\n', script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
-        (script(), script('[tool.uv]\nfoo = 1'), True),
+        (script(), script('[tool.uv]\nfoo = 1'), False),
         (script(), '# /// other\n' + script('[tool.uv]\nexclude-newer = "2099-01-01"'), True),
         (
             script().replace('\n', '\r\n'),
