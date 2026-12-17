@@ -50,7 +50,8 @@ _FAILED: dict[str, list[str]] = {}
 raised, so the only record of one is the error that propagated out of its body."""
 
 _RAN: dict[str, list[StepKey]] = {}
-"""The steps whose body ran in a task's latest attempt, by task id: a step pgtask served from its checkpoint isn't one."""
+"""The steps whose body ran in a task's latest attempt, by task id: a step pgtask served from its checkpoint isn't
+one."""
 
 
 _STORED: dict[str, dict[StepKey, int]] = {}
