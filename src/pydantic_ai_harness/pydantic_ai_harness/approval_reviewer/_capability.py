@@ -14,7 +14,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, second_model_prompt
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import (
@@ -40,6 +40,7 @@ from .._judge import (
 )
 from .._models import is_request_response_model
 from ..cheap_model import cheap_model
+from ..compaction._shared import HARNESS_HISTORY_NOTE
 from ..permissions._capability import approval_metadata, person_only_request
 
 _REVIEWER_INSTRUCTIONS = """{question}
@@ -183,7 +184,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_REVIEWER_INSTRUCTIONS.format(
                 question=self.question,
-                transcript_format=f'\n\n{HISTORY_AS_DATA_NOTE}' if self.include_conversation else '',
+                transcript_format=f'\n\n{HARNESS_HISTORY_NOTE}' if self.include_conversation else '',
             ),
             output_type=JudgeAnswer,
         )
