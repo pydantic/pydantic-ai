@@ -751,6 +751,47 @@ async def test_a_steer_during_the_review_sends_the_command_to_the_user(
     assert await permissions.review(ctx, call) is cleared
 
 
+async def test_a_session_reuses_the_reviewer_for_each_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: count reviewer construction, not provider requests."""
+    built: list[str] = []
+    init = ApprovalReviewer.__post_init__
+
+    def count(reviewer: ApprovalReviewer[object]) -> None:
+        built.append(reviewer.question)
+        init(reviewer)
+
+    monkeypatch.setattr(ApprovalReviewer, '__post_init__', count)
+    call = ToolCallPart('run_command', {'command': 'ls'})
+    seen: list[tuple[str, str]] = []
+
+    def model(name: str) -> FunctionModel:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append((name, reviewer_prompt(messages)))
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        return FunctionModel(respond)
+
+    for _ in range(2):
+        permissions, _, _ = session_permissions(lambda: 'auto', conversation_id=lambda: 'c', typed_prompt=lambda: typed)
+        assert permissions.review is not None
+        for typed in ('first request', 'second request'):
+            for conversation in ('c', 'delegate'):
+                ctx = RunContext[None](
+                    deps=None,
+                    model=model(typed),
+                    usage=RunUsage(),
+                    messages=[ModelResponse(parts=[call])],
+                    conversation_id=conversation,
+                )
+                assert await permissions.review(ctx, call)
+                name, prompt = seen.pop()
+                assert name == typed
+                assert [text for text in ('first request', 'second request') if text in prompt] == (
+                    [typed] if conversation == 'c' else []
+                )
+    assert built == [REVIEW_QUESTION, HARM_QUESTION] * 2
+
+
 async def test_parallel_commands_are_reviewed_one_at_a_time() -> None:
     """Each review claims its request but not its tokens, so reviews don't overlap against the same budget.
 
