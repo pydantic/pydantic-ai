@@ -1394,23 +1394,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     )
                     if call := map_computer_call(item, model_request_parameters, call_id, self.system):
                         items.append(call)
-                case responses.ResponseCustomToolCall():  # pragma: lax no cover
-                    # Support is being implemented in https://github.com/pydantic/pydantic-ai/pull/2572
-                    pass
-                case responses.response_output_item.LocalShellCall():  # pragma: lax no cover
-                    # Pydantic AI doesn't yet support the `codex-mini-latest` LocalShell built-in tool
-                    pass
                 case responses.ResponseFileSearchToolCall():
                     items.extend(map_file_search_tool_call(item, self.system))
                 case responses.response_output_item.McpCall():
                     items.extend(map_mcp_call(item, self.system))
                 case responses.response_output_item.McpListTools():
                     items.extend(map_mcp_list_tools(item, self.system))
-                case responses.response_output_item.McpApprovalRequest():  # pragma: no cover
-                    # Pydantic AI doesn't yet support McpApprovalRequest (explicit tool usage approval)
-                    pass
-                case _:  # pragma: lax no cover
-                    pass
+                case _:
+                    warnings.warn(
+                        f'Handling of this item type is not yet implemented. Please report on our GitHub: {item.type}',
+                        UserWarning,
+                    )
         return items
 
     def _map_output_message(

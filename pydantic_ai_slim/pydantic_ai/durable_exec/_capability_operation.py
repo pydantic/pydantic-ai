@@ -824,9 +824,11 @@ def _capability_operation_schema(
     # Only the validator is used, so field descriptions would go unread. Reading attribute docstrings is also slow on
     # Python < 3.13, where Pydantic re-parses a dataclass's whole module for each one
     # (https://github.com/pydantic/pydantic/issues/14309), and the `ModelRequestContextProjection` schema reaches every
-    # message type.
+    # message type. The arguments are the run's own values, not the model's, so their files keep `force_download`.
     if ctx_parameter is None and not annotation_replacements:
-        return function_schema(function, GenerateToolJsonSchema, attribute_docstrings=False)
+        return function_schema(
+            function, GenerateToolJsonSchema, attribute_docstrings=False, resets_file_url_force_download=False
+        )
 
     schema_target = _schema_target(function)
     schema_target.__annotations__ = {
@@ -856,7 +858,13 @@ def _capability_operation_schema(
     )
     if cache_key is not None and (cached := _FRAMEWORK_TYPED_SCHEMAS.get(cache_key)) is not None:
         return replace(cached, function=schema_target)
-    schema = function_schema(schema_target, GenerateToolJsonSchema, takes_ctx=False, attribute_docstrings=False)
+    schema = function_schema(
+        schema_target,
+        GenerateToolJsonSchema,
+        takes_ctx=False,
+        attribute_docstrings=False,
+        resets_file_url_force_download=False,
+    )
     if cache_key is not None:
         _FRAMEWORK_TYPED_SCHEMAS[cache_key] = schema
     return schema
