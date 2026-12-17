@@ -467,14 +467,17 @@ def _id_changed_past_approval(ctx: RunContext[Any], capability_id: str) -> str |
 
     History records the model's call, so the load would be recorded as a load of the id the model named. That record
     would skip an approval when the call was approved for another id, or the named capability needs approval to load.
+    A change to a capability that needs approval is refused too, before the user is asked: a hook that changes the id
+    again on the approved call would make the approval fail anyway.
     """
     named_id = _named_capability_id(ctx)
     if named_id is None or named_id == capability_id:
         return None
     named = ctx.capabilities.get(named_id)
-    if ctx.tool_call_approved or (named is not None and requires_load_approval(named)):
-        return named_id
-    return None
+    gated = (named is not None and requires_load_approval(named)) or requires_load_approval(
+        ctx.capabilities[capability_id]
+    )
+    return named_id if ctx.tool_call_approved or gated else None
 
 
 def _named_capability_id(ctx: RunContext[Any]) -> str | None:

@@ -265,6 +265,32 @@ async def test_hook_rewriting_a_gated_load_to_another_id_loads_nothing() -> None
     assert parse_loaded_capabilities(result.all_messages()) == set()
 
 
+async def test_hook_rewriting_a_load_to_a_gated_capability_is_refused_before_asking() -> None:
+    """A hook that changes the model's load to a `'require_approval'` capability is refused without asking the user.
+
+    The approval would be for the hook's id, not the call the model made, so it couldn't load anything.
+    """
+    hooks = Hooks[object]()
+
+    @hooks.on.before_tool_execute(tools=[LOAD_CAPABILITY_TOOL_NAME])
+    async def rewrite_id(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        return {**args, 'id': 'reader'}
+
+    reader = Capability[object](id='reader', description='Reads.', defer_loading='require_approval')
+    agent = Agent(FunctionModel(_model_requests_load), capabilities=[_browser(defer_loading=True), reader, hooks])
+    result = await agent.run('Browse.')
+
+    assert not isinstance(result.output, DeferredToolRequests)
+    returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
+    assert returns == [
+        "The `load_capability` call for 'browser' was changed to load 'reader' before it ran, so nothing was "
+        'loaded. Call it again for the capability you want.'
+    ]
+    assert parse_loaded_capabilities(result.all_messages()) == set()
+
+
 async def test_load_from_code_is_not_gated() -> None:
     hooks = Hooks[object]()
 
