@@ -86,7 +86,6 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentToolset,
     TaskControl,
 )
-from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._deferred_tools import call_then_echo
 from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
@@ -1058,25 +1057,24 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
-    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-    @pytest.mark.parametrize('tools', ['all', ['lookup']])
-    async def test_a_rule_whose_tool_a_step_hides_doesnt_raise(self, tools: Literal['all'] | list[str]) -> None:
-        """The check doesn't depend on which tools a step offers: the rule denies once its tool is offered."""
+    async def test_a_named_tool_the_step_doesnt_offer_isnt_checked(self) -> None:
+        """Only tools the step offers are checked, so a hidden `charge` taking `path` as an `int` doesn't raise."""
 
         def lookup(path: str) -> str:
             raise NotImplementedError
 
-        def ping() -> str:
-            return 'pong'
+        def charge(path: int) -> str:
+            raise NotImplementedError
 
-        async def after_first_step(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
-            return tool_def if ctx.run_step > 1 else None
+        async def hidden(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+            return None
 
+        rules = [PermissionRule('deny', tools=['lookup', 'charge'], args={'path': 'secrets/*'})]
         agent = Agent[None, str](
-            _calls(('ping', {}), ('lookup', {'path': 'secrets/key'})),
+            _calls(('lookup', {'path': 'secrets/key'})),
             deps_type=type(None),
-            tools=[Tool(lookup, prepare=after_first_step), Tool(ping)],
-            capabilities=[Permissions(rules=[PermissionRule('deny', tools=tools, args={'path': 'secrets/*'})])],
+            tools=[Tool(lookup), Tool(charge, prepare=hidden)],
+            capabilities=[Permissions(rules=rules)],
         )
 
         result = await agent.run('go')
