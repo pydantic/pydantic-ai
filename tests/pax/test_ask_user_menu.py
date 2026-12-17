@@ -383,7 +383,7 @@ async def test_an_unattended_session_offers_no_questions_but_still_asks_approval
     assert result.output == 'went with the default'
     [refused] = result.all_messages()[2].parts
     assert isinstance(refused, ToolReturnPart)
-    assert isinstance(refused.content, str) and refused.content.startswith("Unknown tool name: 'ask_user_question'.")
+    assert refused.content == "Unknown tool name: 'ask_user_question'. No tools available."
 
 
 async def test_question_timeout_bounds_questions_only() -> None:
