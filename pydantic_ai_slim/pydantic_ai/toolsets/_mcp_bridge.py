@@ -27,9 +27,10 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import Any, Final
+from typing import Any, Final, NotRequired
 
 from pydantic_core import SchemaValidator, core_schema
+from typing_extensions import TypedDict
 
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
@@ -589,10 +590,17 @@ class _ServerTools(WrapperToolset[AgentDepsT]):
 _UI_VISIBILITY_RANK: Final[dict[ToolUIVisibility | None, int]] = {None: 0, 'public': 1, 'redacted': 2, 'private': 3}
 
 
-def _catalog_entry(tool_def: ToolDefinition) -> dict[str, Any]:
-    entry: dict[str, Any] = {'name': tool_def.name}
-    if tool_def.description:
-        entry['description'] = tool_def.description
+class _CatalogEntry(TypedDict):
+    """One of the server's tools as the catalog states it to the model."""
+
+    name: str
+    description: NotRequired[str]
+    input_schema: dict[str, Any]
+
+
+def _catalog_entry(tool_def: ToolDefinition) -> _CatalogEntry:
     # Sorted, so the same server's catalog reads the same whichever version of its library built the schema.
-    entry['input_schema'] = json.loads(json.dumps(tool_def.parameters_json_schema, sort_keys=True))
-    return entry
+    input_schema = json.loads(json.dumps(tool_def.parameters_json_schema, sort_keys=True))
+    if tool_def.description:
+        return _CatalogEntry(name=tool_def.name, description=tool_def.description, input_schema=input_schema)
+    return _CatalogEntry(name=tool_def.name, input_schema=input_schema)
