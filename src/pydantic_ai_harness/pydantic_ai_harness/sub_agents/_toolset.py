@@ -710,9 +710,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> None:
         super().__init__(id=id)
         if dynamic_agents is not None and created is None and _run_delegations is None:
-            raise ValueError(
-                '`dynamic_agents` needs a `created` mapping that is cleared as each run ends, as `SubAgents` does.'
-            )
+            raise ValueError('`dynamic_agents` needs a `created` mapping that its owner clears as each run ends.')
         self._task_control = task_control
         control = task_control if task_control is not None else TaskControl()
         self._remote: dict[str, RemoteSubAgent] = {remote.name: remote for remote in control.remote_agents}
