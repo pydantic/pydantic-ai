@@ -712,6 +712,48 @@ class TestSubAgentsTaskAuthorityUser:
             await parent.run('Go.')
         assert rendered(seen[-1]) == [('user', 'Slow.'), ('user', 'Hurry.'), ('tool', 'resumed')]
 
+    @pytest.mark.parametrize('raise_steering', [False, True])
+    async def test_a_listener_raises_later_messages_only_through_steering_authority(self, raise_steering: bool) -> None:
+        # Raising the prompt leaves the delegating model's later messages its own unless the listener raises them too.
+        @dataclass
+        class OnTheUsersBehalf(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+                if raise_steering:
+                    event.steering_authority = 'user'
+
+        gate = Gate()
+        seen: list[list[ModelMessage]] = []
+
+        def after_pause(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('steered result')
+
+        slow = Agent(scripted(call('pause'), after_pause), tools=[gate.pause])
+
+        def steer(messages: list[ModelMessage]) -> ModelResponse:
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Hurry.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='cleaner', task='Slow.', background=True), steer, release, text('done')
+            ),
+            capabilities=[controlled(SubAgent(slow, name='cleaner')), OnTheUsersBehalf()],
+        )
+        with anyio.fail_after(WAIT):
+            await parent.run('Go.')
+        steered = (
+            [('user', 'Hurry.')]
+            if raise_steering
+            else [('user', AGENT_MESSAGE_NOTE), ('user', '<agent_message>Hurry.</agent_message>')]
+        )
+        assert rendered(seen[-1]) == [('user', 'Slow.'), ('tool', 'resumed'), *steered]
+
     @pytest.mark.parametrize('durable', [False, True])
     async def test_a_listener_can_give_a_task_the_users_authority(self, durable: bool) -> None:
         # An application sending a task on the user's behalf sets its authority, in a durable unit too.
