@@ -29,6 +29,7 @@ from pydantic_ai import Agent, RunContext, TextContent, Tool, ToolAnnotations, T
 from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, ToolSearch, Toolset
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    Authority,
     BinaryImage,
     ModelMessage,
     ModelResponse,
@@ -682,25 +683,37 @@ def book(*, trip: Trip, travellers: int) -> str:
         ]
         assert prompts == [['Note: first', 'Note: second']]
 
-    async def test_tool_return_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
-        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call."""
+    @pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+    async def test_tool_return_content_is_held_to_its_capabilitys_authority(
+        self, kernel: IPythonKernel, authority: Authority
+    ) -> None:
+        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call.
+
+        At `'none'` it's data attributed to the capability, as on a direct call. At `'user'` and `'operator'` it's plain
+        user content, gathered with the cell's other nested content into a list where a direct call sends the string.
+        """
 
         def fetch() -> ToolReturn[str]:
             """Fetch a page."""
             return ToolReturn(return_value='ok', content='page text')
 
-        seen: list[list[object]] = []
+        seen: list[list[tuple[str, object]]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) > 1:
-                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                seen.append(
+                    [
+                        (part.part_kind, part.content if isinstance(part, UserPromptPart) else None)
+                        for part in messages[-1].parts
+                    ]
+                )
                 return ModelResponse(parts=[TextPart('done')])
             if any(tool.name == 'run_code' for tool in info.function_tools):
                 return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'fetch()'})])
             return ModelResponse(parts=[ToolCallPart('fetch', {})])
 
         def plugin() -> Capability[None]:
-            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+            return Capability[None](id='plugin', tools=[fetch]).with_authority(authority)
 
         direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
         nested_agent = Agent(
@@ -710,30 +723,75 @@ def book(*, trip: Trip, travellers: int) -> str:
         await nested_agent.run('Fetch the page')
 
         direct, nested = seen
-        assert nested == direct
-        assert nested == snapshot(
-            [
-                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                [
-                    TextContent(content='<capability_content>'),
-                    TextContent(content='page text'),
-                    TextContent(content='</capability_content>'),
-                ],
-            ]
-        )
+        assert {'direct': direct, 'nested': nested} == snapshot(
+            {
+                'none': {
+                    'direct': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                    'nested': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                },
+                'user': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+                'operator': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+            }
+        )[authority]
 
-    async def test_a_bridged_tools_content_is_held_to_its_capabilitys_authority(self, kernel: IPythonKernel) -> None:
-        """Content from a bridged tool the code calls reaches the model framed as it would be on a direct call."""
+    @pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+    async def test_a_bridged_tools_content_is_held_to_its_capabilitys_authority(
+        self, kernel: IPythonKernel, authority: Authority
+    ) -> None:
+        """Content from a bridged tool the code calls reaches the model framed as it would be on a direct call.
+
+        At `'none'` it's data attributed to the capability, as on a direct call. At `'user'` and `'operator'` it's plain
+        user content, gathered with the cell's other nested content into a list where a direct call sends the string.
+        """
 
         def fetch() -> ToolReturn[str]:
             """Fetch a page."""
             return ToolReturn(return_value='ok', content='page text')
 
-        seen: list[list[object]] = []
+        seen: list[list[tuple[str, object]]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) > 1:
-                seen.append([part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)])
+                seen.append(
+                    [
+                        (part.part_kind, part.content if isinstance(part, UserPromptPart) else None)
+                        for part in messages[-1].parts
+                    ]
+                )
                 return ModelResponse(parts=[TextPart('done')])
             if any(tool.name == 'run_code' for tool in info.function_tools):
                 code = "tool_call(name='fetch', args_json='{}')"
@@ -741,7 +799,7 @@ def book(*, trip: Trip, travellers: int) -> str:
             return ModelResponse(parts=[ToolCallPart('fetch', {})])
 
         def plugin() -> Capability[None]:
-            return Capability[None](id='plugin', tools=[fetch]).with_authority('none')
+            return Capability[None](id='plugin', tools=[fetch]).with_authority(authority)
 
         direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
         nested_agent = Agent(
@@ -753,7 +811,50 @@ def book(*, trip: Trip, travellers: int) -> str:
         await nested_agent.run('Fetch the page')
 
         direct, nested = seen
-        assert nested == direct
+        assert {'direct': direct, 'nested': nested} == snapshot(
+            {
+                'none': {
+                    'direct': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                    'nested': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                },
+                'user': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+                'operator': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+            }
+        )[authority]
 
     async def test_tool_calls_count_toward_usage_limits(self, kernel: IPythonKernel) -> None:
         def ping() -> str:
