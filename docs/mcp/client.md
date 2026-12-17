@@ -268,13 +268,9 @@ async def main():
     print(result.output)
 ```
 
-The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself. `load_mcp_toolsets()` leaves server instructions out. If you want the model to read them as data, construct an `MCPToolset` with `include_instructions=True` and wrap it with `MCP(local=toolset).with_authority('none')`. This leaves the server's tool names and descriptions unchanged.
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an [`MCPToolset`][pydantic_ai.mcp.MCPToolset] you construct yourself. [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets] leaves server instructions out. To have the model read them as data, [lower an `MCP` capability](../capabilities/mcp.md#lowering-an-untrusted-server) built on the toolset.
 
-| Where the server is configured | Authority |
-|---|---|
-| Your code: `MCPToolset(...)`, `MCP(...)` | The application's |
-| A file your code names: `load_mcp_toolsets(path)` | The application's, as you chose the file |
-| A file the application reads from a user's repository | Whatever the application gives that file; a client such as [Pax](../harness/pax.md) lowers it in a folder you haven't trusted |
+An application that reads a server file from a user's repository decides what authority that file gets. [Pax](../harness/pax.md), for example, caps it at `'none'` in a folder you haven't trusted.
 
 ## Tool call customization
 
