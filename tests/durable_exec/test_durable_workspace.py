@@ -382,12 +382,12 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
         )
 
 
-class DeniedPaths(WrapperCapability[Any]):
-    def __init__(self, wrapped: AbstractCapability[Any], denied: tuple[str, ...]):
+class DeniedPaths(WrapperCapability[object]):
+    def __init__(self, wrapped: AbstractCapability[object], denied: tuple[str, ...]):
         super().__init__(wrapped)
         self.denied = denied
 
-    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         delegated = super().get_workspace(ctx, ref=ref)
         if delegated is None:
             return None
