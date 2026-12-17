@@ -16501,6 +16501,22 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
         assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: edited'])
 
 
+async def test_conversation_store_rejects_an_entry_id_for_a_conversation_it_has_not_stored():
+    """A request naming a stored entry of a conversation the store has no record of, say a deleted one, doesn't run.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    chunks = await _stored_turn(agent, store, _submit_from_entry([_HI], 'an-entry-of-a-deleted-conversation'))
+
+    assert requests == []
+    [error] = [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert error.error_text.startswith('The stored conversation has changed since the client last saw it')
+    assert await store.load('chat') is None
+
+
 def _keep_last_two(messages: list[ModelMessage]) -> list[ModelMessage]:
     return messages[-2:]
 
