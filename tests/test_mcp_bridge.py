@@ -1854,11 +1854,11 @@ async def test_the_servers_tools_keep_their_authority_across_a_durable_unit():
     assert tool_def.description_authority == 'none'
 
 
-async def test_a_sub_agent_run_inside_a_durable_unit_calls_the_servers_tools_through_the_gate():
-    """A sub-agent run from a tool inside a durable unit, like a Temporal activity, has no durability capability.
+async def test_a_run_started_inside_a_durable_unit_calls_the_servers_tools_through_the_gate():
+    """A run started directly inside `durable_unit_scope`, with no durability capability of its own.
 
-    So its context reads the unit from `durable_unit_scope`, and its definitions don't cross the boundary: the gate
-    offers and calls the server's tools as in any run.
+    Its context reads the unit from `durable_unit_scope`, and its definitions don't cross the boundary: the gate offers
+    and calls the server's tools as in any run.
     """
     agent, received = bridged_run()
     with durable_unit_scope():
@@ -1869,6 +1869,40 @@ async def test_a_sub_agent_run_inside_a_durable_unit_calls_the_servers_tools_thr
         ('call_mcp_46b42b42_tool', 3)
     ]
     assert result.usage.tool_calls == 2
+
+
+async def test_a_sub_agent_run_inside_a_durable_unit_calls_the_servers_tools_through_the_gate():
+    """A sub-agent run from an outer agent's tool inside a durable unit, like a Temporal activity.
+
+    The sub-agent has no durability capability, so its context reads the unit from `durable_unit_scope`, and its
+    definitions don't cross the boundary: the gate offers and calls the server's tools as in any run, and the calls
+    count toward the usage the sub-agent shares with the outer run.
+    """
+    sub_agent, received = bridged_run()
+
+    def outer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('ask_docs', {}, tool_call_id='ask')])
+        return ModelResponse(parts=[TextPart('Asked.')])
+
+    outer = Agent(FunctionModel(outer_model, profile=INLINE), deps_type=type(None))
+    sub_messages: list[ModelMessage] = []
+
+    @outer.tool
+    async def ask_docs(ctx: RunContext[None]) -> str:
+        # The engine runs the tool's body as one unit.
+        with durable_unit_scope():
+            sub_result = await sub_agent.run('hi', usage=ctx.usage, usage_limits=UsageLimits(tool_calls_limit=3))
+        sub_messages.extend(sub_result.all_messages())
+        return sub_result.output
+
+    result = await outer.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
+
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']] * 2
+    assert [(part.tool_name, part.content) for part in tool_returns(sub_messages)] == [('call_mcp_46b42b42_tool', 3)]
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [('ask_docs', 'Done.')]
+    # The outer `ask_docs` call, the gate call and the server's `add` call.
+    assert result.usage.tool_calls == 3
 
 
 @dataclass
