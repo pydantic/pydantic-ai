@@ -251,8 +251,9 @@ class ModelProfile(TypedDict, total=False):
     one that lands with a user turn is delivered natively. The announcement joins the system prompt only for the
     blocks, so a conversation that only has native messages keeps its cached prefix.
 
-    Only `GoogleInteractionsModel` sends such a message. Setting the flag in a profile for any other adapter hoists
-    the prompts it leaves unwrapped into that provider's system prompt, so leave it unset there.
+    Only `GoogleInteractionsModel` acts on the flag. Another adapter sends the prompts it leaves unwrapped wherever it
+    sends any system prompt (hoisted into the system prompt by some, as a system message in place by others), without
+    the `<system>` block and announcement the flag skips, so leave it unset there.
 
     Set for `gemini-4-neon` and `gemini-4-hydrogen` on the Interactions API of the Gemini API,
     which takes a `system_input` step only directly before a `user_input` step, and turned off on Google Cloud.

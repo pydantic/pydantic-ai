@@ -53,7 +53,7 @@ _INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = 
 _INTERACTIONS_SYSTEM_INPUT_MODELS = frozenset({'gemini-4-neon', 'gemini-4-hydrogen'})
 """The models whose Interactions API takes a `system_input` step, directly before a `user_input` step.
 
-Verified live on the Gemini API: `gemini-4-hydrogen` accepts a `system_input` step directly before a
+Verified live 2026-12-11 on the Gemini API: `gemini-4-hydrogen` accepts a `system_input` step directly before a
 `user_input` step (200, `completed`) and follows it; see `test_system_input_step_before_a_user_input_step_is_accepted_live`.
 `gemini-4-neon` was measured with native steps on 2026-12-04 (n=16, see `docs/message-history.md`).
 `gemini-4-carbon` is left out: no measurement shows it accepts the step. Not verified on Google Cloud either, where
