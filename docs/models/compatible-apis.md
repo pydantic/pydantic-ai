@@ -587,7 +587,7 @@ agent = Agent(model)
 ...
 ```
 
-Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b), and reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
+Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b). To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level Sarvam [lists for the model](https://docs.sarvam.ai/api/token-factory/chat-completions). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
 
 ### WaveSpeed AI {#wavespeed-ai}
 
