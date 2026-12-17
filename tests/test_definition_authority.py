@@ -11,7 +11,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
 import pytest
 from dirty_equals import IsStr
@@ -64,6 +64,9 @@ from pydantic_ai.toolsets import (
 )
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording, lower_definitions
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 from pydantic_ai.toolsets._definition_gate import DefinitionGate, gate_tool_name, visible_tool_names
 from pydantic_ai.usage import RunUsage
 
@@ -588,20 +591,22 @@ async def test_a_prepare_function_that_lowers_an_operator_definition_in_place_ca
     assert await authorities(tools_toolset().prepared(lower_in_place_then_rebuild)) == {'echo': 'operator'}
 
 
+DataclassT = TypeVar('DataclassT', bound='DataclassInstance')
+
+
 async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monkeypatch: pytest.MonkeyPatch) -> None:
     """An all-operator agent's prepare pass, which runs every step, hands on the definitions it got and builds no copies.
 
     The returned objects alone don't show it: a copy made only to compare against is thrown away, so the module's
-    `replace` is counted too.
+    `replace` is recorded too. Its one call rebuilds the tool around the definition, which shows the recording is live.
     """
-    copied: list[ToolDefinition] = []
+    replaced: list[object] = []
 
-    def counting_replace(obj: Any, /, **changes: Any) -> Any:
-        if isinstance(obj, ToolDefinition):
-            copied.append(obj)
+    def recording_replace(obj: DataclassT, /, **changes: object) -> DataclassT:
+        replaced.append(obj)
         return replace(obj, **changes)
 
-    monkeypatch.setattr(prepared_module, 'replace', counting_replace)
+    monkeypatch.setattr(prepared_module, 'replace', recording_replace)
     passed: list[ToolDefinition] = []
 
     def keep(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -612,7 +617,7 @@ async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monk
 
     assert [tool.tool_def.name for tool in tools.values()] == ['echo']
     assert all(tool.tool_def is tool_def for tool, tool_def in zip(tools.values(), passed, strict=True))
-    assert copied == []
+    assert [isinstance(obj, ToolsetTool) for obj in replaced] == [True]
 
 
 @dataclass
