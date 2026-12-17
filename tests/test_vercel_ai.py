@@ -16449,8 +16449,16 @@ def _submit_from_entry(messages: list[UIMessage], entry_id: str) -> SubmitMessag
     return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'entryId': entry_id})
 
 
-async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from():
-    """A request naming the stored entry its history ends with runs only while that entry is the conversation's last.
+def _regenerate_from_entry(messages: list[UIMessage], entry_id: str) -> RegenerateMessage:
+    """A regenerate of the last reply whose body names, as `entryId`, the last stored entry the client was told about."""
+    return RegenerateMessage.model_validate(
+        {'trigger': 'regenerate-message', 'id': 'chat', 'messages': messages, 'entryId': entry_id}
+    )
+
+
+@pytest.mark.parametrize('trigger', ['submit', 'regenerate'])
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from(trigger: str):
+    """A request naming the last stored entry the client was told about runs only while that entry is the conversation's last.
 
     Tab A and tab B show the same conversation. Tab B edits the second prompt, which branches the stored
     conversation, so tab A's next turn would follow tab B's edit, which tab A doesn't show.
@@ -16469,7 +16477,11 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
     sent = len(requests)
 
     third = UIMessage(id='u3', role='user', parts=[TextUIPart(text='third')])
-    tab_a = await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _AND_NOW, _OK, third], both_tabs))
+    if trigger == 'submit':
+        tab_a_turn = _submit_from_entry([_HI, _OK, _AND_NOW, _OK, third], both_tabs)
+    else:
+        tab_a_turn = _regenerate_from_entry([_HI, _OK, _AND_NOW, _OK], both_tabs)
+    tab_a = await _stored_turn(agent, store, tab_a_turn)
 
     assert len(requests) == sent
     [error] = [chunk for chunk in tab_a if isinstance(chunk, ErrorChunk)]
@@ -16478,14 +16490,15 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
     )
     assert await store.load('chat') == edited
     # Tab B is on the stored conversation's last entry, so its turn runs.
-    await _stored_turn(
-        agent,
-        store,
-        _submit_from_entry([_HI, _OK, _EDITED, _OK, third], _saved_entry_ids(tab_b)[-1]),
-    )
-    assert conversation_view(requests[-1]) == snapshot(
-        ['user-prompt: hi', 'text: ok', 'user-prompt: edited', 'text: ok', 'user-prompt: third']
-    )
+    tab_b_entry = _saved_entry_ids(tab_b)[-1]
+    if trigger == 'submit':
+        await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED, _OK, third], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(
+            ['user-prompt: hi', 'text: ok', 'user-prompt: edited', 'text: ok', 'user-prompt: third']
+        )
+    else:
+        await _stored_turn(agent, store, _regenerate_from_entry([_HI, _OK, _EDITED, _OK], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: edited'])
 
 
 def _keep_last_two(messages: list[ModelMessage]) -> list[ModelMessage]:
