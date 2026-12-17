@@ -168,7 +168,8 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._copies"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._copies",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._get"
       ]
     },
     "CapabilityStateValues": {
@@ -248,7 +249,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::unit_capability_state",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::guard_run_context",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     },

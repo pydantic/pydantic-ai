@@ -1872,7 +1872,7 @@ The first read in a run creates the value by calling the factory you passed, her
 
 ### State tools change
 
-Capability hooks run in the run's own code, which under [durable execution](../durable_execution/overview.md) is the durable container: a Temporal workflow, a DBOS workflow or a Prefect flow. That's where the value lives, and every engine rebuilds it on recovery by running the hooks that change it again. So state that only hooks read and change, like `RequestCounter`'s above, works the same under every engine as it does without one.
+Capability hooks run in the run's own code, which under [durable execution](../durable_execution/overview.md) is the durable container: a Temporal workflow, a DBOS workflow or a Prefect flow. That's where the value lives, and every engine rebuilds it on recovery by running the hooks that change it again. So state that only hooks read and change, like `RequestCounter`'s above, works the same under every engine as it does without one, apart from the hooks of [a tool call a tool makes itself](#nested-tool-calls).
 
 Tools are different: under durable execution, each tool call runs inside a durable unit, like a [Temporal](../durable_execution/temporal.md) activity, a [DBOS](../durable_execution/dbos.md) step or a [Prefect](../durable_execution/prefect.md) task, which may run in another process, and whose recorded result is replayed without running the tool again. The `tool_access` argument says what a tool gets:
 
@@ -1929,6 +1929,10 @@ As each call writes back its own copy, two calls that run at the same time can't
 Conflicts are judged on the whole value of a state, not field by field: a change is any difference in its value, compared after Pydantic serializes and loads it, so a set whose items are listed in another order is the same value. So two parallel calls that change different fields of one value, or append to the same list, conflict too. Give values that parallel calls change independently their own `CapabilityState`, or make the tool [`sequential`](../tools-advanced.md#parallel-tool-calls-concurrency). A tool that changes `tool_access='copy'` state should be `sequential`, as `save_note` is above, unless each parallel call writes its own state. Otherwise, whether a hook that changes a state conflicts with a parallel call that changes it too depends on when the call finishes, and under durable execution a recovery can return the calls' recorded results in another order, so the outcome can differ between the first run and a recovery.
 
 A durable unit that isn't a tool call or a capability durable operation can't read the state, even with `tool_access='copy'`: its result doesn't carry changes back to the workflow. That includes a model request's unit, such as the Temporal activity where an [`event_stream_handler`](../agent.md#streaming-all-events) runs. Reading it there raises a [`UserError`][pydantic_ai.exceptions.UserError]; read it in a capability hook instead.
+
+#### Nested tool calls
+
+A tool can make tool calls of its own through `ctx.tool_manager`, as a sandbox's `run_code` tool does. Such a nested call runs inside the outer call, so its hooks read and change `tool_access='copy'` state on the outer call's copy, and what they change is written back, or recorded in the outer call's durable unit, with the outer call's own changes. When the outer call runs in a durable unit in the run's own process, such as a DBOS step or a Prefect task, the nested call's hooks read and change `tool_access='refuse'` state on the run's value, so a hook that counts tool calls counts nested ones too. Unlike the rest of the hooks' state, that change isn't recorded: when the engine returns the outer unit's recorded result without running it again, the nested call's hooks don't run, and the change isn't made again. The nested tool's own code is still refused such state when it runs in a durable unit of its own.
 
 ### Per-run configuration
 

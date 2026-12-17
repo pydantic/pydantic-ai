@@ -79,6 +79,8 @@ The refusal is a [`ToolReturn`](https://pydantic.dev/docs/ai/api/pydantic-ai/mes
 
 The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/). When Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same refusals, so a replay doesn't double-count.
 
+A call that a tool makes itself through `ctx.tool_manager`, as [Tool Bridge](../tool_bridge/) does, is checked in the tool's own durable unit when that unit runs in the run's process, such as a Prefect task, and counts against the run's budgets. A replay that returns that unit's recorded result without running it doesn't count those calls again.
+
 ## Telemetry
 
 Each refusal emits a zero-duration `tool call refused` span through `ctx.tracer`, with `tool_budgets.reason` and `tool_budgets.tool_name`. It's a no-op unless the agent is [instrumented](https://pydantic.dev/docs/ai/integrations/logfire/). Calls that run emit nothing beyond core's tool span.

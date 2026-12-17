@@ -620,3 +620,75 @@ async def test_a_tool_call_made_inside_a_unit_records_its_changes_in_that_unit()
     del journal[outer_key]
     assert await run() == first
     assert inner_runs == ['inner']
+
+
+@dataclass
+class _HookCounts(AbstractCapability[None]):
+    """Counts the tool calls that ran in `tool_access='refuse'` state, from a hook only, as `ToolBudgets` does."""
+
+    reports: list[list[str]] = field(default_factory=list[list[str]])
+
+    calls: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
+        self.calls(ctx).append(call.tool_name)
+        return result
+
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        self.reports.append(list(self.calls(ctx)))
+        return result
+
+
+async def test_hooks_of_a_tool_call_made_inside_a_unit_change_the_runs_refused_state():
+    """The hooks of a unit's tool call through the run's tool manager, as `ToolBridge` and `SubAgents` make, change
+    `tool_access='refuse'` state on the run's value, while the nested tool's own code is still refused it.
+
+    The hooks run in the unit's code, so their change isn't recorded: a replay that returns the outer unit's recorded
+    result without running it doesn't make it again.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    refusals: list[str] = []
+
+    def build(counts: _HookCounts) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(_sequential_calls('outer')),
+            name='ledger',
+            deps_type=type(None),
+            capabilities=[counts, JournalDurability(journal)],
+        )
+
+        @agent.tool
+        async def outer(ctx: RunContext[None]) -> str:
+            assert ctx.tool_manager is not None
+            await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+            return 'outer done'
+
+        @agent.tool
+        async def inner(ctx: RunContext[None]) -> str:
+            with pytest.raises(UserError) as exc_info:
+                counts.calls(ctx)
+            refusals.append(str(exc_info.value))
+            return 'inner done'
+
+        return agent
+
+    first = _HookCounts()
+    await build(first).run('Go')
+    assert first.reports == [['inner', 'outer']]
+    assert refusals == snapshot(
+        [
+            "`_HookCounts.calls` is not available inside a durable unit: capability state lives in the journal, and a change made here would be lost when the unit is replayed. Declare it with `CapabilityState(..., tool_access='copy')` to give tools a copy whose changes are recorded with the unit, or read it in a capability hook, which runs in journal-level code, and pass what the operation needs as an argument."
+        ]
+    )
+
+    replayed = _HookCounts()
+    await build(replayed).run('Go')
+    assert replayed.reports == [['outer']]

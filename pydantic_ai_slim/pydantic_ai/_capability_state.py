@@ -51,9 +51,11 @@ CapabilityStateToolAccess: TypeAlias = Literal['refuse', 'copy']
 [`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
 
 Capability hooks run in the run's own code, which under durable execution is the durable container (a Temporal
-workflow, a DBOS workflow, a Prefect flow), and always read and change the run's value. Every engine rebuilds that
-value on recovery by running the container's code again, so state that only hooks touch works the same in either
-mode. The mode decides what code inside a durable unit, such as a tool, gets:
+workflow, a DBOS workflow, a Prefect flow), and read and change the run's value. Every engine rebuilds that value on
+recovery by running the container's code again, so state that only hooks touch works the same in either mode. The
+hooks of a tool call that a tool makes itself, through `ctx.tool_manager`, are the exception: see
+[`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. The mode decides what code inside a durable unit, such
+as a tool, gets:
 
 - `'refuse'`: reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError],
   because a change made there would be lost when the engine replays the unit's recorded result. Outside durable
@@ -105,6 +107,12 @@ class CapabilityState(Generic[StateT]):
     inside a durable unit raises instead. Either way, a durable unit that isn't a tool call or a capability durable
     operation, such as a model request's, where an `event_stream_handler` runs, can't read the state: its result
     doesn't carry changes back.
+
+    A tool call that a tool makes itself, through `ctx.tool_manager`, runs inside the outer call: its hooks read and
+    change `tool_access='copy'` state on the outer call's copy. When the outer call runs in a durable unit in the run's
+    own process, such as a DBOS step or a Prefect task, they read and change `tool_access='refuse'` state on the run's
+    value, and that change isn't recorded in the unit's result: a replay that returns the result without running the
+    unit doesn't make it again.
 
     With `tool_access='copy'`, a change conflicts when a tool call or durable unit changes a state that something
     else changed after the call started: another call running at the same time, or a hook. The call started from
@@ -461,8 +469,12 @@ class CapabilityStateValues:
             self._set(self._owner(capability, state), state, value)
 
     def snapshot(self) -> dict[str, Any]:
-        """The serialized `tool_access='copy'` values by `state_key`, for a durable unit to start from."""
-        if (scope := self._open_scope()) is not None:
+        """The serialized `tool_access='copy'` values by `state_key`, for a durable unit or tool call to start from.
+
+        Code that outlives the tool call it started in, such as a task the tool didn't await, gets the run's values:
+        the call has written its copies back, so the run's values hold its changes.
+        """
+        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self and not scope.closed:
             return scope.copies.view()
         return self._snapshot()
 

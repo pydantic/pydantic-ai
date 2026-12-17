@@ -622,21 +622,63 @@ async def test_code_that_outlives_its_tool_call_cant_use_the_calls_copies() -> N
             # Stands in for a task the call starts without awaiting it, which inherits the call's context.
             left_behind.append(contextvars.copy_context())
             return 'started'
-        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
-        assert run_state is not None
-        # Reading the state, or snapshotting it for a durable unit the task dispatches.
-        for use in (partial(notebook.pages, ctx), run_state.snapshot):
-            with pytest.raises(UserError) as exc_info:
-                left_behind[0].run(use)
-            errors.append(str(exc_info.value))
+        with pytest.raises(UserError) as exc_info:
+            left_behind[0].run(partial(notebook.pages, ctx))
+        errors.append(str(exc_info.value))
         return 'written'
 
     await agent.run('write')
 
-    assert errors == [errors[0]] * 2
-    assert errors[0] == snapshot(
+    [error] = errors
+    assert error == snapshot(
         "Capability state with `tool_access='copy'` was used by code that outlived the tool call it started in, such as a task the tool started without awaiting it. The call has already written its changes back, so a change made now would be lost: await the task before the tool returns."
     )
+
+
+async def test_code_that_outlives_its_tool_call_can_still_make_tool_calls() -> None:
+    """A task a tool starts without awaiting it can call tools after the tool returned, as before `CapabilityState`.
+
+    The finished call only refuses its copies of `tool_access='copy'` state, so the nested call starts from the
+    run's values.
+    """
+    returned, done = anyio.Event(), anyio.Event()
+    results: list[object] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _tool_returns(messages)
+        if len(returns) < 2:
+            return ModelResponse(parts=[ToolCallPart(['start', 'finish'][len(returns)], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None))
+
+    async def call_later(ctx: RunContext[None]) -> None:
+        await returned.wait()
+        assert ctx.tool_manager is not None
+        results.append(await ctx.tool_manager.handle_call(ToolCallPart('echo', {})))
+        done.set()
+
+    async with anyio.create_task_group() as task_group:
+
+        @agent.tool
+        async def start(ctx: RunContext[None]) -> str:
+            task_group.start_soon(call_later, ctx)
+            return 'started'
+
+        @agent.tool_plain
+        async def finish() -> str:
+            returned.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await done.wait()
+            return 'finished'
+
+        @agent.tool_plain
+        def echo() -> str:
+            return 'echoed'
+
+        assert (await agent.run('start')).output == 'done'
+
+    assert results == ['echoed']
 
 
 async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
