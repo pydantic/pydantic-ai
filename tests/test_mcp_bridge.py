@@ -82,7 +82,11 @@ with try_import() as imports_successful:
     from pydantic_ai_harness.code_mode import CodeMode
     from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
+with try_import() as ipython_imports_successful:
+    from pydantic_ai_harness import IPythonCodeMode
+
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp or pydantic-ai-harness not installed')
+needs_ipython = pytest.mark.skipif(not ipython_imports_successful(), reason='jupyter-client not installed')
 
 DOCS_ID = InstructionId(CapabilityInstructionSource('docs'))
 
@@ -714,7 +718,7 @@ async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_br
     `PrefixTools` the gate tool is still named for the capability's id: the prefix is on the server's tools.
     """
     mcp = MCP[None](local=docs_server(), id='docs')
-    gate = gate_tool_name('docs', mcp._gate_wording())  # pyright: ignore[reportPrivateUsage]
+    gate = 'call_mcp_46b42b42_tool'
     received = Received()
     script = [ModelResponse(parts=[ToolCallPart(gate, {'tool_name': tool_name, 'args_json': '{"a": 1, "b": 2}'})])]
 
@@ -1463,9 +1467,13 @@ async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_ser
     assert seen_together and all({'add', 'add_checked'} <= names for names in seen_together)
 
 
+@pytest.mark.parametrize('code_mode', ['code_mode', pytest.param('ipython_code_mode', marks=needs_ipython)])
 @pytest.mark.parametrize('denied', [False, True])
-async def test_code_mode_leaves_the_servers_tools_to_the_gate_tool(denied: bool):
-    """`run_code` doesn't offer the server's tools: the model calls them through the gate tool, gated like a direct call."""
+async def test_code_mode_leaves_the_servers_tools_to_the_gate_tool(denied: bool, code_mode: str):
+    """`run_code` doesn't offer the server's tools: the model calls them through the gate tool, gated like a direct call.
+
+    Both `CodeMode` and `IPythonCodeMode` leave the gate tool native beside `run_code`.
+    """
 
     received = Received()
     responses = [bridge_call('add', '{"a": 1, "b": 2}')]
@@ -1487,12 +1495,20 @@ async def test_code_mode_leaves_the_servers_tools_to_the_gate_tool(denied: bool)
     agent = Agent(
         FunctionModel(model_fn, profile=INLINE),
         deps_type=type(None),
-        capabilities=[MCP(local=docs_server(), id='docs').with_authority('none'), CodeMode(), observer, *policy],
+        capabilities=[
+            MCP(local=docs_server(), id='docs').with_authority('none'),
+            CodeMode() if code_mode == 'code_mode' else IPythonCodeMode(),
+            observer,
+            *policy,
+        ],
     )
     result = await agent.run('hi')
 
     assert [tool.name for tool in received.tools[0]] == ['run_code', 'call_mcp_46b42b42_tool']
-    assert 'add(' not in (received.instructions[0] or '')
+    # No sandbox function is listed for the gate tool or the server's tools, in instructions or any tool description.
+    for text in (received.instructions[0] or '', *(tool.description or '' for tool in received.tools[0])):
+        assert 'call_mcp_46b42b42_tool(' not in text
+        assert 'add(' not in text
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
     assert [part.tool_name for part in tool_returns(result.all_messages())] == ['call_mcp_46b42b42_tool']
@@ -1597,14 +1613,24 @@ class RequireApprovalOfAdd(AbstractCapability[None]):
 
 @pytest.mark.parametrize('approved', [True, False])
 @pytest.mark.parametrize(
-    'case', ['tool_search', 'tool_search_native', 'code_mode', 'code_mode_all', 'tool_bridge', 'tool_bridge_all']
+    'case',
+    [
+        'tool_search',
+        'tool_search_native',
+        'code_mode',
+        'code_mode_all',
+        pytest.param('ipython_code_mode', marks=needs_ipython),
+        'tool_bridge',
+        'tool_bridge_all',
+    ],
 )
 async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(case: str, approved: bool):
     """A wrapper outside `ToolSearch`, `CodeMode` or `ToolBridge` handles the server call, as it does the native call.
 
     The bridge folded a lowered server's tools inside those wrappers' own tool listing, so a call it sent through the
     toolset they wrapped missed the wrappers outside them. The gate wraps the run's toolset after every wrapper toolset,
-    and sends the call back through all of them. `CodeMode` and `ToolBridge` here leave the gated tool native. The
+    and sends the call back through all of them. `CodeMode`, `IPythonCodeMode` and `ToolBridge` here leave the gated
+    tool native. The
     `tool_search_native` case is the same tool on a server with authority, called directly.
     """
     asked: list[tuple[str, dict[str, object] | str | None]] = []
@@ -1633,6 +1659,9 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
     elif case.startswith('code_mode'):
         # `tools='all'` would sandbox every native tool; the gated tool is left native either way.
         folder = CodeMode() if case == 'code_mode_all' else CodeMode(tools=[])
+    elif case == 'ipython_code_mode':
+        # `IPythonCodeMode` sandboxes every native tool by default; the gated tool is left native.
+        folder = IPythonCodeMode()
     else:
         folder = ToolBridge() if case == 'tool_bridge_all' else ToolBridge(tools=[])
 

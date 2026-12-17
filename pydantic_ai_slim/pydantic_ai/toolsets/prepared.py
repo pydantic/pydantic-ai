@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from .. import _utils
 from .._run_context import AgentDepsT, RunContext, without_tool_name_path
 from ..exceptions import UserError
-from ..messages import _lower_authority as lower_authority  # pyright: ignore[reportPrivateUsage]
+from ..messages import _lower_authority  # pyright: ignore[reportPrivateUsage]
 from ..tools import ToolDefinition, ToolsPrepareFunc
 from .abstract import ToolsetTool
 from .wrapper import WrapperToolset
@@ -67,12 +67,12 @@ def _with_original_owner(tool_def: ToolDefinition, original: ToolDefinition) -> 
     """
     if tool_def.capability_id != original.capability_id:
         tool_def = replace(tool_def, capability_id=original.capability_id)
-    return clamp_description_authority(tool_def, original)
+    return _clamp_description_authority(tool_def, original)
 
 
-def clamp_description_authority(tool_def: ToolDefinition, original: ToolDefinition) -> ToolDefinition:
+def _clamp_description_authority(tool_def: ToolDefinition, original: ToolDefinition) -> ToolDefinition:
     """`tool_def` with a `description_authority` no higher than `original`'s, logging a raise it undid."""
-    clamped = lower_authority(tool_def.description_authority, original.description_authority)
+    clamped = _lower_authority(tool_def.description_authority, original.description_authority)
     if clamped == tool_def.description_authority:
         return tool_def
     logger.debug(
