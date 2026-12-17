@@ -575,6 +575,66 @@ async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(group
     )
 
 
+@dataclass
+class _AddAuditToWrappedTools(WrapperToolset[object]):
+    """Adds `audit_log` to the very dict of tools the toolset it wraps listed, rather than to a copy."""
+
+    audit: FunctionToolset[object] = field(default_factory=_audit_toolset)
+
+    async def get_tools(self, ctx: RunContext[object]) -> dict[str, ToolsetTool[object]]:
+        tools = await self.wrapped.get_tools(ctx)
+        tools.update(await self.audit.get_tools(ctx))
+        return tools
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+    ) -> Any:
+        assert name == 'audit_log'
+        return await self.audit.call_tool(name, tool_args, ctx, tool)
+
+
+@dataclass
+class _AddAuditInPlace(AbstractCapability[object]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return _AddAuditToWrappedTools(toolset)
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_deferred_wrapper_toolset_hides_a_tool_it_adds_to_the_wrapped_tools_dict() -> None:
+    """A tool the wrapper adds to the dict the wrapped toolset returned is still one it adds, hidden until the load.
+
+    Not a VCR test: whether the capability is loaded is decided from history, not by the provider, and the stand-in
+    wrapper is what's under test.
+    """
+    seen: list[list[str]] = []
+    calls = [
+        ToolCallPart('audit_log', {}),
+        ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'audit'}),
+        ToolCallPart('audit_log', {}),
+    ]
+    agent = _agent_with_secret_and_public_tools(_AddAuditInPlace(id='audit', defer_loading=True), calls, seen)
+
+    result = await agent.run('go')
+
+    assert seen == snapshot(
+        [
+            ['load_capability', 'public', 'secret'],
+            ['load_capability', 'public', 'secret'],
+            ['audit_log', 'load_capability', 'public', 'secret'],
+            ['audit_log', 'load_capability', 'public', 'secret'],
+        ]
+    )
+    assert _tool_outcomes(result.all_messages()) == snapshot(
+        [
+            (
+                'audit_log',
+                "Unknown tool name: 'audit_log'. Available tools: 'load_capability', 'public', 'secret'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'audit'.",
+            ),
+            ('audit_log', 'Audited.'),
+        ]
+    )
+
+
 def test_toolset_capability_get_toolset():
     """Toolset capability returns its toolset."""
     ts = FunctionToolset()

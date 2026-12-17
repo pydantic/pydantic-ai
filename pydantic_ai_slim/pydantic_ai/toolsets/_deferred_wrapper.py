@@ -45,7 +45,8 @@ class WrappedToolsMarker(WrapperToolset[AgentDepsT]):
         tools = await super().get_tools(ctx)
         if (capture := _CAPTURE.get()) is not None and capture.key is self.key:
             capture.toolset = self
-            capture.tools = tools
+            # A copy: a wrapper may add its own tools to the dict it was handed and return that.
+            capture.tools = dict(tools)
         return tools
 
 
