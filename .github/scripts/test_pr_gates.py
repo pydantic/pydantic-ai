@@ -720,6 +720,8 @@ class ReviewGitHub:
     # `None`: the author created the branch at the head.
     pushes: list[review_gates.Push] | None = None
     compared: dict[tuple[str, str], set[str] | None] = field(default_factory=dict[tuple[str, str], set[str] | None])
+    # The paths that git sees renamed between two commits, by `(base, head)`; the path they had at `base`, by their path at `head`.
+    renamed: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict[tuple[str, str], dict[str, str]])
     trees: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     # The text of each file at each commit, by `(path, commit)`; a file missing from a commit doesn't exist there.
     texts: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
@@ -812,6 +814,9 @@ class ReviewGitHub:
 
     def changed_between(self, base: str, head: str) -> set[str] | None:
         return self.compared.get((base, head))
+
+    def renames_between(self, base: str, head: str) -> dict[str, str] | None:
+        return self.renamed.get((base, head))
 
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
@@ -3571,6 +3576,55 @@ def test_a_push_to_a_workflow_that_a_later_push_renamed_still_excludes_its_pushe
         ('docs/ci.yml', PUSHED): jobs_text('a', 'OTHER: 1'),
         ('docs/ci.yml', BRANCHED): pushed_line,
     }
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+STEPS_BEFORE = 'steps:\n  - uses: x\n    env:\n      UV_NO_CONFIG: 1\n'
+STEPS_AFTER = 'steps:\n  - name: release\n    run: echo hi\n    env:\n      UV_NO_CONFIG: 1\n'
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'patch'),
+    [
+        # Inserted lines re-parent an unchanged line into another step.
+        (
+            STEPS_BEFORE,
+            STEPS_AFTER,
+            '@@ -1,4 +1,5 @@\n steps:\n-  - uses: x\n+  - name: release\n+    run: echo hi\n     env:\n',
+        ),
+        # A diff that keeps the moved line as context and moves its neighbours instead.
+        (jobs_text('a'), jobs_text('b'), '@@ -1,3 +1,3 @@\n-      OTHER: 1\n+      OTHER: 2\n       UV_NO_CONFIG: 1\n'),
+    ],
+    ids=['re-parented', 'context-move'],
+)
+def test_a_matched_line_that_a_diff_leaves_as_context_but_moves_triggers_the_cooldown_gate(
+    base: str, head: str, patch: str
+) -> None:
+    github = cooldown_github(base, head, path=COOLDOWN_WORKFLOW, patch=patch, reviews=[])
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_push_to_a_workflow_that_a_later_push_renamed_from_a_path_the_head_never_had_excludes_its_pusher() -> None:
+    """One pusher created `tmp.yml`, another renamed it: only the head's renames name the intermediate path."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(
+        None,
+        jobs_text('a'),
+        path=COOLDOWN_WORKFLOW,
+        pushes=pushes,
+        reviews=[review(user=MAINTAINER)],
+        patch='@@ -0,0 +1 @@\n+      UV_NO_CONFIG: 1',
+    )
+    github.texts[('.github/workflows/tmp.yml', BRANCHED)] = jobs_text('a')
+    github.renamed[BRANCHED, HEAD] = {COOLDOWN_WORKFLOW: '.github/workflows/tmp.yml'}
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_push_to_a_pyproject_that_a_later_push_moved_to_another_directory_excludes_its_pusher() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(None, WIDENED, path='new/pyproject.toml', pushes=pushes, reviews=[review(user=MAINTAINER)])
+    github.texts[('tmp/pyproject.toml', BRANCHED)] = WIDENED
+    github.renamed[BRANCHED, HEAD] = {'new/pyproject.toml': 'tmp/pyproject.toml'}
     assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
 
 

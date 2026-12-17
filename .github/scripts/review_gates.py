@@ -342,6 +342,7 @@ class ReviewGitHub(Protocol):
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
     def changed_between(self, base: str, head: str) -> set[str] | None: ...
+    def renames_between(self, base: str, head: str) -> dict[str, str] | None: ...
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
     def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
@@ -749,6 +750,7 @@ def widened_exemptions(before: dict[str, Cutoff], after: dict[str, Cutoff]) -> l
 
 class _CooldownReads(Protocol):
     def file_text(self, path: str, ref: str) -> str | None: ...
+    def renames(self, base: str, head: str) -> dict[str, str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
 
 
@@ -763,11 +765,12 @@ class _CachedReads:
     github: ReviewGitHub
     texts: dict[tuple[str, str], str | None] = field(default_factory=dict[tuple[str, str], str | None])
     bases: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
+    moves: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict[tuple[str, str], dict[str, str]])
     size: int = 0
 
     def file_text(self, path: str, ref: str) -> str | None:
         if (path, ref) not in self.texts:
-            if len(self.texts) >= MAX_COOLDOWN_READS:
+            if len(self.texts) + len(self.moves) >= MAX_COOLDOWN_READS:
                 raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
             text = self.github.file_text(path, ref)
             self.size += len(text or '')
@@ -780,6 +783,14 @@ class _CachedReads:
         if (base, head) not in self.bases:
             self.bases[base, head] = self.github.merge_base(base, head)
         return self.bases[base, head]
+
+    def renames(self, base: str, head: str) -> dict[str, str]:
+        """The path each file renamed between two commits had at `base`, by its path at `head`; empty when unknown."""
+        if (base, head) not in self.moves:
+            if len(self.texts) + len(self.moves) >= MAX_COOLDOWN_READS:
+                raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
+            self.moves[base, head] = self.github.renames_between(base, head) or {}
+        return self.moves[base, head]
 
 
 def _cooldown_text(github: _CooldownReads, path: str, ref: str) -> str | None:
@@ -891,9 +902,11 @@ def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
 def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]) -> dict[str, str]:
     """The changed files whose diff adds, changes, removes or moves a line that mentions the cooldown settings.
 
-    Each maps to the path it had at the merge base. The diff decides. GitHub sends none for a binary file, a pure
-    rename or a very large diff, so those are compared by the lines that mention the settings at the merge base and at
-    the head. A renamed file holding such a line counts as changed: the line moves between paths.
+    Each maps to the path it had at the merge base. A diff that adds or removes such a line decides. Otherwise the
+    lines that mention the settings, each with the less indented lines above it, are compared at the merge base and at
+    the head: a diff can leave a moved line as context, or move the lines around it, and GitHub sends none for a
+    binary file, a pure rename or a very large diff. A renamed file holding such a line counts as changed: the line
+    moves between paths.
     """
     found: dict[str, str] = {}
     for file in files:
@@ -903,13 +916,36 @@ def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: li
         hit = file.patch is not None and any(
             line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines()
         )
-        if not hit and (file.patch is None or old_path != file.filename):
+        if not hit:
             before = _mentions(github, old_path, github.merge_base(pull.base.sha, pull.head.sha))
             after = () if file.status == 'removed' else _mentions(github, file.filename, pull.head.sha)
             hit = before != after or (old_path != file.filename and bool(before))
         if hit:
             found[file.filename] = old_path
     return found
+
+
+def _earlier_paths(
+    reads: _CooldownReads, sha: str, head: str, files: list[ChangedFile], text: bool
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Where each file the pull request moved was at `sha`, by its path at `head`, and the sources its cooldown files had.
+
+    A push before a later rename wrote the file at another path, which no changed file of the head names.
+    """
+    renames = reads.renames(sha, head) if files or text else {}
+    moved: dict[str, list[str]] = {}
+    for file in files:
+        if file.filename in renames:
+            moved.setdefault(_cooldown_source(file.filename), []).append(_cooldown_source(renames[file.filename]))
+    return renames, moved
+
+
+def _may_be_earlier_path(changed: set[str], files: list[ChangedFile], mentioning: dict[str, str]) -> bool:
+    """Whether a push that changed `changed` may have written a file at the path it had before a later rename."""
+    return bool(
+        (mentioning and any(_text_judged(path) for path in changed))
+        or (files and any(_is_cooldown_file(path) for path in changed))
+    )
 
 
 def _cooldown_source(path: str) -> str:
@@ -1016,6 +1052,7 @@ def cooldown_exemption(
     def keys_at(sha: str) -> dict[str, str]:
         """Each widened key's cutoff at `sha`. A file that does not parse there reads as a state of its own."""
         state: dict[str, str] = {}
+        renames, moved = _earlier_paths(reads, sha, pull.head.sha, files, bool(mentioning))
         for directory, names in widened.items():
             try:
                 config = _effective_cooldown(reads, directory, sha)
@@ -1023,7 +1060,7 @@ def cooldown_exemption(
                     config = next(
                         (
                             found
-                            for src in sources.get(directory, [])
+                            for src in [*sources.get(directory, []), *moved.get(directory, [])]
                             if (found := _effective_cooldown(reads, src, sha)) is not None
                         ),
                         dict[str, Cutoff](),
@@ -1035,8 +1072,9 @@ def cooldown_exemption(
                 cutoff = config.get(name)
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
         for path, old_path in mentioning.items():
-            # Both paths: a push before a rename wrote the old one, and the rename itself moves the lines.
-            lines = [_mentions(reads, path, sha), _mentions(reads, old_path, sha) if old_path != path else None]
+            # Both paths: a push before a rename wrote the earlier one, and the rename itself moves the lines.
+            earlier = renames.get(path, old_path)
+            lines = [_mentions(reads, path, sha), _mentions(reads, earlier, sha) if earlier != path else None]
             state[f'{path}:{TEXT_KEY}'] = json.dumps(lines)
         return state
 
@@ -1055,7 +1093,9 @@ def cooldown_exemption(
     def unchanged(before: str, after: str) -> bool:
         """A push that touches none of the files the keys come from leaves every widened key as it was."""
         changed = github.changed_between(before, after)
-        return changed is not None and not changed & sources_read
+        return (
+            changed is not None and not changed & sources_read and not _may_be_earlier_path(changed, files, mentioning)
+        )
 
     pushed = head_pushers(
         github,
@@ -1815,16 +1855,26 @@ class ReviewGhCli(GhCli):
             raise GateError(f'The directory of {path} lists {MAX_LISTED_ENTRIES} entries or more at {ref[:10]}.')
         return any(entry.name == name and entry.type == 'symlink' for entry in listing)
 
-    def changed_between(self, base: str, head: str) -> set[str] | None:
-        """The paths that differ between two commits, old names of renames included.
+    def _compared(self, base: str, head: str) -> list[_ComparedFile] | None:
+        """The files that differ between two commits; `None` when the list may differ from the commits' own difference.
 
-        `None` when the list may differ from the commits' own difference: the comparison is three-dot, so it equals the
-        difference only when `base` is an ancestor of `head`, and the files come in one page.
+        The comparison is three-dot, so it equals the difference only when `base` is an ancestor of `head`, and the files
+        come in one page.
         """
         compared = _ComparedFiles.model_validate_json(self._api(f'{self._repo}/compare/{base}...{head}?per_page=100'))
         if compared.status not in {'ahead', 'identical'} or len(compared.files) >= 100:
             return None
-        return {path for file in compared.files for path in (file.filename, file.previous_filename) if path}
+        return compared.files
+
+    def changed_between(self, base: str, head: str) -> set[str] | None:
+        """The paths that differ between two commits, old names of renames included. `None`: not known."""
+        files = self._compared(base, head)
+        return None if files is None else {path for f in files for path in (f.filename, f.previous_filename) if path}
+
+    def renames_between(self, base: str, head: str) -> dict[str, str] | None:
+        """The path at `base` of each file that git sees renamed on the way to `head`, by its path at `head`."""
+        files = self._compared(base, head)
+        return None if files is None else {f.filename: f.previous_filename for f in files if f.previous_filename}
 
     def is_ancestor(self, commit: str, descendant: str) -> bool:
         """Whether `descendant` is `commit` or builds on it; a failed read raises."""
