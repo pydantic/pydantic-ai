@@ -1374,7 +1374,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
     @cached_property
     def conversation_entry_id(self) -> str | None:
-        """The stored entry the client's history ends with, if the request says, as the client last heard of it.
+        """The id of the last stored entry the client was told about, if the request says.
+
+        That's the last of the `entry_ids` sent after the client's latest save, or the stored conversation's
+        last entry id when the client loaded it. An edit or a regenerate sends that same id, not the id
+        of the message it resubmits.
 
         With a [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store], a request whose
         entry isn't the stored conversation's last one is rejected before the run: the client shows a
@@ -1383,7 +1387,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         conversation as it is.
 
         The client gets the entry ids from the `data-conversation-saved` part or `pydantic_ai_conversation_saved`
-        event sent after each save. Subclasses for protocols that carry it should override this.
+        event sent after each save, and from the app when it loads the conversation, say as the
+        [`ConversationRecord.head_id`][pydantic_ai.conversation_store.ConversationRecord.head_id].
+        Subclasses for protocols that carry it should override this.
         """
         return None
 

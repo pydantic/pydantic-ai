@@ -16445,7 +16445,7 @@ async def test_conversation_store_regenerate_branches():
 
 
 def _submit_from_entry(messages: list[UIMessage], entry_id: str) -> SubmitMessage:
-    """A submit whose body names the stored entry the client's history ends with, as a client adds it."""
+    """A submit whose body names, as `entryId`, the last stored entry the client was told about."""
     return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'entryId': entry_id})
 
 

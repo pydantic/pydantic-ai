@@ -431,12 +431,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
     @cached_property
     def conversation_entry_id(self) -> str | None:
-        """The stored entry the client's history ends with, from an `entryId` field the client adds to the request body.
+        """The `entryId` field of the request body: the last stored entry the client was told about.
 
         See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id].
         """
-        entry_id = (self.run_input.model_extra or {}).get('entryId')
-        return entry_id if isinstance(entry_id, str) else None
+        return self.run_input.entry_id
 
     def _regenerates(self) -> bool:
         return isinstance(self.run_input, RegenerateMessage)
