@@ -158,10 +158,7 @@ def _share_target(path: str) -> str | None:
 
     `None` when none does, or when `path` is on a share already, which resolving it connects to anyway.
     """
-    norm = ntpath.normpath(path)
-    drive, rest = ntpath.splitdrive(norm)
-    if not rest.startswith('\\') and not drive:
-        drive, rest = ntpath.splitdrive(ntpath.normpath(ntpath.join(os.getcwd(), norm)))
+    drive, rest = ntpath.splitdrive(os.path.abspath(path))
     if not _LOCAL_DRIVE.fullmatch(drive):
         return None
     # Components still to walk, last first, so each step pops in constant time.

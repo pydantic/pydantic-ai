@@ -20,8 +20,11 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.skills import SkillCatalog
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.builtin_plugins import coder_skill_commands
+from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.cli.acp import open_acp_router
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -400,14 +403,9 @@ def test_a_global_file_inside_an_untrusted_path_loses_its_grant(tmp_path: Path) 
     assert paths[str(tmp_path / 'own.md')] == 'operator'
 
 
-def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_share(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Resolving `vendor` or an agent workspace entry through a Windows link to a share must not connect to it."""
-    folder = tmp_path / 'repo'
-    folder.mkdir()
-    vendor = folder.resolve() / 'vendor'
-    links = {ntpath.normpath(str(vendor)): r'\\attacker\share'}
+def _links_to_a_share(monkeypatch: pytest.MonkeyPatch, link: Path) -> list[str]:
+    """Make `link` a Windows symlink to a network share; returns the paths then resolved by following links."""
+    links = {ntpath.normpath(str(link)): r'\\attacker\share'}
 
     def readlink(path: str) -> str:
         if path not in links:
@@ -420,21 +418,31 @@ def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_sh
         resolved.append(path)
         return path
 
-    fake_os = SimpleNamespace(
-        name='nt',
-        environ=os.environ,
-        getcwd=lambda: ntpath.normpath(str(folder.resolve())),
-        readlink=readlink,
-        path=SimpleNamespace(realpath=realpath, normpath=os.path.normpath),
-    )
-    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
     real_resolve = Path.resolve
 
     def resolve(self: Path, strict: bool = False) -> Path:
         resolved.append(str(self))
         return real_resolve(self, strict)
 
+    fake_os = SimpleNamespace(
+        name='nt',
+        environ=os.environ,
+        readlink=readlink,
+        path=SimpleNamespace(realpath=realpath, normpath=os.path.normpath, abspath=ntpath.normpath),
+    )
+    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
     monkeypatch.setattr(Path, 'resolve', resolve)
+    return resolved
+
+
+def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolving `vendor` or an agent workspace entry through a Windows link to a share must not connect to it."""
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    vendor = folder.resolve() / 'vendor'
+    resolved = _links_to_a_share(monkeypatch, vendor)
 
     paths = workspace_path_authority([], [], working_dir=folder, authority='operator')
     assert paths is not None
@@ -450,3 +458,22 @@ def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_sh
     assert set_up.path_authority[str(vendor)] == 'none'
     assert str(vendor) not in resolved
     assert str(vendor / 'AGENTS.md') not in resolved
+
+
+async def test_judging_a_skill_command_does_not_follow_a_windows_link_to_a_network_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lowered `vendor` linking to a share is not followed when judging a personal skill's authority."""
+    repository = (tmp_path / 'repo').resolve()
+    repository.mkdir()
+    vendor = repository / 'vendor'
+    resolved = _links_to_a_share(monkeypatch, vendor)
+    monkeypatch.setattr(coder_skill_commands, 'folder_lowered_paths', lambda: {str(vendor): 'none'})
+
+    async def load() -> SkillCatalog:  # pragma: no cover
+        raise NotImplementedError
+
+    commands = SkillCommands[None](project=repository, repository=repository, load=load)
+    skill = str(tmp_path / 'skills' / 'review' / 'SKILL.md')
+    assert await commands._judged(skill) is None  # pyright: ignore[reportPrivateUsage]
+    assert str(vendor) not in resolved
