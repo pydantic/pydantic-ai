@@ -147,18 +147,10 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     capability_id=capability_id, available_ids=available_ids
                 )
             )
-        named_id = _named_capability_id(ctx)
-        if named_id is not None and named_id != capability_id:
-            # An approver's `override_args` or a tool hook changed the id. History records the model's call, so the
-            # load would be recorded as a load of the id the model named. Refused when that record would skip an
-            # approval: the call was approved for another id, or the named capability needs approval to load.
-            named = ctx.capabilities.get(named_id)
-            if ctx.tool_call_approved or (named is not None and requires_load_approval(named)):
-                raise ModelRetry(
-                    LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(
-                        named_id=named_id, capability_id=capability_id
-                    )
-                )
+        if (named_id := _id_changed_past_approval(ctx, capability_id)) is not None:
+            raise ModelRetry(
+                LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(named_id=named_id, capability_id=capability_id)
+            )
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
             # retry (#8096): the call cannot change anything, so spending the run's
@@ -468,6 +460,21 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     return (
         f'Capability {capability_id!r} is part of deferred capability {names} and loads with it. Load {names} instead.'
     )
+
+
+def _id_changed_past_approval(ctx: RunContext[Any], capability_id: str) -> str | None:
+    """The id the model's call named, if an approver's `override_args` or a tool hook changed it past an approval.
+
+    History records the model's call, so the load would be recorded as a load of the id the model named. That record
+    would skip an approval when the call was approved for another id, or the named capability needs approval to load.
+    """
+    named_id = _named_capability_id(ctx)
+    if named_id is None or named_id == capability_id:
+        return None
+    named = ctx.capabilities.get(named_id)
+    if ctx.tool_call_approved or (named is not None and requires_load_approval(named)):
+        return named_id
+    return None
 
 
 def _named_capability_id(ctx: RunContext[Any]) -> str | None:
