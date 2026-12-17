@@ -329,13 +329,18 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         _AGENT_GRAPH_SLEEP.reset(token)
 
 
-async def _agent_graph_sleep(delay: float) -> None:
-    """Sleep using the registered agent graph sleep function, or anyio.sleep."""
+async def _agent_graph_sleep(delay: float, *, skip_unrecorded_default: bool = False) -> None:
+    """Use the registered sleeper, or use AnyIO unless an unrecorded default wait can be skipped."""
     sleep_func = _AGENT_GRAPH_SLEEP.get()
     if sleep_func is not None:
         await sleep_func(delay)
-    else:
-        await anyio.sleep(max(delay, 0))
+        return
+    if skip_unrecorded_default:
+        from .durable_exec._patches import default_sleep_records_timer
+
+        if not default_sleep_records_timer():
+            return
+    await anyio.sleep(max(delay, 0))
 
 
 DepsT = TypeVar('DepsT')

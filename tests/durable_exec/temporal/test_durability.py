@@ -78,6 +78,7 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
     XSearchTool,
+    _agent_graph,
 )
 from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -131,6 +132,7 @@ from pydantic_ai.exceptions import (
     ModelSchemaTooComplexError,
     ModelTimeoutError,
     ModelUnavailableError,
+    RetryModelRequest,
     SkipModelRequest,
     UnexpectedModelBehavior,
     UnsupportedSettingWarning,
@@ -203,6 +205,7 @@ try:
         WorkflowInterceptorClassInput,
         WorkflowOutboundInterceptor,
     )
+    from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
     from temporalio.workflow import (
         ActivityCancellationType,
         ActivityConfig,
@@ -238,6 +241,7 @@ try:
         MainRecordedWrappedHookWorkflow,
         main_recorded_wrapped_hook_agent,
     )
+    from .terminal_retry_workflow import TerminalRetryWorkflow, finish_terminal_retry
 
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -1647,6 +1651,40 @@ async def test_durability_retry_waits_on_a_durable_timer(client: Client):
     )
     assert _scheduled_activity_count(history) == 3
     assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
+
+
+@pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
+async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.MonkeyPatch, custom_sleep: bool):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
+
+    async def always_wait(self: RetryOnModelErrors, *, attempt: int, delay: float) -> None:
+        await _agent_graph._agent_graph_sleep(delay)  # pyright: ignore[reportPrivateUsage]
+        raise RetryModelRequest()
+
+    # Record the history as it was before terminal waits were skipped, then replay with the current code.
+    with monkeypatch.context() as mp:
+        mp.setattr(RetryOnModelErrors, '_retry_later', always_wait)
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[TerminalRetryWorkflow],
+            activities=[finish_terminal_retry],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await client.start_workflow(
+                TerminalRetryWorkflow.run, custom_sleep, id=f'terminal-retry-{uuid.uuid4()}', task_queue=TASK_QUEUE
+            )
+            assert 'maximum of 2 times' in await handle.result()
+            history = await handle.fetch_history()
+
+    assert sum(event.HasField('timer_started_event_attributes') for event in history.events) == 2
+    restrictions = replace(SandboxRestrictions.default, disable_lazy_sys_module_passthrough=True)
+    replay = await Replayer(
+        workflows=[TerminalRetryWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=restrictions),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 _flaky_calls: list[str] = []

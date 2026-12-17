@@ -1,4 +1,4 @@
-"""Replay patches for code that changes what a durable run records.
+"""Replay compatibility helpers for code that changes what a durable run records.
 
 Internal, not public API: it can change in any release. It's the entry point for Pydantic AI's own packages, like the
 harness, that gate a change to the durable units a run records.
@@ -6,11 +6,23 @@ harness, that gate a change to the durable units a run records.
 
 from __future__ import annotations
 
-from typing import Any
+import sys
+from typing import TYPE_CHECKING, Any
 
-from .._run_context import RunContext
+if TYPE_CHECKING:
+    from .._run_context import RunContext
 
-__all__ = ('replay_patched',)
+__all__ = ('default_sleep_records_timer', 'replay_patched')
+
+
+def default_sleep_records_timer() -> bool:
+    """Whether a default AnyIO sleep records a timer on the current event loop."""
+    # The Temporal sandbox can expose workflow on the package without listing the submodule in sys.modules.
+    if not hasattr(sys.modules.get('temporalio'), 'workflow'):
+        return False
+    from temporalio import workflow
+
+    return workflow.in_workflow()
 
 
 async def replay_patched(ctx: RunContext[Any], patch_id: str) -> bool:
