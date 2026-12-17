@@ -4,10 +4,10 @@ description: "Route the URLs an agent run fetches through one egress proxy, and 
 
 # Network Egress
 
-An agent that fetches URLs makes outbound connections on your behalf. In a network that needs every connection to
-pass through a policy enforcement point, the [`Egress`][pydantic_ai.capabilities.Egress] capability gives a run one
-proxy to send them through, such as [Smokescreen](https://github.com/stripe/smokescreen), an HTTP proxy a platform
-team may already run.
+An agent that fetches URLs, such as the file URLs on a message or the pages a local `WebFetch` reads, makes outbound
+connections on your behalf. The [`Egress`][pydantic_ai.capabilities.Egress] capability sends those fetches through one
+proxy, such as [Smokescreen](https://github.com/stripe/smokescreen), an HTTP proxy a platform team may already run. It
+doesn't cover every connection a run makes: [What is covered](#what-is-covered) lists which paths go through it.
 
 ```python {title="egress.py"}
 from pydantic_ai import Agent

@@ -12,11 +12,11 @@ __all__ = ('EgressProxy', 'Network')
 
 @dataclass(frozen=True)
 class EgressProxy:
-    """An outbound proxy that enforces network egress policy for everything routed through it.
+    """The outbound proxy a run's covered fetches are sent to.
 
-    Pydantic AI sends a covered request to this proxy and lets the proxy decide where it may go. The proxy sees
-    the hostname the request was written for, so a name that only resolves on the proxy's network works, and a
-    name the proxy's ACL refuses never reaches its destination.
+    Pydantic AI sends each covered request to this proxy with the hostname it was written for, so a name that only
+    resolves on the proxy's network works, and the proxy's own rules decide where it may go. A request the proxy
+    refuses, or can't be reached for, fails rather than connecting directly.
 
     Pass one to [`Egress`][pydantic_ai.capabilities.Egress] to route a run's fetches through it.
 
