@@ -654,22 +654,25 @@ execute_tool read_file                  5.1s
     └── workspace create                1.0s
 ```
 
-The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and if startup fails, it records the error the same way the call does. To see how long calls take without startup, leave out the calls that have a startup span under them:
+The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and if startup fails, it records the error. To see how long calls take without startup, leave out the calls that have a startup span under them:
 
 ```sql
+WITH startup AS (
+  SELECT trace_id, parent_span_id, sum(duration) AS seconds
+  FROM records
+  WHERE span_name IN ('workspace create', 'workspace attach')
+  GROUP BY trace_id, parent_span_id
+)
 SELECT call.span_name, approx_percentile_cont(call.duration, 0.95) AS p95_seconds
 FROM records AS call
-LEFT JOIN records AS startup
-  ON startup.trace_id = call.trace_id
-  AND startup.parent_span_id = call.span_id
-  AND startup.span_name IN ('workspace create', 'workspace attach')
+LEFT JOIN startup ON startup.trace_id = call.trace_id AND startup.parent_span_id = call.span_id
 WHERE call.span_name LIKE 'workspace %'
   AND call.span_name NOT IN ('workspace create', 'workspace attach')
-  AND startup.span_id IS NULL
+  AND startup.seconds IS NULL
 GROUP BY call.span_name
 ```
 
-To keep those calls instead and only take startup out of them, drop `AND startup.span_id IS NULL` and use `call.duration - coalesce(startup.duration, 0)`.
+To keep those calls instead and only take startup out of them, drop `AND startup.seconds IS NULL` and use `call.duration - coalesce(startup.seconds, 0)`. A call that started while another call was already starting the sandbox waits for it without a startup span of its own, so its duration still includes that wait.
 
 Some startup work isn't in the span. The Kubernetes and Bedrock AgentCore sandboxes make `working_dir` in the first command they run, so that time is in the call's span. Waking a cold Sprite on its first command, and E2B's keep-alive, are too. When something other than a workspace call needs the sandbox first, such as a tool calling the backend's own `get_sandbox()`, the startup span sits under whatever span is current then. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there, with no call span above it; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` under its first call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
 

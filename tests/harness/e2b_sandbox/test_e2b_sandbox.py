@@ -616,9 +616,14 @@ async def test_creating_and_attaching_are_traced_under_the_call_that_needed_them
         assert context is not None
         names[context.span_id] = span.name
     shapes = [
-        (span.name, names[span.parent.span_id], span.status.status_code.name, dict(span.attributes or {}))
+        (
+            span.name,
+            names.get(span.parent.span_id) if span.parent is not None else None,
+            span.status.status_code.name,
+            dict(span.attributes or {}),
+        )
         for span in spans
-        if span.name in ('workspace create', 'workspace attach') and span.parent is not None
+        if span.name in ('workspace create', 'workspace attach')
     ]
     assert shapes == snapshot(
         [
