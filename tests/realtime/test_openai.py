@@ -11,7 +11,7 @@ import json
 import re
 import wave
 import weakref
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -5829,9 +5829,11 @@ async def test_a_chat_spans_input_is_the_conversation_ahead_of_its_response(monk
         response_id: str,
         input_messages: list[ModelMessage],
         response: ModelResponse | None,
+        *,
+        capability_ids: Iterable[str] = (),
     ) -> None:
         ended.append((input_messages, response))
-        end_chat_span(self, response_id, input_messages, response)
+        end_chat_span(self, response_id, input_messages, response, capability_ids=capability_ids)
 
     monkeypatch.setattr(SessionInstrumentation, 'end_chat_span', record)
     ws = QueuedWebSocket()
