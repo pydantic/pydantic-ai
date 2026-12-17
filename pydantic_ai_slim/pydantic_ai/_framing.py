@@ -19,9 +19,11 @@ written. Text from a user, a tool or a file that resembles a framework frame get
 application's voice saying whose text it is ([`lookalike_frame_note`][pydantic_ai._framing.lookalike_frame_note]),
 and the model is told once what those notes mean
 ([`lookalike_note_announcement`][pydantic_ai._framing.lookalike_note_announcement]). Nothing the framework
-didn't write is rewritten, so content fidelity holds byte for byte, with one exception: in the framed body of a
-capability part, the tags registered with [`register_tag`][pydantic_ai.framing.register_tag] are escaped
-([`neutralize_registered_tags`][pydantic_ai._framing.neutralize_registered_tags]), since no note covers them.
+didn't write is rewritten, so content goes out as written, with two exceptions. In the framed body of a capability
+part below `'operator'` authority, the tags registered with [`register_tag`][pydantic_ai.framing.register_tag] are
+escaped ([`neutralize_registered_tags`][pydantic_ai._framing.neutralize_registered_tags]), since no note covers them.
+And on a profile with `may_tokenize_special_tokens_in_content`, `Model.prepare_messages` breaks chat-template control
+tokens in the outgoing copy, since a note can't stop a tokenizer from reading them as a new role.
 
 The public [`wrap`][pydantic_ai.framing.wrap] and [`neutralize_tags`][pydantic_ai.framing.neutralize_tags]
 keep escaping the framing tags in a body, for extensions that rely on it. The public subset is
@@ -202,9 +204,9 @@ def register_tag(name: str) -> RegisteredTag:
     Once registered, every opening and closing spelling of `<name>` is escaped in the body of every data
     tag you render with [`wrap`][pydantic_ai.framing.wrap], so text you frame that contains `</name>` can't
     close your frame. [`neutralize_tags`][pydantic_ai.framing.neutralize_tags] escapes it too. A `<system>`
-    body still escapes only `<system>`. Pydantic AI escapes it in the framed body of every capability part as well,
-    such as a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]'s; its other frames send their content
-    as written and don't escape registered tags.
+    body still escapes only `<system>`. Pydantic AI escapes it in every capability part body below `'operator'`
+    authority as well, such as a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]'s; its other frames
+    send their content as written and don't escape registered tags.
 
     Registration is process-wide and applies to every later `wrap` and `neutralize_tags` call, whichever
     code makes it, so register a tag before you render it.
