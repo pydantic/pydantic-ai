@@ -49,7 +49,6 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai_harness._code_tools import NestedCallOutcome, run_nested_call, schema_arg_names
-from pydantic_ai_harness._warn import warn_callable_renamed
 from pydantic_ai_harness.code_mode._events import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
@@ -67,7 +66,12 @@ from pydantic_ai_harness.code_mode._streaming import (
     decode_partial_args,
     parse_code,
 )
-from pydantic_ai_harness.code_mode._toolset import RunCodeExecution, global_mode_is_sequential
+from pydantic_ai_harness.code_mode._toolset import (
+    RunCodeExecution,
+    RunningCell,
+    global_mode_is_sequential,
+    running_cell_scope,
+)
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
 MAX_SPECULATIONS_PER_PART = 32
@@ -666,7 +670,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 # claims it at execution. If another part claims it first, the execution
                 # prefetch launches the deficit.
                 continue
-            await self._launch(part_ctx, watch, step, extracted, phase='streaming')
+            await self._launch(part_ctx, watch, step, extracted, code, phase='streaming')
 
     def _decode(self, watch: _PartWatch) -> str | None:
         """The code streamed so far, or `None` when it is undecodable or over the scan budget."""
@@ -720,6 +724,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         watch: _PartWatch,
         step: _StepIngredients[AgentDepsT],
         extracted: _ExtractedCall,
+        code: str,
         *,
         phase: Literal['streaming', 'execution'],
     ) -> None:
@@ -748,6 +753,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             # An error settles on the call, as for a cold call: the registry would otherwise end the
             # run over a launch nobody may claim. A cancellation still propagates, so the handle settles
             # as cancelled.
+            cell = RunningCell(watch.tool_call_id, code, {launch_id: call_part}, {})
             try:
                 # Nothing launched while the model streams runs before a parallel input guard allowed the prompt,
                 # as eager execution feeds no statement before then.
@@ -759,7 +765,8 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                         tool_kind=step.wrapped_tools[original_name].tool_def.tool_kind,
                     )
                     return
-                call.outcome = await run_nested_call(tool_manager, call_part)
+                with running_cell_scope(lambda: cell):
+                    call.outcome = await run_nested_call(tool_manager, call_part)
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
             except BaseException as exc:
@@ -882,7 +889,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 continue
             if watch.launched >= self.launch_cap:
                 return
-            await self._launch(ctx, watch, step, extracted, phase='execution')
+            await self._launch(ctx, watch, step, extracted, code, phase='execution')
 
     def _watch_for(self, ctx: RunContext[AgentDepsT], execution: RunCodeExecution) -> _PartWatch:
         """The watch for an executing part, created when the stream never showed the part."""
@@ -1014,11 +1021,6 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         self._index_to_part.clear()
         for watch in parts.values():
             self.stats.evicted += sum(len(queue) for queue in watch.calls.values())
-
-    async def close(self) -> None:
-        """Deprecated: renamed to `aclose`."""
-        warn_callable_renamed('SpeculationCoordinator.close', 'SpeculationCoordinator.aclose')
-        await self.aclose()
 
     async def _evict(
         self, ctx: RunContext[AgentDepsT], watch: _PartWatch
