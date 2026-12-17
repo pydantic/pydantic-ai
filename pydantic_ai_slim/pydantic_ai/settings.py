@@ -381,10 +381,14 @@ class ModelSettings(TypedDict, total=False):
       text added. Models then follow a `<system>`-tagged change less reliably. The lookalike notes are still added.
 
     A model with a native mid-conversation system role gets a shorter announcement as a system message in the
-    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`. The
-    same goes for the announcement of another provider's native tool calls sent as `<pyai:native_tool_call>`
-    elements ([details](../message-history.md#sending-history-to-another-provider)). The
-    setting is applied by Pydantic AI for every model and is not sent to the provider. See
+    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
+
+    When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
+    are sent as `<pyai:native_tool_call>` elements, both `'when_needed'` and `'always'` announce them before
+    the first such response. Models with a native mid-conversation system role get a system message. Other
+    models get a `<system>` block in a user message. `'never'` omits this announcement too.
+
+    Pydantic AI applies this setting for every model without sending it to the provider. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """
 
