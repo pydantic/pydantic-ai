@@ -175,14 +175,10 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
     """Base of the compaction capabilities that run nested strategies, recording those with durable operations."""
 
     def durable_traits(self) -> DurableTraits:
-        from ._fallback_compaction import FallbackCompaction
-        from ._tiered_compaction import TieredCompaction
-
         durable = self._holds_durable_strategy()
         return DurableTraits(
-            operations_need_id=False,
+            operations_need_id=not durable,
             replay_patches=(_NESTED_OPERATIONS_PATCH,) if durable else (),
-            safe_at_runtime=not durable and type(self) in (TieredCompaction, FallbackCompaction),
         )
 
     @abstractmethod
@@ -193,10 +189,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         """The exceptions this composite handles when a nested strategy raises them."""
 
     def _holds_durable_strategy(self) -> bool:
-        return any(
-            strategy._holds_durable_strategy() if _is_composite(strategy) else declares_durable_operations(strategy)
-            for strategy in self._nested_strategies()
-        )
+        return any(declares_durable_operations(strategy) for strategy in self._nested_strategies())
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Ask for an `id` when a durable run would record a nested strategy under it and there is none."""
@@ -235,7 +228,13 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         strategy = self._nested_strategies()[index]
         route = _route.get()
         root, path = (self, (index,)) if route is None else (route[0], (*route[1], index))
-        if _is_composite(strategy):
+        from ._fallback_compaction import FallbackCompaction
+        from ._tiered_compaction import TieredCompaction
+
+        if _is_composite(strategy) and type(strategy).compact_history in (
+            TieredCompaction.compact_history,
+            FallbackCompaction.compact_history,
+        ):
             token = _route.set((root, path))
             try:
                 return await strategy.compact_history(ctx, request)
@@ -315,7 +314,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             return handled
         return tuple(dict.fromkeys((*handled, *SUMMARY_SKIP_ERRORS)))
 
-    @durable_operation('summarize_strategy')
+    @durable_operation('summarize_strategy', when=_holds_durable_strategy)
     async def _summarize_strategy(
         self,
         ctx: RunContext[AgentDepsT],
@@ -342,7 +341,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         except handled as error:
             return StrategyFailure.record(error)
 
-    @durable_operation('compact_strategy')
+    @durable_operation('compact_strategy', when=_holds_durable_strategy)
     async def _compact_strategy(
         self,
         ctx: RunContext[AgentDepsT],

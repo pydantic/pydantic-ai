@@ -1715,6 +1715,8 @@ Prefer this over raising from a hook. A `for_agent` that looks for a durability 
 
 ### Running a nested capability's operations
 
+Use `@durable_operation("summarize", when=needs_summary)` when only some instances need a durable operation. The synchronous predicate receives the capability and must depend only on stable configuration. If false, the method runs inline without registration.
+
 A capability that holds another capability, such as a tiered compactor holding a summarizer, may need to record the nested work itself. Check whether the child [declares durable operations][pydantic_ai.durable_exec.declares_durable_operations] and whether the parent [has operations bound for this run][pydantic_ai.durable_exec.has_bound_durable_operations]. If a fallback changed the request model, use [`ctx.for_model_request()`][pydantic_ai.tools.RunContext.for_model_request] with the effective settings so the worker uses the same model.
 
 When adding a recorded operation, use [`await ctx.durability.replay_patched(patch_id)`][pydantic_ai.tools.RunDurability.replay_patched] to keep the old path on replay. Check only where the recording changes, before starting concurrent work, and keep the first check in the same place across releases.

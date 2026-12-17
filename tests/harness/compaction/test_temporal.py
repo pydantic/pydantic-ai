@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    WrapperCapability,
     durable_operation,
     on_event,
 )
@@ -691,6 +692,10 @@ def _has_receipt_part(messages: list[ModelMessage]) -> bool:
     )
 
 
+class _CheapTiered(TieredCompaction[None]):
+    pass
+
+
 @workflow.defn
 class NestedCompactionWorkflow(PydanticAIWorkflow):
     cases: list[tuple[Agent[None, str], bool]]
@@ -699,7 +704,8 @@ class NestedCompactionWorkflow(PydanticAIWorkflow):
     async def run(self) -> list[tuple[list[str], bool]]:
         results: list[tuple[list[str], bool]] = []
         tiers = TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1)
-        await self.cases[0][0].run('continue', capabilities=[tiers])
+        subclass = _CheapTiered(tiers=[ClearToolResults()], target_tokens=1)
+        await self.cases[0][0].run('continue', capabilities=[tiers, subclass, WrapperCapability(tiers)])
         for agent, compact in self.cases:
             messages = (await agent.run('continue', message_history=_history(), compact=compact)).all_messages()
             results.append((_summaries(messages), _has_receipt_part(messages)))

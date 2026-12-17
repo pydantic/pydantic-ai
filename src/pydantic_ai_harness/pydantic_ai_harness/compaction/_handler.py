@@ -182,6 +182,7 @@ def unwrap_model(model: AbstractModel) -> AbstractModel:
 
 
 def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
+    """Use `RunContext.for_model_request` so compaction follows model fallbacks and hook overrides."""
     conversation = request.conversation_request
     return ctx.for_model_request(model=conversation.model, model_settings=conversation.settings)
 

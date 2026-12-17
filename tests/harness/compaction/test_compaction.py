@@ -38,17 +38,20 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DurableTraits,
     FileUnderstanding,
     ModelFallback,
     ReinjectSystemPrompt,
     ToolSearch,
     WrapperCapability,
+    durable_operation,
 )
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
     ModelRetry,
+    UserError,
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -7864,13 +7867,45 @@ async def test_a_reloaded_history_counts_what_a_tool_loop_compaction_replaced():
     assert max(compactions.count(run_id) for run_id in compactions) >= 2, 'a run compacted twice'
 
 
+class _CheapFallback(FallbackCompaction[object]):
+    pass
+
+
 @pytest.mark.parametrize(
     'strategy',
     [
         TieredCompaction[object](tiers=[ClearToolResults()], target_tokens=1, id='cheap'),
         FallbackCompaction[object]([ClearToolResults()], id='cheap'),
+        _CheapFallback([ClearToolResults()], id='cheap'),
+        WrapperCapability(FallbackCompaction[object]([ClearToolResults()], id='cheap')),
     ],
 )
 async def test_per_run_cheap_composite_on_callable_backend(strategy: AbstractCapability[object]) -> None:
     agent = Agent(TestModel(custom_output_text='done'), name='cheap', capabilities=[SerializedContextDurability()])
     assert (await agent.run('go', capabilities=[strategy])).output == 'done'
+
+
+class _ExtraFallback(_CheapFallback):
+    @durable_operation('extra')
+    async def extra(self, ctx: RunContext[object]) -> str:
+        return 'extra'
+
+
+class _ForwardedFallback(_ExtraFallback):
+    def durable_traits(self) -> DurableTraits:
+        return super().durable_traits()
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        _ExtraFallback([ClearToolResults()]),
+        _ExtraFallback([ClearToolResults()], id='extra'),
+        _ForwardedFallback([ClearToolResults()], id='forwarded'),
+        FallbackCompaction[object]([_ExtraFallback([ClearToolResults()])], id='outer'),
+    ],
+)
+async def test_per_run_composite_rejects_unbound_operations(strategy: AbstractCapability[object]) -> None:
+    agent = Agent(TestModel(custom_output_text='done'), name='unbound', capabilities=[SerializedContextDurability()])
+    with pytest.raises(UserError, match='did not bind'):
+        await agent.run('go', capabilities=[strategy], compact=True)

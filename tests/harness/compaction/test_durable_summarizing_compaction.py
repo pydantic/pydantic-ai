@@ -1189,3 +1189,21 @@ def test_cheap_subclasses_build_without_an_id(strategy: AbstractCapability[None]
 
 def test_cheap_tiers_declare_no_patch() -> None:
     assert not TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1).durable_traits().replay_patches
+
+
+class _CustomChain(FallbackCompaction[None]):
+    @durable_operation('custom')
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        _nested_summary_calls.append('override')
+        return None
+
+
+_override_chain = _nested_workflow(
+    'override_chain', TieredCompaction(tiers=[_CustomChain([ClearToolResults()])], target_tokens=1, id='tiers')
+)
+
+
+async def test_nested_override_is_recorded(dbos: DBOS) -> None:
+    _, operations = await _run_twice(dbos, _override_chain)
+    assert operations == ['override_chain__capability__tiers.compact_strategy']
+    assert _nested_summary_calls == ['override']
