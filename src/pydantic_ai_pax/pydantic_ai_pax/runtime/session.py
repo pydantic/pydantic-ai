@@ -114,7 +114,6 @@ from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
-    TrustScope,
     WorkspaceTrust,
     folder_pax_picked,
     local_workspace_roots,
@@ -984,54 +983,64 @@ def command_env() -> dict[str, str]:
     return without_api_keys(os.environ)
 
 
-def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
+def global_files_authority(
+    paths: Sequence[str], *, working_dir: str | Path, roots: Sequence[Path] = ()
+) -> dict[str, Authority] | None:
     """`'operator'` `path_authority` entries for user-global instruction files that do not contain `working_dir`.
 
     Skipping any path that resolves to `working_dir` or one of its ancestors keeps a broad entry such as `~`
-    from elevating an untrusted repository beneath it, and so does skipping one inside `working_dir` or leading into it,
-    such as a link to a file of the repository, unless `working_dir` is your home folder.
+    from elevating an untrusted repository beneath it, and so does skipping one inside `working_dir` or `roots`
+    (the folders an untrusted folder's trust lowers, see `_trust_roots`) or leading into one, such as a link to a
+    file of the repository, unless `working_dir` is your home folder.
     """
     if not paths:
         return None
     resolved_working_dir = Path(working_dir).resolve()
+    home = Path.home().resolve()
+    others = [root for root in {resolved_working_dir, *roots} if root != home]
     authority: dict[str, Authority] = {}
     for raw in paths:
         expanded = Path(raw).expanduser()
         # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
         with suppress(OSError, RuntimeError):
             if not resolved_working_dir.is_relative_to(expanded.resolve()) and (
-                resolved_working_dir == Path.home().resolve() or not _reaches_into(str(expanded), resolved_working_dir)
+                resolved_working_dir == home or not _inside_any(str(expanded), others)
             ):
                 authority[str(expanded)] = 'operator'
     return authority or None
+
+
+def _trust_roots(workspace: str | Path, trust: WorkspaceTrust) -> set[Path]:
+    """The folders `trust` gives `workspace`'s authority: the folder, its repository root and trust scope.
+
+    Also the folder the decision was made for (`decided_for`), a parent outside Git whose rejection reaches the folder.
+    """
+    folder = Path(workspace).resolve()
+    decided_for = [trust.decided_for.resolve()] if trust.decided_for else []
+    return {folder, repository_directories(folder)[-1], trust.scope.key, *decided_for}
 
 
 def personal_files_authority(
     paths: Sequence[str],
     *,
     workspace: str | Path,
-    scope: TrustScope,
+    roots: set[Path],
     authority: Authority,
-    decided_for: Path | None = None,
 ) -> dict[str, Authority]:
     """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
 
-    The longest matching path wins, so the folder, its repository root, its trust scope, and the folder a saved
-    decision was made for (`decided_for`, a parent outside Git whose rejection reaches the folder) are named at
-    `authority` too: a folder cloned inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while
-    `paths` beside it keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
+    The longest matching path wins, so `roots` (see `_trust_roots`) are named at `authority` too: a folder cloned
+    inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while `paths` beside it
+    keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
     """
-    if authority == 'operator':
-        return {}
     folder = Path(workspace).resolve()
-    folders = {folder, repository_directories(folder)[-1], scope.key, *([decided_for.resolve()] if decided_for else [])}
     # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
     # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
     # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
     home = Path.home().resolve()
-    others = [root for root in folders if root != home]
+    others = [root for root in roots if root != home]
     own = [path for path in paths if folder == home or not _inside_any(path, others)]
-    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in folders}}
+    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in roots}}
 
 
 def _readings(path: Path) -> list[Path]:
@@ -1054,11 +1063,6 @@ def _read_into(readings: Sequence[Path], folder: Path) -> bool:
         reading.is_relative_to(folder) or PurePath(str(reading).casefold()).is_relative_to(str(folder).casefold())
         for reading in readings
     )
-
-
-def _reaches_into(path: str, folder: Path) -> bool:
-    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
-    return _read_into(_readings(Path(path).expanduser()), folder)
 
 
 _MAX_SUBMODULES = 1000
@@ -1158,12 +1162,10 @@ def workspace_path_authority(
     Reads `.gitmodules` and resolves paths, so call it off the event loop.
     """
     root = Path(working_dir).resolve()
-    personal: dict[str, Authority] = (
-        {}
-        if trust is None
-        else personal_files_authority(
-            operator_paths, workspace=root, scope=trust.scope, authority=authority, decided_for=trust.decided_for
-        )
+    # The folders an untrusted folder's trust lowers: neither a global file nor one of yours inside one stays yours.
+    roots = _trust_roots(root, trust) if trust is not None and authority != 'operator' else set[Path]()
+    personal = (
+        personal_files_authority(operator_paths, workspace=root, roots=roots, authority=authority) if roots else {}
     )
     # An untrusted folder needs its untrusted paths only to cap your own files beside it.
     lowered = _untrusted_entries(untrusted, root) if authority != 'none' or personal else {}
@@ -1171,7 +1173,7 @@ def workspace_path_authority(
     caps = [cap for path in lowered for cap in _readings(root / path)]
     granted: dict[str, Authority] = {
         path: level
-        for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
+        for path, level in (global_files_authority(global_files, working_dir=working_dir, roots=[*roots]) or {}).items()
         if not _inside_any(path, caps)
     }
     own: dict[str, Authority] = {

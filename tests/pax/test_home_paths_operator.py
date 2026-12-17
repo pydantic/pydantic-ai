@@ -614,6 +614,20 @@ async def test_a_global_file_linked_into_an_untrusted_folder_is_the_folders(repo
     assert probe.seen == {home / 'global.md': 'none'}
 
 
+async def test_a_global_file_linked_into_the_rejected_checkout_above_the_folder_is_the_checkouts(home: Path) -> None:
+    """Working in `~/dotfiles/sub`, a global file that links to the rejected `~/dotfiles/AGENTS.md` isn't raised."""
+    checkout = home / 'dotfiles'
+    (checkout / '.git').mkdir(parents=True)
+    (checkout / 'sub').mkdir()
+    (checkout / 'AGENTS.md').write_text('Checkout sentinel.')
+    (home / 'global.md').symlink_to(checkout / 'AGENTS.md')
+    probe = AuthorityProbe(home / 'global.md')
+
+    await run_in(checkout / 'sub', trusted=False, global_files=[str(home / 'global.md')], probe=probe)
+
+    assert probe.seen == {home / 'global.md': 'none'}
+
+
 async def test_your_global_files_stay_yours_when_you_open_your_home_folder(home: Path) -> None:
     """Opening home untrusted keeps a global instruction file in it yours, though it is inside the folder."""
     (home / 'global.md').write_text('Global sentinel.')
