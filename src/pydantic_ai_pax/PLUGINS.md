@@ -1387,6 +1387,26 @@ file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
 which can retain globals removed from source; initialize plugin state explicitly.
 
+A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
+have sent anything, is part of the instructions every request carries. One that loads once the
+conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
+session's change) is bound as an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. On
+`--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
+conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
+this conversation was closed, Pax has no record of its load here. Resuming can then add its
+instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
+history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+note, which doesn't remove the earlier text from the history. Only a capability that contributes
+instructions alone joins the group; one returned as a function, deferred itself, with tools,
+declaring a class authority below operator, or overriding any hook stays bound as before, since a
+group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
+before the conversation began still changes the instructions. With `--agent`, an agent that has no
+on-demand capability gains the `load_capability` tool when the first such group is bound, which
+moves the prefix once.
+
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
 Keep the worktree if asked to remove it. Exit removes a clean `--worktree` checkout with no
@@ -1935,8 +1955,9 @@ is loaded, it asks the questions instead, in the browser and this picker at once
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
 `runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
-is harness `approval_ask`, which puts each held call to the answerer as a question with `Approve`, `Approve for this
-session`, and `Deny`; a typed answer denies the call with it as the reason. The held command is printed in full above the
+uses harness `ask_permissions` to put each held call to the answerer as a question with `Approve`, `Approve for this
+session`, and `Deny`. A typed answer denies the call with that reason. For `auto` reviews, the session remembers
+commands you deny in this conversation, even after compaction. The held command is printed in full above the
 picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
 replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
 `approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
@@ -2324,12 +2345,12 @@ from a clone deletes the clone, unless a branch, tag, stash or detached `HEAD` t
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
-(`~/.local/state/...` by default), readable by you alone, holding `workspace.json`: kind,
+(`~/.local/state/...` by default), readable by your account alone, holding `workspace.json`: kind,
 repository, ref, branch, folder, creation time, teardown, and `conversation`, the saved session the
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
-directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+directly inside the folder it was made in, and only when `git worktree list` shows that folder as a
+linked worktree, through `git worktree remove`. A `create` whose record fails to save, or is cancelled, removes its
 checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
@@ -2402,7 +2423,11 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
 orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace;
 the model is told to ask that way. Its questions show only in the orchestrator chat and only you
-answer them there, never the terminal, so the model cannot give the answer itself.
+answer them there, never the terminal. An answer saved in the chat file from an earlier turn
+counts for nothing.
+A workspace's session can write the saved chat file and the
+registry like any file of yours, so outside `/permissions full` a session's write to either asks you
+first, and under `full` it does not.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
@@ -2420,8 +2445,8 @@ you. It still sends the session prompts and reads its output, which can steer th
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
 
-**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by you
-alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
+**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by your
+account alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
@@ -3094,7 +3119,7 @@ each page the model sees, declare `KeenableSearch` under the same id, which take
 the built-in's place:
 
 ```text
-/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"num_results": 10}'
+/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"max_results": 10}'
 ```
 
 That declaration is not deferred: its tools are in every request.
@@ -3451,6 +3476,11 @@ How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
 other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
 that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus each batched
+follow-up) and `on_turn_end` fires once with `TurnEnd.text` set to the accepted entries joined by
+`\n`; any extra entry whose `TurnStart` fired but that does not join the batch (cancelled, failed,
+blank, overridden, or edited/removed while hooks awaited) gets a matching
+`TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
 
 ## OpenAI- and Anthropic-compatible servers
 

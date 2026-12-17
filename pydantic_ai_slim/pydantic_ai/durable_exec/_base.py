@@ -39,7 +39,8 @@ from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
-from pydantic_ai._run_context import get_current_run_context, set_current_run_context
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -91,6 +92,7 @@ from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import run_tool_calls_sequentially
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
@@ -396,14 +398,6 @@ REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 
 The handler runs in a durable unit that a history recorded before the event existed doesn't have, so engines
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
-"""
-
-MODEL_FALLBACK_STREAMED_JUDGING_PATCH = 'pydantic_ai:model_fallback_judges_streamed_responses'
-"""Patch ID marking durable histories in which `ModelFallback`'s response handlers judge a streamed response.
-
-A streamed response they reject is followed by another attempt in a durable unit that a history recorded while
-`ModelFallback` accepted streamed responses as is doesn't have, so engines with a patch primitive (Temporal, DBOS)
-only fall back from one where it is set.
 """
 
 RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
@@ -2325,7 +2319,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
         """Install the durable run-context policy used by common tool handlers."""
-        with self._durable_run_context_scope(ctx) as durable_ctx:
+        with self._durable_run_context_scope(ctx) as durable_ctx, tool_function_scope():
             yield durable_ctx
 
     def _bind_validate_tool_arguments_operation(
@@ -2877,29 +2871,31 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             await _await_pending_event_dispatch(ctx.run_id)
-            return await operations.request(
-                ModelRequestParams(
-                    model_id,
-                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
-                    model_settings=request.model_settings,
-                    model_request_parameters=request.model_request_parameters,
-                    run_context=ctx,
-                    attempt=request.attempt,
+            async with self._model_request_dispatch_scope(ctx, request.model):
+                return await operations.request(
+                    ModelRequestParams(
+                        model_id,
+                        messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
+                        model_settings=request.model_settings,
+                        model_request_parameters=request.model_request_parameters,
+                        run_context=ctx,
+                        attempt=request.attempt,
+                    )
                 )
-            )
 
         async def request_stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
             await _await_pending_event_dispatch(ctx.run_id)
-            return await operations.request_stream(
-                ModelRequestParams(
-                    model_id,
-                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
-                    model_settings=request.model_settings,
-                    model_request_parameters=request.model_request_parameters,
-                    run_context=ctx,
-                    attempt=request.attempt,
+            async with self._model_request_dispatch_scope(ctx, request.model):
+                return await operations.request_stream(
+                    ModelRequestParams(
+                        model_id,
+                        messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
+                        model_settings=request.model_settings,
+                        model_request_parameters=request.model_request_parameters,
+                        run_context=ctx,
+                        attempt=request.attempt,
+                    )
                 )
-            )
 
         async def cancel_suspended_response_segment(response: ModelResponse) -> None:
             await operations.cancel_suspended_response(
@@ -3024,12 +3020,32 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             count_tokens_operation,
         )
 
+    @asynccontextmanager
+    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
+        """Entered on the workflow side around dispatching a model request's unit.
+
+        An engine whose cache key is computed before its unit runs, like Prefect's, resolves the request's
+        `resolve_model_settings` settings here, for the key and for the unit to read back.
+        """
+        yield
+
+    async def _unit_request_settings(self, ctx: RunContext[AgentDepsT], model: Model) -> ModelSettings | None:
+        """The settings capabilities add with `resolve_model_settings` to the request this unit sends."""
+        return await resolve_request_settings(ctx, model)
+
     async def _model_request_operation(self, params: ModelRequestParams) -> ModelResponse:
         response: ModelResponse | None = None
         start = AttemptStart()
         try:
-            async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
-                response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+            async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (
+                model,
+                durable_ctx,
+            ):
+                # Added here, where the request is sent, so they're never part of the unit's recorded input.
+                model_settings = merge_request_settings(
+                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                )
+                response = await model.request(params.messages, model_settings, params.model_request_parameters)
                 mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
@@ -3073,8 +3089,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 model,
                 durable_ctx,
             ):
+                model_settings = merge_request_settings(
+                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                )
                 async with open_durable_unit_stream(
-                    model, params.messages, params.model_settings, params.model_request_parameters, durable_ctx
+                    model, params.messages, model_settings, params.model_request_parameters, durable_ctx
                 ) as streamed:
                     await consume_event_stream(
                         run_context=durable_ctx,
@@ -3211,14 +3230,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         stream produced as an `'interrupted'` response.
         """
         return False
-
-    async def _model_fallback_judges_streamed_responses(self) -> bool:
-        """Whether `ModelFallback` falls back from a streamed response its response handlers rejected.
-
-        Asked only once the handlers rejected one. An engine answers `False` for a run it recorded while `ModelFallback`
-        accepted streamed responses as is, so the run replays as recorded.
-        """
-        return True
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         """Whether a count ahead of a request runs in its own durable unit, rather than where the run runs.

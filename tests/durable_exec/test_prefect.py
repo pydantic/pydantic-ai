@@ -4063,6 +4063,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
         '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
+        '_capability_resolutions',  # live capability instances for the run span's record; no effect on a task result
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
         # input the task's own resolution wouldn't reach, so they must not fork the key.
@@ -4070,7 +4071,13 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        # Live contexts of the runs this one was started in, read only for the settings a request is sent with,
+        # which are never part of a task's inputs.
+        '_enclosing_runs',
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
+        # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
+        # `_patched` always answers `True`, so a refused call is refused in flow code and never reaches a task.
+        '_tool_refusal',
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
@@ -4102,6 +4109,8 @@ def test_cache_key_run_context_projection_is_exhaustive():
     )
     # A context that doesn't set them hashes as it did before they were projected.
     assert projected.isdisjoint(projected_only_when_set | projected_via_derived_key)
+    # Nor does the key `_run_state` is projected as, when there's no copied state.
+    assert '_capability_state' not in projected
 
     # Each field set to its own value, so a projection that reads, transforms or drops the wrong one shows here.
     populated = RunContext(
@@ -4206,11 +4215,13 @@ def test_cache_key_capability_state_ignores_set_order():
     That order depends on how the set was built, and for strings on `PYTHONHASHSEED`, so a flow retried on another
     worker would otherwise miss the cache. Two ints that land in the same hash slot iterate in insertion order, which
     shows the same thing in one process.
+
+    A unit test: the cache-key projection never reaches a provider, so no recorded exchange shows it.
     """
     first, second = {1, 9}, {9, 1}
     assert first == second and list(first) != list(second)
 
-    def projected(ids: set[int]) -> Any:
+    def projected(ids: set[int]) -> object:
         run_state = CapabilityStateValues()
         run_state.set(_Seen(), _Seen.ids, ids)
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _run_state=run_state)
@@ -8089,6 +8100,7 @@ class _ActivationOperations(AbstractCapability[None]):
 
 
 def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _activation_executions.append('model request')
     if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
     return ModelResponse(parts=[TextPart('done')])
@@ -8103,6 +8115,12 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     """
     _activation_hook_calls.clear()
     _activation_executions.clear()
+
+    def before_model_request(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        # Flow code, so it runs on both attempts, unlike the model request task the retry takes from the cache.
+        _activation_hook_calls.append('model request')
+        return request_context
+
     agent: Agent[None, str] = Agent(
         FunctionModel(_activation_model_fn),
         name='prefect_activation_agent',
@@ -8110,6 +8128,7 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
         capabilities=[
             _ActivationOperations('audit'),
             _ActivationOperations('ledger', defer_loading=True),
+            Hooks[None](before_model_request=before_model_request),
             PrefectDurability(),
         ],
     )
@@ -8127,9 +8146,26 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     assert await run_flow() == 'done'
 
     assert attempts == 2
-    points = ['audit: activate', 'ledger: activate', 'ledger: deactivate', 'audit: deactivate']
-    assert _activation_hook_calls == points * 2
-    assert _activation_executions == ['audit: set_up', 'ledger: set_up', 'ledger: tear_down', 'audit: tear_down']
+    # Both attempts, in the same order: the retry fires the hooks at the same points.
+    assert _activation_hook_calls == snapshot(
+        [
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+        ]
+    )
+    assert _activation_executions == snapshot(
+        ['audit: set_up', 'model request', 'ledger: set_up', 'model request', 'ledger: tear_down', 'audit: tear_down']
+    )
 
 
 @pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')

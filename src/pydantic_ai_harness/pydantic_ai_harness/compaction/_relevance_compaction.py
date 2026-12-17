@@ -43,7 +43,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
     check_uncounted_usage,
@@ -698,7 +698,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         pending = [index for index, judgement in enumerate(judgements) if judgement is None]
         if not pending:
             return _Judged([judgement for judgement in judgements if judgement is not None])
-        if (limits := reserved_usage_limits(ctx.usage_limits)) is not None:
+        if (limits := request_step_usage_limits(ctx)) is not None:
             limits.check_before_request(ctx.usage)
         usage = RunUsage()
         gate = anyio.Semaphore(self.judge_concurrency)

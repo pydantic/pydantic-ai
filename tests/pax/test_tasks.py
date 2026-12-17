@@ -1,4 +1,7 @@
-"""Task rendering, live inspection, and stock-agent integration."""
+"""Task rendering, live inspection, and stock-agent integration.
+
+Not VCR tests: they drive local task state with `FunctionModel` and make no provider request.
+"""
 
 import asyncio
 import io
@@ -75,6 +78,7 @@ from pydantic_ai_pax.ui.rendering.history import turn_starts
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.live_script import press
+from tests.pax.live_tools import live_tools, tasks_with
 from tests.pax.test_forks import Model as ForkModel, shell_for
 
 
@@ -180,7 +184,7 @@ async def test_partial_stream_and_lifecycle_routing() -> None:
     await ui.observe(DelegationTaskEvent(task=record, event=PartEndEvent(index=0, part=TextPart('first second'))))
     assert ui.snapshots()[0].messages == []
     assert task_row(start) is None
-    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, inherits_tools=True, model=None)
+    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert 'general-purpose' not in output.getvalue()
@@ -223,9 +227,7 @@ async def test_task_start_row_waits_for_model_unless_hidden(show_model: bool) ->
         show_task_models=lambda: show_model,
     )
     record = task()
-    event = DelegationStartedEvent(
-        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-    )
+    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert ('worker [aaaaaaaa] inspect' in output.getvalue()) is not show_model
@@ -247,9 +249,7 @@ async def test_task_ending_or_asking_before_its_model_gets_its_start_row_without
     output = io.StringIO()
     ui = Tasks(console=Console(file=output), conversation_id=lambda: 'root', directory=None)
     record = task()
-    event = DelegationStartedEvent(
-        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-    )
+    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     released: AgentStreamEvent = (
@@ -279,9 +279,7 @@ async def test_resumed_task_ending_before_its_model_does_not_show_the_earlier_mo
     record = task()
 
     def start() -> DelegationTaskEvent:
-        event = DelegationStartedEvent(
-            agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-        )
+        event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
         event.task_id = record.id
         return DelegationTaskEvent(task=record, event=event)
 
@@ -1372,3 +1370,74 @@ async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_c
     assert cancelled == [stuck.id, other.id]
     assert left == ['first', 'last']
     assert f'Delegated task {stuck.id} did not cancel cleanly' in caplog.text
+
+
+async def test_promote_single_tool_and_delegate_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with live_tools(('c1', 'run_command'), ('d1', 'delegate_task')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+
+        # `delegate_task` is ignored by `_foreground_tools`, so only `run_command` counts -> direct background, no picker.
+        assert ui.promote() == 'Moved `run_command` to background.'
+        assert [c.call_id for c in calls.live() if c.backgrounded] == ['c1']
+        assert picker_calls == []
+
+        # Pressing Ctrl+B again once already backgrounded finds nothing left in foreground.
+        assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+    # A single foreground tool that raced with completion reports that tool already finished (with control bytes escaped).
+    def _reject_background(_call: object) -> bool:
+        return False
+
+    async with live_tools(('c2', 'run_\x1b[31mcommand')) as (raced_calls, _):
+        monkeypatch.setattr(raced_calls, 'background', _reject_background)
+        ui_raced, _ = tasks_with(raced_calls)
+        assert ui_raced.promote() == r'`run_\x1b[31mcommand` already finished.'
+
+    # Non-backgroundable foreground task + single foreground tool -> backgrounds that single tool directly.
+    async with live_tools(('c3', 'run_command')) as (calls3, _):
+        ui3, picker_calls3 = tasks_with(calls3, request_picker=True)
+        record = task()
+        record.backgroundable = False
+        ui3.owner.records[record.id] = record
+        assert ui3.promote() == 'Moved `run_command` to background.'
+        assert picker_calls3 == []
+
+
+async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> None:
+    # Two foreground tools with `request_picker` -> opens picker (returns empty notice synchronously).
+    async with live_tools(('c1', 'run_command'), ('c2', 'run_code')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+        assert ui.promote() == ''
+        assert picker_calls == [True]
+        assert all(not c.backgrounded for c in calls.live())
+
+        # Without `request_picker`, falls back to backgrounding all eligible tools.
+        ui_no_picker, _ = tasks_with(calls, request_picker=None)
+        assert ui_no_picker.promote() == 'Moved `run_command`, `run_code` to background.'
+        assert {c.call_id for c in calls.live() if c.backgrounded} == {'c1', 'c2'}
+
+    # Mixed foreground task + foreground tool without picker backgrounds both.
+    async with live_tools(('c1', 'run_command')) as (mixed_calls, _):
+        ui_mixed, _ = tasks_with(mixed_calls, request_picker=False)
+        started = asyncio.Event()
+
+        async def child(record: DelegationTask) -> str:
+            started.set()
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+
+        async with ui_mixed.owner.opened():
+            pending = asyncio.create_task(
+                ui_mixed.owner.delegate(
+                    agent_name='worker',
+                    prompt='inspect logs',
+                    conversation_id='root',
+                    model=None,
+                    background=False,
+                    resume=None,
+                    run=child,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
+            assert 'not a result' in await pending

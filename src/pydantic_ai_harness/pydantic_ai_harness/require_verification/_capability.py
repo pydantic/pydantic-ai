@@ -162,6 +162,8 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'require_verification'
+
     max_attempts: int = 2
     """How many times per run the agent is sent back to verify."""
 
@@ -339,9 +341,9 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         ):
             ledger.attempts += 1
             ledger.calls_at_redirect = ledger.calls
-            ctx.tracer.start_span(
-                'verification required', attributes={'require_verification.attempt': ledger.attempts}
-            ).end()
+            ctx.instrumentation.record_decision(
+                'verification required', attributes={'pydantic_ai.require_verification.attempt': ledger.attempts}
+            )
             redirect = VerificationRequiredPart(
                 content=OperatorText(self.instructions), source=OperatorSource(), attempt=ledger.attempts
             )
@@ -349,9 +351,9 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         elif not ledger.reported:
             # Something else, like `RefineOutput`, can still continue the run: report its first unverified end once.
             ledger.reported = True
-            ctx.tracer.start_span(
-                'completion unverified', attributes={'require_verification.attempts': ledger.attempts}
-            ).end()
+            ctx.instrumentation.record_decision(
+                'completion unverified', attributes={'pydantic_ai.require_verification.attempts': ledger.attempts}
+            )
             failed = [command for command, passed in ledger.results.items() if not passed]
             await ctx.emit(CompletionUnverifiedEvent(attempts=ledger.attempts, failed_commands=failed))
         return result
