@@ -407,7 +407,7 @@ repl_store = FileReplStore('repl_states')
 agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(repl_store=repl_store)])
 ```
 
-- The file is named after the conversation ID, so only IDs made of lowercase letters, digits, `-` and `_` are kept, which includes the UUIDs Pydantic AI generates. A run under any other ID keeps its REPL to the run.
+- The file is named after the conversation ID, so only IDs made of lowercase letters, digits, `-` and `_` are kept, which includes the UUIDs Pydantic AI generates. A run under any other ID keeps its REPL to the run. A run given no `conversation_id` and no history gets a new UUID, so each such one-shot run that calls `run_code` leaves a file of up to `max_bytes`: the store removes nothing on its own, so `delete` conversations you're done with.
 - Monty does not authenticate a saved state, so the directory is refused, with a warning, when it is a symbolic link or another user owns it: nothing in it is read, written, copied or removed, and the run starts fresh. One that others can read or write is made owner-only. A state file itself loads only when it's a regular file and, on POSIX, one this user owns and no one else can write, as the store's own saves leave it, since tightening a directory can't say who wrote a file already in it.
 - Each save replaces the file atomically, readable only by its owner. A state over `max_bytes` (32 MiB by default) isn't saved, and the conversation's previous state is removed.
 - Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one.

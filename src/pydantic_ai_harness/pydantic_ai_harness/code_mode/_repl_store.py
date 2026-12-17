@@ -87,10 +87,13 @@ class FileReplStore:
     """A `CodeModeReplStore` that keeps each conversation's REPL in its own file in `directory`.
 
     The file is named after `ctx.conversation_id`. A conversation whose ID is not lowercase letters,
-    digits, `-` and `_`, such as a run without one, keeps its REPL to the run. Every save replaces the
-    file atomically, owner-only. Errors are logged as warnings, not raised.
+    digits, `-` and `_` keeps its REPL to the run. Every save replaces the file atomically, owner-only.
+    Errors are logged as warnings, not raised.
 
-    Use `copy` when you fork a conversation and `delete` when you delete one.
+    A run given no `conversation_id` and no history gets a new UUID from the agent, which names a file
+    too, so each such one-shot run that calls `run_code` leaves a file of up to `max_bytes` behind. The
+    store removes nothing on its own: `delete` a conversation you are done with, or subclass and skip
+    saving for runs you don't continue. Use `copy` when you fork a conversation.
     """
 
     directory: str | Path
