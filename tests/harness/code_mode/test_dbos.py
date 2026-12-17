@@ -478,7 +478,7 @@ def _framing_agent(authority: Authority, *durability: DBOSDurability[object]) ->
 
 
 framing_agents: dict[str, Agent[object, str]] = {
-    authority: _framing_agent(authority, DBOSDurability()) for authority in ('none', 'operator')
+    authority: _framing_agent(authority, DBOSDurability()) for authority in ('none', 'user', 'operator')
 }
 
 
@@ -509,6 +509,7 @@ def run_framing_agent(authority: str, prompt: str) -> str:
             ],
             id='none_is_data',
         ),
+        pytest.param('user', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='user_is_plain'),
         pytest.param('operator', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='operator_is_plain'),
     ],
 )
@@ -518,8 +519,8 @@ def test_nested_tool_content_is_framed_as_it_is_in_process(
     """A snippet's call to a capability's tool reaches the model framed as it does in-process: as data at `'none'`.
 
     `run_code` gathers the content in the workflow, so the capability it came from never goes through a step, where it
-    would be lost and a `'none'` capability's content sent in the user's voice. At `'operator'` it stays plain user
-    content, unframed.
+    would be lost and a `'none'` capability's content sent in the user's voice. At `'user'` and `'operator'` it stays
+    plain user content, unframed.
     """
     in_process = _framing_agent(authority).run_sync('Fetch the page')
     with SetWorkflowID(str(uuid.uuid4())):

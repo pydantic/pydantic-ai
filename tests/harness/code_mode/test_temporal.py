@@ -888,7 +888,7 @@ def _framing_agent(authority: Authority, *durability: TemporalDurability) -> Age
 
 framing_agents: dict[str, Agent[object, str]] = {
     authority: _framing_agent(authority, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG))
-    for authority in ('none', 'operator')
+    for authority in ('none', 'user', 'operator')
 }
 
 AGENTS = {
@@ -1967,6 +1967,7 @@ async def test_remote_turns_carry_values_as_a_live_session_does(
             ],
             id='none_is_data',
         ),
+        pytest.param('user', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='user_is_plain'),
         pytest.param('operator', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='operator_is_plain'),
     ],
 )
@@ -1977,7 +1978,7 @@ async def test_nested_tool_content_is_framed_as_it_is_in_process(
 
     Temporal runs the tool in an activity, but `run_code` gathers its content in the workflow, so the capability it
     came from never crosses an activity boundary, where it would be lost and a `'none'` capability's content sent in
-    the user's voice. At `'operator'` it stays plain user content, unframed.
+    the user's voice. At `'user'` and `'operator'` it stays plain user content, unframed.
     """
     in_process = await _framing_agent(authority).run('Fetch the page')
     durable = await _run(client, workflow_id, framing_agents[authority], 'Fetch the page')
