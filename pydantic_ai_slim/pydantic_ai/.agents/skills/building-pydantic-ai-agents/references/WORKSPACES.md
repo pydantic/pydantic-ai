@@ -50,8 +50,13 @@ Set it with `AuthorityWorkspace`: overriding `authority` on another wrapper chan
 `path_authority={path: level}` (on the wrapper or `LocalWorkspace`) overrides it per directory or file: the longest
 matching path wins, relative paths resolve against the working directory, and a path outside it is at `'none'` unless
 listed. `await workspace.authority_of(path)` gives one file's level, following symlinks and taking the lower of the
-link's and the target's level. A capability that puts file text it reads from the workspace in instructions asks
-`authority_of` per file when it reads it, keeps that level with the text, and sends the text with no more authority
+link's and the target's level. A capability that puts file text it reads from the workspace in instructions reads it
+with `await workspace.load_text(path, require='operator')`: that returns `LoadedText(text, source)` with the file's
+`WorkspaceSource`, or, below `require`, `RefusedText(path, authority, reason)` without reading it. A directory the
+operator named in code, such as a skills library outside the working directory, is at `'none'` until passed as
+`configured_roots=[directory]` (to `load_text` or `authority_of`); it then gets the level of what covers it, never
+higher. Without `load_text`, a capability asks `authority_of` per file when it reads it, keeps that level with the
+text, and sends the text with no more authority
 (the harness `RepoContext` and `Skills` do; `Memory` attributes a snapshot from such a file to its author,
 `CapabilityCreation` refuses such a directory, and `SubAgents` skips such a disk agent definition). It is not access
 control: tools still reach every path, and a file read with a tool is tool output whatever its level. To disable
