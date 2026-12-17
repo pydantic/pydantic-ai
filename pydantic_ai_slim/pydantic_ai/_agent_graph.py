@@ -3531,16 +3531,6 @@ def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, 
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
 
-async def _deliver_requested_cancellation(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
-    """Let a cancellation a request hook asked for land before the attempt calls a model.
-
-    A `before_model_request` or `prepare_model_request` hook that calls `ctx.cancel()` and returns without awaiting
-    would otherwise reach a model that answers without suspending.
-    """
-    if ctx.deps.cancellation.cancel_requested:
-        await anyio.lowlevel.checkpoint()
-
-
 def _raise_if_output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
     if _output_submitted(ctx):
         raise _OutputSubmitted
@@ -5637,7 +5627,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         root_capability = ctx.deps.root_capability
         # Before the `prepare_model_request` hooks, which may do I/O, and again after them, before compacting, counting
         # tokens or sending the attempt, which may all call a model.
-        await _deliver_requested_cancellation(ctx)
+        await ctx.deps.cancellation.deliver_requested()
         history = ctx.state.message_history
         resumed = ctx.deps.resumed_request
         position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
@@ -5657,7 +5647,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ):
                 ctx.deps.resumed_request = replacement
         _raise_if_output_submitted(ctx)
-        await _deliver_requested_cancellation(ctx)
+        await ctx.deps.cancellation.deliver_requested()
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
         request_context.model = attempt_model

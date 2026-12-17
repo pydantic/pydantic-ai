@@ -138,7 +138,6 @@ class RunCancellation:
         self._owner: asyncio.Task[object] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._issued: dict[asyncio.Task[object], int] = {}
-        self._delivered: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
         self._requested = False
         self._timed_out = False
         self._finished = False
@@ -242,7 +241,6 @@ class RunCancellation:
             if scope is None:
                 self._issue(task)
             else:
-                self._delivered.add(task)
                 scope.cancel()
 
     @contextmanager
@@ -300,13 +298,20 @@ class RunCancellation:
             self._issue(owner)
 
     def issued_tasks(self) -> frozenset[asyncio.Task[object]]:
-        """The tasks this controller has cancelled and not yet released, which teardown shouldn't cancel again.
-
-        Includes run work given its cancellation through its claimed scope, whose shielded cleanup a native cancel
-        would cut.
-        """
+        """The tasks this controller has cancelled and not yet released, which teardown shouldn't cancel again."""
         with self._lock:
-            return frozenset(self._issued) | frozenset(self._delivered)
+            return frozenset(self._issued)
+
+    async def deliver_requested(self) -> None:
+        """Let a requested cancellation land before the caller dispatches a model request or a tool call.
+
+        A hook that calls `RunContext.cancel()` and returns without awaiting would otherwise reach the dispatch with
+        the cancellation undelivered. One checkpoint is enough: `cancel_from_run_work()` schedules the delivery with
+        `call_soon`, which runs before the checkpoint resumes, so the checkpoint raises in the caller's task. Without a
+        requested cancellation this does nothing.
+        """
+        if self.cancel_requested:
+            await anyio.lowlevel.checkpoint()
 
     def _issue(self, task: asyncio.Task[object]) -> None:
         self._issued[task] = self._issued.get(task, 0) + 1
