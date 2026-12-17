@@ -215,18 +215,16 @@ class NestedCallContent(list[_messages.UserContent]):
     every capability that contributed to it. Equality compares the items, not their capabilities.
     """
 
-    def __init__(self, segments: Sequence[NestedCallSegment]) -> None:
-        self._original = tuple(segments)
-        super().__init__(chain.from_iterable(_user_content_items(segment.content) for segment in self._original))
+    segments: tuple[NestedCallSegment, ...]
+    """Each called tool's content in dispatch order, as it was before any in-place edit of the items."""
 
-    @property
-    def segments(self) -> tuple[NestedCallSegment, ...]:
-        """Each called tool's content in dispatch order, as it was before any in-place edit of the items."""
-        return self._original
+    def __init__(self, segments: Sequence[NestedCallSegment]) -> None:
+        self.segments = tuple(segments)
+        super().__init__(chain.from_iterable(_user_content_items(segment.content) for segment in self.segments))
 
     def matches_segments(self) -> bool:
         """Whether the items are still the segments' content, rather than edited in place, such as by a hook."""
-        return self == NestedCallContent(self._original)
+        return self == NestedCallContent(self.segments)
 
     def owned_segments(self) -> Iterator[tuple[tuple[str | None, ...], str | Sequence[_messages.UserContent]]]:
         """Each called tool's content, after the run ids of the capabilities it passed through, innermost first.
@@ -236,7 +234,7 @@ class NestedCallContent(list[_messages.UserContent]):
         as data, so the note on the result names the first of them at `'none'`.
         """
         if not self.matches_segments():
-            unedited = NestedCallContent(self._original).owned_segments()
+            unedited = NestedCallContent(self.segments).owned_segments()
             contributors = dict.fromkeys(
                 capability_id
                 for capability_ids, _ in unedited
@@ -245,7 +243,7 @@ class NestedCallContent(list[_messages.UserContent]):
             )
             yield tuple(contributors), list(self)
             return
-        for segment in self._original:
+        for segment in self.segments:
             capability_id, content = segment.capability_id, segment.content
             if isinstance(content, NestedCallContent):
                 for capability_ids, nested_content in content.owned_segments():
