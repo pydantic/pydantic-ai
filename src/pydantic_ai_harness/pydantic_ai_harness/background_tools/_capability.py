@@ -762,6 +762,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     the `run_in_background` argument for `metadata={'background': 'optional'}` tools. `tools`
     still governs which tools always run in the background; combine `tools=[]`, `model_facing=False`,
     and `calls=RunningCalls(...)` for strictly host- or user-driven backgrounding.
+
+    When instances sharing an `id` are combined, backgrounding stays model-facing if any of them is,
+    the same way their `tools` selectors are unioned: an explicit `False` does not override another
+    instance's default `True`.
     """
 
     calls: RunningCalls | None = field(default=None, kw_only=True)

@@ -2907,12 +2907,9 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            if extra_prompts:
-                result = await session.prompt(
-                    text, images=images, extra_prompts=extra_prompts, model=model, model_settings=model_settings
-                )
-            else:
-                result = await session.prompt(text, images=images, model=model, model_settings=model_settings)
+            result = await session.prompt(
+                text, images=images, extra_prompts=extra_prompts, model=model, model_settings=model_settings
+            )
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
