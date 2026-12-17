@@ -729,6 +729,7 @@ def _relaunch(
     args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None', launch_folder: str | None
 ) -> None:
     """Replace this process with the new build; the working directory, a worktree included, carries over."""
+    from pydantic_ai_pax.cli import config_env
     from pydantic_ai_pax.cli.self_update import moved_notice
 
     if (notice := moved_notice(relaunch.session_id)) is not None:
@@ -752,6 +753,7 @@ def _relaunch(
     if relaunch.only_plugins is not None:
         # Kept through `/update` as through `/reload`: a plugin enabled meanwhile, such as `web` for `/web`.
         os.environ[_LEGACY_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
+    config_env.hand_over_dotenv_vars()
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 

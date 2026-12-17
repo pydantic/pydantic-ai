@@ -114,3 +114,19 @@ def load_dotenv_vars(load: Callable[[], object]) -> None:
         load()
     finally:
         DOTENV_VARS.update(set(os.environ) - before)
+
+
+RELAUNCH_DOTENV_VARS = 'PAX_RELAUNCH_DOTENV_VARS'
+"""Carries `DOTENV_VARS` across `/update`, whose new process inherits the loaded values, so its own `.env` load sets none."""
+
+
+def hand_over_dotenv_vars() -> None:
+    """Have the build `/update` starts keep leaving out the names this process's `.env` set."""
+    if DOTENV_VARS:
+        os.environ[RELAUNCH_DOTENV_VARS] = '\n'.join(sorted(DOTENV_VARS))
+
+
+def take_over_dotenv_vars() -> None:
+    """Record the names the build before `/update` loaded from a `.env`, whose values this process inherited."""
+    if handed := os.environ.pop(RELAUNCH_DOTENV_VARS, None):
+        DOTENV_VARS.update(handed.split('\n'))

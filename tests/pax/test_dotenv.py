@@ -6,14 +6,16 @@ import runpy
 import subprocess
 import sys
 import warnings
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
 import pydantic_ai_pax.cli.cli
+from pydantic_ai_pax import app
 from pydantic_ai_pax.__main__ import main
-from pydantic_ai_pax.cli.config_env import DOTENV_VARS
+from pydantic_ai_pax.cli.config_env import DOTENV_VARS, RELAUNCH_DOTENV_VARS
+from pydantic_ai_pax.cli.self_update import Relaunch
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir, state_dir
 from pydantic_ai_pax.runtime.git_command import without_api_keys
@@ -399,3 +401,46 @@ def test_commands_do_not_inherit_variables_loaded_from_dotenv(tmp_path: Path, mo
     assert command_env['SHELL_EXPORTED'] == 'from shell'
     # Provider patterns still strip exported keys.
     assert 'OPENAI_API_KEY' not in command_env
+
+
+def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/update` starts the new build with the `.env` values inherited, so the names cross the restart.
+
+    Not a VCR test: it checks local environment handling and sends no model request.
+    """
+    (tmp_path / '.env').write_text('FOO=bar\nCLAI_NO_SPLASH=1\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('FOO', raising=False)
+    monkeypatch.delenv(RELAUNCH_DOTENV_VARS, raising=False)
+    execed: list[list[str]] = []
+    chats: list[str] = []
+
+    def no_splash(splash: Splash) -> None:
+        pass
+
+    async def fake_chat(*args: object, **kwargs: object) -> None:
+        chats.append(os.environ['FOO'])
+        if len(chats) == 1:
+            raise Relaunch(executable='pax', session_id=None)
+
+    def fake_execv(executable: str, argv: Sequence[str]) -> None:
+        execed.append(list(argv))
+
+    monkeypatch.setattr(Splash, 'start', no_splash)
+    monkeypatch.setattr(app, 'chat', fake_chat)
+    monkeypatch.setattr(os, 'execv', fake_execv)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(tmp_path / 'config.db')])
+    main()
+    assert len(execed) == 1
+    # The new build starts with an empty registry and the `.env` values already in its environment.
+    DOTENV_VARS.clear()
+    monkeypatch.setattr(sys, 'argv', execed[0])
+    main()
+
+    assert chats == ['bar', 'bar']
+
+    assert RELAUNCH_DOTENV_VARS not in os.environ
+    assert os.environ['FOO'] == 'bar'
+    assert 'FOO' not in without_api_keys(os.environ)
