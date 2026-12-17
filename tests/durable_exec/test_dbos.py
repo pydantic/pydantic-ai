@@ -1212,6 +1212,10 @@ wrapper_relay_agent = Agent(
     ],
 )
 _relay_crash_armed = threading.Event()
+# Lowered with the container, the MCP server's tools are offered through a gate tool, and their catalog is stated in the
+# container's block. It's built from the tool list the workflow already asks for, so even a workflow recorded before the
+# relay states it.
+_RELAY_CHILD_CATALOG = IsStr(regex=r'\{"bridge_tool": "call_toolset_[0-9a-f]{8}_tool", "toolset": "relay_child", .*')
 
 
 @DBOS.workflow()
@@ -1232,7 +1236,7 @@ async def _wrapper_relay_workflow() -> list[str | None]:
 async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
     allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
 ) -> None:
-    """Only a workflow with the patch marker states the lowered blocks of a container under a wrapper.
+    """Only a workflow with the patch marker states the lowered instructions of a container under a wrapper.
 
     Resolving them asks the MCP server for its instructions in a step a workflow recorded before doesn't have.
     Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
@@ -1274,7 +1278,7 @@ async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
             'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
         ]
     else:
-        assert statements == []
+        assert statements == [_RELAY_CHILD_CATALOG]
         assert relay_steps == []
 
 
@@ -1300,7 +1304,7 @@ async def test_dbos_workflow_recorded_before_the_wrapper_relay_recovers(
     recorded = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
 
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == []
+    assert await handle.get_result() == [_RELAY_CHILD_CATALOG]
     assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == recorded
 
 
