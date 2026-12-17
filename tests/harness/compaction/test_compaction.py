@@ -48,7 +48,6 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelRetry,
 )
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -139,6 +138,7 @@ from pydantic_ai_harness.compaction._clamp_oversized_messages import (
     _CLAMP_MARKER,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.compaction._shared import (
+    HARNESS_HISTORY_NOTE,
     _history_changed,  # pyright: ignore[reportPrivateUsage]
     _is_safe_cutoff,  # pyright: ignore[reportPrivateUsage]
     compact_with_span,
@@ -3729,7 +3729,7 @@ class TestSummarizingCompactionModel:
             await _handle(comp, _make_ctx(messages), _make_request_context(messages))
 
         # The note on reading the rendered transcript follows the summarizer's own instructions.
-        assert MockAgent.call_args.kwargs['instructions'] == f'{comp.instructions}\n\n{HISTORY_AS_DATA_NOTE}'
+        assert MockAgent.call_args.kwargs['instructions'] == f'{comp.instructions}\n\n{HARNESS_HISTORY_NOTE}'
         assert 'context summarization assistant' in MockAgent.call_args.kwargs['instructions']
 
     async def test_instructions_override_reaches_the_summarizer_agent(self):
@@ -3748,7 +3748,7 @@ class TestSummarizingCompactionModel:
             MockAgent.return_value = mock_agent_instance
             await _handle(comp, _make_ctx(messages), _make_request_context(messages))
 
-        assert MockAgent.call_args.kwargs['instructions'] == f'{required}\n\n{HISTORY_AS_DATA_NOTE}'
+        assert MockAgent.call_args.kwargs['instructions'] == f'{required}\n\n{HARNESS_HISTORY_NOTE}'
 
     def test_default_prompt_has_structured_sections(self):
 

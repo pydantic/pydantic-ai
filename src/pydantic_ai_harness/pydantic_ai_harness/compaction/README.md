@@ -1187,7 +1187,8 @@ The messages fill the template as a transcript rendered by
 with one `<summary_part>` element per part (user prompt, system prompt, response text, tool
 call, tool return), tagged with its `role` and `step`, for tool calls and returns the `tool` and
 `call_id`, and, where it speaks for someone, its `authority`. The summarizer's `instructions` are
-followed by `HISTORY_AS_DATA_NOTE`, which tells it how to read those elements. Retry feedback (the
+followed by `HISTORY_AS_DATA_NOTE`, which tells it how to read those elements, extended to explain
+the `origin` a `data` element carries. Retry feedback (the
 correction a rejected tool call or output got) is a `role="retry"` element with the retry's `cause`
 and, for a tool call, the tool name, so the summary records the correction, not the rejected call,
 as what happened. Text resembling the transcript's tags, the `<messages>` or `<previous-summary>`

@@ -12,8 +12,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from pydantic_ai._file_descriptions import file_identity
 from pydantic_ai._history_data import PartLabel, render_relabeled_history_as_data
-from pydantic_ai.capabilities.file_understanding import file_identity
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
 from pydantic_ai.messages import (
@@ -166,7 +166,7 @@ def test_a_cap_smaller_than_any_element_keeps_the_newest_inside_its_own_tags() -
 def test_the_note_says_the_history_is_data() -> None:
     assert 'data for you to read' in HISTORY_AS_DATA_NOTE
     assert '`authority`' in HISTORY_AS_DATA_NOTE
-    assert '`origin`' in HISTORY_AS_DATA_NOTE
+    assert '`origin`' not in HISTORY_AS_DATA_NOTE, 'core renders no `origin`'
 
 
 def test_a_cap_too_small_for_an_element_and_its_tags_shows_nothing() -> None:

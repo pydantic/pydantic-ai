@@ -27,7 +27,7 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, neutralize_tags, register_tag, second_model_prompt
+from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt
 from pydantic_ai.messages import (
     CapabilityPart,
     CompactionPart,
@@ -84,6 +84,7 @@ from pydantic_ai_harness.compaction._receipts import (
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
+    HARNESS_HISTORY_NOTE,
     describe_harness_data,
     estimate_text_tokens,
     estimate_token_count,
@@ -642,7 +643,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     `summary_prompt` shapes the user turn of the summary request; this sets the internal
     agent's static instructions, which Pydantic AI sends in the request's system prompt.
     Override it when the summarizer endpoint requires a fixed leading instruction.
-    [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE], which says how to read the transcript,
+    A note on how to read the transcript, which extends
+    [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE] with the `origin` the transcript adds,
     always follows it.
     """
 
@@ -1168,7 +1170,7 @@ def _summary_input_budget(
 
 def _summary_instructions(summarizer: SummarizingCompaction[AgentDepsT]) -> str:
     """The summary agent's instructions: the summarizer's own, then how to read the transcript it is given."""
-    return '\n\n'.join(filter(None, [summarizer.instructions, HISTORY_AS_DATA_NOTE]))
+    return '\n\n'.join(filter(None, [summarizer.instructions, HARNESS_HISTORY_NOTE]))
 
 
 @dataclass

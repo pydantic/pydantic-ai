@@ -11,7 +11,6 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest, CompactionThreshold
 from pydantic_ai.exceptions import ModelContextWindowExceededError, UsageLimitExceeded
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -35,6 +34,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     estimate_token_count,
 )
+from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE
 from tests.harness.compaction._compact import handled
 
 try:
@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover
     logfire_installed = False
 
 
-_NOTE_TOKENS = len(HISTORY_AS_DATA_NOTE) // 4
+_NOTE_TOKENS = len(HARNESS_HISTORY_NOTE) // 4
 """What the note on reading the transcript, which every summary request's instructions carry, takes of a window."""
 
 _WINDOW = 2_300 + _NOTE_TOKENS

@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
 import anyio
-from pydantic import TypeAdapter, ValidationError
 
+from pydantic_ai._file_descriptions import FRAMEWORK_METADATA_KEY, NAMESPACE_KEY, file_identity, own_namespace, str_dict
 from pydantic_ai._file_input import SendableFile, inferred_media_type, unsupported_file_input
 from pydantic_ai._utils import format_inlined_text_file, gather, is_str_dict, is_text_like_media_type
 from pydantic_ai.messages import (
@@ -39,13 +38,6 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 _T = TypeVar('_T')
-
-_DESCRIPTIONS_ADAPTER = TypeAdapter(dict[str, str])
-
-_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
-"""The namespace in `metadata` reserved for framework state, which the UI adapters never send to or read from a client."""
-
-_NAMESPACE_KEY = 'file_understanding'
 
 # Each download in flight reserves up to the per-file limit of the request's total, so text documents downloaded at
 # the same time would be refused once the text already held leaves less than that per download. They are downloaded
@@ -170,7 +162,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         recorded: dict[str, str] = {}
         for message in messages:
             if isinstance(message, ModelRequest) and message.metadata:
-                recorded.update(_str_dict(_own_namespace(message.metadata).get(self._metadata_key)))
+                recorded.update(str_dict(own_namespace(message.metadata).get(self._metadata_key)))
         return recorded
 
     def _record(self, history: list[ModelMessage], described: dict[str, str]) -> None:
@@ -191,12 +183,12 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
             message = history[index]
             assert isinstance(message, ModelRequest)
             metadata = message.metadata or {}
-            framework = metadata.get(_FRAMEWORK_METADATA_KEY)
+            framework = metadata.get(FRAMEWORK_METADATA_KEY)
             framework = framework if is_str_dict(framework) else {}
-            own = _own_namespace(metadata)
-            own = {**own, self._metadata_key: {**_str_dict(own.get(self._metadata_key)), **new}}
+            own = own_namespace(metadata)
+            own = {**own, self._metadata_key: {**str_dict(own.get(self._metadata_key)), **new}}
             # Other framework keys and the application's own keys are kept as they are.
-            metadata = {**metadata, _FRAMEWORK_METADATA_KEY: {**framework, _NAMESPACE_KEY: own}}
+            metadata = {**metadata, FRAMEWORK_METADATA_KEY: {**framework, NAMESPACE_KEY: own}}
             # A new message rather than a changed one, since the caller's `message_history` may hold this object.
             history[index] = replace(message, metadata=metadata)
 
@@ -286,21 +278,6 @@ def _file_content(messages: list[ModelMessage]) -> Iterator[object]:
                     yield from part.content_items()
 
 
-def _own_namespace(metadata: dict[str, object]) -> dict[str, object]:
-    """`FileUnderstanding`'s part of the framework namespace in a request's `metadata`."""
-    framework = metadata.get(_FRAMEWORK_METADATA_KEY)
-    own = framework.get(_NAMESPACE_KEY) if is_str_dict(framework) else None
-    return own if is_str_dict(own) else {}
-
-
-def _str_dict(value: object) -> dict[str, str]:
-    """`value` as recorded descriptions, or none: `metadata` belongs to the application too and holds any JSON."""
-    try:
-        return _DESCRIPTIONS_ADAPTER.validate_python(value)
-    except ValidationError:
-        return {}
-
-
 def _identities(message: ModelMessage) -> set[str]:
     """The identities of the files in `message`."""
     return {file_identity(item) for item in _file_content([message]) if isinstance(item, SendableFile)}
@@ -333,30 +310,6 @@ def _text_for(content: _T, profile: ModelProfile, descriptions: dict[str, str]) 
     else:
         description = descriptions[file_identity(item)]
     return format_inlined_text_file(description, media_type=media_type, identifier=item.identifier)
-
-
-def recorded_file_descriptions(messages: Sequence[ModelMessage]) -> dict[str, str]:
-    """Every description or text any `FileUnderstanding` recorded in `messages`, by file identity.
-
-    For a reader of the history, such as `render_history_as_data`, which shows them in place of the files.
-    """
-    recorded: dict[str, str] = {}
-    for message in messages:
-        if isinstance(message, ModelRequest) and message.metadata:
-            for by_identity in _own_namespace(message.metadata).values():
-                recorded.update(_str_dict(by_identity))
-    return recorded
-
-
-def file_identity(item: SendableFile) -> str:
-    """What makes two items one file: a URL is identified by itself, bytes by their content and media type.
-
-    The media type is part of the identity, not a label on it: the same bytes are described when they are an
-    image and decoded when they are a CSV, so hashing the bytes alone returns the wrong one.
-    """
-    if isinstance(item, BinaryContent):
-        return hashlib.sha256(item.media_type.encode() + b'\0' + item.data).hexdigest()
-    return f'url:{item.url}'
 
 
 def _unaccepted_file(item: object, profile: ModelProfile) -> SendableFile | None:
