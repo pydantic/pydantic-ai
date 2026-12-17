@@ -1546,7 +1546,9 @@ class RequireApprovalOfAdd(AbstractCapability[None]):
 
 
 @pytest.mark.parametrize('approved', [True, False])
-@pytest.mark.parametrize('case', ['tool_search', 'tool_search_native', 'code_mode', 'tool_bridge'])
+@pytest.mark.parametrize(
+    'case', ['tool_search', 'tool_search_native', 'code_mode', 'code_mode_all', 'tool_bridge', 'tool_bridge_all']
+)
 async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(case: str, approved: bool):
     """A wrapper outside `ToolSearch`, `CodeMode` or `ToolBridge` handles the server call, as it does the native call.
 
@@ -1575,10 +1577,11 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
             0, ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['Add two numbers']}, tool_call_id='s')])
         )
         folder = ToolSearch(tools='all')
-    elif case == 'code_mode':
-        folder = CodeMode(tools=[])
+    elif case.startswith('code_mode'):
+        # `tools='all'` would sandbox every native tool; the gated tool is left native either way.
+        folder = CodeMode() if case == 'code_mode_all' else CodeMode(tools=[])
     else:
-        folder = ToolBridge(tools=[])
+        folder = ToolBridge() if case == 'tool_bridge_all' else ToolBridge(tools=[])
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
