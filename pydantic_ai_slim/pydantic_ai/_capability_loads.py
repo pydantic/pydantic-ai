@@ -254,12 +254,14 @@ def keep_capability_revocations(
     load if it's past *index*: ahead of it, the history would read as revoked and then loaded again. It also goes
     after the withdrawal of the capability's instructions its unload recorded, which the original record came after:
     ahead of it, the instructions would read as out of scope already, so the withdrawal wouldn't be rendered and the
-    model would read them as still in effect. A no-op when nothing was lost, including on its own result.
+    model would read them as still in effect. Where the compaction left an empty request in that place, as one that
+    strips the record from the request it was in does, the record fills it, as `keep_revocations_after_processing`
+    does. A no-op when nothing was lost, including on its own result.
     """
     revocations = _lost_revocations(original, compacted, deferred_ids=deferred_ids)
     if not revocations:
         return compacted
-    return _record_revocations(compacted, revocations, index=index)
+    return _record_revocations(compacted, revocations, index=index, fill_empty=True)
 
 
 def _lost_revocations(

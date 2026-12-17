@@ -2492,6 +2492,38 @@ async def test_a_revocation_a_compaction_drops_is_recorded_after_the_load_it_kep
     assert told_at == {(recorded_at - 1, True)}
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('processor', [_without_revocation_parts, _revocations_in_a_first_request])
+async def test_a_revocation_a_compaction_records_again_fills_the_request_the_record_was_stripped_from(
+    processor: Callable[[list[ModelMessage]], list[ModelMessage]],
+) -> None:
+    """A compaction that strips the revocation's record gets it back in the request it left empty, not ahead of it.
+
+    Next to a history processor that strips or moves the record, as the processing step fills such a request: an empty
+    request left behind would stay in the history for good.
+    """
+    agent = Script(['load_capability', 'close_for_good']).agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+
+    resumed = Script(['load_capability', 'refund_status', 'refund_status'], skip=3)
+    second = await resumed.agent(ProcessHistory[object](processor=processor), _CompactKeepingTheLoad()).run(
+        'Again?', message_history=history
+    )
+
+    returns = _tool_returns(second.new_messages())
+    assert returns['load_capability'] == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert returns['refund_status'] == _REFUSED_FOR_GOOD
+    messages = second.all_messages()
+    assert any(isinstance(part, CompactionPart) for part in messages[0].parts)
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert _records(messages) == [_REVOKE]
+    assert messages[_after_the_load_or_withdrawal(messages)].parts == [_REVOKE]
+    assert all(message.parts for message in messages)
+
+
 def test_a_compaction_that_keeps_the_load_gets_the_revocation_back_after_it() -> None:
     """Compaction records a lost revocation after the last load of the capability it kept, not ahead of it.
 
