@@ -649,6 +649,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
     """
 
+    _tool_refusal: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    A refusal decided by the workflow for a tool whose unit must still run on an older journal. Read only by the
+    harness `SubAgentToolset`, on runs recorded before `pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow`;
+    remove it once those runs are gone.
+    """
+
     _enclosing_runs: tuple[RunContext[Any], ...] = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 

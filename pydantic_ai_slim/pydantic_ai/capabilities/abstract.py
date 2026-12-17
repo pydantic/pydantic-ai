@@ -391,6 +391,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     and would only mistake for one of their own.
     """
 
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        """Whether this run can use a declared patch. Checked before concurrent `for_run` hooks.
+
+        Internal, in-tree only. The agent asks it before `for_run` to decide which declared patches to ask the engine,
+        and a capability may ask it again in its own `for_run`, so both calls must give the same answer: the first
+        ask for a patch has to come at the same point on every execution. Base it on configuration, not on state
+        that changes during the run.
+        """
+        return True
+
     def durable_traits(self) -> DurableTraits:
         """What durable execution engines need to know about this capability before any run.
 
