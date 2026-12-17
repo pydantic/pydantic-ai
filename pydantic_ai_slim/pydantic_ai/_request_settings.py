@@ -15,7 +15,12 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .models import Model
 
-__all__ = ('merge_request_settings', 'resolve_request_settings', 'warn_recorded_credential_headers')
+__all__ = (
+    'credential_header_names',
+    'merge_request_settings',
+    'resolve_request_settings',
+    'warn_recorded_credential_headers',
+)
 
 _CREDENTIAL_HEADER_NAMES = frozenset({'authorization', 'proxy-authorization', 'cookie'})
 _CREDENTIAL_HEADER_SUFFIXES = ('-key', '-token', '-secret')
@@ -64,16 +69,23 @@ async def resolve_request_settings(run_context: RunContext[Any] | None, model: M
     return settings
 
 
+def credential_header_names(model_settings: ModelSettings | None) -> list[str]:
+    """The credential-shaped names in `model_settings`'s `extra_headers`, such as `Authorization` or `X-Api-Key`."""
+    return [
+        name
+        for name in (model_settings or {}).get('extra_headers') or {}
+        if name.lower() in _CREDENTIAL_HEADER_NAMES or name.lower().endswith(_CREDENTIAL_HEADER_SUFFIXES)
+    ]
+
+
 def warn_recorded_credential_headers(model_settings: ModelSettings | None) -> None:
     """Warn about each credential-shaped `extra_headers` name in settings a durable engine records with a request."""
-    for name in (model_settings or {}).get('extra_headers') or {}:
-        lowered = name.lower()
-        if lowered in _CREDENTIAL_HEADER_NAMES or lowered.endswith(_CREDENTIAL_HEADER_SUFFIXES):
-            warnings.warn(
-                f'The {name!r} header in `extra_headers` is recorded in the durable engine history with every model '
-                "request. Return it from a capability's `resolve_model_settings`, which runs where the request is "
-                "sent and is never recorded, or set it on the provider's HTTP client. Credential headers in the "
-                'settings of a durable run are deprecated.',
-                PydanticAIDeprecationWarning,
-                stacklevel=2,
-            )
+    for name in credential_header_names(model_settings):
+        warnings.warn(
+            f'The {name!r} header in `extra_headers` is recorded in the durable engine history with every model '
+            "request. Return it from a capability's `resolve_model_settings`, which runs where the request is "
+            "sent and is never recorded, or set it on the provider's HTTP client. Credential headers in the "
+            'settings of a durable run are deprecated.',
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )

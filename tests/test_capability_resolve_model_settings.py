@@ -15,11 +15,12 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 
 from .conftest import RequestCapture, try_import
 
@@ -255,3 +256,42 @@ async def test_a_sub_agent_run_from_a_tool_is_not_asked_about_by_the_outer_run()
     assert reviews == ['approved']
     assert reviewer_sent == [{'extra_headers': {'X-Tenant': 'sub', 'X-Agent': 'reviewer'}}]
     assert models == ['outer', 'outer']
+
+
+async def test_a_sub_agent_run_from_any_toolset_or_output_function_is_not_asked_about_by_the_outer_run() -> None:
+    """The boundary is the tool call, whichever toolset runs it, and an output function handing off to another agent."""
+    sub_sent: list[ModelSettings | None] = []
+    sub_agent = _settings_recording_agent('sub', sub_sent)
+
+    class Delegating(FunctionToolset[str]):
+        """Runs the sub-agent itself rather than through `FunctionToolset.call_tool`, like a custom toolset."""
+
+        async def call_tool(
+            self, name: str, tool_args: dict[str, Any], ctx: RunContext[str], tool: ToolsetTool[str]
+        ) -> Any:
+            return (await sub_agent.run('do this')).output
+
+    toolset = Delegating()
+
+    @toolset.tool_plain
+    def delegate() -> str:  # pragma: no cover
+        raise AssertionError('Delegating runs the sub-agent itself')
+
+    async def handoff(task: str) -> str:
+        return (await sub_agent.run(task)).output
+
+    def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate', {})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'task': 'finish this'})])
+
+    agent = Agent(
+        FunctionModel(outer_reply, model_name='outer'),
+        deps_type=str,
+        toolsets=[toolset],
+        output_type=ToolOutput(handoff),
+        capabilities=[TenantCredentials()],
+    )
+
+    assert (await agent.run('go', deps='acme')).output == 'approved'
+    assert sub_sent == [{'extra_headers': {'X-Agent': 'sub'}}] * 2

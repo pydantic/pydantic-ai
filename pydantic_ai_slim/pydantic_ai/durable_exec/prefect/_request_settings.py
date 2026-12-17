@@ -4,6 +4,8 @@ Prefect computes a task's cache key before the task runs, so settings the task r
 two nested runs in one flow with the same inputs, whose enclosing runs' capabilities add different credentials, would
 share a key, and one would be given the other's response. So they're resolved in the flow, and handed to the task, which
 Prefect runs in the flow's process, through a `ContextVar`: never as a task parameter, which Prefect records in its API.
+Settings with a credential-shaped header aren't keyed at all: the task runs uncached, as a digest Prefect persists could
+be guessed back to a low-entropy credential.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 
 from prefect.cache_policies import NO_CACHE
 
+from pydantic_ai._request_settings import credential_header_names
 from pydantic_ai.settings import ModelSettings
 
 if TYPE_CHECKING:
@@ -46,7 +49,8 @@ class DispatchedRequestSettings:
     """A digest of `settings` the default cache policy adds to the task's key, or `None` when they're empty."""
 
     cacheable: bool
-    """Whether the task may be cached: `False` when `settings` hold something that isn't plain JSON."""
+    """Whether the task may be cached: `False` when `settings` hold a credential-shaped header or a value that isn't plain
+    JSON."""
 
 
 _DISPATCHED: ContextVar[DispatchedRequestSettings | None] = ContextVar(
@@ -85,8 +89,6 @@ def _digest(settings: ModelSettings) -> str | None:
     if not _is_plain_json(settings):
         return None
     canonical = json.dumps(settings, sort_keys=True, separators=(',', ':'), allow_nan=False)
-    # A SHA-256 digest of a high-entropy credential can't be reversed, and only the digest is stored: Prefect keeps it
-    # as part of the task's cache key with the result it persists, never the settings themselves.
     return hashlib.sha256(f'{_DIGEST_DOMAIN}{canonical}'.encode()).hexdigest()
 
 
@@ -109,6 +111,8 @@ def dispatch_request_settings(settings: ModelSettings | None) -> Generator[Dispa
     """Hand `settings` to the model request task dispatched inside this block."""
     if not settings:
         dispatched = DispatchedRequestSettings(settings, digest=None, cacheable=True)
+    elif credential_header_names(settings):
+        dispatched = DispatchedRequestSettings(settings, digest=None, cacheable=False)
     elif (digest := _digest(settings)) is not None:
         dispatched = DispatchedRequestSettings(settings, digest=digest, cacheable=True)
     else:

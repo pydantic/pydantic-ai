@@ -696,6 +696,17 @@
     }
   },
   "pydantic_ai_slim/pydantic_ai/_request_settings.py": {
+    "credential_header_names": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_request_settings.py::<module>"
+      ]
+    },
     "merge_request_settings": {
       "engines": [
         "dbos",

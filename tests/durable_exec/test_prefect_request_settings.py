@@ -40,8 +40,6 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec.prefect import (
         PrefectAgent,  # pyright: ignore[reportDeprecated]
         PrefectDurability,
-        PrefectModel,
-        TaskConfig,
         _request_settings as prefect_request_settings,
     )
     from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
@@ -157,10 +155,7 @@ async def test_resolved_settings_are_sent_but_never_recorded(stream: bool) -> No
     since = time.time()
     assert await run_flow('acme') == 'done'
     assert sent == [_SENT]
-    recorded = await _recorded(flow_run_ids[0], since)
-    # The model's response is persisted as its task's result.
-    assert "TextPart(content='done'" in recorded
-    assert SECRET not in recorded
+    assert SECRET not in await _recorded(flow_run_ids[0], since)
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -187,9 +182,7 @@ async def test_legacy_prefect_agent_sends_resolved_settings_without_recording_th
     since = time.time()
     assert await run_flow('acme') == 'done'
     assert sent == [_SENT]
-    recorded = await _recorded(flow_run_ids[0], since)
-    assert "TextPart(content='done'" in recorded
-    assert SECRET not in recorded
+    assert SECRET not in await _recorded(flow_run_ids[0], since)
 
 
 def _persisted_response_keys(since: float, model_name: str) -> set[str]:
@@ -205,17 +198,40 @@ def _persisted_response_keys(since: float, model_name: str) -> set[str]:
     }
 
 
-async def test_a_request_outside_a_flow_resolves_nothing_in_the_model() -> None:
-    """Outside a flow, the agent graph adds the settings before the model gets the request, so the model's dispatch
-    asks no capability and keeps its task config.
+async def test_a_request_outside_a_flow_is_resolved_once() -> None:
+    """Outside a flow, the agent graph adds the settings before the model gets the request, and the model's dispatch
+    asks no capability again."""
+    sent: list[ModelSettings | None] = []
+    models: list[str] = []
+    agent = Agent(
+        _recording_model(sent),
+        name='prefect_outside_flow_request_settings',
+        deps_type=str,
+        capabilities=[CountedCredentials(models), PrefectDurability()],
+    )
 
-    A unit test: a Prefect task called outside a flow runs as a standalone task run, which an agent run here can't
-    make without blocking the event loop.
-    """
-    model = PrefectModel(_recording_model([]), task_config=TaskConfig(retries=2), get_event_stream_handler=lambda: None)
-    async with model._dispatch(None) as dispatched:  # pyright: ignore[reportPrivateUsage]
-        assert dispatched is model.task_config
-        assert prefect_request_settings.dispatched_request_settings() is None
+    assert (await agent.run('go', deps='acme')).output == 'done'
+    assert sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}'}}]
+    assert len(models) == 1
+
+
+@dataclass
+class CountedCredentials(AbstractCapability[str]):
+    """`TenantCredentials`, noting the model each time it's asked."""
+
+    models: list[str]
+
+    async def resolve_model_settings(self, ctx: ModelResolutionContext[str], *, model: Model) -> ModelSettings | None:
+        self.models.append(model.model_name)
+        return {'extra_headers': {'Authorization': _SECRETS[ctx.deps]}}
+
+
+@dataclass
+class TenantHeader(AbstractCapability[str]):
+    """Adds a header naming the tenant, which isn't credential-shaped, so the model request task stays cached."""
+
+    async def resolve_model_settings(self, ctx: ModelResolutionContext[str], *, model: Model) -> ModelSettings | None:
+        return {'extra_headers': {'X-Tenant': ctx.deps}}
 
 
 @dataclass
@@ -232,9 +248,12 @@ class AsksInner(AbstractCapability[str]):
         return request_context
 
 
-async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_keys() -> None:
-    """Two nested runs in one flow with the same inputs, whose enclosing runs add different credentials, aren't served
-    each other's response: the digest of the settings forks the model request task's cache key."""
+@pytest.mark.parametrize('credential', [True, False], ids=['credential', 'tenant-header'])
+async def test_nested_runs_with_different_resolved_settings_are_not_served_each_others_response(
+    credential: bool,
+) -> None:
+    """Two nested runs in one flow with the same inputs, whose enclosing runs add different settings, each send their own
+    request: a credential-shaped header turns the model request task's cache off, and other settings fork its key."""
     sent: list[ModelSettings | None] = []
     task_parameters: list[str] = []
     inner_model = _recording_model(sent, task_parameters)
@@ -247,7 +266,7 @@ async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_
         FunctionModel(outer_reply),
         name='prefect_nested_outer',
         deps_type=str,
-        capabilities=[TenantCredentials(), AsksInner(inner), PrefectDurability()],
+        capabilities=[TenantCredentials() if credential else TenantHeader(), AsksInner(inner), PrefectDurability()],
     )
 
     flow_run_ids: list[UUID] = []
@@ -259,12 +278,16 @@ async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_
 
     since = time.time()
     assert await run_flow() == ['done', 'done']
+    if not credential:
+        assert sent == [{'extra_headers': {'X-Tenant': 'acme'}}, {'extra_headers': {'X-Tenant': 'globex'}}]
+        # Without the digest, the second request would have been served the first's entry, and only one persisted.
+        assert len(_persisted_response_keys(since, inner_model.model_name)) == 2
+        return
+    # Both identical requests were sent: neither was served from the other's cache entry.
     assert sent == [
         {'extra_headers': {'Authorization': f'Bearer {SECRET}'}},
         {'extra_headers': {'Authorization': 'Bearer s3cret-globex'}},
     ]
-    # Without the digest, the second request would have been served the first's entry, and only one persisted.
-    assert len(_persisted_response_keys(since, inner_model.model_name)) == 2
     recorded = await _recorded(flow_run_ids[0], since)
     # The settings aren't task parameters, so neither credential is among the task runs' recorded inputs.
     assert len(task_parameters) == 2
@@ -275,10 +298,10 @@ async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_
 
 @dataclass
 class UnkeyableSettings(AbstractCapability[str]):
-    """Adds a credential next to a value with no JSON form, so the settings can't be digested."""
+    """Adds a tenant header next to a value with no JSON form, so the settings can't be digested."""
 
     async def resolve_model_settings(self, ctx: ModelResolutionContext[str], *, model: Model) -> ModelSettings | None:
-        return {'extra_headers': {'Authorization': _SECRETS[ctx.deps]}, 'extra_body': {'client': object()}}
+        return {'extra_headers': {'X-Tenant': ctx.deps}, 'extra_body': {'client': object()}}
 
 
 async def test_unkeyable_resolved_settings_turn_the_task_cache_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,10 +324,7 @@ async def test_unkeyable_resolved_settings_turn_the_task_cache_off(monkeypatch: 
         warnings.simplefilter('always')
         assert await run_flow() == ['done', 'done']
     # Both identical requests were sent: neither was served from the other's cache entry.
-    assert [settings and settings.get('extra_headers') for settings in sent] == [
-        {'Authorization': f'Bearer {SECRET}'},
-        {'Authorization': f'Bearer {SECRET}'},
-    ]
+    assert [settings and settings.get('extra_headers') for settings in sent] == [{'X-Tenant': 'acme'}] * 2
     assert len([warning for warning in caught if 'not plain JSON' in str(warning.message)]) == 1
 
 
@@ -323,10 +343,12 @@ def test_cache_key_is_unchanged_without_resolved_settings() -> None:
         assert key() == unresolved
     with prefect_request_settings.dispatch_request_settings({}):
         assert key() == unresolved
-    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'Authorization': 'Bearer a'}}):
+    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'X-Tenant': 'acme'}}):
         acme = key()
-    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'Authorization': 'Bearer b'}}):
+    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'X-Tenant': 'globex'}}):
         globex = key()
+    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'Authorization': 'Bearer a'}}):
+        assert key() == unresolved
     assert len({unresolved, acme, globex}) == 3
 
 
@@ -350,13 +372,15 @@ class _NoText:
         (lambda: {'extra_body': {'callback': len}}, False),
         (lambda: {'extra_body': {'client': httpx.AsyncClient()}}, False),
         (lambda: {'extra_body': {'secret': _NoText()}}, False),
+        (lambda: {'extra_headers': {'x-api-key': 'k'}}, False),
     ],
-    ids=['json', 'nan', 'tuple', 'non-str-key', 'bytes', 'callable', 'http-client', 'no-text-form'],
+    ids=['json', 'nan', 'tuple', 'non-str-key', 'bytes', 'callable', 'http-client', 'no-text-form', 'credential'],
 )
-def test_only_plain_json_settings_are_digested(
+def test_only_plain_json_settings_without_credentials_are_digested(
     make_settings: Callable[[], ModelSettings], cacheable: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A value with no single JSON form isn't digested: a stand-in for it could be the same for two tenants."""
+    """A value with no single JSON form isn't digested, as a stand-in for it could be the same for two tenants, and a
+    credential-shaped header isn't, as Prefect persists the key."""
     monkeypatch.setattr(prefect_request_settings, '_warned_uncacheable', True)
     with prefect_request_settings.dispatch_request_settings(make_settings()) as dispatched:
         assert dispatched.cacheable is cacheable

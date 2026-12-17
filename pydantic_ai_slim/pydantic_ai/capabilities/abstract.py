@@ -1121,10 +1121,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], or on spans, and a replayed
         request, whose response is recorded, doesn't call it.
 
-        A model request a capability makes with an agent run of its own, such as a summary or a review, is asked
-        about too, after the capabilities of the runs it was started in, so check `model` before adding a credential
-        that only one provider should see. A run a tool function starts, such as a sub-agent it delegates to, isn't
-        asked about by the enclosing run's capabilities: it may send its requests to another model or provider, so a
+        Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
+        or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check
+        `model` before adding a credential that only one provider should see. A run a tool or an output function
+        starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing run's
+        capabilities, whichever toolset runs it: it may send its requests to another model or provider, so a
         sub-agent that should get the same settings is passed them explicitly, with its own capability or
         `model_settings`. `model` is the model the request is handed to: a
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
