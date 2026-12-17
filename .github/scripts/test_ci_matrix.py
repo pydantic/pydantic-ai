@@ -375,7 +375,7 @@ def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
         return 3 if route == 'harness_only' else 4
-    return 1 if route == 'harness_only' else 2
+    return 2
 
 
 @pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
