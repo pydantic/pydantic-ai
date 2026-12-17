@@ -19,7 +19,7 @@ Follow the [security claims rules](../agent_docs/documentation.md#security-claim
 - `Shell(allowed_commands=...)` validates the first token, and `harness/shell.md` warns "Best-effort, not a security boundary", so it does not run those commands "and nothing else".
 - `workspace-custom.md` says "Authority doesn't limit what the agent can do. Use tool approval or a sandbox for that.", so per-path authority is not per-path "trust".
 - `BubblewrappedWorkspace` says it is "**not a security boundary** and **not a sandbox for untrusted code or untrusted agents**", and points at the hosted sandboxes, whose own pages do call them sandboxes.
-- `capabilities/custom.md` says a capability's `authority` ceiling covers what it sends mid-conversation and its instructions, but not its tool names, descriptions or tools' return values, so "everything a capability adds" claims more than the ceiling gives.
+- `capabilities/custom.md` says a capability's `authority` ceiling covers what it sends mid-conversation, its instructions and its tool definitions, but not its tools' return values, so "everything a capability adds" claims more than the ceiling gives.
 
 ## Examples
 

@@ -323,10 +323,10 @@ class _CapabilityAuthority:
     content you don't fully control, such as one built from a plugin or another team's code: as a class attribute of
     a subclass, or as a field of the capability's own. To lower one instance, use
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]. The ceiling covers what the
-    capability sends mid-conversation, including its tools' `ToolReturn.content`, and its instructions, which below
+    capability sends mid-conversation, including its tools' `ToolReturn.content`, its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
-    instructions. It doesn't cap its tool names and descriptions or its tools' return values: review or leave those
-    out yourself.
+    instructions, and its tool definitions, which below `'operator'` are offered through one gate tool with their
+    catalog stated as data. It doesn't cap its tools' return values: review or leave those out yourself.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. A file another capability reads through a workspace carries the
@@ -773,7 +773,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Prepare an emitted event synchronously before immediate listeners or stream delivery."""
 
     def with_authority(self, authority: Authority) -> Self:
-        """Return a copy of this capability whose enqueued parts and instructions carry no more than `authority`.
+        """Return a copy whose enqueued parts, instructions and tool definitions carry no more than `authority`.
 
         Lowers this one instance, where the [`authority`][pydantic_ai.capabilities.AbstractCapability]
         class attribute lowers every instance of a class: for example, one plugin's capability at `'none'` while
@@ -781,9 +781,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
-        `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
-        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)).
+        also covers its tool definitions: below `'operator'`, its tools are called through one gate tool, and their
+        names, descriptions and input schemas are stated in its block as data at that authority (see
+        [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
+        Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
+        It doesn't cover its tools' return values. To keep a capability's tools native, leave it at `'operator'`.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 

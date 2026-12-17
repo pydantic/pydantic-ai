@@ -105,7 +105,8 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Authority
 
-- `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
+- `with_authority()` only lowers. It covers what the capability says mid-conversation, its instructions and its tool definitions. It doesn't cover tool return values. (#11935, #14457)
+- Below `'operator'`, a capability's toolset is collected in `CombinedCapability.get_toolset` under a `DefinitionAuthorityToolset` at the effective authority of the capability that contributed it, read from that capability itself, not its deferred group, so its tools are offered through a gate tool with their catalog as data. At `'operator'` the toolset is collected as it is, with no wrapper. The gate is named for the capability's `id`, else its toolset's, else its class: the key a capability without an `id` is registered under differs every run. (#18185) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
 - Instructions below `'operator'` never join the instructions sent as the system prompt. They are stated in the history as framed data. That framing is best effort: the model still reads the text. The rules for that text belong to [Trust tiers map to channels](../../../agent_docs/message-history-and-caching.md#trust-tiers-map-to-channels-and-nothing-is-ever-promoted). (#14457)
 
 ### Deferred capabilities, and restarting from any point
