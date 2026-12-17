@@ -47,6 +47,7 @@ __all__ = (
     'SpanReference',
     'bind_run_span',
     'bind_tool_call_span',
+    'core_span_records_content',
     'current_run_span',
     'open_core_span',
 )
@@ -228,6 +229,12 @@ def open_core_span(
     """
     with _open_span(_traced_run_of(ctx), name, attributes=None, content=content) as span:
         yield span
+
+
+def core_span_records_content(ctx: RunContext[Any]) -> bool:
+    """Whether a span `open_core_span` opens on `ctx`'s run records its `content`: worth computing it first."""
+    traced_run = _traced_run_of(ctx)
+    return traced_run is not None and traced_run.include_content
 
 
 def _tool_call_span_of(ctx: RunContext[Any]) -> Span:

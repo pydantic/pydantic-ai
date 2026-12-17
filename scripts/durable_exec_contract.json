@@ -10748,6 +10748,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_durable_policies"
       ]
     },
+    "Workspace._traces_own_calls": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace._traces_own_calls"
+      ]
+    },
     "Workspace.attached": {
       "engines": [
         "dbos",
