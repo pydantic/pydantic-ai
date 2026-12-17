@@ -6314,7 +6314,7 @@ def _warn_realtime_uncalled_hooks(run_capability: AbstractCapability[Any]) -> No
     run_capability.apply(visit)
     for capability, hooks in found.values():
         if hooks:
-            name = f'`{type(capability).__name__}`' + (f' (id={capability.id!r})' if capability.id else '')
+            name = capability._realtime_name  # pyright: ignore[reportPrivateUsage]
             warnings.warn(
                 f'Capability {name} implements {", ".join(f"`{hook}`" for hook in hooks)}, which realtime '
                 'sessions never call, so it may not work as intended in this session. See '
@@ -6805,7 +6805,12 @@ def _session_loaded_capability_ids(
     ]
     _warn_lowered_instructions_not_sent(
         [
-            *(lowered_block_id(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
+            # Only the ones with instructions to leave out: an `@agent.state` function's capability has none.
+            *(
+                lowered_block_id(source.capability)
+                for source in run_capability._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+                if source.capability._collect_instructions()  # pyright: ignore[reportPrivateUsage]
+            ),
             *(capability_id for capability_id, _ in loaded if capability_id not in ids),
         ]
     )

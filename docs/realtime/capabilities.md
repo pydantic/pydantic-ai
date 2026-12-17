@@ -19,6 +19,7 @@ load exactly the same way as in a regular run; nothing realtime-specific is requ
 | `process_history` | Runs once over the seeded history before connecting; see [processing seeded history](#processing-seeded-history). |
 | Tool validation/execution hooks | Runs around each local function-tool call. |
 | `handle_deferred_tool_calls` | Resolves deferred requests inline; see [deferred and approval-required tools](tools.md#deferred-and-approval-required-tools). |
+| `get_state`, `@agent.state`, `@capability.state` | Not collected yet: a session doesn't state [the state the model sees](../capabilities/custom.md#state), and warns about a capability or state function that has some ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/18593)). A `StatePart` a tool or hook enqueues is still sent. |
 | Graph node, other model-request, `get_wrapper_model`, `resolve_model_settings`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
 
 All regular [tool validation](../hooks.md#tool-validation-hooks) and
