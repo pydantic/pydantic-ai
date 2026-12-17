@@ -52,6 +52,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
     Hooks,
+    RawToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
 )
@@ -3272,6 +3273,72 @@ async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
         await agent.run('go')
 
     assert tool_awaits_raised == [True]
+
+
+async def test_a_repeated_cancel_from_a_tool_lets_its_shielded_cleanup_finish():
+    """A second `RunContext.cancel()` from a tool that is already being cancelled doesn't cancel it again, which would
+    cut cleanup the tool shields from cancellation (#16334)."""
+    log: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('stop', {})])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def stop(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        finally:
+            ctx.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                log.append('cleanup finished')
+        return 'never returned'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['cleanup finished']
+
+
+class _CancelBeforeToolValidate(AbstractCapability[None]):
+    def __init__(self) -> None:
+        self.awaits_raised: list[bool] = []
+
+    async def before_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            self.awaits_raised.append(True)
+            raise
+        self.awaits_raised.append(False)  # pragma: no cover
+        return args  # pragma: no cover
+
+
+async def test_cancel_from_before_tool_validate_is_delivered_at_the_hooks_next_await():
+    """A tool validate hook runs in the task of the node that calls the tools; `RunContext.cancel()` there lands at
+    the hook's next `await` (#16334)."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('noop', {})])
+
+    capability = _CancelBeforeToolValidate()
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[capability])
+
+    @agent.tool_plain
+    def noop() -> str:  # pragma: no cover
+        return 'never called'
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert capability.awaits_raised == [True]
 
 
 class _CancelBeforeRequest(AbstractCapability[None]):

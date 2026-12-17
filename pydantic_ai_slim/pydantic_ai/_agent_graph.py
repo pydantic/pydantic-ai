@@ -1987,7 +1987,6 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         default_factory=dict[str, _system_prompt.SystemPromptRunner[DepsT]]
     )
 
-    # The graph runs this node in a task of its own: a `RunContext.cancel()` from it is delivered to it.
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | CallToolsNode[DepsT, NodeRunEndT]:
@@ -6735,6 +6734,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
     this run made that attempt."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:

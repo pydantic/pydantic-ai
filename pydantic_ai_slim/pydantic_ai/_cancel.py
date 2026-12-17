@@ -227,7 +227,7 @@ class RunCancellation:
         with self._lock:
             # A task already being cancelled, by teardown for one, gets it at its next `await` anyway, and a second
             # native cancel would cut its cleanup.
-            if self._finished or task.done() or task is self._owner:
+            if self._finished or task.done() or task is self._owner or task.cancelling():
                 return
             if scope is None:
                 self._issue(task)
@@ -296,12 +296,14 @@ class RunCancellation:
     async def deliver_requested(self) -> None:
         """Let a requested cancellation land before the caller dispatches a model request or a tool call.
 
-        This stops the dispatch in the task that called `RunContext.cancel()`, the only task `cancel_from_run_work()`
-        schedules a delivery to. Another task that reaches the dispatch after the request, such as a parallel sibling
-        tool, isn't stopped here: the run cancels it when it ends. A hook that calls `RunContext.cancel()` and returns without awaiting would otherwise reach the dispatch with
-        the cancellation undelivered. One checkpoint is enough: `cancel_from_run_work()` schedules the delivery with
+        A hook that calls `RunContext.cancel()` and returns without awaiting would otherwise reach the dispatch with the
+        cancellation undelivered. One checkpoint is enough: `cancel_from_run_work()` schedules the delivery with
         `call_soon`, which runs before the checkpoint resumes, so the checkpoint raises in the caller's task. Without a
         requested cancellation this does nothing.
+
+        This stops the dispatch in the task that called `RunContext.cancel()`, the only task `cancel_from_run_work()`
+        schedules a delivery to. Another task that reaches the dispatch after the request, such as a parallel sibling
+        tool, isn't stopped here: the run cancels it when it ends.
         """
         if self.cancel_requested:
             await anyio.lowlevel.checkpoint()
