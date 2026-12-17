@@ -429,7 +429,8 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[LocalWorkspace('.', read_o
 
 A refused change raises [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 Commands are refused too, because a command can change files. A capability can check
-[`ctx.workspace.read_only`][pydantic_ai.workspaces.Workspace.read_only] to leave its write tools out.
+[`ctx.workspace.read_only`][pydantic_ai.workspaces.Workspace.read_only] to leave its write tools out, and
+[`ctx.workspace.refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] to leave its command tools out.
 
 For a single run, pass `workspace=ReadOnlyWorkspace(...)`, as the
 [reviewer above](#hand-the-workspace-to-another-agent) does. For a policy of your own, see
@@ -454,18 +455,19 @@ Pass it to a run with `agent.run(..., workspace=workspace)`, as the
 [reviewer above](#hand-the-workspace-to-another-agent) does with `ReadOnlyWorkspace`.
 
 - `denied` paths are left out of listings, `exists` says `False` for them, and every other file method
-  raises `PermissionError`.
-- With `allowed`, a file that matches none of them is treated as denied. Directories are not checked against
-  it, so the way to an allowed file stays listable. A path outside the working directory is matched as its
+  except [`realpath`][pydantic_ai.workspaces.Workspace.realpath], which reads no file, raises `PermissionError`.
+- With `allowed`, a file that matches none of them is treated as denied. Reading a directory is not checked
+  against it, so the way to an allowed file stays listable, but making or removing one is. A path outside the working directory is matched as its
   absolute path, so `**/*.py` also allows Python files elsewhere: name the directories, like `src/**/*.py`.
 - `read_only` paths can be read, but changing them raises
   [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
 The patterns work like the harness [`FileSystem`](harness/filesystem.md)'s `denied_patterns`,
 `allowed_patterns` and `read_only_patterns`, and they apply to every tool and capability that goes through
-`ctx.workspace`, not only to one toolset. A path is checked as written and as it resolves, so a symlink
-can't reach a denied file, though a listing can still show a link's own name. While any pattern is set, commands are refused, since a command can read any
-file: tools that run commands, such as the harness `Shell`, are left out. This limits what tools can do
+`ctx.workspace`, not only to one toolset. A path is checked as written and as it resolves when the call is
+made; a listing can still show a link's own name. While any pattern is set, commands are refused, since a
+command can read any file, and [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is
+`True`, so tools that run commands, such as the harness `Shell`, are left out. This limits what tools can do
 through the workspace; it is not a sandbox.
 
 Under [durable execution](#durable-execution), return the wrapped workspace from the capability that

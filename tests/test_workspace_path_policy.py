@@ -124,10 +124,15 @@ async def test_only_allowed_files_are_seen(root: Path) -> None:
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.remove('src/pkg/docs_link')
     assert sorted(path.name for path in (root / 'src' / 'pkg').iterdir()) == ['app.py', 'docs_link']
-    await workspace.make_dir('src/other')
-    await workspace.write_bytes('src/other/new.py', b'new')
-    await workspace.remove('src/other')
-    assert not (root / 'src' / 'other').exists()
+    (root / 'src' / 'empty').mkdir()
+    for make_or_remove in (workspace.make_dir('build/out'), workspace.remove('src/empty')):
+        with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+            await make_or_remove
+    assert (root / 'src' / 'empty').is_dir()
+    assert not (root / 'build').exists()
+    await workspace.write_bytes('src/pkg/new.py', b'new')
+    await workspace.remove('src/pkg/new.py')
+    assert not (root / 'src' / 'pkg' / 'new.py').exists()
 
 
 @posix_only

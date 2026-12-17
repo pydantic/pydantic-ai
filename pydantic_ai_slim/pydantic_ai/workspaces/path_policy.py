@@ -22,21 +22,22 @@ class PathPolicyWorkspace(WrapperWorkspace):
     Patterns are globs over paths relative to the working directory, with the semantics of `FileSystem`'s
     `denied_patterns`, `allowed_patterns` and `read_only_patterns`: matching ignores case for `denied` and
     `read_only`, a pattern that matches a directory covers everything below it, and a leading `**/` also matches
-    at the root. A path is checked both as written and as it resolves, so a symlink can't reach a denied path. A
+    at the root. A path is checked both as written and as it resolves when the call is made. A
     path outside the working directory is checked as its absolute path without the leading `/`, so `**/.env`
     covers `/etc/app/.env`. `allowed` doesn't keep reads inside the working directory: `**/*.py` also allows
     `/opt/tool/x.py`, so anchor allowed patterns to directories you name, like `src/**`.
 
     - `denied`: listing leaves out entries whose names match, [`exists`][pydantic_ai.workspaces.Workspace.exists] says
       `False`, and every other file method raises `PermissionError`, whether or not the path exists.
-    - `allowed`: when given, a file that matches none of them is treated as denied. Directories aren't checked
-      against it, so the directories on the way to an allowed file stay listable.
+    - `allowed`: when given, a file that matches none of them is treated as denied. Reading a directory isn't
+      checked against it, so the directories on the way to an allowed file stay listable; making, removing or
+      moving one is.
     - `read_only`: matching paths can be read, but writing, moving, copying onto or removing them raises
       [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
     Removing, moving or copying a directory checks every path under it, at its old and its new place, before
     anything changes. [`realpath`][pydantic_ai.workspaces.Workspace.realpath] answers for any path, as it reads
-    no file.
+    no file, so it can show where a link to a denied path leads.
 
     While any pattern is set, [`run`][pydantic_ai.workspaces.Workspace.run] raises `PermissionError`, since a
     command can read and change any file its process can, so the harness `Shell` tools are left out. This
@@ -63,8 +64,9 @@ class PathPolicyWorkspace(WrapperWorkspace):
     def durable_policy(self) -> tuple[object, ...]:
         return (self._patterns.denied, self._patterns.allowed, self._patterns.read_only)
 
-    def _refuses_commands(self) -> bool:
-        return bool(self._patterns) or super()._refuses_commands()
+    @property
+    def refuses_commands(self) -> bool:
+        return bool(self._patterns) or super().refuses_commands
 
     async def read_bytes(self, path: str) -> bytes:
         resolved = await self.resolve(path)
@@ -117,16 +119,13 @@ class PathPolicyWorkspace(WrapperWorkspace):
 
     async def make_dir(self, path: str) -> None:
         resolved = await self.resolve(path)
-        self._check(await self._locations(resolved), write=True, is_dir=True)
+        self._check(await self._locations(resolved), write=True)
         await self.wrapped.make_dir(resolved)
 
     async def remove(self, path: str) -> None:
         resolved = await self.resolve(path)
         locations = await self._locations(resolved)
-        self._check(locations, write=True, is_dir=True)
-        if not await self._is_real_dir(resolved):
-            # A file, link or missing path is checked against `allowed` too.
-            self._check(locations, write=True)
+        self._check(locations, write=True)
         for suffix, is_dir, _ in await self._tree(resolved):
             self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
         await self.wrapped.remove(resolved)
@@ -189,11 +188,11 @@ class PathPolicyWorkspace(WrapperWorkspace):
     def _check(self, locations: Sequence[str], *, write: bool = False, is_dir: bool = False) -> None:
         """Raise unless the patterns permit this access to each spelling of a path.
 
-        A directory is checked against `denied` and `read_only` only: the walk to an allowed file passes through
-        directories that `allowed` names none of.
+        Reading a directory is checked against `denied` only: the walk to an allowed file passes through
+        directories that `allowed` names none of. A change is checked against `allowed` too, directory or not.
         """
         for location in locations:
-            self._patterns.check(location, check_allowed=not is_dir)
+            self._patterns.check(location, check_allowed=write or not is_dir)
             if write and (matched := first_matching_pattern(location, self._patterns.read_only)):
                 raise WorkspaceReadOnlyError(f'Path {location!r} is read-only (matches {matched!r}).')
 

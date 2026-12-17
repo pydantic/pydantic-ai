@@ -44,11 +44,11 @@ Without an attached workspace, operations raise `WorkspaceUnavailableError`; a c
 `ctx.workspace.attached` in `before_run` and raises a `UserError` naming what to attach. `Workspace` offers the same run
 and file methods for every backend; `WrapperWorkspace` is the base for policy wrappers (override
 operations, delegate the rest to `self.wrapped`), `ReadOnlyWorkspace` blocks commands and changes,
-and `workspace.read_only` lets a tool provider leave write tools out. `PathPolicyWorkspace(ws, denied=[...], allowed=[...],
+and `workspace.read_only` lets a tool provider leave write tools out (`workspace.refuses_commands`: command tools). `PathPolicyWorkspace(ws, denied=[...], allowed=[...],
 read_only=[...])` applies `FileSystem`-style globs (relative to the working directory, checked as written and as
 resolved) to every file method: denied paths are hidden from `list_dir`, `exists` is `False`, other methods raise
 `PermissionError`; read-only paths raise `WorkspaceReadOnlyError` on change; while any pattern is set `run` raises
-`PermissionError`, so `Shell` and other command tools are left out. `AuthorityWorkspace` changes no operation:
+`PermissionError` and `refuses_commands` is `True`, so `Shell` and other command tools are left out; `realpath` is not checked. `AuthorityWorkspace` changes no operation:
 `workspace.authority` (`'operator' | 'user' | 'none'`, the lowest of any wrappers) is the authority of its files.
 Set it with `AuthorityWorkspace`: overriding `authority` on another wrapper changes neither `authority_of` nor what outer layers report.
 `path_authority={path: level}` (on the wrapper or `LocalWorkspace`) overrides it per directory or file: the longest

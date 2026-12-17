@@ -211,7 +211,8 @@ review = reviewer.run_sync('Review it.', workspace=ReadOnlyWorkspace(result.work
 
 To hide or protect paths from every capability, not only `FileSystem`, wrap the workspace in
 `PathPolicyWorkspace(ws, denied=[...], allowed=[...], read_only=[...])` (`pydantic_ai.workspaces`), with the
-same glob rules as `FileSystem`'s `*_patterns`. While any pattern is set it refuses commands, so `Shell` offers
+same glob rules as `FileSystem`'s `*_patterns`. While any pattern is set it refuses commands
+(`workspace.refuses_commands`), so `Shell` offers
 no tools and `FileSystem` search falls back to its Python walker.
 
 History cannot move a `LocalWorkspace` to another directory. With a sandbox, `agent.to_web()` starts a
