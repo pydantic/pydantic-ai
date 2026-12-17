@@ -3822,8 +3822,9 @@ history after successful, failed, and cancelled turns. `/compact` commits its
 replacement immediately, even if you exit before another prompt. `/new` switches
 to a fresh session ID; it does not delete the previous session.
 
-A tool call whose arguments pass 1,048,576 characters isn't run, with any model: the model
-is told its arguments are over the limit and asked to split the work into smaller calls. In
+An OpenAI or Codex tool call whose arguments pass 1,048,576 characters isn't run: the model
+is told its arguments are over the limit and asked to split the work into smaller calls. Other
+providers accept such a call, so it runs, and so does one made inside `run_code`. With any model, in
 the saved session and in each request, each long string in such a call or in a reply that long (a
 `run_code` call's `code`, say) is cut to its first and last 2,000 characters, joined by a
 `[clamped: removed N of M characters]` marker. A call to a tool Pax doesn't type, such as one

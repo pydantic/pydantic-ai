@@ -328,12 +328,17 @@ def local_workspace_backend(directory: str | Path) -> LocalBackend:
     return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
 
 
+_LIMITED_PROVIDERS = frozenset({'openai', 'openai-codex'})
+"""The providers whose API rejects a string over `ClampOversizedParts.max_part_chars`."""
+
+
 @dataclass
 class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
 
     A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
-    A new tool call with longer arguments isn't run: the model is asked to split it, and the clamp keeps its replay short.
+    A new tool call from OpenAI or Codex with longer arguments isn't run: the model is asked to split it, and the clamp
+    keeps its replay short.
     """
 
     max_part_chars: int | None = 1_048_576
@@ -345,14 +350,30 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     async def before_tool_validate(
         self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
     ) -> RawToolArgs:
-        """Refuse a call whose arguments are over the limit before it runs, as its clamped replay would hide them."""
+        """Refuse an OpenAI or Codex call whose arguments are over the limit before it runs.
+
+        Its clamped replay would hide what it did, so the model couldn't safely retry it. A call made from inside
+        `run_code` isn't in a model response and is never replayed, so it runs whatever its size.
+        """
+        if self.max_part_chars is None or not _from_limited_provider(ctx.messages, call):
+            return args
         size = len(call.args_as_json_str())
-        if self.max_part_chars is not None and size > self.max_part_chars:
+        if size > self.max_part_chars:
             raise ModelRetry(
                 f'Tool call {call.tool_call_id} was not run: its arguments are {size:,} characters, over the '
                 f'{self.max_part_chars:,}-character limit. Split the work into smaller calls, each under the limit.'
             )
         return args
+
+
+def _from_limited_provider(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
+    """Whether `call` is in the latest model response, from one of `_LIMITED_PROVIDERS`."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return (
+        response is not None
+        and response.provider_name in _LIMITED_PROVIDERS
+        and any(part is call for part in response.parts)
+    )
 
 
 @dataclass
