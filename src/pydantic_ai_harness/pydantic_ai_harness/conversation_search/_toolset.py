@@ -10,6 +10,7 @@ within that scope, while context windows around a match stay within the match's 
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import warnings
