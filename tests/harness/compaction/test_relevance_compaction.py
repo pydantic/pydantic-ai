@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from typing import Any, get_type_hints
+from typing import get_type_hints
 
 import anyio
 import httpx2
 import pytest
-from cassetter.cassette import NoMatchError
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
@@ -39,9 +38,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -1347,12 +1348,6 @@ async def test_a_decision_model_judges_with_probabilities(allow_model_requests: 
     assert 'return c0 2800' not in _shape(result)
 
 
-@pytest.fixture(scope='module')
-def vcr_config(vcr_config: dict[str, Any]) -> dict[str, Any]:
-    # The recording is of Nimble on a local Ollama server, which the default config would not record.
-    return {**vcr_config, 'ignore_localhost': False}
-
-
 def _read(call_id: str, path: str, content: str) -> list[ModelMessage]:
     return [
         ModelResponse(parts=[ToolCallPart('read_file', {'path': path}, tool_call_id=call_id)]),
@@ -1360,16 +1355,10 @@ def _read(call_id: str, path: str, content: str) -> list[ModelMessage]:
     ]
 
 
-@pytest.mark.xfail(
-    raises=NoMatchError,
-    strict=True,
-    reason='The cassette predates the shared history-as-data transcript and needs a re-record against a local '
-    '`nimble`, which the agents environment cannot run (https://github.com/pydantic/pydantic-ai/issues/18558).',
-)
 @pytest.mark.vcr(additional_matchers=['body'])
-async def test_nimble_keeps_the_steps_the_task_needs(allow_model_requests: None) -> None:
-    """Recorded against `nimble` served by Ollama on `localhost:11434`."""
-    judge = SystemOneModel('nimble', provider=SystemOneProvider(base_url='http://localhost:11434'))
+async def test_a_real_judge_keeps_the_steps_the_task_needs(allow_model_requests: None, openai_api_key: str) -> None:
+    """A small model judging through structured output keeps the code the task needs."""
+    judge = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(api_key=openai_api_key))
     compaction = RelevanceCompaction(
         judge,
         target_tokens=260,
@@ -1391,16 +1380,16 @@ async def test_nimble_keeps_the_steps_the_task_needs(allow_model_requests: None)
 
     result = await compact_now(compaction, history, model=TestModel())
 
-    # Nimble rates calc.py above 0.99 on both questions, LICENSE near 0.04 and CHANGELOG near 0.03: the
-    # code is kept, the license is cut, and the changelog no longer fits.
+    # The judge rates calc.py 0.8 needed verbatim and 1 still mattering, CHANGELOG 0.2 and 0.8, and
+    # LICENSE 0 on both: the code is kept, the changelog is cut, and the license no longer fits.
     assert _shape(result) == snapshot(
         [
             'summary',
             'user tests/test_calc.py::test_add fails. Find the bug in calc.py and fix it.',
             'call c1',
             'return c1 719',
-            'call c2',
-            'return c2 102',
+            'call c3',
+            'return c3 102',
             'text `add` subtracts instead of adding. I will fix it.',
             'user Go ahead.',
         ]
