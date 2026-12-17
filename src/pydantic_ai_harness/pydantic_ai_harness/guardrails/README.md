@@ -549,7 +549,7 @@ In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a d
 
 Each guardrail on a durable-capable agent needs an explicit, distinct `id`, which addresses its operations: `InputGuardrail(guard=no_secrets, id='input-guard')`. Without one, Pydantic AI refuses to bind the agent and names the fix. Outside durable execution `id` is optional.
 
-## Tracing
+## Telemetry
 
 `block`, `replace`, `approve` and an output `retry` are recorded as spans on the run's tracer, so a guardrail decision shows up in Logfire traces with `pydantic_ai.guardrail.*` attributes:
 
