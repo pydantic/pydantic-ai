@@ -101,9 +101,10 @@ class MoonshotAIProvider(_OpenAISDKProvider):
             # reproduced in https://github.com/pydantic/pydantic-ai/issues/15930, but the rejection wasn't observed
             # live. The drop is declared here, not in `moonshotai_model_profile`, because that family profile is also
             # routed through OpenRouter, Heroku, Bedrock and other gateways whose parameter handling hasn't been
-            # verified. `n` and the penalty parameters
-            # have documented fixed values too, but the chat path only forwards them via `extra_body`, so declaring
-            # them would drop nothing; logprobs are documented supported, so `SAMPLING_PARAMS` is not reused.
+            # verified. `n` has no `ModelSettings` field (the chat path forwards it only via `extra_body`), and
+            # `presence_penalty`/`frequency_penalty` are left out to stay within #15930's reproduced
+            # `temperature`/`top_p` scope without live API verification; logprobs are documented supported, so
+            # `SAMPLING_PARAMS` is not reused.
             reasoning_profile['openai_unsupported_model_settings'] = ('temperature', 'top_p')
         if thinking_false_body is not None:
             reasoning_profile['openai_chat_thinking_false_body'] = thinking_false_body
