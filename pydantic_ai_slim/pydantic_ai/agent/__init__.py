@@ -388,12 +388,7 @@ class _WrapRunHandoff:
             RUN_STEP_VALUES_VAR.set(self.step_values)
             # A load from code in `before_run` takes effect on the run's first request. When that only continues a
             # suspended response, an unload can't, as from that request's `before_model_request`.
-            messages = self.run_ctx.messages
-            continues_suspended = (
-                bool(messages)
-                and isinstance(messages[-1], _messages.ModelResponse)
-                and messages[-1].state == 'suspended'
-            )
+            continues_suspended = _ends_in_suspended_response(self.run_ctx.messages)
             with capability_load_window(self.run_ctx.pending_messages, continues_suspended=continues_suspended):
                 await self.run_capability.before_run(self.run_ctx)
             current_ctx = contextvars.copy_context()
@@ -485,6 +480,10 @@ class _WrapRunHandoff:
             elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
                 # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
+
+
+def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> bool:
+    return bool(messages) and isinstance(messages[-1], _messages.ModelResponse) and messages[-1].state == 'suspended'
 
 
 def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
