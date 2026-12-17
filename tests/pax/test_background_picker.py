@@ -331,7 +331,7 @@ async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatc
     stale_tool = BackgroundCandidate(
         kind='tool', id='missing', name='run_command', label='Tool: run_command', detail=''
     )
-    assert 'Unknown' in ui_all.background_candidate(stale_task) or ui_all.background_candidate(stale_task)
+    assert ui_all.background_candidate(stale_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_candidate(stale_tool) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_all([stale_task, stale_gen_task, stale_tool]) == (
@@ -747,3 +747,37 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
         replacement_release.set()
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
         assert result.output == 'done'
+
+
+async def test_background_task_rejects_finished_already_backgrounded_and_non_backgroundable() -> None:
+    calls = _StubCalls([('t1', 'run_command', False)])
+    ui, _ = _tasks_with(calls=calls)
+
+    finished = task(task_id='finished-1')
+    finished.status = 'finished'
+    already_bg = task(task_id='bg-1')
+    already_bg.background = True
+    non_bg = task(task_id='nonbg-1')
+    non_bg.backgroundable = False
+    for record in (finished, already_bg, non_bg):
+        ui.owner.records[record.id] = record
+
+    finished_cand = BackgroundCandidate(
+        kind='task', id=finished.id, name='worker', label='Task: worker', detail='', token=finished.generation
+    )
+    already_bg_cand = BackgroundCandidate(
+        kind='task', id=already_bg.id, name='worker', label='Task: worker', detail='', token=already_bg.generation
+    )
+    non_bg_cand = BackgroundCandidate(
+        kind='task', id=non_bg.id, name='worker', label='Task: worker', detail='', token=non_bg.generation
+    )
+    tool_cand = ui.background_candidates()[0]
+
+    assert ui.background_candidate(finished_cand) == 'No foreground tasks. /tasks opens the task inspector.'
+    assert ui.background_candidate(already_bg_cand) == 'No foreground tasks. /tasks opens the task inspector.'
+    assert ui.background_candidate(non_bg_cand) == 'This workspace cannot outlive its parent run'
+    assert ui.background_all([finished_cand, already_bg_cand, non_bg_cand]) == (
+        'No foreground tasks. /tasks opens the task inspector.'
+    )
+    # In a mixed `background_all`, finished/already-backgrounded tasks are not counted alongside a live tool.
+    assert ui.background_all([finished_cand, already_bg_cand, tool_cand]) == 'Moved `run_command` to background.'

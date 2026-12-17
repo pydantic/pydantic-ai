@@ -618,13 +618,17 @@ class Tasks:
         return tuple(candidates)
 
     def _background_task(self, candidate: BackgroundCandidate) -> tuple[bool, str]:
-        if candidate.token is not None:
-            record = self.owner.records.get(candidate.id)
-            if record is None or record.generation != candidate.token:
-                return False, 'No foreground tasks. /tasks opens the task inspector.'
+        record = self.owner.records.get(candidate.id)
+        if (
+            record is None
+            or record.status != 'running'
+            or record.background
+            or (candidate.token is not None and record.generation != candidate.token)
+        ):
+            return False, 'No foreground tasks. /tasks opens the task inspector.'
         try:
             self.owner.background(candidate.id)
-        except (LookupError, ValueError) as exc:
+        except ValueError as exc:
             return False, str(exc)
         return True, f'Moved task {candidate.name} [{candidate.id[:8]}] to background. /tasks to inspect.'
 

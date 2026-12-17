@@ -22,6 +22,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnStart
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
@@ -901,3 +902,18 @@ async def test_turn_start_non_empty_rewrite_still_batches_followups(tmp_path: Pa
     await shell.close('eof')
 
     assert seen_requests == [['start'], ['rewritten first', 'second', 'third']]
+
+
+async def test_session_prompt_with_none_text_and_image_submits_image() -> None:
+    seen_parts: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_parts.append([part.content for part in _last_user_parts(messages)])
+        yield 'saw image'
+
+    image = BinaryContent(data=b'png-bytes', media_type='image/png')
+    session = Session(Agent(FunctionModel(stream_function=stream)), deps=None)
+    result = await session.prompt(None, images=[image])
+    assert result.output == 'saw image'
+    assert seen_parts == [[[image]]]
+    assert _all_user_contents(session.messages) == [[image]]

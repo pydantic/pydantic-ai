@@ -340,9 +340,12 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
         return CapabilityOrdering(position='outermost')
 
 
-def _prompt_content(text: str, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
+def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
     """Build a `UserPromptPart`'s content from resolved text and images, omitting blank text beside images."""
-    return [*([text] if text else []), *images] if images else text
+    if images:
+        return [*([text] if text else []), *images]
+    assert text is not None
+    return text
 
 
 @dataclass
@@ -2779,7 +2782,9 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content: str | Sequence[UserContent] | None = _prompt_content(text, images) if text is not None else None
+            content: str | Sequence[UserContent] | None = (
+                _prompt_content(text, images) if text is not None or images else None
+            )
             extra_parts = tuple(
                 UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
             )
