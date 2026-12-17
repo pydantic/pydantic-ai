@@ -597,15 +597,35 @@ class TestEgressCapability:
         assert merged.proxy == EgressProxy('http://127.0.0.1:4750')
 
     async def test_two_different_proxies_on_one_run_are_refused_without_naming_either(self) -> None:
-        """Whether the two share an `id` (combined) or not (each configures the run's network), neither replaces the other."""
+        """Whether the two share an `id` (combined), don't (each configures the run's network), or one is passed for
+        the run in place of the agent's, neither replaces the other."""
         first = Egress(EgressProxy('http://user:secret@127.0.0.1:4750', headers={'X-First': '1'}))
         with pytest.raises(UserError) as same_id:
             Egress.combine([first, Egress('http://127.0.0.1:4751')])
         with pytest.raises(UserError) as two_ids:
             await Agent(TestModel(), capabilities=[first, Egress('http://127.0.0.1:4751', id='second')]).run('go')
+        with pytest.raises(UserError) as run_level:
+            await Agent(TestModel(), capabilities=[first]).run('go', capabilities=[Egress('http://127.0.0.1:4751')])
 
         message = 'Two `Egress` capabilities on one run name different proxies. Give the run one proxy.'
-        assert (str(same_id.value), str(two_ids.value)) == (message, message)
+        assert [str(e.value) for e in (same_id, two_ids, run_level)] == [message] * 3
+
+    async def test_the_agents_proxy_passed_again_for_a_run_is_one_route(self) -> None:
+        networks: list[Network] = []
+
+        async def read_network(ctx: RunContext[None]) -> str:
+            networks.append(ctx.network)
+            return 'read'
+
+        agent = Agent(
+            calls_then_replies('read_network', {}),
+            deps_type=type(None),
+            capabilities=[Egress('http://127.0.0.1:4750')],
+            tools=[read_network],
+        )
+        await agent.run('go', capabilities=[Egress('http://127.0.0.1:4750')])
+
+        assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750'))]
 
     @pytest.mark.parametrize('wrap', ['plain', 'wrapper', 'combined'])
     async def test_every_tool_sees_the_network_egress_derived(self, wrap: str) -> None:

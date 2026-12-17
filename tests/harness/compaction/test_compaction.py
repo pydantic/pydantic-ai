@@ -103,6 +103,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import RunContext
@@ -234,6 +235,8 @@ def _make_ctx(
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         trace_include_content: bool = False
+        # Like a run without `Egress`: an internal agent the strategy runs takes the run's route from here.
+        network: Network = dataclasses.field(default_factory=Network)
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from

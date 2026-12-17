@@ -6,9 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from pydantic_ai._egress import coerce_egress_proxy
+from pydantic_ai._egress import check_same_proxy, coerce_egress_proxy
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.network import EgressProxy, Network
 
 from .abstract import AbstractCapability
@@ -72,16 +71,10 @@ class Egress(AbstractCapability[AgentDepsT]):
         assert isinstance(last, Egress)  # `combine` is handed instances of its own class only
         for capability in capabilities[:-1]:
             assert isinstance(capability, Egress)
-            _check_same_proxy(capability.proxy, last.proxy)
+            check_same_proxy(capability.proxy, last.proxy)
         return last
 
     def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
         if network.proxy is not None:
-            _check_same_proxy(self.proxy, network.proxy)
+            check_same_proxy(self.proxy, network.proxy)
         return replace(network, proxy=self.proxy)
-
-
-def _check_same_proxy(proxy: EgressProxy, other: EgressProxy) -> None:
-    if proxy != other:
-        # The message names neither proxy: a proxy URL or header can carry a credential.
-        raise UserError('Two `Egress` capabilities on one run name different proxies. Give the run one proxy.')

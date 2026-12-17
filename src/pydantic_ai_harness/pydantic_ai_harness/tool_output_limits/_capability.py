@@ -18,6 +18,7 @@ from typing import Any
 from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
@@ -734,6 +735,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
                 usage_limits=reserved_usage_limits(ctx.usage_limits),
+                capabilities=parent_egress(ctx),
             )
         return run.output.strip()
 

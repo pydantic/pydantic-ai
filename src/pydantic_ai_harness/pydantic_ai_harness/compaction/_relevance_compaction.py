@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.framing import neutralize_tags, second_model_prompt
 from pydantic_ai.messages import (
@@ -717,6 +718,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                             usage=own,
                             # The run's own limits are checked around the whole set, not `Agent.run`'s default.
                             usage_limits=UsageLimits(request_limit=None),
+                            capabilities=parent_egress(ctx),
                         )
             except Exception as exc:
                 # Stop the other requests and raise this error itself, not an exception group around it.

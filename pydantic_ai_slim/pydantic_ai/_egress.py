@@ -50,6 +50,15 @@ def validate_egress_proxy(proxy: EgressProxy) -> None:
             raise UserError(f'`EgressProxy.headers` entry {name!r} is not a valid HTTP header value.')
 
 
+def check_same_proxy(proxy: EgressProxy | None, other: EgressProxy) -> None:
+    """Refuse a run whose `Egress` capabilities name two different proxies.
+
+    The message names neither proxy: a proxy URL or header can carry a credential.
+    """
+    if proxy != other:
+        raise UserError('Two `Egress` capabilities on one run name different proxies. Give the run one proxy.')
+
+
 def coerce_egress_proxy(proxy: EgressProxy | str) -> EgressProxy:
     """Convert a proxy URL to an `EgressProxy` and validate the result."""
     resolved = EgressProxy(proxy) if isinstance(proxy, str) else proxy

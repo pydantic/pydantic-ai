@@ -122,8 +122,8 @@ async def judge(
     agent = make_agent(model, query)
     # The judge's prompt quotes source snippets. They are traced only as the host agent's own content setting
     # allows, since the judge runs under the host's instrumentation rather than a global one that could ignore
-    # that setting, and not at all when the host isn't instrumented.
-    instrumentation = [*parent_instrumentation(ctx), *parent_egress(ctx)]
+    # that setting, and not at all when the host isn't instrumented. It also takes the host run's egress route.
+    capabilities = [*parent_instrumentation(ctx), *parent_egress(ctx)]
     # Judgments start through the gate while others finish, so the nested run takes the claimed-request
     # limits rather than `claim_offset_limits`, whose preflight would see the other claims too.
     limits = claimed_request_limits(ctx.usage_limits)
@@ -140,7 +140,7 @@ async def judge(
                 try:
                     with second_model_prompt():
                         result = await agent.run(
-                            _state(chunk), usage=ctx.usage, usage_limits=limits, capabilities=instrumentation
+                            _state(chunk), usage=ctx.usage, usage_limits=limits, capabilities=capabilities
                         )
                 finally:
                     ctx.usage.requests -= 1  # the nested run counted its own request

@@ -86,6 +86,7 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
+from .._egress import check_same_proxy
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -138,6 +139,7 @@ from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
 from ..native_tools._tool_search import ToolSearchTool
+from ..network import Network
 from ..output import OutputDataT, OutputSpec, StructuredDict
 from ..run import AgentRun, AgentRunResult, CompactionRunResult
 from ..settings import ModelSettings, merge_model_settings
@@ -800,6 +802,22 @@ def _select_pre_run_workspace(
             )
         initial_ctx.root_capability = pre_run_root
     return selected, pre_run_root
+
+
+def _run_network(
+    ctx: RunContext[AgentDepsT],
+    run_capability: AbstractCapability[AgentDepsT],
+    base_capability: AbstractCapability[AgentDepsT],
+) -> Network:
+    """The run's `Network`, refusing an `Egress` passed for the run that would replace the agent's with another proxy.
+
+    A capability passed for a run replaces its agent-level namesake whole, so the two never meet in `combine`.
+    """
+    network = run_capability._configure_network(ctx, ctx.network)  # pyright: ignore[reportPrivateUsage]
+    agent_proxy = base_capability._configure_network(ctx, Network()).proxy  # pyright: ignore[reportPrivateUsage]
+    if agent_proxy is not None:
+        check_same_proxy(network.proxy, agent_proxy)
+    return network
 
 
 def _workspace_ref(workspace: Workspace | None) -> WorkspaceRef | None:
@@ -2418,7 +2436,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         initial_ctx.root_capability = run_capability
-        initial_ctx.network = run_capability._configure_network(initial_ctx, initial_ctx.network)  # pyright: ignore[reportPrivateUsage]
+        initial_ctx.network = _run_network(initial_ctx, run_capability, base_capability)
         _select_post_for_run_workspace(
             initial_ctx,
             resolved_caps,
@@ -4810,7 +4828,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
-        run_context.network = run_capability._configure_network(run_context, run_context.network)  # pyright: ignore[reportPrivateUsage]
+        run_context.network = _run_network(run_context, run_capability, base_capability)
         if run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
             run_context.workspace = Workspace(UnavailableWorkspace('Realtime sessions do not support workspaces yet.'))
