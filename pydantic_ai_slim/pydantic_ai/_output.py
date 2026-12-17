@@ -29,7 +29,7 @@ from pydantic_ai._utils import get_function_type_hints
 
 from . import _function_schema, _utils, messages as _messages
 from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, tool_function_scope
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
 from .output import (
     DEFAULT_OUTPUT_TOOL_NAME,
@@ -581,7 +581,10 @@ async def execute_output_function(
         ModelRetry: When `wrap_validation_errors` is False and a `ModelRetry` occurs
     """
     try:
-        return await function_schema.call(args, run_context)
+        # A run the function starts, such as a handoff to another agent, isn't asked about by this run's
+        # `resolve_model_settings`, as with a tool function.
+        with tool_function_scope():
+            return await function_schema.call(args, run_context)
     except ModelRetry as r:
         if wrap_validation_errors:
             # Only text, native and prompted output wrap here: an output *tool* call reaches this
@@ -1103,7 +1106,11 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
 
     def _function_json_schema(self, output: FunctionType | MethodType) -> ObjectJsonSchema:
         """Validate the arguments the output function `output` takes, and return their JSON schema."""
-        self._function_schema = _function_schema.function_schema(output, GenerateToolJsonSchema)
+        # Like a structured output value, an output function's arguments keep the `force_download` the model chose:
+        # resetting it is for function tool arguments only.
+        self._function_schema = _function_schema.function_schema(
+            output, GenerateToolJsonSchema, resets_file_url_force_download=False
+        )
         self.validator = self._function_schema.validator
         json_schema = self._function_schema.json_schema
         json_schema['description'] = self._function_schema.description
@@ -1171,7 +1178,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         validation_context: Any | None = None,
     ) -> dict[str, Any]:
         if isinstance(data, str):
-            data = _utils.strip_markdown_fences(data)
+            data = _utils.strip_markdown_fences(data, allow_partial=allow_partial)
         pyd_allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if allow_partial else 'off'
         token = VALIDATING_PARTIAL_OUTPUT.set(allow_partial)
         try:
@@ -1701,6 +1708,8 @@ class TextFunctionOutputProcessor(TextOutputProcessor[OutputDataT]):
 @dataclass(init=False)
 class OutputToolset(AbstractToolset[AgentDepsT]):
     """A toolset that contains output tools for agent output types."""
+
+    _telemetry_internal = True
 
     _tool_defs: list[ToolDefinition]
     """The tool definitions for the output tools in this toolset."""

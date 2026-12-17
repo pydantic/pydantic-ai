@@ -12,7 +12,6 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 
 if TYPE_CHECKING:
@@ -81,7 +80,6 @@ def _reject_strategy(cls: _ClassT) -> _ClassT:
         init(self, *args, **kwargs)
 
     functools.update_wrapper(__init__, init)
-    register_init_shim(__init__.__code__)
     setattr(cls, '__init__', __init__)
     return cls
 
