@@ -243,7 +243,7 @@ async def admit_run(store: StepStore, record: RunRecord) -> RunRecord | None:
         if (
             isinstance(store, SqliteStepStore)
             and isinstance(register, MethodType)
-            and register.__func__ is _SQLITE_REGISTER_RUN
+            and register.__func__ is store._sqlite_admission_registrar  # pyright: ignore[reportPrivateUsage]
         ):
             await store._write_run(record, admit=True)  # pyright: ignore[reportPrivateUsage]
         else:
@@ -1574,6 +1574,9 @@ class SqliteStepStore:
     async def register_run(self, record: RunRecord) -> None:
         await self._write_run(record, admit=False)
 
+    # Built-in registrars with a shared write path opt in by exact function identity.
+    _sqlite_admission_registrar = staticmethod(register_run)
+
     async def _write_run(self, record: RunRecord, *, admit: bool) -> None:
         await anyio.to_thread.run_sync(self._sync_register_run, record, admit)
 
@@ -2064,9 +2067,6 @@ class SqliteStepStore:
         finally:
             self._maybe_close(conn)
         return [_tool_effect_from_row(row) for row in rows]
-
-
-_SQLITE_REGISTER_RUN = SqliteStepStore.register_run
 
 
 def _run_from_row(row: tuple[object, ...]) -> RunRecord:

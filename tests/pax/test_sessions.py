@@ -5,6 +5,7 @@ import logging
 import os
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
+from contextlib import closing
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -46,6 +47,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, Work
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
+    RunRecord,
     SqliteStepStore,
     StepEvent,
     StepPersistence,
@@ -552,6 +554,70 @@ async def test_step_records_another_writer_locks_out_do_not_fail_the_turn(
     assert [
         effect.tool_call_id for effect in await steps.list_unresolved_tool_effects(run_id=session.summary.run_id)
     ] == ['call']
+
+
+async def test_step_store_registration_skips_locked_writes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    database = tmp_path / 'sessions.db'
+    with (
+        closing(sqlite3.connect(database, isolation_level=None, check_same_thread=False, timeout=0)) as conn,
+        closing(sqlite3.connect(database, isolation_level=None)) as writer,
+    ):
+        conn.execute('PRAGMA journal_mode=WAL')
+        store = SessionStepStore(connection=conn, media_store=None)
+        assert await store.list_runs() == []
+        writer.execute('BEGIN IMMEDIATE')
+        with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+            await store.register_run(RunRecord(run_id='direct'))
+            agent = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='capability')])
+            await agent.run('register a run')
+        assert caplog.messages.count('Skipped saving a run: database is locked') == 2
+        assert await store.list_runs() == []
+
+
+@pytest.mark.parametrize('override', ['built-in', 'class', 'instance'])
+async def test_step_store_keeps_public_registration_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: Literal['built-in', 'class', 'instance']
+) -> None:
+    calls: list[str] = []
+
+    class ForwardingStore(SessionStepStore):
+        async def register_run(self, record: RunRecord) -> None:
+            calls.append(record.run_id)
+            await super().register_run(record)
+
+    database = tmp_path / 'sessions.db'
+    store_type = ForwardingStore if override == 'class' else SessionStepStore
+    store = store_type(database=database)
+    competing = SqliteStepStore(database=database)
+    read = store.get_run
+    winner = RunRecord(run_id='shared')
+
+    async def overlapping_read(*, run_id: str) -> RunRecord | None:
+        record = await read(run_id=run_id)
+        if record is None:
+            await competing.register_run(winner)
+        return record
+
+    if override == 'instance':
+        register = store.register_run
+
+        async def register_override(record: RunRecord) -> None:
+            calls.append(record.run_id)
+            await register(record)
+
+        monkeypatch.setattr(store, 'register_run', register_override)
+
+    monkeypatch.setattr(store, 'get_run', overlapping_read)
+    agent = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='shared')])
+    if override == 'built-in':
+        with pytest.raises(ValueError, match=r"run_id 'shared' is already in the store"):
+            await agent.run('register a run')
+        assert calls == []
+    else:
+        with pytest.raises(sqlite3.IntegrityError):
+            await agent.run('register a run')
+        assert calls == ['shared']
+    assert await read(run_id='shared') == winner
 
 
 async def test_step_store_still_raises_errors_other_than_a_lock(tmp_path: Path) -> None:
