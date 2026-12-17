@@ -660,9 +660,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         raw_path = args.get(self.traversal_path_arg)
         if not isinstance(raw_path, str):
             return result
-        # The deprecated sniffer can name a directory outside the working directory on purpose, so only the
-        # directories between it and the working directory are confined.
-        await self._enqueue_context(ctx, await self._resolve_directory(ctx.workspace, raw_path), confine_target=False)
+        await self._enqueue_context(ctx, await self._resolve_directory(ctx.workspace, raw_path))
         return result
 
     @on_event(FileReadEvent, DirectoryListedEvent, FileWrittenEvent)
@@ -689,7 +687,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         directory: Path,
         *,
-        confine_target: bool = True,
         written_file: Path | None = None,
     ) -> None:
         """Surface the instruction file of `directory` and of each directory between it and the working directory.
@@ -706,16 +703,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 continue
             # The tool authorized the file or directory it touched, not every directory in its lexical path: a
             # symlinked directory there can take one of them, or the file's own parent, outside the project. So
-            # each must resolve inside the working directory too. The deprecated sniffer may name a directory
-            # outside the working directory on purpose; only that one is exempt.
-            if confine_target or current != directory or current.is_relative_to(working_dir):
-                if real_working_dir is None:
-                    real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
-                verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
-                if verdict == 'stop':
-                    break
-                if verdict == 'skip':
-                    continue
+            # each must resolve inside the working directory too.
+            if real_working_dir is None:
+                real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
+            verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
+            if verdict == 'stop':
+                break
+            if verdict == 'skip':
+                continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
             await self._enqueue_directory(
                 ctx, current, in_history, written_file=written_file if current == directory else None
