@@ -27,6 +27,7 @@ the provider requires of a request:
 
 from __future__ import annotations as _annotations
 
+import copy
 import importlib
 import json
 from collections.abc import Callable
@@ -56,6 +57,7 @@ from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
+    CapabilityPart,
     CapabilityPartRendering,
     DataCapabilityPart,
     InstructionDeltaPart,
@@ -64,7 +66,12 @@ from pydantic_ai.messages import (
     ModelSource,
     sanitize_messages,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, sendable_request_parts
+from pydantic_ai.models import (
+    Model,
+    ModelRequestParameters,
+    _summaries_as_data,  # pyright: ignore[reportPrivateUsage]
+    sendable_request_parts,
+)
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -889,6 +896,28 @@ def test_prepared_messages_make_the_summary_data_from_the_summarizing_model():
     assert standing == messages[0]
     assert isinstance(summary, ModelRequest)
     body, note = summary.parts
+    assert isinstance(body, UserPromptPart)
+    assert body.content == [TextContent(text) for text in framed(SUMMARY)]
+    assert isinstance(note, UserPromptPart)
+    assert note.content == f'<system>{NOTE}</system>'
+
+
+def test_a_deep_copied_summary_part_still_renders_its_note_after_it():
+    """The summary part is recognized by its type, which a copy keeps, not by the identity of its rendering, which it loses.
+
+    Not a VCR test: it inspects what `prepare_messages` hands an adapter, before any provider request exists to record.
+    """
+    [standing, summary] = _summaries_as_data(_compacted_history(), render=True)
+    assert isinstance(summary, ModelRequest)
+    copied = copy.deepcopy(summary)
+    [original_part], [copied_part] = summary.parts, copied.parts
+    assert isinstance(original_part, CapabilityPart) and isinstance(copied_part, CapabilityPart)
+    assert copied_part.rendering is not original_part.rendering
+
+    _, prepared = TestModel().prepare_messages([standing, copied])
+
+    assert isinstance(prepared, ModelRequest)
+    body, note = prepared.parts
     assert isinstance(body, UserPromptPart)
     assert body.content == [TextContent(text) for text in framed(SUMMARY)]
     assert isinstance(note, UserPromptPart)

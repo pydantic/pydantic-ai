@@ -5678,8 +5678,9 @@ _CONVERSATION_SUMMARY_RENDERING: Final = CapabilityPartRendering(
 )
 """How a local compaction summary renders as data, in core's own `<pyai:conversation_summary>` frame.
 
-The one rendering whose tag skips `check_capability_frame`: the reserved prefix keeps capabilities from imitating
-core's frames, and this frame is core's. A copy of it in text gets a lookalike note, like any of `DATA_FRAME_TAGS`.
+Only a `_ConversationSummaryPart` may carry it, the one part whose tag skips `check_capability_frame`: the reserved
+prefix keeps capabilities from imitating core's frames, and this frame is core's. A copy of it in text gets a lookalike
+note, like any of `DATA_FRAME_TAGS`.
 """
 
 
@@ -5688,8 +5689,8 @@ _KIND_SEGMENT: Final = re.compile(r'[a-z][a-z0-9_]*')
 """Each dot-separated segment of a capability part kind's namespace, and its name, is lowercase snake_case."""
 
 
-def _check_capability_rendering(owner: str, rendering: CapabilityPartRendering) -> None:
-    """Raise unless `rendering` describes a part that can be rendered."""
+def _check_capability_rendering(owner: str, rendering: CapabilityPartRendering, *, core_frame: bool = False) -> None:
+    """Raise unless `rendering` describes a part that can be rendered; `core_frame` lets it use a frame core reserves."""
     if rendering.voice not in get_args(CapabilityPartVoice):
         raise UserError(f"{owner} has `voice={rendering.voice!r}`; it must be `'data'` or `'instruction'`.")
     if rendering.voice == 'instruction':
@@ -5701,7 +5702,7 @@ def _check_capability_rendering(owner: str, rendering: CapabilityPartRendering) 
         return
     if rendering.tag is None:
         raise UserError(f'{owner} is data and needs a `tag` to frame its content in.')
-    if rendering is not _CONVERSATION_SUMMARY_RENDERING:
+    if not core_frame:
         check_capability_frame(rendering.tag, rendering.attributes)
     if rendering.note is not None and rendering.note.count(_FRAME_PLACEHOLDER) != 1:
         raise UserError(f'{owner} has a `note` that must name its frame exactly once, as `{_FRAME_PLACEHOLDER}`.')
@@ -5796,7 +5797,7 @@ class CapabilityPart:
             raise UserError(
                 f'{owner} has `voice={cls._voice!r}` from its base, so it cannot render with `voice={self.rendering.voice!r}`.'
             )
-        _check_capability_rendering(owner, self.rendering)
+        _check_capability_rendering(owner, self.rendering, core_frame=isinstance(self, _ConversationSummaryPart))
         if self.rendering.voice == 'instruction' and cls._registered_kind is None:
             # Registration checked a registered kind's name; an unknown part's comes from history or whoever built it.
             _check_instruction_kind_tag(owner, self.kind)
@@ -6159,6 +6160,15 @@ class UnknownCapabilityPart(CapabilityPart, _register=False):
 
 _CAPABILITY_PART_ENVELOPE_FIELDS = frozenset(f.name for f in dataclasses.fields(UnknownCapabilityPart))
 """Fields every capability part has, as opposed to a kind's typed fields, which ride in `data` on an unknown part."""
+
+
+@dataclass(kw_only=True, repr=False)
+class _ConversationSummaryPart(DataCapabilityPart[str], _register=False):
+    """A request-side compaction summary as the capability-part path renders it: data from the summarizing model.
+
+    Made fresh by `prepare_messages` for each request and never stored, so it's not a registered kind. Rendering code
+    recognizes it by type, which a copy of the part keeps, to place its note after its body and word its attribution.
+    """
 
 
 @dataclass(repr=False, kw_only=True)

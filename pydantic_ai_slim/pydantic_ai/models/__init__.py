@@ -154,7 +154,6 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
-    DataCapabilityPart,
     DocumentUrl,
     FilePart,
     FileUrl,
@@ -197,6 +196,7 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
+    _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
     _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
@@ -5053,14 +5053,6 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
     return new_messages
 
 
-@dataclass(kw_only=True, repr=False)
-class _ConversationSummaryPart(DataCapabilityPart[str], _register=False):
-    """A request-side compaction summary as the capability-part path renders it: data from the summarizing model.
-
-    Made fresh by `prepare_messages` for each request and never stored, so it's not a registered kind.
-    """
-
-
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
@@ -5824,7 +5816,7 @@ def _rendered_capability_part(
         # A compaction summary is the first part after compaction, so a note ahead of it would be the first system
         # item and, on providers that read the leading system items as the system prompt, shift the agent's
         # instructions down, missing the cache for the whole system prefix. Behind its body it can't.
-        if part.rendering is _CONVERSATION_SUMMARY_RENDERING:
+        if isinstance(part, _ConversationSummaryPart):
             rendered.append((note, [], note))
         else:
             rendered.insert(0, (note, [], note))
