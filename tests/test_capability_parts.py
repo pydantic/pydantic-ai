@@ -2432,6 +2432,7 @@ def test_a_wrapper_lowered_with_authority_holds_what_a_wrapped_containers_childr
     lowered = WrapperCapability[None](CombinedCapability([_EnqueuesFrom(site=site, id='plugin')]), id='wrapper')
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+        deps_type=type(None),
         capabilities=[lowered.with_authority('none')],
     )
     with pytest.warns(UserWarning, match="Capability 'plugin' enqueued a bare `SystemPromptPart`"):
