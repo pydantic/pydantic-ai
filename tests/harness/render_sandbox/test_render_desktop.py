@@ -18,7 +18,8 @@ with try_import() as imports_successful:
     from pydantic_ai import Agent
     from pydantic_ai.computer_use import ComputerReturnPart
     from pydantic_ai.exceptions import UserError
-    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.workspaces import CommandResult, WorkspaceCommand, WorkspaceUnavailableError
     from pydantic_ai_harness.computer_use import ComputerUse
     from pydantic_ai_harness.render_sandbox import RenderSandbox, RenderSandboxBackend
@@ -166,13 +167,13 @@ async def test_computer_use_traces_a_restart_during_a_call(
     workspace_harness: WorkspaceHarness, display: FakeDisplay, tmp_path: Path, instrumented: Instrumented
 ) -> None:
     # The X server stops under the click, so the call restarts the display for its closing screenshot.
-    display.fail_next_xdotool = True
+    display.stops_under_input = 1
     display.marks_restarts = True
     instrumentation, exporter = instrumented(False)
     sandbox = RenderSandbox(client=workspace_harness.client, working_dir=str(tmp_path), desktop=True)
     agent = Agent(
         scripted_computer_model([{'type': 'screenshot'}], [{'type': 'click', 'x': 1, 'y': 1}]),
-        capabilities=[sandbox, ComputerUse(), instrumentation],
+        capabilities=[sandbox, ComputerUse(settle_seconds=0), instrumentation],
     )
 
     await agent.run('Click.')
@@ -181,6 +182,37 @@ async def test_computer_use_traces_a_restart_during_a_call(
         (span.attributes or {}).get('pydantic_ai.computer_use.display_restarted')
         for span in _display_start_spans(exporter)
     ] == [False, True]
+
+
+async def test_computer_use_traces_a_restart_to_release_a_button_at_run_end(
+    workspace_harness: WorkspaceHarness, display: FakeDisplay, tmp_path: Path, instrumented: Instrumented
+) -> None:
+    calls = [[{'type': 'mouse_down'}], [{'type': 'click', 'x': 1, 'y': 1}]]
+
+    def press_then_lose_the_display(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not calls:
+            return ModelResponse(parts=[TextPart('done')])
+        if len(calls) == 1:
+            # The X server stops under the click and again under the call's release, so the button may still be held.
+            display.stops_under_input = 2
+        return ModelResponse(parts=[ToolCallPart('computer', {'actions': calls.pop(0)})])
+
+    display.marks_restarts = True
+    instrumentation, exporter = instrumented(False)
+    sandbox = RenderSandbox(client=workspace_harness.client, working_dir=str(tmp_path), desktop=True)
+    agent = Agent(
+        FunctionModel(press_then_lose_the_display),
+        capabilities=[sandbox, ComputerUse(native=False, settle_seconds=0), instrumentation],
+    )
+
+    await agent.run('Drag.')
+
+    # The first start, the call's restart to release the button, and the run end's restart to release it again.
+    assert [
+        (span.attributes or {}).get('pydantic_ai.computer_use.display_restarted')
+        for span in _display_start_spans(exporter)
+    ] == [False, True, True]
+    assert display.xdotool[-1].endswith('mouseup 1')
 
 
 async def test_computer_use_marks_a_failed_display_start(

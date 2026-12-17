@@ -18,8 +18,8 @@ class FakeDisplay:
         """What the start script answers."""
         self.marks_restarts = False
         """Print `DISPLAY_RESTARTED` from every start after the first, as the real start script does."""
-        self.fail_next_xdotool = False
-        """Fail the next `xdotool` command, as when the X server stops."""
+        self.stops_under_input = 0
+        """How many times the X server stops under an `xdotool` command; input fails until the next start."""
 
     @staticmethod
     def answers(command: str) -> bool:
@@ -40,7 +40,9 @@ class FakeDisplay:
             return base64.b64encode(FAKE_SCREENSHOT).decode(), '', 0
         elif command.startswith('xdotool ') or ' xdotool ' in command:  # input runs `xdotool` through a script
             self.xdotool.append(command)
-            if self.fail_next_xdotool:
-                self.fail_next_xdotool = False
+            if self.up and self.stops_under_input:
+                self.stops_under_input -= 1
+                self.up = False
+            if not self.up:
                 return '', "Can't open display", 1
         return '', '', 0
