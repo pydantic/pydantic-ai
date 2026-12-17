@@ -144,6 +144,7 @@ agent = Agent('openai:gpt-5.2', name='hooks_agent', capabilities=[hooks])
 Important hook families:
 
 - run-level hooks (`before_run`, `after_run`, `wrap_run`, `on_run_error`)
+- activation hooks (`on_activate`, `on_deactivate`), which fire once per activation of a capability rather than once per run
 - node-level hooks (`before_node_run`, `after_node_run`, `wrap_node_run`, `on_node_run_error`)
 - model-request hooks (`process_history`, `before_model_request`, `prepare_model_request`, `after_model_request`, `wrap_model_request`, `on_model_request_error`)
 - tool-validation and tool-execution hooks, each with `before_*`, `after_*`, `wrap_*`, and `on_*_error` variants
@@ -242,6 +243,25 @@ To show what a capability does in the run's trace, use `ctx.instrumentation.open
 Give a capability an `id` when its instructions should be addressable. You declare `InstructionPart.name`; the framework issues `InstructionPart.id` as an `InstructionId`, whose source identifies the agent, toolset, or capability and whose optional name identifies one named part. It renders and serializes as `agent`, `toolset:<id>`, `capability:<id>`, or one of those followed by `:<name>`. Compare the structured source and name in Python; use `str(part.id)` only when a persisted string key is required. Naming a part whose source has no `id` of its own leaves `id` as `None`: the name still travels with the part, but nothing addresses it.
 
 Under durable execution, override `durable_traits()` to return a `DurableTraits` (from `pydantic_ai.capabilities`) when the capability has special needs: `runs_concurrent_work=True` if it runs durable work alongside the run's own (a parallel guard, sub-agents), `operations_need_id=False` if an id-less instance binds no `@durable_operation` methods (it must then refuse its own id-less durable runs), `safe_at_runtime=True` if it only observes the run and may be passed to `agent.run(capabilities=[...])` inside a workflow. `replay_patches` lists the replay patch IDs its `for_run` asks `replay_patched` about: the run asks each once, before any `for_run`; list only patches first asked at the start of a run, or new ones. Return the same value for the same instance; a container declares only its own traits, and a wrapper forwards the wrapped one's except `safe_at_runtime`. A capability that can't run durably at all overrides `durable_unsupported_reason(spec)` instead.
+
+### Set Up and Tear Down With `on_activate` and `on_deactivate`
+
+`before_run` and `wrap_run` run once, when the run starts, for the capabilities active then; a deferred capability loaded mid-run (by the model's `load_capability` or `ctx.load_capability()`) never gets them. Put what a capability sets up for itself, and that must also work when it's loaded mid-run, in `on_activate(ctx)`, and release it in `on_deactivate(ctx)`; keep `before_run` for checks that concern the run as a whole.
+
+| When | `on_activate` | `on_deactivate` |
+|---|---|---|
+| Always-on, or deferred and already loaded in the history the run resumes from | As the run's first step begins | At run end |
+| Deferred, loaded by the model | In the `load_capability` call, after its toolsets are entered | At run end |
+| Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
+| Run fails or is cancelled | | Shielded from enclosing AnyIO cancel scopes. Direct `asyncio.Task.cancel()` can interrupt cleanup and skip later hooks. |
+
+- Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
+- `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
+- A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere (run start, a load from code) it's raised from that step's node, so `on_node_run_error` and `on_run_error` see it and can recover the run.
+- Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several. A cancelled run still raises its cancellation, not those failures.
+- Don't rely on `on_activate` running in the task `on_deactivate` runs in: in an agent run it never does (at run start it's the first step's node's task, for a load by the model the `load_capability` tool call's own task), so a `ContextVar`, task group or cancel scope it sets up doesn't last until `on_deactivate`. Start background work on `ctx.in_flight` and keep what `on_deactivate` needs on the capability instance.
+- Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. An engine that suspends a run by ending it (AWS Lambda, Absurd, pgtask) doesn't fire `on_deactivate` at the suspension, nor roll back a load it interrupts: it fires once, at the end of the resumed run, on the resumed run's own copies. So on an engine whose worker keeps running (Absurd, pgtask), what `on_activate` set up in memory before the suspension isn't released: don't hold process resources that need an explicit release there. Toolsets still exit at the suspension. A realtime session is a run and fires them too.
+- `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.
 
 ### Isolate Mutable State Per Run
 
