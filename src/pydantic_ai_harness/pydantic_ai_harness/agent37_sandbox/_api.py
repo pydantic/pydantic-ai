@@ -50,6 +50,11 @@ class _Deleted(TypedDict):
     deleted: Literal[True]
 
 
+_INSTANCE_ID = re.compile(r'[A-Za-z0-9_-]+')
+# Our runner passes JSON as one Linux argv element (MAX_ARG_STRLEN, 128 KiB on 4 KiB pages).
+# Bound the whole launch, leaving ~5 KiB of headroom. Agent37 accepted this size live on 2026-12-17.
+_COMMAND_LIMIT = 126_000
+
 _INSTANCE = TypeAdapter(Instance)
 _EXEC_RESULT = TypeAdapter(_ExecResult)
 _DELETED = TypeAdapter(_Deleted)
@@ -57,13 +62,13 @@ _DELETED = TypeAdapter(_Deleted)
 
 def check_instance_id(value: str) -> None:
     """A ref supplies one literal segment of a URL on a fixed Agent37 host."""
-    if not re.fullmatch(r'[A-Za-z0-9_-]+', value):
+    if not _INSTANCE_ID.fullmatch(value):
         raise ValueError('Invalid Agent37 instance ID')
 
 
 def check_command_size(command: str) -> None:
-    """Bound the command passed as one shell argument below Linux's 128 KiB limit."""
-    if len(command.encode()) > 126_000:
+    """Bound the launch before provisioning a paid instance."""
+    if len(command.encode()) > _COMMAND_LIMIT:
         raise ValueError('Command and environment exceed the Agent37 exec argument limit')
 
 

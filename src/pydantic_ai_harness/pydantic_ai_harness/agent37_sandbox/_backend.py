@@ -141,7 +141,7 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
         async with self._lock:
             if self._cwd is not None:
                 return self._cwd
-            status = await self._instance_status()
+            status = await self._attach_or_create()
             assert self._ref is not None
             await self._wait_ready(self._ref.id, status)
             directory = shlex.quote(self._working_dir) if self._working_dir is not None else '"$HOME"'
@@ -163,7 +163,7 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
         if status not in _READY:
             raise WorkspaceUnavailableError(f'The Agent37 instance is unavailable (status: {status}).')
 
-    async def _instance_status(self) -> str:
+    async def _attach_or_create(self) -> str:
         if self._ref is not None:
             return (await self._api.instance(id=self._ref.id))['status']
         # Keep the reference when either AnyIO or native asyncio cancellation races with create.
