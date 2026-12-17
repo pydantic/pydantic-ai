@@ -106,9 +106,10 @@ async def _call_in_span(
     kwargs: Mapping[str, Any],
 ) -> _R:
     """Make `call`, a call to `operation` with `args` and `kwargs`, inside its `workspace {operation}` span."""
-    content = await _call_content(workspace, operation, args, kwargs) if core_span_records_content(run) else {}
     token = _IN_TRACED_CALL.set(True)
     try:
+        # Inside the flag: a wrapper's `resolve` can make calls of its own, which add no spans.
+        content = await _call_content(workspace, operation, args, kwargs) if core_span_records_content(run) else {}
         with open_core_span(run, f'workspace {operation}', content=content) as span:
             if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
                 span.set_attribute('file.size', len(data))
