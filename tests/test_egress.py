@@ -981,6 +981,10 @@ class TestDurableEgress:
             pytest.param(
                 replace(DURABLE_RUN_PROXY, url='https://egress-login@proxy.internal:8443/gateway'), id='no-password'
             ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://other-login:run-secret@proxy.internal:8443/gateway'),
+                id='username',
+            ),
             pytest.param(replace(DURABLE_RUN_PROXY, headers={'X-Role': 'admin-token'}), id='header-value'),
             pytest.param(replace(DURABLE_RUN_PROXY, headers={'X-Other': 'reader-token'}), id='header-name'),
             pytest.param(replace(DURABLE_RUN_PROXY, verify=False), id='verify'),
@@ -1021,10 +1025,13 @@ class _OwnNetwork(AbstractCapability[None]):
     id: str | None = 'own_network'
 
     def _configure_network(self, ctx: RunContext[None], network: Network) -> Network:
-        return network  # pragma: no cover - a deferred one is refused before any run
+        return network
 
 
-def test_any_deferred_capability_that_configures_the_network_is_refused() -> None:
+async def test_any_deferred_capability_that_configures_the_network_is_refused() -> None:
+    """Whatever its class, a capability that derives the run's network runs only when loaded with the run."""
+    await Agent(TestModel(), deps_type=type(None), capabilities=[_OwnNetwork()]).run('go')
+
     capability = _OwnNetwork()
     capability.defer_loading = True
     with pytest.raises(UserError, match="`_OwnNetwork` configures the run's network"):

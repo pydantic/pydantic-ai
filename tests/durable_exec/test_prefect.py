@@ -7915,7 +7915,7 @@ def test_cache_key_run_context_projection_forks_on_the_egress_proxy() -> None:
     """
     from pydantic_ai.network import EgressProxy, Network
 
-    def projected(network: Network) -> dict[str, Any]:
+    def projected(network: Network) -> dict[str, object]:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), network=network)
         return projected_cache_inputs({'ctx': ctx})['ctx']
 
@@ -7923,4 +7923,4 @@ def test_cache_key_run_context_projection_forks_on_the_egress_proxy() -> None:
     first = projected(Network(proxy=EgressProxy('http://user:secret@proxy-a.internal:3128')))
     second = projected(Network(proxy=EgressProxy('http://user:secret@proxy-b.internal:3128')))
     assert first['network'] != second['network']
-    assert 'secret' not in first['network']
+    assert 'secret' not in str(first['network'])

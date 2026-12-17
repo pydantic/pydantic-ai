@@ -12,6 +12,8 @@ the caller supplies, is outside it.
 
 Entries whose reason starts with `Direct today:` are paths a model can start that `Egress` neither routes nor refuses.
 The HTTP client sites `safe_download` relies on being reviewed are among the sites classified here, one entry each.
+
+Not a VCR test: it reads the repository's source and makes no request.
 """
 
 from __future__ import annotations
