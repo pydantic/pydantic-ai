@@ -364,7 +364,8 @@ async def download(ref: WorkspaceRef, path: str) -> BinaryContent:
   keep a path inside the working directory: an absolute path or `..` can name any file the environment can
   read, and with [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] that is the host. A path from the
   client needs [`in_working_dir`][pydantic_ai.workspaces.Workspace.in_working_dir] to be true before you
-  read it.
+  read it. That keeps the read inside the working directory, but the client still picks which file there it
+  gets, so keep nothing in the working directory you wouldn't hand the user.
 
 ### Files the model links to
 
@@ -411,8 +412,11 @@ async def main() -> None:
   the history is loaded again.
 - `file_links` reads only the text, so the file may not exist, and it skips links inside code.
 - The path comes from the model, and history a client sends back can hold any path. `read_file` reads a
-  citation's file only inside the working directory, and raises `PermissionError` otherwise. Read it from the
-  workspace of `result.response.workspace_ref`, which you keep on the server.
+  citation's file only inside the working directory, and raises `PermissionError` otherwise. It doesn't check
+  that the model linked the file: from client-sent history, any file in the working directory can be asked
+  for, such as a `.env` or the harness's spilled tool output. To serve only the files the model linked, look
+  the citation up in history your server stored, not in history the client sent. Read it from the workspace
+  of `result.response.workspace_ref`, which you also keep on the server.
 - The file is read from the live workspace, so the link stops working once the sandbox is gone. To keep
   it, read the file when you save the reply and store the bytes yourself.
 

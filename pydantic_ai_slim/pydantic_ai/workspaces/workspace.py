@@ -1073,7 +1073,8 @@ class Workspace(WorkspaceBackend):
         Check a path you didn't choose, such as one from a client, before you read it: an absolute
         path, `..` or a symlink can otherwise name any file the environment can read. A backend with neither
         [`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath] nor commands can't resolve symlinks, so
-        every path is `False`. A symlink made between the check and the read isn't caught.
+        every path is `False`. A symlink made between the check and the read isn't caught. It doesn't
+        say the path is one you meant to serve: a client can still pick any file inside the working directory.
         """
         return await self._real_path_in_working_dir(path) is not None
 
