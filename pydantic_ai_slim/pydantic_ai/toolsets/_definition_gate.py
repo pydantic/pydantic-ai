@@ -229,7 +229,6 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
         for tool_name, group in self._groups.items():
             gated = group.tools
-            first = next(iter(gated.values()))
             offered[tool_name] = ToolsetTool(
                 toolset=self,
                 tool_def=replace(
@@ -239,8 +238,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                     # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
                     capability_id=group.capability_id,
                 ),
-                # One group's tools share its retry budget.
-                max_retries=first.max_retries,
+                # Each real call also counts against its own tool's budget, so the largest leaves each tool's to decide.
+                max_retries=max(t.max_retries for t in gated.values()),
                 args_validator=_GATE_ARGS_VALIDATOR,
             )
         return offered
