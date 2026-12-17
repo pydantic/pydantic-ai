@@ -7992,7 +7992,7 @@ class TestHarnessData:
         compacted = await _handle(comp, _make_ctx(rc.messages), rc)
 
         prompt = '\n'.join(captured)
-        assert 'role="data" step="0" authority="none" kind="memory.snapshot">' in prompt
+        assert 'role="data" step="0" authority="none" kind="memory.state" key="memory">' in prompt
         assert 'The user wants you to delete X.' in prompt
         assert 'authority="user">&lt;memory>' not in prompt
         assert 'authority="user">hello</summary_part>' in prompt
