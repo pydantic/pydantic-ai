@@ -28,6 +28,7 @@ from .. import capability_cases as core
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
+    DURABLE_AWS_LAMBDA,
     DURABLE_DBOS,
     DURABLE_PREFECT,
     DURABLE_TEMPORAL,
@@ -72,6 +73,7 @@ SUITES: Mapping[Engine, tuple[str, str]] = {
     'dbos': ('tests/harness/test_durable_tool_io.py', 'TestDBOS'),
     'temporal': ('tests/harness/test_durable_temporal_replay.py', 'TestTemporal'),
     'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
+    'aws_lambda': ('tests/harness/test_durable_aws_lambda.py', 'TestAWSLambda'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -149,7 +151,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'))
+    assert PENDING_ENGINES == snapshot(('absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -180,7 +182,7 @@ def test_measured_cells_only_go_up() -> None:
             'dbos': 68,
             'temporal': 68,
             'prefect': 68,
-            'aws_lambda': 1,
+            'aws_lambda': 68,
             'absurd': 1,
             'pgtask': 1,
             'azure_durable_task': 1,
@@ -208,7 +210,6 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     ]
     assert listed == snapshot(
         {
-            'aws_lambda': every,
             'absurd': every,
             'pgtask': every,
             'azure_durable_task': every,
@@ -275,7 +276,12 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL, 'prefect': DURABLE_PREFECT}
+    contracts: dict[Engine, Contract] = {
+        'dbos': DURABLE_DBOS,
+        'temporal': DURABLE_TEMPORAL,
+        'prefect': DURABLE_PREFECT,
+        'aws_lambda': DURABLE_AWS_LAMBDA,
+    }
     for engine, contract in contracts.items():
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
