@@ -796,6 +796,24 @@ wheels = [
 ]
 
 [[package]]
+name = "azure-containerapps-sandbox"
+version = "1.0.0b2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "azure-core" },
+    { name = "azure-identity" },
+    { name = "certifi" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+    { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/31/47/95e6a8729a0fe36ba93e5746808b1cfbcd031d64adc8dc3c6440b147c899/azure_containerapps_sandbox-1.0.0b2.tar.gz", hash = "sha256:c948b45afcec78e3dcb448d7fef56ab8f85f8baaf2d53a4eb6982de9dd783118", size = 218828, upload-time = "2026-12-08T10:56:38.986Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/17/b4/7ac18f636ab81c651154ce2ae001636692442946319190ab659c00109b62/azure_containerapps_sandbox-1.0.0b2-py3-none-any.whl", hash = "sha256:58940ebabafa9e985aad3ff52c8173e53e0200b52f93d6b5c199a90338db2e6e", size = 252460, upload-time = "2026-12-08T10:56:40.592Z" },
+]
+
+[[package]]
 name = "azure-core"
 version = "1.41.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3739,6 +3757,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ef/4c/5dd1d8af08107f88c7f741ead7a40854b8ac24ddf9ae850afbcf698aa552/ipython_pygments_lexers-1.1.1.tar.gz", hash = "sha256:09c0138009e56b6854f9535736f4171d855c8c08a563a0dcd8022f78355c7e81", size = 8393, upload-time = "2025-01-17T11:24:34.505Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d9/33/1f075bf72b0b747cb3288d011319aaf64083cf2efef8354174e3ed4540e2/ipython_pygments_lexers-1.1.1-py3-none-any.whl", hash = "sha256:a9462224a505ade19a605f71f8fa63c2048833ce50abc86768a0d81d876dc81c", size = 8074, upload-time = "2025-01-17T11:24:33.271Z" },
+]
+
+[[package]]
+name = "isodate"
+version = "0.7.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/54/4d/e940025e2ce31a8ce1202635910747e5a87cc3a6a6bb2d00973375014749/isodate-0.7.2.tar.gz", hash = "sha256:4cd1aa0f43ca76f4a6c6c0292a85f40b35ec2e43e315b59f06e6d32171a953e6", size = 29705, upload-time = "2024-10-08T23:04:11.5Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/aa/0aca39a37d3c7eb941ba736ede56d689e7be91cab5d9ca846bde3999eba6/isodate-0.7.2-py3-none-any.whl", hash = "sha256:28009937d8031054830160fce6d409ed342816b543597cece116d966c6d99e15", size = 22320, upload-time = "2024-10-08T23:04:09.501Z" },
 ]
 
 [[package]]
@@ -7475,6 +7502,10 @@ anthropic = [
 aws-lambda = [
     { name = "aws-durable-execution-sdk-python" },
 ]
+azure-container-apps-sandbox = [
+    { name = "azure-containerapps-sandbox", marker = "python_full_version >= '3.13'" },
+    { name = "azure-identity", marker = "python_full_version >= '3.13'" },
+]
 azure-durable-task = [
     { name = "durabletask" },
     { name = "durabletask-azuremanaged" },
@@ -7639,6 +7670,8 @@ requires-dist = [
     { name = "absurd-sdk", marker = "extra == 'absurd'", specifier = ">=0.5.0,<0.6" },
     { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.2.0rc1,<1.3" },
     { name = "aws-durable-execution-sdk-python", marker = "python_full_version >= '3.11' and extra == 'aws-lambda'", specifier = ">=1.7.0,<4" },
+    { name = "azure-containerapps-sandbox", marker = "python_full_version >= '3.13' and extra == 'azure-container-apps-sandbox'", specifier = ">=1.0.0b2,<2" },
+    { name = "azure-identity", marker = "python_full_version >= '3.13' and extra == 'azure-container-apps-sandbox'", specifier = ">=1.15" },
     { name = "beartype", marker = "python_full_version >= '3.15' and extra == 'stackone'", specifier = ">=0.23.0rc2" },
     { name = "boto3", marker = "extra == 'bedrock-agentcore'", specifier = ">=1.42.63,<2" },
     { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.3,<0.4" },
@@ -7708,7 +7741,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'cdp-browser'", specifier = ">=14.0" },
     { name = "youdotcom", marker = "extra == 'youdotcom'", specifier = ">=3.1.2,<3.2" },
 ]
-provides-extras = ["absurd", "acp", "anthropic", "aws-lambda", "azure-durable-task", "bedrock-agentcore", "boxd", "boxlite", "browser-use", "cdp-browser", "cli", "code-mode", "codemode", "coder", "convert-files", "day-ai", "daytona", "dbos", "dynamic-output", "dynamic-workflow", "e2b", "exa", "github", "google-workspace", "grain", "ipython", "kubernetes", "linear", "logfire", "logfire-mcp", "modal", "mongodb", "notion", "opensandbox", "ordinal", "pgtask", "pixeltable", "playwright", "posthog", "prefect", "prompt-injection-defender", "prompt-injection-defender-ml", "pylon", "render", "repair-tool-arguments", "researcher", "skills", "slack", "smol", "sprites", "stackone", "temporal", "youdotcom"]
+provides-extras = ["absurd", "acp", "anthropic", "aws-lambda", "azure-container-apps-sandbox", "azure-durable-task", "bedrock-agentcore", "boxd", "boxlite", "browser-use", "cdp-browser", "cli", "code-mode", "codemode", "coder", "convert-files", "day-ai", "daytona", "dbos", "dynamic-output", "dynamic-workflow", "e2b", "exa", "github", "google-workspace", "grain", "ipython", "kubernetes", "linear", "logfire", "logfire-mcp", "modal", "mongodb", "notion", "opensandbox", "ordinal", "pgtask", "pixeltable", "playwright", "posthog", "prefect", "prompt-injection-defender", "prompt-injection-defender-ml", "pylon", "render", "repair-tool-arguments", "researcher", "skills", "slack", "smol", "sprites", "stackone", "temporal", "youdotcom"]
 
 [[package]]
 name = "pydantic-ai-pax"

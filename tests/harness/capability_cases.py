@@ -1195,6 +1195,7 @@ CASES: dict[str, CapabilityCase] = {
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
     'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
+    'AzureContainerAppsSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='azure.containerapps.sandbox'),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
