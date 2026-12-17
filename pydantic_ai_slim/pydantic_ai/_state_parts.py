@@ -47,7 +47,6 @@ from .messages import (
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
-    ModelResponse,
     OperatorSource,
     StatePart,
     StructuredContent,
@@ -480,6 +479,7 @@ def record_enqueued_state(
     targets: Sequence[ModelRequest],
     statements: Sequence[StateStatement],
     recorded: Collection[str],
+    existing: Collection[str] = (),
 ) -> list[ModelRequest]:
     """Record the `StatePart`s enqueued onto `targets` during the `before_model_request` hooks.
 
@@ -490,13 +490,14 @@ def record_enqueued_state(
     stated again, so a hook that does has the last word on what the model is sent.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
-    move the position those changes are recorded from. Returns the requests of this step it took every part out of,
-    which the caller removes from the messages and the history.
+    move the position those changes are recorded from. `existing` are the `record_id`s of every statement the
+    history held before the hooks: a statement on another request that isn't one of them was enqueued by a hook, and is
+    judged with the targets' own. Returns the requests it took every part out of, which the caller removes.
     """
     stated = {statement.state_key for statement in statements}
     # A hook that enqueues a part and then a message of its own leaves the part on a request of this step before the
     # targets: it's judged with them, or it would skip the deduplication and the capability's precedence.
-    earlier, emptied = _take_from_earlier_step_requests(messages, targets, keep=recorded)
+    earlier, emptied = _take_from_other_requests(messages, targets, keep={*recorded, *existing})
     taken = {state_key(part): part for part in [*earlier, *_take_enqueued(targets, keep=recorded)]}
     enqueued = [part for key, part in taken.items() if key not in stated]
     if not enqueued:
@@ -723,18 +724,16 @@ def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> State
     )
 
 
-def _take_from_earlier_step_requests(
+def _take_from_other_requests(
     messages: Sequence[ModelMessage], targets: Sequence[ModelRequest], *, keep: Collection[str]
 ) -> tuple[list[StatePart], list[ModelRequest]]:
-    """Take the enqueued `StatePart`s out of this step's requests before `targets`, in order.
+    """Take the `StatePart`s whose `record_id` isn't in `keep` out of the requests in `messages` other than `targets`.
 
-    This step's requests are those after the last response. Those whose `record_id` is in `keep` were recorded
-    already, and stay. Also returns the requests this left with no parts.
+    Taken in order. Also returns the requests this left with no parts.
     """
-    last_response = max((i for i, message in enumerate(messages) if isinstance(message, ModelResponse)), default=-1)
     requests = [
         message
-        for message in messages[last_response + 1 :]
+        for message in messages
         if isinstance(message, ModelRequest) and not any(message is target for target in targets)
     ]
     taken: list[StatePart] = []

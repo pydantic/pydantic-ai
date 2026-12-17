@@ -1827,10 +1827,35 @@ async def test_state_a_hook_enqueues_before_a_message_of_its_own_is_judged_with_
     ]
     requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
     assert all(request.parts for request in requests)
+    assert result.conversation.messages == result.all_messages()
     assert [[part.content for part in request.parts if isinstance(part, UserPromptPart)] for request in requests] == [
         ['One'],
         ['Separate.'],
     ]
+
+
+async def test_a_hook_that_drops_responses_leaves_the_requests_recorded_state_in_place():
+    @dataclass
+    class RequestsOnly(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            request_context.messages = [
+                message for message in request_context.messages if isinstance(message, ModelRequest)
+            ]
+            return request_context
+
+    agent = Agent(recording_model(Received()), capabilities=[RequestsOnly(id='requests_only')])
+
+    @agent.state(authority='user')
+    def cart() -> str:
+        return 'milk'
+
+    first = await agent.run('One')
+    second = await agent.run('Two', message_history=first.all_messages())
+    # The statement recorded on the first request isn't taken for one a hook enqueued, so it stays where it was.
+    assert [(part.key, part.content) for part in records(second.all_messages())] == [('cart', 'milk')]
+    assert records(second.all_messages())[0].record_id == records(first.all_messages())[0].record_id
 
 
 def test_a_capability_subclass_overriding_get_state_warns_in_realtime():
