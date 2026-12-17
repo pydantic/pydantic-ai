@@ -4819,6 +4819,38 @@ class TestRunningCalls:
         assert {c.invocation for c in completions} == {snap_0.invocation, snap_1.invocation}
         assert {str(c.part.content) for c in completions} == {'val-0', 'val-1'}
 
+    async def test_marking_parallel_calls_ready_does_not_scan_tracked_calls(self) -> None:
+        """Marking each of N parallel calls ready is O(1): no comparison against every other tracked call."""
+        comparisons = 0
+
+        class CountingRunId(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                nonlocal comparisons
+                comparisons += 1
+                return str.__eq__(self, other)
+
+        count = 60
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='fast', args='{}', tool_call_id=f'c_{i}') for i in range(count)]
+            )
+
+        agent = Agent(FunctionModel(model), capabilities=[BackgroundTools(tools=[], calls=RunningCalls())])
+
+        @agent.tool_plain
+        async def fast() -> str:
+            return 'ok'
+
+        result = await agent.run('go', run_id=CountingRunId('run-scan'))
+        assert result.output == 'done'
+        # A scan over tracked calls compares the run ID once per other call: quadratic in `count`.
+        assert comparisons < count
+
     async def test_many_parallel_calls_do_not_scan_in_flight_live_and_reuse_stays_unique(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -5142,15 +5174,15 @@ class TestRunningCalls:
         hook_release = asyncio.Event()
         tool_ran = False
 
-        class _ApprovalGate(AbstractCapability[Any]):
+        class _ApprovalGate(AbstractCapability[None]):
             async def before_tool_execute(
                 self,
-                ctx: RunContext[Any],
+                ctx: RunContext[None],
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
-            ) -> dict[str, Any]:
+                args: dict[str, object],
+            ) -> dict[str, object]:
                 hook_entered.set()
                 await hook_release.wait()
                 raise ApprovalRequired()
@@ -5158,6 +5190,7 @@ class TestRunningCalls:
         agent = Agent(
             _model_calling('guarded', tool_call_id='call_app'),
             output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
             capabilities=[_ApprovalGate(), BackgroundTools(tools=[], calls=calls)],
         )
 
@@ -5191,21 +5224,22 @@ class TestRunningCalls:
         tool_release = asyncio.Event()
         ack_seen = asyncio.Event()
 
-        class _SlowAllowGate(AbstractCapability[Any]):
+        class _SlowAllowGate(AbstractCapability[None]):
             async def before_tool_execute(
                 self,
-                ctx: RunContext[Any],
+                ctx: RunContext[None],
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
-            ) -> dict[str, Any]:
+                args: dict[str, object],
+            ) -> dict[str, object]:
                 hook_entered2.set()
                 await hook_release2.wait()
                 return args
 
         agent2 = Agent(
             _model_calling('slow_ok', ack_callback=ack_seen.set, tool_call_id='call_ok'),
+            deps_type=type(None),
             capabilities=[_SlowAllowGate(), BackgroundTools(tools=[], calls=calls2)],
         )
 
@@ -5249,21 +5283,22 @@ class TestRunningCalls:
         ack_seen = asyncio.Event()
         runs = 0
 
-        class _ValidateObserver(AbstractCapability[Any]):
+        class _ValidateObserver(AbstractCapability[None]):
             async def after_tool_validate(
                 self,
-                ctx: RunContext[Any],
+                ctx: RunContext[None],
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
-            ) -> dict[str, Any]:
+                args: dict[str, object],
+            ) -> dict[str, object]:
                 observed_during_validate.append(calls.live())
                 return args
 
         agent = Agent(
             _model_calling('restricted', ack_callback=ack_seen.set, tool_call_id='call_req'),
             output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
             capabilities=[_ValidateObserver(), BackgroundTools(tools=[], calls=calls)],
         )
 

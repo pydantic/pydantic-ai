@@ -556,6 +556,8 @@ class _CallRegistry:
 
     def __init__(self) -> None:
         self.entries: dict[object, _TrackedCall] = {}
+        # Not-yet-ready entries by (run_id, call_id), so `mark_ready` is O(1) per call.
+        self.unready: dict[tuple[str | None, str], list[_TrackedCall]] = {}
 
     def track(
         self,
@@ -574,17 +576,24 @@ class _CallRegistry:
             conversation_id=conversation_id,
         )
         self.entries[entry.invocation] = entry
+        self.unready.setdefault((run_id, entry.call_id), []).append(entry)
         scoped.task.add_done_callback(lambda _: self.discard(entry))
         return entry
 
     def mark_ready(self, run_id: str | None, call_id: str | None) -> None:
-        for entry in self.entries.values():
-            if entry.run_id == run_id and entry.call_id == call_id and not entry.ready and not entry.backgrounded:
-                entry.ready = True
-                return
+        if call_id is None or not (waiting := self.unready.get((run_id, call_id))):
+            return
+        waiting.pop(0).ready = True
+        if not waiting:
+            del self.unready[(run_id, call_id)]
 
     def discard(self, entry: _TrackedCall) -> None:
         self.entries.pop(entry.invocation, None)
+        key = (entry.run_id, entry.call_id)
+        if waiting := self.unready.get(key):
+            waiting[:] = [other for other in waiting if other is not entry]
+            if not waiting:
+                del self.unready[key]
 
 
 def _registry(calls: RunningCalls) -> _CallRegistry:

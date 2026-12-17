@@ -1715,9 +1715,19 @@ async def test_close_and_switch_persist_pending_and_finished_detached_tool_outco
             for p in bg_result_parts(shell2.session.messages)
         )
 
-        # Flushing when history was cleared in memory returns False without writing a lone request.
+        # Flushing with a backgrounded call still pending after the history was cleared in memory returns False
+        # without writing a lone result request (`fork()` above already flushed, so start a fresh call).
+        hang_started.clear()
+        hang_cleaned.clear()
+        p_clear = asyncio.create_task(promote_hang())
+        assert (await shell2.run_turn(TurnStart(text='start hang 4'))).outcome == 'completed'
+        await asyncio.wait_for(p_clear, timeout=READINESS_WAIT_TIMEOUT)
+        assert shell2.tasks.calls is not None
+        assert [call.tool_name for call in shell2.tasks.calls.live() if call.backgrounded] == ['hang_tool']
         shell2.session.replace_messages([])
         assert await shell2.session.flush_background_tools() is False
+        assert hang_cleaned.is_set()
+        assert shell2.session.messages == []
 
     await shell2.close('exit')
 
