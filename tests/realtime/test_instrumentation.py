@@ -493,6 +493,47 @@ class _Kept(AbstractCapability[Any]):
     pass
 
 
+@dataclass
+class _FromContent(AbstractCapability[Any]):
+    """A capability whose `id` came from run content, such as a skill's name."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_seeded_state_of_a_content_derived_capability_id_follows_include_content(include_content: bool) -> None:
+    """The session's own capability with an id taken from content has it withheld without content, as on a run span."""
+    settings, exporter = _settings(include_content=include_content)
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Check the skill.'),
+                StatePart(key='skill', content='ok', source=OperatorSource(), capability_id='secret-skill'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    agent: Agent[None, str] = Agent(capabilities=[_FromContent(id='secret-skill')])
+    agent.instrument = settings
+    async with agent.realtime(
+        _Model(_Connection([OutputTranscript(text='done', is_final=True), ResponseDone()])), message_history=history
+    ).session() as session:
+        _ = [e async for e in session]
+
+    exported = {
+        part.get('capability_id')
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+        for message in json.loads(str(span.attributes[key]))
+        for part in message['parts']
+        if 'capability_kind' in part
+    }
+    assert exported == ({'secret-skill'} if include_content else {'[REDACTED]'})
+
+
 async def test_seeded_state_from_a_capability_the_session_lacks_is_masked() -> None:
     """A seeded statement from a capability the session doesn't have is exported with its id masked.
 

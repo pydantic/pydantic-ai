@@ -4,6 +4,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterat
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import anyio
@@ -458,7 +459,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
         return merged_state(
             [
-                capability.get_state(_state_context(ctx, capability))
+                partial(capability.get_state, _state_context(ctx, capability))
                 for capability in self._ordered_instruction_sources()
                 if capability._states_now(ctx)
             ]

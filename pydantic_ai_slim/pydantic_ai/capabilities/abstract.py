@@ -320,21 +320,31 @@ class _StateSource(Generic[AgentDepsT]):
 
 
 def merged_state(
-    states: Sequence[Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]],
+    getters: Sequence[Callable[[], Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]]],
 ) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
-    """`states` merged in order, later keys winning: sync if every one is, otherwise an awaitable of the merge.
+    """What `getters` return, merged in order, later keys winning: sync if every one is, otherwise an awaitable.
 
     So a container or a `Capability` relaying sync state stays sync for an override that calls `super().get_state()`.
+    Each getter is called only once the ones before it are done, so an error or a cancellation never leaves a later
+    getter's coroutine unawaited.
     """
     resolved: list[Mapping[str, Any] | None] = []
-    for state in states:
+    for index, get in enumerate(getters):
+        state = get()
         if inspect.isawaitable(state):
-
-            async def merged() -> Mapping[str, Any] | None:
-                return _merge([await _utils.await_maybe(state) for state in states])
-
-            return merged()
+            return _merged_later(resolved, state, getters[index + 1 :])
         resolved.append(state)
+    return _merge(resolved)
+
+
+async def _merged_later(
+    resolved: list[Mapping[str, Any] | None],
+    pending: Awaitable[Mapping[str, Any] | None],
+    getters: Sequence[Callable[[], Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]]],
+) -> Mapping[str, Any] | None:
+    resolved = [*resolved, await pending]
+    for get in getters:
+        resolved.append(await _utils.await_maybe(get()))
     return _merge(resolved)
 
 

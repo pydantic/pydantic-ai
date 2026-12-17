@@ -436,7 +436,7 @@ def record_state(
 
     Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
-    wanted = _wanted(statements, _take_enqueued(targets))
+    wanted = _wanted(statements, _take_enqueued(targets), stored=_statements_by_record(persisted))
     visible = StateFold.of(messages, window=True)
     history = StateFold.of(persisted, window=False)
     live = history.values.live()
@@ -642,23 +642,32 @@ def record_state_after_compaction(
     record_state(sent, shown, [sent_tail], (), ())
 
 
-def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[StateKey, StatePart]:
-    """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise."""
-    wanted = {statement.state_key: _statement_part(statement) for statement in statements}
+def _wanted(
+    statements: Sequence[StateStatement], enqueued: Sequence[StatePart], *, stored: Collection[str] = ()
+) -> dict[StateKey, StatePart]:
+    """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise.
+
+    `stored` are the `record_id`s of the statements in history: see `_statement_part`.
+    """
+    wanted = {statement.state_key: _statement_part(statement, stored=stored) for statement in statements}
     for part in enqueued:
         wanted.setdefault(state_key(part), part)
     return wanted
 
 
-def _statement_part(statement: StateStatement) -> StatePart:
+def _statement_part(statement: StateStatement, *, stored: Collection[str] = ()) -> StatePart:
     """The part recording `statement`: of the class the capability returned, if it returned one, from its source.
 
     The part's own source is kept when it has no more authority than the capability's ceiling, and replaced by the
-    capability's when it has more, as `ctx.enqueue` caps a part.
+    capability's when it has more, as `ctx.enqueue` caps a part. A part without a source takes the capability's,
+    except a copy of a statement already in history (its `record_id` is in `stored`): one put there without a source
+    was sent with no authority, and relaying it doesn't give it more.
     """
     template = statement.template
     source = _state_source(statement.authority, statement.capability_id)
-    if template is not None and not _is_unsourced(template) and template.source.authority == statement.authority:
+    if template is not None and _is_unsourced(template) and template.record_id in stored:
+        source = CapabilitySource(statement.capability_id, authority='none')
+    elif template is not None and not _is_unsourced(template) and template.source.authority == statement.authority:
         source = template.source
     if template is None:
         part = StatePart(

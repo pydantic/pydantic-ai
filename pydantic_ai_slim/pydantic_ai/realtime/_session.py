@@ -2894,8 +2894,20 @@ class RealtimeSession:
     # --- instrumentation --------------------------------------------------------------------------
 
     def _capability_ids(self) -> list[str]:
-        """The ids of the session's capabilities, whose state statements the spans export with their ids."""
-        return list(self._run_context.capabilities) if self._run_context is not None else []
+        """The ids of the session's capabilities, whose state statements the spans export with their ids.
+
+        Without content, an id a capability took from run content is left out, so its statements' id is withheld, as
+        the run span of a standard run withholds it.
+        """
+        if self._run_context is None:
+            return []
+        settings = self._session_instrumentation.settings
+        include_content = settings is not None and settings.include_content
+        return [
+            capability_id
+            for capability_id, capability in self._run_context.capabilities.items()
+            if include_content or not capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
+        ]
 
     def _final_result_text(self) -> str | None:
         """The most recent assistant reply's text, for the session span's `final_result`.

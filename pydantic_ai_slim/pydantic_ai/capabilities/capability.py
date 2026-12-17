@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from functools import partial
 from typing import Any, Literal, overload
 
 from pydantic.json_schema import GenerateJsonSchema
@@ -612,7 +613,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         maps its key to `None`, which withdraws it. A subclass or a wrapper that overrides `get_state()` can call this
         to state these keys with its own. It's an awaitable of that mapping when any of the functions is async.
         """
-        return merged_state([function.get_state(ctx) for function in self._state.values()])
+        return merged_state([partial(function.get_state, ctx) for function in self._state.values()])
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         if not self._states_now(ctx):

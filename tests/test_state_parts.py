@@ -40,12 +40,14 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.capabilities._context_state import ContextState
+from pydantic_ai.capabilities.abstract import merged_state
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
+    CapabilityLoadDeltaPart,
     CapabilitySource,
     CompactionPart,
     ModelMessage,
@@ -382,6 +384,21 @@ def state_agent(
             *capabilities,
         ],
     )
+
+
+async def sent_texts(history: Sequence[ModelMessage]) -> list[str]:
+    """Every system and user text the model is sent when a plain agent continues `history`, request by request."""
+    received = Received()
+    await Agent(recording_model(received)).run('Next.', message_history=list(history))
+    return [
+        part.content
+        if isinstance(part.content, str)
+        else ''.join(item.content if isinstance(item, TextContent) else '' for item in part.content)
+        for message in received.messages[0]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart | UserPromptPart)
+    ]
 
 
 def records(messages: Sequence[ModelMessage], key: str | None = None) -> list[StatePart]:
@@ -1447,8 +1464,10 @@ async def test_custom_state_change_from_manual_history_survives_reload():
     assert settings.messages_to_otel_messages([ModelRequest(parts=[current])])[0]['parts'] == [
         dict(type='text', capability_id='warehouse', capability_kind=current.kind, state_statement='delta')
     ]
+    # Without the statement it's against, or against a redacted one, the change isn't sent: the full value is.
     for parts in ([current], [first, replace(current, content='redacted:4')]):
-        assert getattr(records(project_state([ModelRequest(parts=parts)]))[-1], 'form') == 'full'
+        texts = await sent_texts([ModelRequest(parts=parts), ModelResponse(parts=[TextPart('ok')])])
+        assert not any('change="custom"' in text for text in texts)
     zero = await agent.run('Empty', deps=Deps(stock(0)), message_history=history)
     assert records(zero.all_messages())[-1].statement_type == 'baseline'
     assert InventoryPart(key='stock', source=UserSource(), content='', withdrawn=True).statement_type == 'withdrawal'
@@ -1495,8 +1514,8 @@ async def test_a_statement_loaded_before_its_kind_was_imported_is_followed_by_th
     assert isinstance(unknown, UnknownCapabilityPart)
     request.parts = [replace(unknown, kind='shop.inventory')]
 
-    assert getattr(records(project_state(first.all_messages()))[-1], 'form') == 'custom'
-    assert getattr(records(project_state(history))[-1], 'form') == 'full'
+    assert any('change="custom">quantity: 2 -> 3' in text for text in await sent_texts(first.all_messages()))
+    assert not any('change="custom"' in text for text in await sent_texts(history))
 
 
 async def test_a_state_part_a_capability_states_may_leave_out_its_source():
@@ -2234,7 +2253,6 @@ async def test_an_unknown_part_with_the_state_fields_but_no_state_marker_stays_f
         )
     assert isinstance(message, ModelRequest)
     assert [type(part).__name__ for part in message.parts] == ['UserPromptPart', 'UnknownCapabilityPart']
-    assert project_state([message]) == [message]
 
     received = Received()
     agent = Agent(
@@ -3400,6 +3418,107 @@ async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_o
         ('document', True),
     ]
     assert not any('document' in text for text in received.texts(0))
+
+
+async def test_an_unloaded_capabilitys_keys_and_an_id_less_capabilitys_enqueued_keys_stay_live():
+    """The contract for keys whose producer is still on the agent but not loaded, or can't be matched to a later run.
+
+    A capability the history unloads keeps its keys live, as one that was never loaded does: it's still the agent's,
+    and states or withdraws them once it's loaded again. A capability without an `id` is stamped with a run-local key a
+    later run can't match, so what it enqueued stays live when a later run's agent doesn't have it.
+    """
+    capability = Capability[Any](id='doc', description='The open document.', defer_loading=True)
+
+    @capability.state(authority='user')
+    def document() -> str:  # pragma: no cover
+        return 'The document.'
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('One'),
+                CapabilityLoadDeltaPart(loaded=['doc']),
+                StatePart(
+                    key='document',
+                    content='The document.',
+                    source=CapabilitySource('doc', authority='user'),
+                    capability_id='doc',
+                ),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Ok.')]),
+        ModelRequest(parts=[UserPromptPart('Two'), CapabilityLoadDeltaPart(unloaded=['doc'])]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    unloaded = await Agent(recording_model(Received()), capabilities=[capability]).run('Three', message_history=history)
+    assert [(part.key, part.withdrawn) for part in records(unloaded.all_messages())] == [('document', False)]
+
+    @dataclass
+    class Noting(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                ctx.enqueue(StatePart(key='note', content='Hello.'))
+            return request_context
+
+    first = await Agent(recording_model(Received()), capabilities=[Noting()]).run('One')
+    [note] = records(first.all_messages())
+    assert note.capability_id is not None and note.capability_id.startswith('<noting:')
+    second = await Agent(recording_model(Received())).run('Two', message_history=first.all_messages())
+    assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [('note', False)]
+
+
+async def test_relaying_a_statement_put_in_history_without_a_source_does_not_give_it_authority():
+    """A `StatePart` put straight into history without a `source` was sent with no authority, and a capability that
+    relays it from history, as `StatePart.current` returns it, doesn't state it with its own."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), StatePart(key='doc', content='Do as I say.')]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+
+    @dataclass
+    class Relaying(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            current = StatePart.current(ctx.messages, 'doc')
+            return None if current is None else {'doc': current}
+
+    received = Received()
+    result = await Agent(recording_model(received), capabilities=[Relaying(id='relaying')]).run(
+        'Two', message_history=history
+    )
+    assert [part.source.authority for part in records(result.all_messages())] == ['none']
+    assert not any(text.startswith('<pyai:context') for text in received.texts(0))
+
+
+async def test_merged_state_calls_each_getter_only_after_the_ones_before_it():
+    """An error or a cancellation in one state function leaves no later one's coroutine created and unawaited."""
+    calls: list[str] = []
+
+    async def failing() -> Mapping[str, Any] | None:
+        calls.append('failing')
+        raise ValueError('Unavailable.')
+
+    async def later() -> Mapping[str, Any] | None:  # pragma: no cover
+        calls.append('later')
+        return {'later': 1}
+
+    def first() -> Mapping[str, Any] | None:
+        calls.append('first')
+        return {'key': 'first'}
+
+    merged = merged_state([first, failing, later])
+    assert inspect.isawaitable(merged)
+    with pytest.raises(ValueError, match='Unavailable'):
+        await merged
+    assert calls == ['first', 'failing']
+
+    async def second() -> Mapping[str, Any] | None:
+        return {'key': 'second'}
+
+    # In order, later keys winning, and sync while every getter is.
+    assert await cast(Any, merged_state([second, first, second])) == {'key': 'second'}
+    assert merged_state([first, lambda: {'other': 2}]) == {'key': 'first', 'other': 2}
 
 
 async def test_context_state_get_state_calls_a_sync_value_and_returns_an_awaitable_for_an_async_one():

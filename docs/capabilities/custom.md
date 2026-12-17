@@ -759,7 +759,7 @@ print(StatePart.current(second.all_messages(), 'selection'))  # (2)!
 
 _(This example is complete, it can be run "as is")_
 
-`get_state()` may be `async def`, for state it has to await, such as from a [durable operation](#durable-capability-operations). A `Capability`'s `get_state()` returns what its `@capability.state` functions state, so a subclass, or a [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] around it, that overrides `get_state()` can call `super().get_state(ctx)` to keep, filter or add to those keys; it returns an awaitable when one of the functions is async, so such an override should be `async def` and await it.
+`get_state()` may be `async def`, for state it has to await, such as from a [durable operation](#durable-capability-operations). A `Capability`'s `get_state()` returns what its `@capability.state` functions state, so a subclass, or a [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] around it, that overrides `get_state()` can call `super().get_state(ctx)` to keep, filter or add to those keys; it returns an awaitable when one of the functions is async, so such an override should be `async def` and await it (a sync one would get a coroutine, not a mapping). What such an override states is stated at the lowest `authority` of the capability's state functions, as it decides what each key says: to keep a key at a higher authority, leave it to the state function rather than relaying it.
 
 ### State a tool learns
 
