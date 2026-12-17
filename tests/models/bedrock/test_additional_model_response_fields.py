@@ -37,10 +37,14 @@ with try_import() as imports_successful:
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='bedrock not installed')
 
-_SETTINGS = BedrockModelSettings(
-    stop_sequences=['four'],
-    bedrock_additional_model_response_fields_paths=['/stop_sequence'],
-)
+
+def _settings() -> BedrockModelSettings:
+    return BedrockModelSettings(
+        stop_sequences=['four'],
+        bedrock_additional_model_response_fields_paths=['/stop_sequence'],
+    )
+
+
 _PROMPT = 'Count to five. Reply with exactly: one two three four five'
 _EXPECTED_DETAILS = {
     'finish_reason': 'stop_sequence',
@@ -130,7 +134,7 @@ def _gateway_fields_model(fields: Any) -> BedrockConverseModel:
 
 async def _stream_details(model: BedrockConverseModel) -> Any:
     async with model.request_stream(
-        [ModelRequest.user_text_prompt(_PROMPT)], _SETTINGS, ModelRequestParameters()
+        [ModelRequest.user_text_prompt(_PROMPT)], _settings(), ModelRequestParameters()
     ) as stream:
         async for _ in stream:
             pass
@@ -151,6 +155,6 @@ async def test_bedrock_additional_model_response_fields_gateway_blocks_filtered(
 
     gateway_only_converse = _gateway_fields_model({'pydantic_ai_gateway': {'cost_estimate': '0.25'}})
     response = await gateway_only_converse.request(
-        [ModelRequest.user_text_prompt(_PROMPT)], _SETTINGS, ModelRequestParameters()
+        [ModelRequest.user_text_prompt(_PROMPT)], _settings(), ModelRequestParameters()
     )
     assert response.provider_details == {'finish_reason': 'stop_sequence'}
