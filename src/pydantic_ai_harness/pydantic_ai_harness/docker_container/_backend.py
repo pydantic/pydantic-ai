@@ -364,8 +364,7 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         """Create or start the container once, however many first operations race, and return the working directory."""
         async with self._lock:
             if self._resolved_working_dir is None:
-                # A `docker run` cancelled before the container existed is run again by `_start`: still a create.
-                with lifecycle_span(self, PROVIDER, attach=self._ref is not None and not self._creating):
+                with lifecycle_span(self, PROVIDER, attach=self._ref is not None):
                     if self._ref is None:
                         await self._create()
                     else:
