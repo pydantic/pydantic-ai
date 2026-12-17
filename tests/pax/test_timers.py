@@ -486,6 +486,9 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
 
     The timer's wake-up goes back to pending when its run fails, which wakes the session again; once
     that run failed the same way, every turn after it did too, thousands of times a minute.
+
+    Not a VCR test: `FunctionModel` scripts the failing compaction and turns, and the test pins which
+    turns the shell starts without a provider request.
     """
     clock = FakeClock()
     attempts = 0
@@ -640,6 +643,9 @@ async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(
             for _ in range(3000):
                 await anyio.lowlevel.checkpoint()
             assert requests == 3
+            # A prompt that fails while wake-ups are held says nothing new.
+            await prompt('again')
+            assert paused() == 1
             failing = False
             await prompt('fixed')
             # The completed turn reset the count: two failures no longer hold wake-ups, the third does again.
@@ -651,6 +657,7 @@ async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(
             assert paused() == 2
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -693,6 +700,7 @@ async def test_a_peer_message_starts_a_turn_while_wake_ups_are_held(tmp_path: Pa
             await send('second')
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
