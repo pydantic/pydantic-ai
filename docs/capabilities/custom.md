@@ -860,7 +860,7 @@ print(latest.text.splitlines()[-1] if latest.text else None)
 
 _(This example is complete, it can be run "as is")_
 
-Below `'operator'`, a kind is framed in a tag of its own name, `<basket key="basket">`, and its `description` goes in the note sent with it. A subclass can't add fields, as a statement is recorded and compared by its `content` alone, so it needs no `@dataclass` decorator. Statements are tracked per kind and key, so two kinds can use one key.
+Below `'operator'`, a kind is framed in a tag of its own name, `<basket key="basket">`, and its `description` goes in the note sent with it. A history loaded by a process that hasn't imported the kind's class still sends its statements as the kind would, but doesn't state a key of that kind again after a compaction or a hook that dropped its latest statement ([#17344](https://github.com/pydantic/pydantic-ai/issues/17344)), so import every kind your histories hold. A subclass can't add fields, as a statement is recorded and compared by its `content` alone, so it needs no `@dataclass` decorator. Statements are tracked per kind and key, so two kinds can use one key.
 
 ### How state is recorded
 

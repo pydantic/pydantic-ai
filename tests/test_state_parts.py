@@ -1780,6 +1780,68 @@ async def test_a_relayed_state_function_keeps_its_on_change_and_description_chec
     assert statement.source.authority == 'user'
 
 
+async def test_a_statement_get_state_copies_from_history_gets_a_record_id_of_its_own():
+    value = {'cart': 'milk ' * 20}
+
+    @dataclass
+    class Copying(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            previous = StatePart.current(ctx.messages, 'cart')
+            if previous is None:
+                return {'cart': StatePart(content=value['cart'], source=UserSource())}
+            return {'cart': replace(previous, content=value['cart'])}
+
+    agent = Agent(recording_model(Received()), capabilities=[Copying(id='copying')])
+    first = await agent.run('One')
+    value['cart'] = 'eggs ' * 20
+    second = await agent.run('Two', message_history=first.all_messages())
+    statements = records(second.all_messages())
+    assert [part.text for part in statements] == ['milk ' * 20, 'eggs ' * 20]
+    assert statements[0].record_id != statements[1].record_id
+
+
+async def test_state_a_hook_enqueues_before_a_message_of_its_own_is_judged_with_the_request():
+    @dataclass
+    class Enqueueing(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                ctx.enqueue(StatePart(key='cart', content='from the hook', source=UserSource()))
+                ctx.enqueue(StatePart(key='page', content='checkout', source=UserSource()))
+                ctx.enqueue(ModelRequest(parts=[UserPromptPart('Separate.')]))
+            return request_context
+
+    agent = Agent(recording_model(Received()), capabilities=[Enqueueing(id='enqueueing')])
+
+    @agent.state(authority='user')
+    def cart() -> str:
+        return 'from get_state'
+
+    result = await agent.run('One')
+    # The capability that states `cart` has precedence over the enqueued part, and the enqueued `page` is recorded on
+    # the request being sent. No request is left holding nothing, and the hook's own message keeps its place.
+    assert [(part.key, part.content) for part in records(result.all_messages())] == [
+        ('cart', 'from get_state'),
+        ('page', 'checkout'),
+    ]
+    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+    assert all(request.parts for request in requests)
+    assert [[part.content for part in request.parts if isinstance(part, UserPromptPart)] for request in requests] == [
+        ['One'],
+        ['Separate.'],
+    ]
+
+
+def test_a_capability_subclass_overriding_get_state_warns_in_realtime():
+    class Overriding(Capability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'doc': 'The document.'}  # pragma: no cover
+
+    assert 'get_state' in Overriding(id='doc')._realtime_uncalled_hooks()  # pyright: ignore[reportPrivateUsage]
+    assert 'get_state' not in Capability[Any](id='plain')._realtime_uncalled_hooks()  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
     """Resuming a turn a provider suspended sends nothing new, so no state is recorded for it.
 

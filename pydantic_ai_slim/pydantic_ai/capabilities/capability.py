@@ -636,9 +636,12 @@ class Capability(AbstractCapability[AgentDepsT]):
         return sources
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
-        # `get_state` only relays the `@capability.state` functions, so it's a hook only when there are some.
+        # The inherited `get_state` only relays the `@capability.state` functions, so it's a hook only when there are
+        # some; a subclass's own `get_state` always is.
         hooks = super()._realtime_uncalled_hooks()
-        return hooks if self._state else tuple(hook for hook in hooks if hook != 'get_state')
+        if self._state or type(self).get_state is not Capability.get_state:
+            return hooks
+        return tuple(hook for hook in hooks if hook != 'get_state')
 
     @property
     def _state_authority(self) -> Authority:
