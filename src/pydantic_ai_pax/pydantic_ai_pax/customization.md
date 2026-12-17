@@ -202,14 +202,9 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. /plugins disable ask_user removes the tool, and the approval
-picker with it. For a session nobody watches, set questions to false in
-/plugins configure ask_user instead: the model gets no ask_user_question and
-approvals still ask. question_timeout_seconds keeps questions but lets the model
-choose for itself when nobody answers in time; it never applies to approvals.
-Both are for the terminal picker; the web UI has its own ask_user setting. To answer the
-questions somewhere other than the terminal, declare ask_user again with a
-module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
+ask_user_question. Disabling the plugin drops approvals too; questions: false
+keeps them. To answer the questions somewhere other than the terminal, declare
+ask_user again with a module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
 own async answerer; see PLUGINS.md.
 
 With input.questions set to composer, pending questions and approvals keep
