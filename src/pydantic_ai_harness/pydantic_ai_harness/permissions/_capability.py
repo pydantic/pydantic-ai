@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
+import secrets
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, MutableSet, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from typing import Any, ClassVar, Literal, NamedTuple, NotRequired, Protocol, cast, runtime_checkable
 
-from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
@@ -62,19 +65,21 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 
 - `'full'`: every call runs without asking.
 - `'auto'`: file writes, commands, and IPython cells run, except commands and cells matching
-  `Permissions.ask_commands` and changes to `Permissions.protected_paths`. With `Permissions.review`, the other
-  commands run only once it clears them; cells and other tools run unreviewed.
-- `'read-only'`: every file write, command, and IPython cell asks first, and `CodeMode`'s `'read-write'` mounts
-  are read-only.
+  `Permissions.ask_commands` and changes to `Permissions.protected_paths`. A tool annotated
+  `ToolAnnotations(read_only=False)` asks first too. With `Permissions.review`, the other commands and such tools
+  run only once it clears them; cells and other tools run unreviewed.
+- `'read-only'`: every file write, command, IPython cell, and tool annotated `ToolAnnotations(read_only=False)`
+  asks first, and `CodeMode`'s `'read-write'` mounts are read-only.
 """
 
 _STRICTNESS: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
 
 
-PermissionAction = Literal['command', 'write']
-"""What a call that asks would do: run a shell command or an IPython cell, or write a file."""
+PermissionAction = Literal['command', 'write', 'tool']
+"""What a call that asks would do: run a shell command or an IPython cell, write a file, or run a tool
+annotated `ToolAnnotations(read_only=False)`."""
 
-_WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write'}
+_WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write', 'tool': 'tool call'}
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     r'\brm\s+(-\S*[rRf]|--recursive\b|--force\b)',
@@ -90,7 +95,8 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
-_PROTECTED_REASONS: dict[PermissionAction, str] = {
+_TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
+_PROTECTED_REASONS: dict[Literal['command', 'write'], str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
     'write': 'This file write changes a protected path, so only a person can approve it.',
 }
@@ -120,7 +126,7 @@ class _Decision(NamedTuple):
     asked: _Asked | None = None
     reason: str | None = None
     action: PermissionAction | None = None
-    """What a denied call would have done, `None` for a call that runs no command and writes no file."""
+    """What a denied call would have done, `None` for a call with no subject."""
     review: bool = False
     """Whether `Permissions.review` may clear the call in place of a person."""
     managed: bool = False
@@ -173,7 +179,7 @@ class RememberedApproval(NamedTuple):
     """The tool approved."""
 
     subject: str
-    """The command, or the path written, approved."""
+    """The command, the path written, or the tool call as `name(args)`, approved."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -184,10 +190,10 @@ class PermissionRequest:
     """The call waiting for approval, with the arguments it will run with."""
 
     action: PermissionAction
-    """Whether the call runs a command or writes a file."""
+    """Whether the call runs a command, writes a file, or runs a tool that is not read-only."""
 
     subject: str
-    """The command, or the path written."""
+    """The command, the path written, or the tool call as `name(args)`."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -239,9 +245,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
     approved. Calls no rule matches follow the mode.
 
     The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory` and the ACP
-    editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata
-    declares `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do, and
-    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s `'read-write'`
+    editor's `write_file`, recognized by their tool kind whatever they are named, commands, the tools whose metadata
+    declares `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do,
+    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind, and any other tool annotated
+    `ToolAnnotations(read_only=False)`, such as a mutating MCP tool; a tool with no annotation, or `read_only=True`,
+    is not checked. In `'read-only'`, `CodeMode`'s `'read-write'`
     mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents' runs this
     capability does not reach are not checked by `mode` and `rules`: pass it in `SubAgents(shared_capabilities=[...])`.
     Its `max_mode` and `managed_rules` reach every `SubAgents` delegate on their own, durable ones included, and a
@@ -261,6 +269,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     any `'ask'`, so approving a call never runs one a rule denies. A call held by a managed rule or by `max_mode`
     is `person_only`, like a protected change.
     """
+
+    telemetry_namespace = 'permissions'
 
     mode: PermissionMode | Callable[[RunContext[AgentDepsT]], PermissionMode] = 'full'
     """The permission mode, or a function returning it for a run, which must be deterministic in a durable run."""
@@ -296,12 +306,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
     )
-    """In `'auto'`, decides the calls no rule or mode decides, which otherwise run: `True` runs the call, and
+    """In `'auto'`, decides the calls no rule allows, which otherwise run or ask: `True` runs the call, and
     `False` holds it for the person like any other ask.
 
-    These are the shell commands no rule allows and no `ask_commands` pattern matches; IPython cells and other tools
-    aren't reviewed. Calls approved or remembered before are not reviewed again, and a call whose arguments
-    validation or a hook changed is held for the person unreviewed.
+    These are the commands no `ask_commands` pattern matches and the tools annotated
+    `ToolAnnotations(read_only=False)`; IPython cells aren't reviewed. Calls approved or remembered before
+    are not reviewed again, and a call whose arguments validation or a hook changed is held for the person unreviewed.
     """
 
     protected_paths: Sequence[str] = ()
@@ -583,14 +593,34 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
         asked = self._mode_asks(person, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
-            return _Decision('ask', 'mode', asked, asked.reason)
+            return self._held_by_mode(asked, person)
         allowing = rule or managed
         if allowing is not None:
             return _Decision('allow', 'rule', reason=allowing.reason)
-        return self._undecided(_stricter(person, ceiling), command)
+        return self._undecided(_stricter(person, ceiling), command, tool_def=tool_def, args=args)
 
-    def _undecided(self, mode: PermissionMode, command: str | None) -> _Decision:
-        """A call no rule or mode decides: in `'auto'`, a command `review` decides; anything else runs."""
+    def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
+        """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
+        if asked.action == 'tool' and person == 'auto' and self.review is not None:
+            asked = asked.model_copy(update={'reason': _TOOL_REVIEW_REASON})
+            return _Decision('ask', 'mode', asked, asked.reason, review=True)
+        return _Decision('ask', 'mode', asked, asked.reason)
+
+    def _undecided(
+        self, mode: PermissionMode, command: str | None, *, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> _Decision:
+        """A call no rule or mode decides: in `'auto'`, `review` decides a command; anything else runs.
+
+        Under an `'auto'` `max_mode`, a tool that is not read-only is held as the person's own `'auto'` holds it.
+        """
+        if (
+            mode == 'auto'
+            # Commands, file writes and IPython cells keep their own handling, as in `_mode_asks`.
+            and command is None
+            and tool_def.tool_kind not in {*WRITE_TOOL_KINDS, IPYTHON_RUN_CODE_KIND.id}
+            and (asked := _tool_asks(tool_def, args, "The maximum permission mode, 'auto',"))
+        ):
+            return self._held_by_mode(asked, mode)
         if self.review is not None and mode == 'auto' and command is not None:
             asked = _Asked(action='command', subject=command, reason=_REVIEW_REASON)
             return _Decision('ask', 'mode', asked, _REVIEW_REASON, review=True)
@@ -599,11 +629,18 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
     ) -> _Asked | None:
-        if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
+        if subject is None:
             return None
         action, text = subject
+        # `protected_paths` and `protected_commands` don't reach a tool call's subject.
+        if action == 'tool' or (matched := await self._protects(ctx, subject, posix=posix)) is None:
+            return None
         return _Asked(
-            action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, protected_matches=matched
+            action=action,
+            subject=text,
+            reason=_PROTECTED_REASONS[action],
+            person_only=True,
+            protected_matches=matched,
         )
 
     async def _protects(
@@ -674,7 +711,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             # A cell can write files and run `!` shell lines, so it asks as a command does.
             command, what = code, 'IPython cell'
         if command is None:
-            return None
+            return None if allowed else _tool_asks(tool_def, args, label, ceiling=ceiling, mode=mode)
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
@@ -682,6 +719,25 @@ class Permissions(AbstractCapability[AgentDepsT]):
             reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
         return None
+
+
+def _tool_asks(
+    tool_def: ToolDefinition,
+    args: dict[str, Any],
+    label: str,
+    *,
+    ceiling: bool = False,
+    mode: PermissionMode = 'auto',
+) -> _Asked | None:
+    """What a mode asks about a call to a tool that is not read-only, `None` for any other tool.
+
+    An `'auto'` ceiling holds none: `_undecided` holds them as the person's own `'auto'` would, so `review` and
+    remembering still apply.
+    """
+    if not _not_read_only(tool_def) or (ceiling and mode == 'auto'):
+        return None
+    reason = f'{label} asks before a tool that is not read-only.'
+    return _Asked(action='tool', subject=_tool_subject(tool_def, args), reason=reason, person_only=ceiling)
 
 
 def _stricter(person: PermissionMode, ceiling: PermissionMode) -> PermissionMode:
@@ -797,22 +853,76 @@ def _as_sent(call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any])
     )
 
 
+def _not_read_only(tool_def: ToolDefinition) -> bool:
+    """Whether the tool is annotated `ToolAnnotations(read_only=False)`; unset or `True` never counts."""
+    return tool_def.annotations is not None and tool_def.annotations.read_only is False
+
+
+_SECRET_KEY = secrets.token_bytes(32)
+"""Keys tool-subject fingerprints to this process, so one seen elsewhere can't be checked against guesses offline."""
+
+
+def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> str:
+    """A tool call as `name(args)`, the arguments as they serialize, so secrets stay masked and excluded fields out.
+
+    When serialization hides a difference -- a secret's value, an excluded field, an extra apart from the declared
+    fields -- a fingerprint keyed to this process follows, so two calls share a subject only when their arguments do.
+    """
+    shown = json.dumps(to_jsonable_python(args, fallback=repr), sort_keys=True)
+    every = json.dumps(to_jsonable_python(_every_value(args), fallback=repr), sort_keys=True)
+    if every == shown:
+        return f'{tool_def.name}({shown})'
+    return f'{tool_def.name}({shown}) [fingerprint {hmac.new(_SECRET_KEY, every.encode(), hashlib.sha256).hexdigest()[:16]}]'
+
+
+def _every_value(value: object) -> object:
+    """`value` with each secret unmasked and models and dataclasses as dicts of all their fields and extras.
+
+    Only ever fingerprinted, never shown.
+    """
+    if callable(get_secret_value := getattr(value, 'get_secret_value', None)):
+        return _every_value(get_secret_value())
+    if isinstance(value, BaseModel):
+        declared = {name: _every_value(getattr(value, name)) for name in type(value).model_fields}
+        # Kept apart from the declared fields, so an extra can't pass for one.
+        extra = value.__pydantic_extra__
+        return declared | {'__pydantic_extra__': _every_value(extra)} if extra else declared
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _every_value(getattr(value, item.name)) for item in fields(value)}
+    return _every_item(value)
+
+
+def _every_item(value: object) -> object:
+    """`value` with each key and item of a container passed through `_every_value`, a set's in a stable order."""
+    if isinstance(value, dict):
+        items = cast(dict[object, object], value).items()
+        # A key that isn't a string, such as a secret, by its unmasked `repr`, which JSON keys allow.
+        return {key if isinstance(key, str) else repr(_every_value(key)): _every_value(item) for key, item in items}
+    if isinstance(value, set | frozenset):
+        return sorted((_every_value(item) for item in cast('set[object]', value)), key=repr)
+    if isinstance(value, list | tuple):
+        return [_every_value(item) for item in cast('list[object]', value)]
+    return value
+
+
 def _subject(
     tool_def: ToolDefinition, args: dict[str, Any], command: str | None
 ) -> tuple[PermissionAction, str] | None:
-    """Whether a call runs a command or writes a file, and which; `None` for any other call."""
+    """What a call does, and which; `None` for a call with no subject."""
     if command is not None:
         return 'command', command
     path = args.get('path')
     if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
         return 'write', path
+    if _not_read_only(tool_def):
+        return 'tool', _tool_subject(tool_def, args)
     return None
 
 
 def _rule_asks(
     rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None, *, managed: bool = False
 ) -> _Asked | None:
-    """What a rule asks about a call that runs a command or writes a file; `None` for any other call.
+    """What a rule asks about a call with a subject; `None` for a call without one.
 
     A managed rule's ask is for a person only.
     """
@@ -840,7 +950,7 @@ def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
         message = f'{source} denied this {what}, so it did not run. Do not retry it.'
         return SkipToolExecution(ToolDenied(f'{message} Reason: {reason}' if reason else message))
     if asked is None:
-        # Not a command or file write, so it takes the plain approval flow, like `requires_approval=True`.
+        # No subject, so it takes the plain approval flow, like `requires_approval=True`.
         metadata: dict[str, Any] = {'reason': reason} if reason else {}
         if decision.managed:
             metadata |= _PersonOnlyMetadata(permissions=_PersonOnly(person_only=True)).model_dump()
@@ -849,15 +959,15 @@ def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
 
 
 def _trace(ctx: RunContext[AgentDepsT], mode: PermissionMode, decision: _Decision) -> None:
-    """Record the decision on the open `execute_tool` span; the reason only with `trace_include_content`."""
-    span = get_current_span()
-    if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
-        return
-    span.set_attributes(
-        {'permissions.decision': decision.verdict, 'permissions.source': decision.source, 'permissions.mode': mode}
+    """Record the decision on the call's `execute_tool` span; the reason only with `trace_include_content`."""
+    ctx.instrumentation.annotate_tool_call(
+        {
+            'pydantic_ai.permissions.decision': decision.verdict,
+            'pydantic_ai.permissions.source': decision.source,
+            'pydantic_ai.permissions.mode': mode,
+        },
+        content=None if decision.reason is None else {'pydantic_ai.permissions.reason': decision.reason},
     )
-    if decision.reason is not None and ctx.trace_include_content:
-        span.set_attribute('permissions.reason', decision.reason)
 
 
 def _nests_tool_return(result: object) -> bool:
