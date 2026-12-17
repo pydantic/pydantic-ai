@@ -1292,8 +1292,11 @@ async def test_failed_steering_echo_keeps_acceptance_and_close_warning(tmp_path:
     assert transcript.getvalue().count('early (steering)') == 1
 
 
-async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Path) -> None:
-    """Steering Pax holds until the turn's first request is listed when the turn ends before it; images show as such."""
+async def test_steering_held_before_the_first_request_is_reported_once_at_turn_end(tmp_path: Path) -> None:
+    """Steering Pax holds until the turn's first request is reported when the turn ends before it, not again at close.
+
+    Images show as `[image]`.
+    """
     reached = anyio.Event()
 
     async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
