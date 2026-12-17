@@ -211,7 +211,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             tool_def=replace(
                 _bridge_tool_def(self.tool_name),
                 capability_id=first.tool_def.capability_id,
-                # Held back until loaded or found when all of the server's tools are, as an unloaded capability's are.
+                # Held back until loaded when all of the server's tools are, as an unloaded capability's are;
+                # `ToolSearch` offers it otherwise, since its catalog states the tools whether or not it's held back.
                 defer_loading=all(t.tool_def.defer_loading for t in tools.values()),
                 sequential=any(t.tool_def.sequential for t in tools.values()),
                 # Its arguments stream before the server's tool is known, so it's as hidden as the most hidden one.
@@ -223,7 +224,11 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             max_retries=first.max_retries,
             args_validator=_BRIDGE_ARGS_VALIDATOR,
             bridge=self,
-            server_tools=tools,
+            # The catalog states each of them, so each is available once the bridge is, not held back to be found.
+            server_tools={
+                name: replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
+                for name, tool in tools.items()
+            },
             folded_by=folded_by,
         )
 

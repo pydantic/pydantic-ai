@@ -1325,7 +1325,7 @@ async def test_code_mode_keeps_the_bridge_native(denied: bool):
 
 
 async def test_code_mode_announces_no_sandbox_function_for_a_found_bridge():
-    """A search that finds the bridge doesn't announce it as a `run_code` function, since it stays a direct tool."""
+    """A search result naming the bridge doesn't announce it as a `run_code` function, since it stays a direct tool."""
     found = NativeToolSearchReturnPart(
         tool_name='tool_search',
         content={'discovered_tools': [{'name': 'call_mcp_46b42b42_tool'}]},
@@ -1349,39 +1349,54 @@ async def test_code_mode_announces_no_sandbox_function_for_a_found_bridge():
     assert not [p for m in result.all_messages() for p in m.parts if isinstance(p, DiscoveryAnnouncementPart)]
 
 
-async def test_tool_search_defers_and_reveals_the_bridge_as_it_would_a_native_tool():
-    """Tool search defers the bridge, finds it by its own description, and the call then runs the server's tool."""
+@pytest.mark.parametrize('native_tool', [False, True])
+@pytest.mark.parametrize('deferred_by', ['selector', 'defer_loading'])
+async def test_tool_search_offers_the_bridge_it_would_otherwise_defer(deferred_by: str, native_tool: bool):
+    """Tool search doesn't defer the bridge, whose catalog states the server's tools from the first request.
+
+    Deferred, the bridge would save nothing, since the catalog is stated anyway, and search would only see its
+    fixed description, not what the server's tools do. A native tool deferred the same way stays deferred, and a
+    server tool marked `defer_loading` is called through the bridge without being searched for.
+    """
     received = Received()
     seen: list[set[str]] = []
 
     def record(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         seen.append({tool_def.name for tool_def in tool_defs})
+        if deferred_by == 'defer_loading':
+            return [replace(tool_def, defer_loading=True) for tool_def in tool_defs]
         return tool_defs
 
-    responses = [
-        ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['MCP server catalog']}, tool_call_id='s')]),
-        bridge_call('add', '{"a": 1, "b": 2}'),
-    ]
+    responses = [bridge_call('add', '{"a": 1, "b": 2}')]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.tools.append(info.function_tools)
+        received.messages.append(messages)
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    # Never revealed, so never called.
+    def multiply(a: int, b: int) -> int:  # pragma: no cover
+        return a * b
 
     agent = Agent(
         FunctionModel(model_fn, profile=INLINE),
         deps_type=type(None),
+        tools=[multiply] if native_tool else [],
         capabilities=[
             MCP(local=docs_server(), id='docs').with_authority('none'),
-            ToolSearch(tools='all'),
+            ToolSearch(tools='all' if deferred_by == 'selector' else None),
             PrepareTools(record),
         ],
     )
     result = await agent.run('hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == snapshot(
-        [[], ['call_mcp_46b42b42_tool'], ['call_mcp_46b42b42_tool']]
+        [['call_mcp_46b42b42_tool'], ['call_mcp_46b42b42_tool']]
     )
+    assert all(not tool.defer_loading for tools in received.tools for tool in tools)
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
+    # The catalog is in the first request, beside the bridge it names.
+    assert ADD_CATALOG in ' '.join(last_request_texts(received.messages[0]))
     assert all('add' in names for names in seen)
     assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())][-1] == (
         'call_mcp_46b42b42_tool',
@@ -1427,8 +1442,10 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
     responses = [call]
     folder: AbstractCapability[None]
     if case.startswith('tool_search'):
-        query = 'MCP server catalog' if lowered else 'Add two numbers'
-        responses.insert(0, ModelResponse(parts=[ToolCallPart('search_tools', {'queries': [query]}, tool_call_id='s')]))
+        if not lowered:
+            # The server's own tool is deferred; the bridge is offered from the start.
+            search = ToolCallPart('search_tools', {'queries': ['Add two numbers']}, tool_call_id='s')
+            responses.insert(0, ModelResponse(parts=[search]))
         folder = ToolSearch(tools='all')
     elif case.startswith('code_mode'):
         folder = CodeMode() if case.endswith('_all') else CodeMode(tools=[])
@@ -1512,10 +1529,6 @@ async def test_a_renaming_wrapper_outside_an_early_fold_fails_rather_than_redire
     ]
     folder: AbstractCapability[None]
     if case == 'tool_search':
-        search = 'x_search_tools' if how == 'prefixed' else 'search_tools'
-        responses.insert(
-            0, ModelResponse(parts=[ToolCallPart(search, {'queries': ['MCP server catalog']}, tool_call_id='s')])
-        )
         folder = ToolSearch(tools='all')
     elif case == 'code_mode':
         folder = CodeMode(tools=[])
@@ -1544,7 +1557,7 @@ async def test_a_renaming_wrapper_outside_an_early_fold_fails_rather_than_redire
 
     assert deleted == []
     # A renamed bridge is never offered; a renamed server tool fails once the model has called it.
-    assert requests == (0 if how == 'prefixed' else 2 if case == 'tool_search' else 1)
+    assert requests == (0 if how == 'prefixed' else 1)
 
 
 @dataclass
