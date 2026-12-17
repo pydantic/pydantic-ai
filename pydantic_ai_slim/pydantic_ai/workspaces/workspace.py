@@ -138,14 +138,13 @@ def _given_by_the_tool(workspace: Workspace, run: RunContext[Any]) -> bool:
     A call that opens its span lower down came through a layer that wasn't traced, such as a `staticmethod`
     override, which may have rewritten its command: `BubblewrapWorkspace` moves `env` into the argv it passes on.
     """
-    layer: object = run.workspace
-    while isinstance(layer, Workspace):
-        if layer is workspace:
-            return True
-        if layer._traces_own_calls:  # pyright: ignore[reportPrivateUsage]
+    layer = run.workspace
+    while layer is not workspace:
+        backend = layer._backend  # pyright: ignore[reportPrivateUsage]
+        if layer._traces_own_calls or not isinstance(backend, Workspace):  # pyright: ignore[reportPrivateUsage]
             return False
-        layer = layer._backend  # pyright: ignore[reportPrivateUsage]
-    return False
+        layer = backend
+    return True
 
 
 def _record_result(
