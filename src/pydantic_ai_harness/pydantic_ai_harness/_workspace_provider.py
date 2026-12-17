@@ -93,7 +93,8 @@ def lifecycle_span(backend: WorkspaceBackend, provider: str, *, attach: bool) ->
     Opened on the run making the call, like the `workspace {operation}` span of the call that needed the
     environment, which it nests under. A backend wraps all of its startup in it (building its client, creating or
     reconnecting, making `working_dir`), so its duration is the whole startup cost and the rest of the call's
-    span is the operation itself. Outside a run, such as on `result.workspace` after it, it records nothing.
+    span is the operation itself. Outside a run, such as on `result.workspace` after it, it records nothing; under Temporal, a call on
+    `result.workspace` runs in an activity on the saved run context, so it is recorded there.
     The id is read from `backend.ref` at the end, so the block should end once the backend has recorded its ref.
     """
     run = get_current_run_context()

@@ -553,11 +553,12 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         # Every operation acquires the Sprite first, so this one check covers them all.
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
-            if self._sandbox is not None and not (fetched and self._unfetched):
+            if (sandbox := self._sandbox) is not None and not (fetched and self._unfetched):
                 if self._working_dir_pending:
                     # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
-                    await self._make_working_dir(self._sandbox)
-                return self._sandbox
+                    # Returns the handle it checked: a cancelled operation's cleanup may clear `_sandbox` meanwhile.
+                    await self._make_working_dir(sandbox)
+                return sandbox
             ref = self._ref
             if not fetched and not self._working_dir_pending and ref is not None and ref.id == self._attached_name:
                 # This backend already attached to the Sprite: a client opened for this operation builds its handle

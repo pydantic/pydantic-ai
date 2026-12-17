@@ -660,13 +660,14 @@ The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`
 WITH startup AS (
   SELECT trace_id, parent_span_id, sum(duration) AS seconds
   FROM records
-  WHERE span_name IN ('workspace create', 'workspace attach')
+  WHERE kind = 'span' AND span_name IN ('workspace create', 'workspace attach')
   GROUP BY trace_id, parent_span_id
 )
 SELECT call.span_name, approx_percentile_cont(call.duration, 0.95) AS p95_seconds
 FROM records AS call
 LEFT JOIN startup ON startup.trace_id = call.trace_id AND startup.parent_span_id = call.span_id
-WHERE call.span_name LIKE 'workspace %'
+WHERE call.kind = 'span'
+  AND call.span_name LIKE 'workspace %'
   AND call.span_name NOT IN ('workspace create', 'workspace attach')
   AND startup.seconds IS NULL
 GROUP BY call.span_name
@@ -674,7 +675,7 @@ GROUP BY call.span_name
 
 To keep those calls instead and only take startup out of them, drop `AND startup.seconds IS NULL` and use `call.duration - coalesce(startup.seconds, 0)`. A call that started while another call was already starting the sandbox waits for it without a startup span of its own, so its duration still includes that wait.
 
-Some startup work isn't in the span. The Kubernetes and Bedrock AgentCore sandboxes make `working_dir` in the first command they run, so that time is in the call's span. Waking a cold Sprite on its first command, and E2B's keep-alive, are too. When something other than a workspace call needs the sandbox first, the startup span sits under whatever span is current then. The [`Shell`](harness/shell.md) and [`FileSystem`](harness/filesystem.md) capabilities name the working directory in their instructions, so the sandbox usually starts under the agent run span, before the first model request, and the calls after it carry no startup at all. A tool calling the backend's own `get_sandbox()` starts it under that tool's span. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there, with no call span above it; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` under its first call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
+Some startup work isn't in the span. The Kubernetes and Bedrock AgentCore sandboxes make `working_dir` in the first command they run, so that time is in the call's span. Waking a cold Sprite on its first command, E2B's keep-alive, Modal opening its connection for commands, and the desktop setup of a Docker container with `desktop=True` are too. When something other than a workspace call needs the sandbox first, the startup span sits under whatever span is current then. The [`Shell`](harness/shell.md) and [`FileSystem`](harness/filesystem.md) capabilities name the working directory in their instructions, so the sandbox usually starts under the agent run span, before the first model request, and the calls after it carry no startup at all. A tool calling the backend's own `get_sandbox()` starts it under that tool's span. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there, with no call span above it; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` under its first call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
 
 ### Adding Custom Metadata
 
