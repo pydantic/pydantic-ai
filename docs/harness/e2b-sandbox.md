@@ -310,7 +310,7 @@ Add `TemporalDurability()` next to `E2BSandbox()` and install the `temporal` ext
 
 ## Telemetry
 
-`E2BSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`E2BSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the [workspace span](../logfire.md#workspace-spans) of the call that needed it, with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
 
 ## Further reading
 

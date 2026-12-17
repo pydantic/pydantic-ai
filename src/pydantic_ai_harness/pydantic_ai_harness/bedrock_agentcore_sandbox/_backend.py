@@ -65,6 +65,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     run_to_completion,
     running_on_asyncio,
     stop_shielded,
@@ -506,7 +507,9 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                     self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
                     logger.info('Started AgentCore Code Interpreter session %s', session_id)
 
-                await _complete(start)
+                # A ref names a session that is already running, so there is nothing to attach to.
+                with lifecycle_span(self, PROVIDER, attach=False):
+                    await _complete(start)
             assert self._session_id is not None
             return clients, self._session_id
 

@@ -76,6 +76,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -641,15 +642,19 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             if self._client is None:
                 self._client = _new_client()
             client = self._client
-            if (ref := self._ref) is None:
-                # Creation finishes even if the caller is cancelled, so a billed machine is never left unrecorded.
-                ref = await run_to_completion(lambda: self._create(client))
             if not self._ready:
-                machine_id = await self._wait_until_ready(client, ref.id)
-                if machine_id != ref.id:
-                    # A ref may name the machine; names can be reused once it is deleted, ids cannot.
-                    self._ref = ref = WorkspaceRef(provider='boxd', id=machine_id)
-                self._ready = True
+                with lifecycle_span(self, 'boxd', attach=self._ref is not None):
+                    if (ref := self._ref) is None:
+                        # Creation finishes even if the caller is cancelled, so a billed machine is never left unrecorded.
+                        ref = await run_to_completion(lambda: self._create(client))
+                    machine_id = await self._wait_until_ready(client, ref.id)
+                    if machine_id != ref.id:
+                        # A ref may name the machine; names can be reused once it is deleted, ids cannot.
+                        self._ref = ref = WorkspaceRef(provider='boxd', id=machine_id)
+                    self._ready = True
+            else:
+                ref = self._ref
+                assert ref is not None
             if self._working_dir_pending:
                 # A caller cancelled during creation stops here; the next operation makes the directory.
                 await anyio.lowlevel.checkpoint_if_cancelled()

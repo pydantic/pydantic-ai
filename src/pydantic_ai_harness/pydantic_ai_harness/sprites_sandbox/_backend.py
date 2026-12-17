@@ -93,6 +93,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_env_types,
     check_provider,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -619,31 +620,32 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
 
     async def _acquire(self, client: AsyncSpritesClient, ref: WorkspaceRef | None) -> AsyncSprite:
         """Attach to the Sprite `ref` names, or create one, within `_ACQUIRE_TIMEOUT`, and record it."""
-        with anyio.move_on_after(_ACQUIRE_TIMEOUT):
+        with lifecycle_span(self, 'sprites', attach=self._pending_name is None):
+            with anyio.move_on_after(_ACQUIRE_TIMEOUT):
+                if (name := self._pending_name) is not None:
+                    sandbox = await self._create(client, name)
+                else:
+                    assert ref is not None
+                    sandbox = await client.get_sprite(ref.id)
+                # Recorded as soon as the SDK returns, so a cancelled caller still leaves it named.
+                self._sandbox = sandbox
+                self._ref = WorkspaceRef(provider='sprites', id=sandbox.name)
+                self._pending_name = None
+                self._attached_name = sandbox.name
+                self._unfetched = False
+                _lookups.record(_LookupCache.key(client, sandbox.name))
+                return sandbox
+            # Only our own bound lands here; an SDK `TimeoutError` propagates as raised. A stalled
+            # control plane is a transport failure, which propagates for a retry;
+            # `WorkspaceTimeoutError` is reserved for command deadlines.
             if (name := self._pending_name) is not None:
-                sandbox = await self._create(client, name)
-            else:
-                assert ref is not None
-                sandbox = await client.get_sprite(ref.id)
-            # Recorded as soon as the SDK returns, so a cancelled caller still leaves it named.
-            self._sandbox = sandbox
-            self._ref = WorkspaceRef(provider='sprites', id=sandbox.name)
-            self._pending_name = None
-            self._attached_name = sandbox.name
-            self._unfetched = False
-            _lookups.record(_LookupCache.key(client, sandbox.name))
-            return sandbox
-        # Only our own bound lands here; an SDK `TimeoutError` propagates as raised. A stalled
-        # control plane is a transport failure, which propagates for a retry;
-        # `WorkspaceTimeoutError` is reserved for command deadlines.
-        if (name := self._pending_name) is not None:
-            # A timed-out create may have committed: report its name, so cleanup can find it.
-            self._ref = WorkspaceRef(provider='sprites', id=name)
-        action = 'connection' if name is None else 'creation'
-        raise TimeoutError(
-            f'Sprite {action} did not complete within {_ACQUIRE_TIMEOUT:g}s; '
-            'the Sprites control plane may be unreachable.'
-        )
+                # A timed-out create may have committed: report its name, so cleanup can find it.
+                self._ref = WorkspaceRef(provider='sprites', id=name)
+            action = 'connection' if name is None else 'creation'
+            raise TimeoutError(
+                f'Sprite {action} did not complete within {_ACQUIRE_TIMEOUT:g}s; '
+                'the Sprites control plane may be unreachable.'
+            )
 
     async def _create(self, client: AsyncSpritesClient, name: str) -> AsyncSprite:
         try:

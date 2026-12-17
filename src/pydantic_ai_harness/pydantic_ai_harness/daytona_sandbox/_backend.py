@@ -41,6 +41,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     new_create_name,
     require_asyncio,
     run_to_completion,
@@ -574,9 +575,10 @@ class DaytonaSandboxBackend(
             self._client = await _new_client()
         client = self._client
         if self._ref is not None:
-            sandbox = await self._attach(client, self._ref.id)
-            self._record(sandbox)
-            return sandbox
+            with lifecycle_span(self, 'daytona', attach=True):
+                sandbox = await self._attach(client, self._ref.id)
+                self._record(sandbox)
+                return sandbox
 
         async def create() -> AsyncSandbox:
             created = await self._create(client)
@@ -586,8 +588,9 @@ class DaytonaSandboxBackend(
             logger.info('Created Daytona sandbox %s', created.id)
             return created
 
-        # Creation finishes even if the caller is cancelled, so a billed sandbox is never left unrecorded.
-        return await run_to_completion(create)
+        with lifecycle_span(self, 'daytona', attach=False):
+            # Creation finishes even if the caller is cancelled, so a billed sandbox is never left unrecorded.
+            return await run_to_completion(create)
 
     def _record(self, sandbox: AsyncSandbox) -> None:
         self._sandbox = sandbox

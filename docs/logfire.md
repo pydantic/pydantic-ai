@@ -616,6 +616,8 @@ The span goes on the run that made the call, even when several runs share one wo
 
 An exception sets `error.type` and an error status. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
 
+The [harness](harness/index.md) sandboxes also record the slow step before a workspace's first call: `workspace create` when the backend creates its sandbox, container or VM, and `workspace attach` when it reconnects to, or starts, the one a `ref` names. The span sits under the workspace span of the call that needed it, carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and records a failure the same way. Destroying a sandbox isn't traced: the capability's `destroy(ref)` runs after the run, so there is no run to put the span on. Under [Temporal](harness/temporal.md), each activity that rebuilds the backend from its `ref` records its own `workspace attach`.
+
 ### Adding Custom Metadata
 
 Use the agent's `metadata` parameter to attach additional data to the agent's span.
