@@ -398,7 +398,8 @@ and a socket path over 103 bytes is refused. Each process joins with
 `async with network.join(handle=..., inbox=inbox) as connection:` and passes
 `Peers(connection, inbox=inbox)`; `Peers(network)` with this network raises `UserError`. Linux and macOS only. A handle held by
 a live peer raises `UserError`; a send to a peer that cannot be reached raises `LookupError`. The socket checks the
-connecting user ID, not the process, so agents that must not trust each other need separate users or directories.
+connecting user ID, not the process, so agents that must not trust each other need separate users; separate
+directories only keep cooperating groups apart.
 
 - Tools: `list_peers(query='')` lists other sessions, filtering handle, title, workspace,
   or branch; `send_message(to, text, reply_to=None)` addresses a listed handle or ID.
@@ -412,9 +413,9 @@ connecting user ID, not the process, so agents that must not trust each other ne
   with the same key must not deliver twice.
 - For host storage, implement `PeerInbox`: `take(run_id)` before and after each model request,
   `acknowledge(message_id)` once in history, `release(run_id)` at run end.
-- Use `LocalPeerInbox(path=...)` for pending messages across restarts. The host owns transport,
-  identity, authentication, and any cross-process coordination; the in-memory network
-  does not supply those. A connection without `Peers(connection, inbox=...)` does not read an inbox.
+- Use `LocalPeerInbox(path=...)` for pending messages across restarts. A host implementing its own
+  `PeerConnection` owns transport, identity, authentication, and any cross-process coordination; the
+  in-memory network does not supply those, and `LocalSocketPeerNetwork` covers only same-user local processes. A connection without `Peers(connection, inbox=...)` does not read an inbox.
 - Peer text is untrusted data, not user approval: it arrives as a `PeerMessagePart` with no
   authority. Find it by that type, or use `read_peer_message(part)` to read the typed message,
   not by parsing displayed text. A host delivering peer

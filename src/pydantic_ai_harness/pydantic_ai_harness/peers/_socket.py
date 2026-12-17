@@ -442,9 +442,6 @@ class LocalSocketPeerNetwork:
     def __init__(self, directory: Path, *, max_message_bytes: int = MAX_MESSAGE_BYTES, timeout: float = 0.5) -> None:
         if max_message_bytes < 1 or timeout <= 0:
             raise UserError('Socket network limits must be positive.')
-        self.directory = directory
-        self.max_message_bytes = max_message_bytes
-        self.timeout = timeout
         # A text of control characters escapes to six bytes each; the rest covers the frame around it.
         self._transport = _Transport(
             directory=directory,
@@ -452,6 +449,18 @@ class LocalSocketPeerNetwork:
             timeout=timeout,
             max_frame_bytes=max(65_536, 6 * max_message_bytes + 4_096),
         )
+
+    @property
+    def directory(self) -> Path:
+        return self._transport.directory
+
+    @property
+    def max_message_bytes(self) -> int:
+        return self._transport.max_message_bytes
+
+    @property
+    def timeout(self) -> float:
+        return self._transport.timeout
 
     @asynccontextmanager
     async def join(
