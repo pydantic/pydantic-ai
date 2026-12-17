@@ -29,6 +29,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai._context_size import context_tokens
+from pydantic_ai._workspace_outside_run import select_workspace_outside_run
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -62,6 +63,7 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
@@ -94,6 +96,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
+from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -516,7 +519,7 @@ def shell_line_workspace(
     a leaf loaded only on request (`defer_loading`) does not count, and plain wrappers are looked through,
     so a `!` line runs in the sandbox a
     `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
-    not asked; `unreachable_workspace` says whether its `!` lines are refused.
+    not asked; `unreachable_workspace` says whether its `!` lines run in the agent's workspace instead.
     """
     for supplier in _conversation_workspaces(plugins):
         if supplier.supplies(messages):
@@ -537,13 +540,14 @@ async def attach_conversation_workspace(
 def unreachable_workspace(
     plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
 ) -> AbstractCapability[DepsT] | None:
-    """The capability supplying a run's workspace over `messages` that a `!command` line cannot run in, if any.
+    """The capability supplying a run's workspace over `messages` that Pax can't open for a `!command` line, if any.
 
     That's the first supplier, in order: a group subclass that supplies the workspace itself, or a leaf loaded up
     front, unless it's on this machine (a `LocalWorkspace`, or the `WorkingDirWorkspace` that `working_dir=` on a
     harness capability adds) or a `ConversationWorkspace`, which says where its lines
-    run (`shell_line_workspace`): an agent's `SSHWorkspace` or sandbox, say. A capability function's workspace is
-    known only once the run starts, so it is passed over: a supplier after it still refuses the line.
+    run (`shell_line_workspace`): an agent's `SSHWorkspace` or sandbox, say. Its lines run where
+    `Session.agent_shell_line_workspace` finds the agent's workspace. A capability function's workspace is known only
+    once it's called, so it is passed over here, and a supplier after it counts.
     """
     kept = {
         id(leaf) for leaf in registered_capabilities(plugins)
@@ -1526,6 +1530,8 @@ class Session(Generic[DepsT, OutputT]):
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
+        self.typed_prompt: str | Sequence[UserContent] | None = None
+        """What the user typed for the running prompt and steered it with, nothing Pax added; `None` outside one."""
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
         """Told the conversation so far, history included, after each model response of a streamed run."""
@@ -2032,6 +2038,8 @@ class Session(Generic[DepsT, OutputT]):
             messages, warning, pending = await self._restore_messages(
                 saved.summary, saved.messages, forking=forking, unattended=unattended, fork=fork
             )
+            # Converted as it loads, not in the store: what an older Pax saved of an import's harness context.
+            messages = with_imported_parts(messages)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
@@ -2435,6 +2443,8 @@ class Session(Generic[DepsT, OutputT]):
         # A blank text beside images is left out: some providers reject an empty text block.
         content: Sequence[UserContent] = [*([text] if text or not images else []), *images]
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
+        typed = self.typed_prompt
+        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
         if self._run_context is None:
             self._pending_steering.append(request)
         else:
@@ -2520,6 +2530,46 @@ class Session(Generic[DepsT, OutputT]):
     def configured_capabilities(self) -> list[AgentCapability[DepsT]]:
         """The agent's own capabilities and the ones a caller passed as `plugins`: what a run's workspace comes from."""
         return [*(agent_capabilities(self.agent) or ()), *self.plugins]
+
+    async def agent_shell_line_workspace(
+        self, run_level: Sequence[AgentCapability[DepsT]], supplier: AbstractCapability[DepsT]
+    ) -> ShellLineWorkspace:
+        """The workspace `supplier`, which Pax can't open itself, gives the agent's next run, for a `!` line.
+
+        It's chosen as that run would choose it, from the history, the agent's capabilities and `run_level`, calling
+        capability functions but none of a run's hooks, on the session's model. Raises `UserError` when there's
+        none, such as for an agent that chooses its workspace in its own runs, or when it doesn't exist yet: a line
+        must not create an environment that no run records, such as a sandbox before the first prompt.
+        """
+        models = await self._models()
+        # A name Pax leaves to core, as a run's `SessionModels` does, is inferred from the name itself.
+        model = (await self._session_model(models[0]) or models[0]) if models else None
+        with self.shell_line_scope():
+            workspace = await select_workspace_outside_run(
+                self.agent,
+                deps=self.deps,
+                message_history=self.messages,
+                capabilities=run_level,
+                model=model,
+                # As its runs pass it, so a fork or a fresh conversation picks the workspace its next run will.
+                conversation_id=self.summary.id,
+                # A configured capability supplies the workspace here, so Pax adds no `LocalWorkspace` of its own.
+                workspace=self._run_workspace(self.messages, added_local=False),
+            )
+        if workspace is None:
+            raise UserError(
+                f"This conversation's commands run in {type(supplier).__name__}, which `!` lines cannot reach. "
+                'Nothing ran.'
+            )
+        # Named after the backend chosen, which follows the history's ref, not necessarily `supplier`: its first
+        # public class, so `SSHWorkspaceBackend` reads as the `SSHWorkspace` you registered.
+        backend = workspace_layers(workspace)[-1]
+        name = next(cls for cls in backend.__mro__ if not cls.__name__.startswith('_')).__name__.removesuffix('Backend')
+        if workspace.ref is None:
+            raise UserError(
+                f"This conversation's commands run in {name}, which your first prompt sets up. Nothing ran."
+            )
+        return ShellLineWorkspace(workspace=workspace, name=name)
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
@@ -2645,15 +2695,7 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         before_workspace = len(capabilities)
-        workspace: Literal['new'] | None = None
-        roots: set[str] | None = None
-        if await self._add_local_workspace(capabilities):
-            roots = {self.workspace}
-        elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
-            roots = local_workspace_roots(self.configured_capabilities)
-        if roots is not None and _stale_local_workspace(previous, roots):
-            # A conversation resumed from another directory: work in this session's.
-            workspace = 'new'
+        workspace = self._run_workspace(previous, added_local=await self._add_local_workspace(capabilities))
         # Beside a sole group, an append makes core flatten it (#16708): such a session takes no peer messages.
         self.reads_peer_input = not _would_flatten_group(capabilities)
         if not self.reads_peer_input and (unread := len(self.peer_input.pending)):
@@ -2668,6 +2710,19 @@ class Session(Generic[DepsT, OutputT]):
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
+
+    def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
+        """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
+
+        `added_local` is whether Pax added its own `LocalWorkspace` to the run, rooted at this session's folder.
+        """
+        roots: set[str] | None = None
+        if added_local:
+            roots = {self.workspace}
+        elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
+            roots = local_workspace_roots(self.configured_capabilities)
+        # A conversation resumed from another directory: work in this session's.
+        return 'new' if roots is not None and _stale_local_workspace(previous, roots) else None
 
     async def _save_running_turn(
         self, *, run_id: str, text: str | None, previous: Sequence[ModelMessage], submitted: Sequence[ModelMessage]
@@ -2728,6 +2783,7 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AgentRunResult[OutputT]:
         # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
         # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
+        self.typed_prompt = [*([text] if text else []), *images] if images else text
         self._running = self._in_turn = True
         try:
             if model is not None:
@@ -2760,6 +2816,7 @@ class Session(Generic[DepsT, OutputT]):
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
+            self.typed_prompt = None
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
