@@ -914,6 +914,8 @@ print(result.output)
 #> True
 ```
 
+`gemini-decision-2` is the newest Gemini decision model; `gemini-decision-1` remains supported. Decision 2 differs from Decision 1 in two ways that reach the answers you read: its `noul` probabilities span the full `0` to `1` range rather than Decision 1's clamped `0.01..0.99`, and a `score` answer's `confidence` is spread-aware — it falls when the distribution is spread across levels — rather than the likeliest level's probability. The response shape is otherwise the same, and the reported confidence and probabilities are the API's as sent.
+
 It runs on the Gemini API, reads the same `GOOGLE_API_KEY`, and takes the same [`GoogleProvider`](#api-key-gemini-api) as `GoogleModel`, including a [custom HTTP client](#custom-http-client) and [retry options](#http-retries):
 
 ```python {gateway_toggle="skip"}

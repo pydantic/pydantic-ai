@@ -1,6 +1,6 @@
 """Tests for `GoogleDecisionsModel`, the Gemini API's decisions endpoint as a decision model.
 
-The recorded tests run against `gemini-decision-1`. The mocked ones cover what no real response produces, with bodies
+The recorded tests run against `gemini-decision-1` and `gemini-decision-2`. The mocked ones cover what no real response produces, with bodies
 shaped like the live ones: answers keyed by the question IDs the request used, unrounded float64 probabilities, and
 usage in `total_input_tokens`.
 """
@@ -51,6 +51,7 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='google-genai not installed')
 
 MODEL_NAME = 'gemini-decision-1'
+MODEL_2_NAME = 'gemini-decision-2'
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
 Answer = dict[str, JsonValue]
@@ -580,20 +581,89 @@ async def test_question_limit():
     assert endpoint.requests == []
 
 
-def test_infer_model(env: TestEnv):
+@pytest.mark.parametrize('model_name', [MODEL_NAME, MODEL_2_NAME])
+def test_infer_model(env: TestEnv, model_name: str):
     env.set('GOOGLE_API_KEY', 'test-key')
 
-    model = infer_model(f'google-decisions:{MODEL_NAME}')
+    model = infer_model(f'google-decisions:{model_name}')
 
     assert isinstance(model, GoogleDecisionsModel)
     assert (model.model_id, model.system, model.base_url) == (
-        f'google-decisions:{MODEL_NAME}',
+        f'google-decisions:{model_name}',
         'google-decisions',
         'https://generativelanguage.googleapis.com/',
     )
-    profile = infer_model_profile(f'google-decisions:{MODEL_NAME}')
+    profile = infer_model_profile(f'google-decisions:{model_name}')
     assert (profile.get('supports_text_output'), profile.get('default_structured_output_mode')) == (False, 'tool')
     assert model.profile.get('supports_image_input') is True
+
+
+@pytest.mark.vcr
+async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key: str):
+    """`gemini-decision-2` answers the same three question kinds in the same shape as `gemini-decision-1`.
+
+    Its `noul` probabilities are not clamped to `0.01..0.99`, and a `score` answer's `confidence` is
+    spread-aware rather than the likeliest level's probability, so no snapshot here assumes either.
+    """
+    model = GoogleDecisionsModel(MODEL_2_NAME, provider=GoogleProvider(api_key=gemini_api_key))
+    agent = Agent(model, output_type=Ticket)
+
+    result = await agent.run('The blender arrived with a cracked jar. I want my money back today.')
+
+    assert result.output == snapshot(Ticket(refund=True, area='product defect', urgency=1))
+    assert (result.response.provider_name, result.response.model_name) == ('google-decisions', MODEL_2_NAME)
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['probabilities'] == snapshot(
+        {
+            'area': {'billing': 0.2354790401006013, 'product defect': 0.7645209598993988},
+            'urgency': {'0': 0.08800985963503222, '1': 0.6394734720678669, '2': 0.272516668297101},
+        }
+    )
+
+
+def mock_model_2(handler: Handler) -> GoogleDecisionsModel:
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    return GoogleDecisionsModel(MODEL_2_NAME, provider=GoogleProvider(api_key='test-key', http_client=http_client))
+
+
+@pytest.mark.parametrize('noul,expected', [(0.0, False), (1.0, True)])
+async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: float, expected: bool):
+    """A `noul` of exactly `0.0` or `1.0` is a valid answer: Decision 2 is not clamped to `0.01..0.99`."""
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return decisions_response({'q0': {'type': 'noul', 'noul': noul, 'confidence': max(noul, 1 - noul)}})
+
+    agent = Agent(mock_model_2(respond), output_type=bool, instructions='Is this true?')
+
+    result = await agent.run('Water is wet.')
+
+    assert result.output is expected
+
+
+async def test_decision_2_score_confidence_is_not_the_top_probability(allow_model_requests: None):
+    """A spread-aware `score` confidence below the likeliest level's probability is accepted and reported as sent."""
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return decisions_response(
+            {
+                'q0': {
+                    'type': 'score',
+                    'score': 1.5910881703098938,
+                    'confidence': 0.4872359947163558,
+                    'probabilities': {'0': 0.03589785461416161, '1': 0.3371161204617833, '2': 0.6269860249240552},
+                    'legend': {'0': 'low', '1': 'medium', '2': 'high'},
+                }
+            }
+        )
+
+    agent = Agent(mock_model_2(respond), output_type=Urgency, instructions='How urgent is it?')
+
+    result = await agent.run('Charged twice, want it fixed today.')
+
+    assert result.output == 2
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['confidence'] == {'response': 0.4872359947163558}
+    assert result.response.provider_details['scores'] == {'response': 1.5910881703098938}
 
 
 @pytest.mark.parametrize('provider', ['google', 'google-decisions'])
