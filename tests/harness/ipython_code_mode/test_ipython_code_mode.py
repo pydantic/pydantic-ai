@@ -202,7 +202,7 @@ class TestIPythonCodeMode:
         Not a VCR test: `capability_id` is in-process run state, which a recorded provider exchange doesn't carry. The
         model never calls `run_code`, so no kernel starts.
         """
-        seen: dict[str, Any] = {}
+        seen: dict[str, str | None] = {}
 
         @dataclass
         class Outer(WrapperToolset[None]):
