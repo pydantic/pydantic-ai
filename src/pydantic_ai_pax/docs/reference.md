@@ -5684,9 +5684,10 @@ pool or group, with fallback through its members, sending that model's own saved
 `model_settings=` merges over those for that turn (over the session's settings on a plain
 turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
 `result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
-including interrupted responses and tool results. Failed turns retain them the same way, so the
-next prompt does not re-run tools that already finished; a turn that fails before it starts leaves
-the previous history intact.
+including interrupted responses and tool results. A failed turn is retained the same way once the
+model has answered, so the next prompt does not re-run tools that already finished; one that
+fails before that leaves the previous history intact. Drop a retained turn that keeps failing with
+`session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 

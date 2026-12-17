@@ -3672,7 +3672,7 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
 ) -> None:
     """The lowest trust is saved beside the history when a run starts, so a rewind and a restart can't raise it.
 
-    A run that fails before the model responds records no model output in the history, but its trust is saved all the same,
+    A run that fails before the model responds records nothing in the history, but its trust is saved all the same,
     as is the trust a `!` line held the sandbox to before the folder was trusted.
     """
     database = tmp_path / 'settings.db'
@@ -3692,8 +3692,7 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     else:
         with pytest.raises(RuntimeError, match='failed'):
             await session.prompt('go')
-        responses = [m for m in session.messages[started:] if isinstance(m, ModelResponse)]
-        assert [(m.parts, m.state) for m in responses] == [([], 'interrupted')]
+        assert not any(isinstance(m, ModelResponse) for m in session.messages[started:])
 
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
 

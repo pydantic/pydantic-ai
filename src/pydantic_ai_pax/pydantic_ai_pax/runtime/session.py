@@ -2903,9 +2903,12 @@ class Session(Generic[DepsT, OutputT]):
                     self._accepting_steering = False
                     self._report_setup_errors(exc)
                     await self._checkpoint.clear()
-                    # Keep what the failed turn did, store or not, so a retry never re-runs its finished tools. A
-                    # stored session already holds the submitted prompt; without a store there may be nothing yet.
-                    if messages or self.conversations is not None:
+                    # A stored session keeps every failed turn. Without a store, keep one only once the model answered
+                    # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
+                    # not resent with the next prompt.
+                    if self.conversations is not None or any(
+                        isinstance(message, ModelResponse) and message.parts for message in messages[len(previous) :]
+                    ):
                         self._messages = messages or self._messages
                         self._mark_interrupted()
                     if self.conversations is not None:
