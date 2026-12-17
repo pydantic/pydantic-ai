@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import os
 import socket
+import stat
 import struct
 import sys
 from collections.abc import Callable
@@ -666,3 +667,24 @@ async def test_a_reused_pid_removes_the_refused_socket_with_its_record(private_r
         record_path = await save_record(private_runtime, LiveRecord(pid=pid, instance='dead', socket=str(path)))
         assert await listing(directory=private_runtime) == []
         assert not record_path.exists() and not path.exists()
+
+
+async def test_a_failed_lstat_after_bind_leaves_no_socket(
+    private_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: local Unix socket lifecycle, with no model request."""
+    folder = await socket_folder(private_runtime)
+    lstat = Path.lstat
+
+    def fails_on_a_socket(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if stat.S_ISSOCK(info.st_mode):
+            raise OSError('lstat failed')
+        return info
+
+    monkeypatch.setattr(live_registry.Path, 'lstat', fails_on_a_socket)
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    with pytest.raises(OSError, match='lstat failed'):
+        async with registry.serving(subscribe):
+            pass
+    assert not [path for path in folder.iterdir() if path.name.startswith(f'{registry.pid}.')]

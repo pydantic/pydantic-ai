@@ -58,13 +58,14 @@ from typing_extensions import TypedDict
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
-from ..._instrumentation import current_model_request_span, get_instructions
+from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
     is_str_dict as _is_str_dict,
+    is_str_mapping as _is_str_mapping,
     now_utc as _now_utc,
     number_to_datetime,
 )
@@ -1151,13 +1152,22 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
 
         extra_headers, timeout = self._build_request_options(settings)
+        # The SDK types `count`'s `input` and `tools` as narrower unions than `create`'s (no media user message,
+        # no `clock` tool), but the endpoint accepts the `clock` tool of a persistent reasoning request, which
+        # `tests/models/test_openai_persistent.py::test_persistent_reasoning_count_tokens` pins. Sending both in the
+        # body keeps the request identical to what `create` sends; the user's `extra_body` still wins.
+        body: dict[str, object] = {'input': request_params.input}
+        if not isinstance(request_params.tools, Omit):
+            body['tools'] = request_params.tools
+        if (user_body := settings.get('extra_body')) is not None:
+            if not _is_str_mapping(user_body):
+                raise UserError('Responses `count_tokens` `extra_body` must have string keys.')
+            body = {**body, **user_body}
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             response = await with_max_retries(self.client, settings).responses.input_tokens.count(
                 model=request_params.model,
-                input=request_params.input,
                 instructions=request_params.instructions,
                 parallel_tool_calls=request_params.parallel_tool_calls,
-                tools=request_params.tools,
                 tool_choice=request_params.tool_choice,
                 previous_response_id=request_params.previous_response_id,
                 conversation=request_params.conversation,
@@ -1165,7 +1175,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text=request_params.text,
                 truncation=request_params.truncation,
                 extra_headers=extra_headers,
-                extra_body=settings.get('extra_body'),
+                extra_body=body,
                 timeout=timeout,
             )
 
@@ -3082,7 +3092,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             else:
                 assert_never(message)
         move_leading_cache_breakpoints(context.openai_messages, text_type='input_text')
-        instructions = get_instructions(messages, model_request_parameters) or OMIT
+        # From `_get_instruction_parts`, not `get_instructions`, so the framing announcement opens the field.
+        instructions = (
+            InstructionPart.join(self._get_instruction_parts(messages, model_request_parameters) or []) or OMIT
+        )
         return instructions, context.openai_messages
 
     async def _map_model_request(self, message: ModelRequest, context: _ResponsesMapMessagesContext) -> None:
