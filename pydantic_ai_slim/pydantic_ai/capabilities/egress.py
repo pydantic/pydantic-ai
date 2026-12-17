@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic_ai._egress import coerce_egress_proxy
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.network import EgressProxy, Network
 
 from .abstract import AbstractCapability
@@ -45,7 +46,7 @@ class Egress(AbstractCapability[AgentDepsT]):
     """The proxy every covered request goes through."""
 
     id: str | None = 'egress'
-    """Capability identifier. A later `Egress` with the same `id` replaces an earlier one whole."""
+    """Capability identifier. Two `Egress` on one run must name the same proxy."""
 
     def __init__(self, proxy: EgressProxy | str, *, id: str | None = 'egress') -> None:
         self.proxy = coerce_egress_proxy(proxy)
@@ -65,9 +66,22 @@ class Egress(AbstractCapability[AgentDepsT]):
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
-        # One egress route per run: the later configuration replaces the earlier one whole, so a header or a
-        # credential stated only on the replaced one never carries over.
-        return capabilities[-1]
+        # One egress route per run: the same proxy stated twice is one route, and two different ones are refused
+        # rather than letting either replace the other.
+        last = capabilities[-1]
+        assert isinstance(last, Egress)  # `combine` is handed instances of its own class only
+        for capability in capabilities[:-1]:
+            assert isinstance(capability, Egress)
+            _check_same_proxy(capability.proxy, last.proxy)
+        return last
 
     def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        if network.proxy is not None:
+            _check_same_proxy(self.proxy, network.proxy)
         return replace(network, proxy=self.proxy)
+
+
+def _check_same_proxy(proxy: EgressProxy, other: EgressProxy) -> None:
+    if proxy != other:
+        # The message names neither proxy: a proxy URL or header can carry a credential.
+        raise UserError('Two `Egress` capabilities on one run name different proxies. Give the run one proxy.')

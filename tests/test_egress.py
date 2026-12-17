@@ -21,7 +21,6 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
-from typing import Any
 from urllib.parse import urlsplit
 
 import certifi
@@ -562,12 +561,21 @@ def retry_messages(messages: list[ModelMessage]) -> list[str]:
 
 
 class TestEgressCapability:
-    def test_a_later_egress_replaces_an_earlier_one_whole(self) -> None:
-        first = Egress(EgressProxy('http://127.0.0.1:4750', headers={'X-First': '1'}))
-        second = Egress('http://127.0.0.1:4751')
-        merged = Egress.combine([first, second])
+    def test_the_same_proxy_stated_twice_is_one_route(self) -> None:
+        merged = Egress.combine([Egress('http://127.0.0.1:4750'), Egress(EgressProxy('http://127.0.0.1:4750'))])
         assert isinstance(merged, Egress)
-        assert merged.proxy == EgressProxy('http://127.0.0.1:4751')
+        assert merged.proxy == EgressProxy('http://127.0.0.1:4750')
+
+    async def test_two_different_proxies_on_one_run_are_refused_without_naming_either(self) -> None:
+        """Whether the two share an `id` (combined) or not (each configures the run's network), neither replaces the other."""
+        first = Egress(EgressProxy('http://user:secret@127.0.0.1:4750', headers={'X-First': '1'}))
+        with pytest.raises(UserError) as same_id:
+            Egress.combine([first, Egress('http://127.0.0.1:4751')])
+        with pytest.raises(UserError) as two_ids:
+            await Agent(TestModel(), capabilities=[first, Egress('http://127.0.0.1:4751', id='second')]).run('go')
+
+        message = 'Two `Egress` capabilities on one run name different proxies. Give the run one proxy.'
+        assert (str(same_id.value), str(two_ids.value)) == (message, message)
 
     @pytest.mark.parametrize('wrap', ['plain', 'wrapper', 'combined'])
     async def test_every_tool_sees_the_network_egress_derived(self, wrap: str) -> None:
@@ -778,9 +786,9 @@ class TestDurableEgress:
         durable_container_noun='workflow',
     )
 
-    async def serialized(self, agent: Agent[None, str]) -> dict[str, Any]:
+    async def serialized(self, agent: Agent[None, str]) -> dict[str, object]:
         """Serialize the context a tool of a real run under `agent` holds."""
-        captured: list[dict[str, Any]] = []
+        captured: list[dict[str, object]] = []
 
         async def capture(ctx: RunContext[None]) -> str:
             captured.append(DurableRunContext.serialize_run_context(ctx))

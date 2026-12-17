@@ -314,6 +314,8 @@ dev = [
     # Validates walked schemas, `TestModel` arguments, and the agent spec and dataset instances
     # `tests/spec_conformance.py` builds against their schemas.
     "jsonschema>=4.25.1",
+    # Runs the `socks5://` and `socks5h://` egress proxy tests; 1.0.0 is its first stable release.
+    "socksio>=1.0.0",
 ]
 # `strict-no-cover` is only invoked by the final coverage audit, which runs on a GitHub-hosted
 # runner. Keeping it out of `dev` means the test matrix -- twenty cells of which run on Ubicloud --
