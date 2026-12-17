@@ -2990,7 +2990,7 @@ model made (the `run_code` cell, in code mode, when the command is written in it
 never tool results. In an interactive session, Pax runs commands the reviewer clears and asks you about the
 rest, including when a decision no longer applies. For commands that would go to review, Pax asks you directly
 if the same tool retries one you denied in this conversation during this session, even after compaction. A
-matching approval remembered for this session still takes precedence. In Code Mode, Pax asks you if it can't
+matching approval remembered for this session still takes precedence. In code mode, Pax asks you if it can't
 find the command text in the cell, either literally or with string escapes. When the reviewer checks a command
 before the model finishes writing a cell, it sees the code written so far.
 A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
