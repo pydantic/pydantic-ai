@@ -18,7 +18,7 @@ from pathlib import Path
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HistoryProcessor, ModelFallback, ProcessHistory
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -49,7 +49,6 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from ..append_only import OneCallPerResponse, drain_events
-from ..manifests import Exempt
 from .capability_runs import RouteRun, build_lowered
 from .compaction._compact import compacted
 from .test_history_transformations import NativeRun, Transform, Transformation
@@ -113,15 +112,19 @@ async def _model_fallback_capability_switch(native: RouteRun, directory: Path) -
     the capability retries the step on the backup, re-running `prepare_model_request` for it.
     """
     assert isinstance(native, NativeRun)
-    primary, backup = _failing_primary(native)
+    primary, scripted = _failing_primary(native)
+    # Named as the `ModelFallback` case's own fallback, which that case leaves available on the first request while
+    # every other model is unavailable, so the switch has a backup to move to in that case too.
+    assert scripted.function is not None and scripted.stream_function is not None
+    backup = FunctionModel(scripted.function, stream_function=scripted.stream_function, model_name=_CASE_FALLBACK)
     capabilities, observer = await build_lowered(native.calls, directory)
     agent = Agent(primary, deps_type=type(None), capabilities=[*capabilities, observer, ModelFallback[None](backup)])
-    try:
-        result = await agent.run('go', event_stream_handler=drain_events)
-    except FallbackExceptionGroup as error:
-        # A switch no model finishes is a finding for the registry's strict `xfail`, not an error in the test.
-        raise AssertionError('every model failed, so the switch has no history') from error
+    result = await agent.run('go', event_stream_handler=drain_events)
     return result.all_messages()
+
+
+_CASE_FALLBACK = 'conformance:fallback'
+"""The model the `ModelFallback` conformance case falls back to."""
 
 
 # --- summarizing and sliding_window --------------------------------------------------------------------------------
@@ -241,12 +244,6 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
     'model_fallback_capability_switch': Transform(
         'model_fallback_capability_switch',
         _model_fallback_capability_switch,
-        exempt={
-            'ModelFallback': Exempt(
-                "the case's own `ModelFallback` makes every model but its scripted fallback unavailable, "
-                "so this switch's backup fails too and the run can't finish"
-            )
-        },
     ),
     'summarizing': Transform(
         'summarizing',
