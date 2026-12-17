@@ -43,7 +43,12 @@ from pydantic_ai.capabilities import (
     on_event,
 )
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
+from pydantic_ai.models import (
+    ModelRequestContext,
+    _has_instruction_state,  # pyright: ignore[reportPrivateUsage]
+    _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import CompactionInstructionsMode, ModelProfile
@@ -90,6 +95,9 @@ class CompactingModel(FunctionModel):
     async def compact_messages(
         self, request_context: ModelRequestContext, *, instructions: str | None = None
     ) -> ModelResponse:
+        if _has_instruction_state(request_context.messages):
+            # Like the provider adapters, which can only send a history `prepare_messages` rendered.
+            raise _unprojected_instruction_delta_error()
         self.compacted.append((list(request_context.messages), instructions))
         if self.fails:
             raise ModelAPIError(model_name=self.model_name, message='compaction rate limited')
@@ -290,6 +298,26 @@ async def test_native_compaction_keeps_the_system_prompt_when_a_tool_compacts_th
     assert isinstance(messages[1].parts[0], CompactionPart)
     assert messages[2].parts == [ToolCallPart('compact_now', {}, tool_call_id='call')]
     assert result.compactions[0].kept_from == 2
+
+
+async def test_native_compaction_sends_the_history_as_prepare_messages_renders_it():
+    """Instruction state in the stored history is rendered before the model compacts it, as for any request.
+
+    Sent as stored, the adapter rejected it with a `UserError`, failing every request once compaction triggered.
+    """
+    model = CompactingModel('primary')
+    delta = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('clock')), content='It is noon.')
+    stored = [
+        ModelRequest(parts=[UserPromptPart('My name is Bob.', timestamp=TIMESTAMP), delta], timestamp=TIMESTAMP),
+        ModelResponse(parts=[TextPart('Hi Bob!')], timestamp=TIMESTAMP),
+    ]
+    agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
+    result = await agent.run('What is my name?', message_history=stored)
+
+    [(compacted, _)] = model.compacted
+    assert compacted == model.prepare_messages(stored)
+    assert not _has_instruction_state(compacted)
+    assert result.output == 'answered by primary'
 
 
 async def test_native_compaction_leaves_an_unsupported_model_to_the_next_capability():
