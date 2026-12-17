@@ -1141,8 +1141,9 @@ def _notes_in_window(messages: Sequence[ModelMessage]) -> list[tuple[str, str | 
 def _notes(part: ModelRequestPart) -> Iterator[tuple[str, str | None, str | None]]:
     """The directory, path, and inlined contents of each note in `part`, if `part` holds one.
 
-    A note is a `ContextFilePart` or `ContextFileInstructionPart`, which inline their content, or a `ContextFilePathPart`, or, in a history an earlier
-    version saved, user-channel text carrying the nested-note `origin` metadata, counted as inlining nothing.
+    A note is a `ContextFilePart` or `ContextFileInstructionPart`, which inline their content, or a
+    `ContextFilePathPart`, or, in a history an earlier version saved, user-channel text carrying the nested-note
+    `origin` metadata, counted as inlining nothing.
     """
     if isinstance(part, ContextFilePart | ContextFileInstructionPart):
         yield part.directory, part.path, part.content
