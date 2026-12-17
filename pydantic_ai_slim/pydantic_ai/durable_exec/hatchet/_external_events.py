@@ -10,6 +10,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 from hatchet_sdk import Context, DurableContext, Hatchet, Standalone
@@ -27,7 +28,7 @@ from pydantic_ai.external_events import (
 )
 
 from ._clock import advance_durable_clock
-from ._operation_backend import TaskOutput, hatchet_task_name
+from ._operation_backend import REGISTRATION_KEYS, HatchetTaskConfig, TaskOutput, hatchet_task_name
 from ._transports import TaskInput
 
 _EVENT_KEY = 'pydantic_ai:external_event'
@@ -122,14 +123,15 @@ class HatchetExternalEventWaiter(ExternalEventWaiter):
         return outcome['payload']
 
 
-def event_key_task(hatchet: Hatchet, agent_name: str) -> Standalone[TaskInput, TaskOutput]:
-    """Register the task each of the agent's waits draws its token's key from."""
+def event_key_task(hatchet: Hatchet, agent_name: str, config: HatchetTaskConfig) -> Standalone[TaskInput, TaskOutput]:
+    """Register the task each of the agent's waits draws its token's key from, with the capability's task options."""
 
     async def draw_event_key(input: TaskInput, ctx: Context) -> TaskOutput:
         return TaskOutput(payload=uuid4().hex, completed_at=datetime.now(UTC))
 
     name = hatchet_task_name(f'{agent_name}__external_event.draw_key')
-    return hatchet.task(name=name, input_validator=TaskInput)(draw_event_key)
+    registration: dict[str, Any] = {key: config[key] for key in REGISTRATION_KEYS if key in config}
+    return hatchet.task(name=name, input_validator=TaskInput, **registration)(draw_event_key)
 
 
 async def resolve_external_event(hatchet: Hatchet, token: str, payload: object) -> None:

@@ -128,7 +128,7 @@ class HatchetTaskConfig(TypedDict, total=False):
     """Extra metadata attached to each run, shown and filterable in the Hatchet dashboard."""
 
 
-_REGISTRATION_KEYS = frozenset(
+REGISTRATION_KEYS = frozenset(
     {
         'retries',
         'execution_timeout',
@@ -177,7 +177,7 @@ class TaskOutput(BaseModel):
 
 def validate_task_config(config: Mapping[str, object], label: str) -> HatchetTaskConfig:
     """Reject a key `HatchetTaskConfig` doesn't have, which would otherwise only fail when the task runs."""
-    unknown = set(config) - _REGISTRATION_KEYS - _RUN_KEYS
+    unknown = set(config) - REGISTRATION_KEYS - _RUN_KEYS
     if unknown:
         raise UserError(f'{label} has unknown Hatchet task config keys: {sorted(unknown)!r}.')
     return cast(HatchetTaskConfig, dict(config))
@@ -360,7 +360,7 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
 
     async def __call__(self, params: ParamsT, *, config: object | None = None) -> ResultT:
         resolved = cast(HatchetTaskConfig, config) if config is not None else self._config
-        changed = {key for key in _REGISTRATION_KEYS if resolved.get(key) != self._config.get(key)}
+        changed = {key for key in REGISTRATION_KEYS if resolved.get(key) != self._config.get(key)}
         if changed:
             raise UserError(
                 f'Hatchet task options {sorted(changed)!r} are fixed when the agent is constructed, as Hatchet '
@@ -443,7 +443,7 @@ class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
                 operation, input, runtime=runtime, non_retryable_model_errors=non_retryable_model_errors
             )
 
-        registration: dict[str, Any] = {key: config[key] for key in _REGISTRATION_KEYS if key in config}
+        registration: dict[str, Any] = {key: config[key] for key in REGISTRATION_KEYS if key in config}
         task = self._hatchet.task(name=name, input_validator=TaskInput, **registration)(operation_task)
         runtime._register_task(task)  # pyright: ignore[reportPrivateUsage]
         bound = HatchetBoundOperation(operation, task=task, name=name, config=config, agent_name=self._agent_name)

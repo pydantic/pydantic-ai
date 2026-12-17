@@ -280,7 +280,7 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
             non_retryable_model_errors=non_retryable_model_errors,
         )
         self._operation_backend = backend
-        self._event_key_task = event_key_task(self.hatchet, self.name)
+        self._event_key_task = event_key_task(self.hatchet, self.name, self._task_config)
         self._register_task(self._event_key_task)
         # Bind events first, as the durable model and toolset wrappers capture this operation.
         if self._event_stream_handler is not None:
@@ -437,7 +437,14 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _draw_event_key(self) -> TaskOutput:
         task = self._event_key_task
         assert task is not None, 'a run waits only once the capability is attached to its agent'
-        return await task.aio_run(TaskInput(params=None, deps=None))
+        config = self._task_config
+        return await task.aio_run(
+            TaskInput(params=None, deps=None),
+            additional_metadata={'pydantic_ai_agent': self.name, **config.get('additional_metadata', {})},
+            priority=config.get('priority'),
+            sticky=config.get('sticky', False),
+            desired_worker_labels=config.get('desired_worker_labels'),
+        )
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
