@@ -727,41 +727,49 @@ async def test_text_documents_by_url_are_refused_past_the_download_limits(
     assert str(exc_info.value) == error
 
 
-async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypatch: pytest.MonkeyPatch):
-    """The fallback model's own downloads charge the total `FileUnderstanding` opened, not a total per describing run.
+async def _download_and_describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Describe a file by downloading it, as a fallback model that downloads URLs itself (such as `GoogleModel`) does."""
+    part = messages[-1].parts[-1]
+    assert isinstance(part, UserPromptPart)
+    [item] = part.content
+    assert isinstance(item, ImageUrl)
+    await download_item(item, data_format='bytes')
+    return ModelResponse(parts=[TextPart('A description.')])
 
-    A fallback such as `GoogleModel` on the Gemini API downloads a URL itself. Three 1 KiB images each fit in a total
-    of 2560 bytes, but not together.
+
+def _downloading_fallback_agent() -> Agent[None, str]:
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_image_input=False, supports_document_input=False),
+    )
+    return Agent(
+        text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_download_and_describe))]
+    )
+
+
+async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypatch: pytest.MonkeyPatch):
+    """The fallback model's own downloads charge the total `FileUnderstanding` opened, with its text documents.
+
+    A text document and two images of 1000 bytes each fit in a total of 2560 bytes, but not together.
 
     Not a VCR test: the files are served locally, and the fallback model downloads them as such a model would.
     """
     if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
         pytest.skip('Agent.run() requires asyncio')
-    images = serve_images(monkeypatch)
+    serve_text_files(monkeypatch, {'doc': 1000, 'img0': 1000, 'img1': 1000})
+    scale_download_limits(monkeypatch)
     monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
-
-    async def download_and_describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        part = messages[-1].parts[-1]
-        assert isinstance(part, UserPromptPart)
-        [item] = part.content
-        assert isinstance(item, ImageUrl)
-        await download_item(item, data_format='bytes')
-        return ModelResponse(parts=[TextPart('A description.')])
-
-    text_only = FunctionModel(
-        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
-        profile=ModelProfile(supports_image_input=False),
-    )
-    agent = Agent(
-        text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(download_and_describe))]
-    )
+    prompt = [
+        DocumentUrl('https://93.184.215.14/doc.txt'),
+        *(ImageUrl(f'https://93.184.215.14/img{i}.txt', media_type='image/png') for i in range(2)),
+    ]
 
     with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
-        await agent.run(images)
+        await _downloading_fallback_agent().run(prompt)
 
 
 async def test_files_a_fallback_model_downloads_are_downloaded_one_at_a_time(monkeypatch: pytest.MonkeyPatch):
-    """The describing requests download one file at a time, so small files all fit in the shared total.
+    """The describing requests and the text documents download one file at a time, so small files all fit in the total.
 
     Eleven downloads in flight at once would each reserve the 1 KiB per-file limit of the 10 KiB total, and the last
     would get nothing.
@@ -773,25 +781,50 @@ async def test_files_a_fallback_model_downloads_are_downloaded_one_at_a_time(mon
     sizes = {f'small{i}': 5 for i in range(11)}
     in_flight = serve_text_files(monkeypatch, sizes)
     scale_download_limits(monkeypatch)
+    prompt = [
+        DocumentUrl(f'https://93.184.215.14/{name}.txt')
+        if i % 2
+        else ImageUrl(f'https://93.184.215.14/{name}.txt', media_type='image/png')
+        for i, name in enumerate(sizes)
+    ]
 
-    async def download_and_describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        part = messages[-1].parts[-1]
-        assert isinstance(part, UserPromptPart)
-        [item] = part.content
-        assert isinstance(item, ImageUrl)
-        await download_item(item, data_format='bytes')
-        return ModelResponse(parts=[TextPart('A description.')])
-
-    text_only = FunctionModel(
-        lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=ModelProfile(supports_image_input=False)
-    )
-    agent = Agent(
-        text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(download_and_describe))]
-    )
-
-    await agent.run([ImageUrl(f'https://93.184.215.14/{name}.txt', media_type='image/png') for name in sizes])
+    await _downloading_fallback_agent().run(prompt)
 
     assert in_flight == [1] * 11
+
+
+async def test_each_model_a_fallback_model_tries_has_its_own_download_total(monkeypatch: pytest.MonkeyPatch):
+    """Outside `FileUnderstanding`, a `FallbackModel` gives each model it tries a total of its own.
+
+    Each model downloads two 1 KiB images, which fit in a total of 2560 bytes only once.
+
+    Not a VCR test: the files are served locally, and each model downloads them as such a model would.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    images = serve_images(monkeypatch)[:2]
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    async def download_all(messages: list[ModelMessage]) -> None:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        for item in part.content:
+            assert isinstance(item, ImageUrl)
+            await download_item(item, data_format='bytes')
+
+    async def download_then_fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await download_all(messages)
+        raise ModelAPIError('primary', 'Unavailable.')
+
+    async def download_and_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await download_all(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FallbackModel(FunctionModel(download_then_fail), FunctionModel(download_and_answer)))
+
+    result = await agent.run(images)
+
+    assert result.output == 'ok'
 
 
 @pytest.mark.skipif(not imports_successful(), reason='anthropic or google not installed')
