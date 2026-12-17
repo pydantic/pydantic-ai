@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+# Generated from the ISO 639-2 / ISO 639-3 registries (`iso-codes` package `iso_639-2.json` and
+# `iso_639-3.json`, matching https://www.loc.gov/standards/iso639-2/php/code_list.php and
+# https://iso639-3.sil.org/code_tables/639/data) plus OpenAI Whisper `LANGUAGES` / `TO_LANGUAGE_CODE`
+# aliases (https://github.com/openai/whisper/blob/main/whisper/tokenizer.py):
+#   1. All 184 official ISO 639-1 two-letter codes, their 3-letter ISO 639-3 / ISO 639-2 bibliographic
+#      codes, and lowercase, parenthetical-stripped, ASCII-folded ISO names mapped to ISO 639-1
+#      (supporting ElevenLabs' ISO 639-3 `language_code` and OpenAI/Groq `verbose_json` full names
+#      without adding a runtime registry dependency).
+#   2. Whisper non-ISO aliases and non-ISO-639-1 names mapped to their BCP-47 tags:
+#      `bokmal`/`norwegian bokmal` -> `nb`, `cantonese` -> `yue`, `frisian` -> `fy`, `greek` -> `el`,
+#      `hawaiian` -> `haw`, `kirundi` -> `rn`, `mandarin` -> `zh`, `myanmar` -> `my`, `nynorsk` -> `nn`,
+#      `odia` -> `or`, `tongan` -> `to`.
 _LANGUAGE_MAP: dict[str, str] = {
     'aa': 'aa',
     'aar': 'aa',
