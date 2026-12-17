@@ -568,6 +568,27 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Sarvam AI {#sarvam-ai}
+
+[Sarvam AI](https://www.sarvam.ai/) serves its own Sarvam-105B models and open-weight models through an [OpenAI-compatible Chat Completions API](https://docs.sarvam.ai/api/token-factory/chat-completions) at `https://api.sarvam.ai/v2`. Pass your [Sarvam API key](https://docs.sarvam.ai/api-reference/authentication) (`SARVAM_API_KEY` in their documentation) as `api_key`: Sarvam's own examples send it in an `api-subscription-key` header, and its API also accepts it in the `Authorization: Bearer` header the OpenAI client sends:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'sarvam',
+    base_url='https://api.sarvam.ai/v2',
+    api_key='your-sarvam-api-key',
+)
+model = OpenAIChatModel('sarvam-105b', provider=provider)
+agent = Agent(model)
+...
+```
+
+Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b), and reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
