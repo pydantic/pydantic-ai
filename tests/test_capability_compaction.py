@@ -51,6 +51,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DynamicCapability,
     Hooks,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -2136,6 +2137,52 @@ async def test_capability_loads_after_a_provider_compaction_end_the_kept_message
     assert (record.messages_before, record.messages_after, record.kept_from) == (7, 5, 3)
     assert recorded_load_ids(result.all_messages()[2:4]) == ['weather']
     assert 'get_forecast' in offered[-1]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_compaction_rebaselines_a_withdrawn_catalog_on_the_request_it_sends():
+    """The next request, even from reloaded history, extends the prefix the compaction paid for.
+
+    A regression test for #18460, adapted from #18480 by @liaopinghua: a `DynamicCapability` drops a deferred
+    capability and the compaction keeps the request withdrawing its catalog. The compaction request is sent the
+    current instructions, and its new baseline already leaves the catalog out, so no withdrawal is left on it.
+    """
+    seen: list[tuple[list[ModelMessage], AgentInfo]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    def refunds(ctx: RunContext[bool]) -> Capability[bool] | None:
+        return Capability(id='refunds', description='Refund tools.', defer_loading=True) if ctx.deps else None
+
+    agent = Agent(FunctionModel(model), deps_type=bool, capabilities=[DynamicCapability(refunds, per_run_step=True)])
+    first = await agent.run('Hello', deps=True)
+    compacted = await agent.run(
+        'Continue',
+        deps=False,
+        message_history=first.all_messages(),
+        capabilities=[RequestOnce(), Returns(_summary_keeping(0))],
+    )
+    history = ModelMessagesTypeAdapter.validate_json(compacted.all_messages_json())
+    following = await agent.run('Again', deps=False, message_history=history)
+
+    (_, initial), (messages, current), (later, next_info) = seen
+    assert initial.instructions and 'refunds' in initial.instructions
+    assert current.instructions is None
+    assert texts(messages) == ['summary', 'Continue']
+    assert next_info.instructions == current.instructions
+    assert next_info.function_tools == current.function_tools
+    assert ModelMessagesTypeAdapter.dump_json(later[: len(messages)]) == ModelMessagesTypeAdapter.dump_json(messages)
+
+    # The compacted request's new baseline leaves the catalog out, so it carries no withdrawal of it.
+    request = history[-2]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions is None
+    assert not any(isinstance(part, InstructionDeltaPart) for part in request.parts)
+    assert not any(isinstance(part, InstructionDeltaPart) for message in messages for part in message.parts)
+    assert isinstance(request.parts[-1], InstructionBaselinePart)
+    assert not any(isinstance(part, InstructionBaselinePart) for part in following.new_messages()[0].parts)
 
 
 async def test_capability_loads_recorded_again_state_their_instructions_on_the_compacted_request():
