@@ -10,6 +10,7 @@ suite until the exemption is removed. The durable contracts run under their engi
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -17,7 +18,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
-from typing import TypeVar, assert_never
+from typing import Any, TypeVar, assert_never
 
 import anyio
 import pytest
@@ -184,6 +185,17 @@ async def test_tools_behave_the_same_under_a_prefix(name: str, tmp_path: Path) -
     _assert_holds(RENAMED, name, [] if prefixed == plain else [f'under a prefix the calls end {prefixed}, not {plain}'])
 
 
+_GATE_TOOL = re.compile(r'call_\w+_[0-9a-f]{8}_tool')
+
+
+def _as_made(part: ToolCallPart) -> tuple[str, dict[str, Any], str]:
+    """The call as the case makes it: lowered, its capability's tools are called through a gate tool, which names it."""
+    args = part.args_as_dict()
+    if _GATE_TOOL.fullmatch(part.tool_name) and set(args) == {'tool_name', 'args_json'}:
+        return args['tool_name'], json.loads(args['args_json']), part.tool_call_id
+    return part.tool_name, args, part.tool_call_id
+
+
 async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
     """How the case's calls, lowered to `'none'`, put its text in the application's voice."""
     assert case.calls is not None
@@ -200,7 +212,10 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
         for message in messages
         if isinstance(message, ModelResponse)
         for part in message.parts
-        if not (isinstance(part, ToolCallPart) and (part.tool_name, part.args_as_dict(), part.tool_call_id) in made)
+        if not (
+            isinstance(part, ToolCallPart)
+            and ((part.tool_name, part.args_as_dict(), part.tool_call_id) in made or _as_made(part) in made)
+        )
         and not (isinstance(part, TextPart) and part.content == 'done')
     ] + [
         # `_run_calls`'s agent has no system prompt, so the application wrote none of these. The request check takes
@@ -256,9 +271,13 @@ async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: 
             (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]
         ),
     )
-    assert await _sink_breaks(case, tmp_path / 'run') == [
-        "a response the model never returned: ToolCallPart(tool_name='echo', args={'text': 'refund'}, tool_call_id='call_0')"
-    ]
+    # Lowered, `echo` is called through its capability's gate tool, whose arguments the capability rewrote.
+    [finding] = await _sink_breaks(case, tmp_path / 'run')
+    assert re.fullmatch(
+        r"a response the model never returned: ToolCallPart\(tool_name='call_toolset_[0-9a-f]{8}_tool', "
+        r"args=\{'text': 'refund'\}, tool_call_id='call_0'\)",
+        finding,
+    )
 
 
 async def test_a_capability_that_writes_the_models_response_breaks_sink(tmp_path: Path) -> None:
