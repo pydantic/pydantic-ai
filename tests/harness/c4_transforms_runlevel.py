@@ -5,7 +5,7 @@ probe through the same three checks as the cheap transforms there. Each one turn
 history a real run would go on with. Three rerun the case: the fallback switches, through `FallbackModel` and through
 the `ModelFallback` capability, with the primary model failing from its second request, and the history processor
 through a `ProcessHistory` capability. The other four apply the real
-compaction strategy or provider trim to the native history, with a `RunContext` of their own. Not VCR tests: every
+compaction strategy, through `Agent.compact_history`, or provider trim to the native history. Not VCR tests: every
 model here is a `FunctionModel`, and the provider trim runs offline.
 """
 
@@ -134,12 +134,16 @@ def _summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 async def _summarizing(native: RouteRun, directory: Path) -> list[ModelMessage]:
     """`SummarizingCompaction` keeping only the newest message, with a receipt for what it summarized."""
     compaction = SummarizingCompaction[None](model=FunctionModel(_summarize), keep_messages=1, receipts=True)
-    return await compacted(compaction, list(native.messages), model=FunctionModel(_summarize))
+    output = await compacted(compaction, list(native.messages), model=FunctionModel(_summarize))
+    assert output != native.messages, 'the strategy declined to compact'
+    return output
 
 
 async def _sliding_window(native: RouteRun, directory: Path) -> list[ModelMessage]:
     """`SlidingWindowCompaction` keeping only the newest message, with a receipt for what it dropped."""
-    return await compacted(SlidingWindowCompaction[None](keep_messages=1, receipts=True), list(native.messages))
+    output = await compacted(SlidingWindowCompaction[None](keep_messages=1, receipts=True), list(native.messages))
+    assert output != native.messages, 'the strategy declined to compact'
+    return output
 
 
 async def _reset(native: RouteRun, directory: Path) -> list[ModelMessage]:
@@ -174,7 +178,8 @@ def reset_notice_carried_text(part: ModelRequestPart) -> str:
     capability's instructions but carries none of the history."""
     assert isinstance(part, ResetNoticePart)
     text = str(part.content)
-    for wording in _RESET_WORDING:
+    # Longest first: a wording that ends before the "kept" sentence is a prefix of one that has it.
+    for wording in sorted(_RESET_WORDING, key=len, reverse=True):
         text = text.replace(wording, '\n')
     return text
 
