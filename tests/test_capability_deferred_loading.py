@@ -513,10 +513,13 @@ async def test_deferred_wrapper_toolset_keeps_restricting_and_hides_the_tools_it
     )
     assert _tool_outcomes(result.all_messages()) == snapshot(
         [
-            ('secret', "Unknown tool name: 'secret'. Available tools: 'load_capability', 'public'"),
+            (
+                'secret',
+                "Unknown tool name: 'secret'. Available tools: 'load_capability', 'public'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guard'.",
+            ),
             (
                 'audit_log',
-                "Tool 'audit_log' is not available yet: it belongs to capability 'guard'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.",
+                "Unknown tool name: 'audit_log'. Available tools: 'load_capability', 'public'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guard'.",
             ),
             ('public', 'Public.'),
             ('audit_log', 'Audited.'),
@@ -563,7 +566,10 @@ async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(group
     assert _tool_outcomes(result.all_messages()) == snapshot(
         [
             ('public', 'Public.'),
-            ('audit_log', "Unknown tool name: 'audit_log'. Available tools: 'load_capability', 'public', 'secret'"),
+            (
+                'audit_log',
+                "Unknown tool name: 'audit_log'. Available tools: 'load_capability', 'public', 'secret'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'relocate'.",
+            ),
             ('audit_log', 'Audited.'),
             ('public', "Unknown tool name: 'public'. Available tools: 'audit_log', 'load_capability'"),
         ]

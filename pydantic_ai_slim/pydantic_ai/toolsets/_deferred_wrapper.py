@@ -37,6 +37,8 @@ class WrappedToolsMarker(WrapperToolset[AgentDepsT]):
     in this run step.
     """
 
+    _telemetry_internal = True
+
     key: object = field(default_factory=object, kw_only=True)
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
@@ -61,13 +63,15 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
 
     The wrapper always applies, so a wrapper that hides, guards or renames the agent's tools keeps doing so before the
     capability loads. A tool the wrapper adds, one the toolset it wraps doesn't have, is claimed by the capability
-    like the tools it contributes through `get_toolset`: it stays hidden, and calls to it are refused, until the
-    capability loads.
+    like the tools it contributes through `get_toolset`: it isn't listed until the capability loads, so a call to it
+    before then is refused as an unknown tool.
 
     A wrapper whose capability declares it only moves the agent's tools behind tools it adds (code mode, a tool
     bridge) is skipped instead while the capability isn't loaded, so the agent's tools are offered as they would be
     without it. The wrapper's `get_tools` still runs then: what it lists of the wrapped toolset is what's offered.
     """
+
+    _telemetry_internal = True
 
     capability: AbstractCapability[AgentDepsT]
     key: object
@@ -87,7 +91,8 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
         finally:
             _CAPTURE.reset(token)
         capability_id = resolve_capability_id(ctx, self.capability)
-        if self.skip_until_loaded and not ctx._is_deferred_capability_dispatch_active(capability_id):  # pyright: ignore[reportPrivateUsage]
+        active = ctx._is_deferred_capability_dispatch_active(capability_id)  # pyright: ignore[reportPrivateUsage]
+        if self.skip_until_loaded and not active:
             self._skipped = skipped = capture.toolset
             # A wrapper that never listed the tools it wraps can't have them offered past it, so none are.
             return (
@@ -112,6 +117,7 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
             if name in capture.tools
             else replace(tool, tool_def=replace(tool.tool_def, capability_id=capability_id, defer_loading=True))
             for name, tool in tools.items()
+            if active or name in capture.tools
         }
 
     async def call_tool(
