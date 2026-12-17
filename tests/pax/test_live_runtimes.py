@@ -43,6 +43,8 @@ from pydantic_ai_pax.runtime.live_registry import (
     Hello,
     LiveProcess,
     LiveRegistry,
+    SessionsStatus,
+    SessionStatusEntry,
     discovery_directories,
     listing as live_listing,
 )
@@ -264,7 +266,7 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
 
 
 def test_a_hello_from_an_older_build_reads_its_queue_as_unknown() -> None:
-    """An older build's `hello` reply has no `queued`; a newer `pax sessions` reads it as unknown, not as empty.
+    """An older build's `hello` reply has no `queued`; `pax sessions --json` prints it as `null` (unknown), not `0`.
 
     Not a VCR test: it makes no model request; it pins how a control frame from an older build is read.
     """
@@ -283,7 +285,10 @@ def test_a_hello_from_an_older_build_reads_its_queue_as_unknown() -> None:
             }
         ],
     }
-    assert TypeAdapter(Hello).validate_python(reply).sessions[0].queued is None
+    [entry] = TypeAdapter(Hello).validate_python(reply).sessions
+    assert entry.queued is None
+    record = json.loads(SessionsStatus(sessions=[SessionStatusEntry.from_live(entry)]).dump_json())
+    assert record['sessions'][0]['queued'] is None
 
 
 async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
