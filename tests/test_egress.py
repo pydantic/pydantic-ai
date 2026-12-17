@@ -358,6 +358,17 @@ class TestEgressRouting:
 
         assert origin.hits == ['/hello']
 
+    @pytest.mark.parametrize('host', ['127.1', '[::ffff:127.0.0.1]'])
+    async def test_a_blocked_ip_address_is_refused_in_another_spelling_before_the_proxy_is_asked(
+        self, host: str
+    ) -> None:
+        """A `blocked_domains` entry for an IP address matches every spelling of it under a proxy too."""
+        async with proxied_origin() as (proxy, _):
+            with pytest.raises(ValueError, match='is blocked'):
+                await download_under_egress(f'http://{host}/hello', proxy.url, blocked_domains=['127.0.0.1'])
+
+        assert proxy.requests == []
+
     async def test_the_domain_lists_still_apply_before_the_proxy_is_asked(self) -> None:
         """A host the allowlist or blocklist refuses never reaches the proxy, on the first hop or after a redirect."""
         async with proxied_origin() as (proxy, origin):

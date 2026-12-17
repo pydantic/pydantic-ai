@@ -1025,8 +1025,8 @@ async def _hop_target(current_url: str, allow_local: bool, proxied: bool) -> tup
 _PLAIN_NAME = re.compile(r'[A-Za-z0-9_.-]+')
 """The characters a host that is not an IP literal may hold when a proxy resolves it, whatever its length."""
 
-_NUMERIC_HOST = re.compile(r'(?:\d+|0[xX][0-9a-fA-F]*)(?:\.(?:\d+|0[xX][0-9a-fA-F]*))*')
-"""Hosts made only of decimal or hex numbers, the shapes `inet_aton` reads as an IPv4 address."""
+_NUMERIC_HOST = re.compile(rf'{_INET_ATON_PART}(?:\.{_INET_ATON_PART})*')
+"""Hosts made only of dot-separated `inet_aton` number parts, however many, which a proxy might read as an address."""
 
 
 def _unresolved_url(url: str) -> ResolvedUrl:

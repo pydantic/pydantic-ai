@@ -103,7 +103,8 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
 - The scheme has to be `http` or `https`, and a redirect is resolved per
   [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986.html#section-5) and checked again on every hop.
 - `blocked_domains` and `allowed_domains` still apply, exact match, ignoring case, a trailing dot and IDNA spelling as
-  browsers encode it: `example.com` does not cover `www.example.com`.
+  browsers encode it: `example.com` does not cover `www.example.com`. A `blocked_domains` entry for an IP address
+  matches every spelling of it, such as `127.1` or `[::ffff:127.0.0.1]` for `127.0.0.1`.
 - Literal cloud-metadata IP addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, and IPv6 transition forms)
   remain blocked here.
 - A host that is not a canonical IP literal may hold only letters, digits, `-`, `.` and `_`, and may not be all numbers: a percent-encoded name, a space, a backslash, or `2852039166` for an IPv4 address is refused. The proxy would read the host as written, which the checks above cannot follow.
