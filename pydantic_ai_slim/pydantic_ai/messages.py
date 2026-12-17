@@ -4869,11 +4869,13 @@ class SpeechPart:
     """
 
     timestamps: list[SpeechTimestamp] | None = None
-    """When each piece of the model's speech is heard in the part's audio, if the provider reported it.
+    """When each piece of the part's speech is heard in its audio, if the provider reported it.
 
-    Only recorded when the realtime
-    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] setting
-    is on, on a model that reports them. On an interrupted part, a timestamp starting at or after
+    Set by a realtime model when
+    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] is on,
+    or copied from a transcription by
+    [`TranscriptionResult.to_speech_part()`][pydantic_ai.transcription.TranscriptionResult.to_speech_part].
+    On an interrupted part, a timestamp starting at or after
     [`interrupted_at_ms`][pydantic_ai.messages.SpeechPart.interrupted_at_ms] is dropped: that speech
     was never heard.
     """
