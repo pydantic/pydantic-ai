@@ -2350,6 +2350,10 @@ jobs:
       # is the only BlockBuster-on lane that uploads coverage. `tests/test_history_append_only.py`
       # builds the core `MCP` case, whose FastMCP import lives in `tests/capability_cases.py`, where
       # the pattern doesn't look.
+      # Of the `tests/durable_exec` modules, only the tests `-k mcp` selects run here: those with `mcp`
+      # in their name or the `mcp` marker, about 90 of their 1500. The rest never reach MCP code and
+      # took up to 9 minutes of this job (#18577); `test-durable-exec` runs them all. A durable test that
+      # runs MCP code without `mcp` in its name takes the marker.
       # `--no-extra sentence-transformers`: no MCP test module imports it, and its torch and CUDA
       # wheels are about 2.6 GB of the 3.2 GB this step downloads on a uv cache miss. A slow download
       # of them has run this job past `timeout-minutes` (#13931), as in `test-durable-exec`. The
@@ -2380,7 +2384,7 @@ jobs:
           (( ${#other[@]} )) || { echo '::error::No MCP test module matched.'; exit 1; }
           printf '%s\n' "${other[@]}" "${durable[@]}"
           "${run[@]}" "${other[@]}"
-          if (( ${#durable[@]} )); then BLOCKBUSTER_ENABLED=false "${run[@]}" "${durable[@]}"; fi
+          if (( ${#durable[@]} )); then BLOCKBUSTER_ENABLED=false "${run[@]}" -k mcp "${durable[@]}"; fi
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}

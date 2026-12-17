@@ -613,6 +613,7 @@ wrapper_rejection_stream_agent = Agent(
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: DBOS, capfire: CaptureLogfire) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -1881,6 +1882,7 @@ async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, db
     reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
     conditional=True,
 )
+@pytest.mark.mcp
 async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbos: DBOS) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -1925,6 +1927,7 @@ async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbo
     reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
     conditional=True,
 )
+@pytest.mark.mcp
 async def test_multiple_agents(allow_model_requests: None, dbos: DBOS):
     """Test that multiple agents can run in a DBOS workflow."""
     # This is just a smoke test to ensure that multiple agents can run in a DBOS workflow.

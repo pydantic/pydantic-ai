@@ -2620,6 +2620,7 @@ async def _heartbeats_during_activity(activity_fn: Callable[..., Any], args: Seq
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_every_registered_activity_heartbeats(allow_model_requests: None):
     """Every activity Pydantic AI registers beats while it runs, not just the model ones (#6914).
 
@@ -3395,6 +3396,7 @@ class AmbientRunContextLegacyWorkflow:
         ]
 
 
+@pytest.mark.mcp
 async def test_every_activity_of_a_temporal_agent_sees_the_current_run_context(client: Client):
     """The deprecated `TemporalAgent`'s tool, dynamic toolset, MCP and event stream handler activities install the run
     context too."""

@@ -1530,6 +1530,7 @@ async def test_temporal_cancel_activity_installs_the_rebuilt_run_context() -> No
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_complex_agent_run_in_workflow(
     allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire, complex_agent_mcp: None
 ):
@@ -1987,6 +1988,7 @@ async def test_complex_agent_run_in_workflow(
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: None):
     events: list[AgentStreamEvent] = []
 
@@ -2306,6 +2308,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_multiple_agents(allow_model_requests: None, client: Client, complex_agent_mcp: None):
     async with Worker(
         client,

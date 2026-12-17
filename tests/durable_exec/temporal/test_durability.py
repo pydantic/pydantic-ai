@@ -1333,6 +1333,7 @@ class MCPInstructionsFallbackDurableAgentWorkflow:
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_durability_fallback_reuses_durable_toolset_instructions(client: Client):
     """An attempt at another model resolves the agent's instructions again, but not a toolset's from a durable unit.
 
@@ -6884,6 +6885,7 @@ class ComplexDurableAgentLogfireWorkflow:
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_durability_complex_agent_logfire_span_tree(
     allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire
 ):

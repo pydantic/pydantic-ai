@@ -656,6 +656,7 @@ markers = [
     "docker_live: starts real containers; needs a Docker daemon",
     "kubernetes_live: claims real pods on the kind cluster from `cluster/up.sh`; needs Docker, kind and kubectl",
     "temporal: starts or connects to a local Temporal dev server",
+    "mcp: a `tests/durable_exec` test that runs MCP code without `mcp` in its name; `test-fastmcp-3` reruns the tests `-k mcp` selects there under FastMCP 3",
     "subprocess(reason, conditional=False): launches a Python interpreter, which the cost guard otherwise fails; reason required. `conditional=True` skips the stale-marker check for a test that only launches one on some platforms or installs",
     "slow(reason): exempt from the per-test time budget (`PYTEST_TEST_BUDGET_SECONDS`); reason required",
 ]

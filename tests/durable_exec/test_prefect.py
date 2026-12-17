@@ -954,6 +954,7 @@ runtime_handler_stream_prefect_agent = PrefectAgent(runtime_handler_stream_agent
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.mcp
 async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: CaptureLogfire) -> None:
     """Test a complex agent with tools, MCP servers, and event stream handler."""
 
@@ -1331,6 +1332,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
     )
 
 
+@pytest.mark.mcp
 async def test_multiple_agents(allow_model_requests: None) -> None:
     """Test that multiple agents can run in a Prefect flow."""
 

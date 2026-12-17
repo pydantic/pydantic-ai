@@ -2923,6 +2923,7 @@ async def _run_dynamic_mcp_agent(*, per_run_step: bool) -> tuple[dict[str, int],
     return counts, resolutions
 
 
+@pytest.mark.mcp
 async def test_run_resolved_dynamic_toolset_is_entered_once_per_run() -> None:
     """A `per_run_step=False` dynamic toolset costs one MCP session for the whole durable run.
 
@@ -2939,6 +2940,7 @@ async def test_run_resolved_dynamic_toolset_is_entered_once_per_run() -> None:
     assert resolutions == snapshot(1)
 
 
+@pytest.mark.mcp
 async def test_per_run_step_dynamic_toolset_still_resolves_per_unit() -> None:
     """A `per_run_step=True` factory keeps resolving inside each durable unit.
 
@@ -2952,6 +2954,7 @@ async def test_per_run_step_dynamic_toolset_still_resolves_per_unit() -> None:
     assert resolutions == snapshot(5)
 
 
+@pytest.mark.mcp
 async def test_dynamic_unit_resolves_its_own_toolset_when_the_run_context_cannot_carry_one() -> None:
     """A unit that can't reach the run's resolved toolset resolves its own, as it always did.
 
@@ -3012,6 +3015,7 @@ async def test_run_held_toolset_closes_only_what_a_unit_entered() -> None:
     assert exits == 1
 
 
+@pytest.mark.mcp
 async def test_parallel_tool_call_units_share_one_session() -> None:
     """Tool-call units running in parallel enter the run's toolset once between them.
 
@@ -3148,6 +3152,7 @@ async def test_static_mcp_toolset_is_entered_per_unit_when_the_run_cannot_hold_a
     assert counts == snapshot({'handshake': 3, 'tools/list': 3, 'tools/call': 2})
 
 
+@pytest.mark.mcp
 async def test_each_durable_run_holds_its_own_session() -> None:
     """The run that opened the session closes it, so the next run opens its own.
 
@@ -3241,6 +3246,7 @@ async def test_mcp_toolset_with_auth_function_connects_each_run_as_its_own_user(
     assert not toolset.is_running
 
 
+@pytest.mark.mcp
 async def test_instruction_units_ride_the_session_the_run_holds() -> None:
     """Instructions are looked up in a durable unit before every model request, for free.
 
