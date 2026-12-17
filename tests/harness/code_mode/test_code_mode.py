@@ -70,6 +70,7 @@ from pydantic_ai.messages import (
     Authority,
     BinaryContent,
     BinaryImage,
+    CapabilityPart,
     CompactionPart,
     ImageUrl,
     InstructionDeltaPart,
@@ -4089,6 +4090,136 @@ class TestCodeMode:
         ).run('Fetch the page')
 
         assert seen == expected
+
+    @pytest.mark.parametrize(
+        ('authority', 'sent', 'part_kinds', 'stored'),
+        [
+            pytest.param(
+                'none',
+                snapshot(
+                    [
+                        '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        [
+                            TextContent(content='<capability_content>'),
+                            TextContent(content='page text'),
+                            TextContent(content='</capability_content>'),
+                        ],
+                        'outer text',
+                    ]
+                ),
+                snapshot(['tool-return', 'tool-return', 'capability', 'user-prompt']),
+                snapshot(
+                    [
+                        {
+                            'source': {'capability_id': 'plugin', 'authority': 'none', 'source_kind': 'capability'},
+                            'scope': 'conversation',
+                            'capability_id': None,
+                            'metadata': None,
+                            'rendering': {
+                                'voice': 'data',
+                                'tag': 'capability_content',
+                                'note': None,
+                                'attributes': [],
+                            },
+                            'kind': 'pydantic_ai.capability_content',
+                            'part_kind': 'capability',
+                            'content': ['page text'],
+                        }
+                    ]
+                ),
+                id='none-is-data',
+            ),
+            pytest.param(
+                'operator',
+                snapshot([['page text'], 'outer text']),
+                snapshot(['tool-return', 'tool-return', 'user-prompt', 'user-prompt']),
+                snapshot([]),
+                id='operator-is-plain',
+            ),
+        ],
+    )
+    async def test_nested_content_is_framed_the_same_after_a_json_round_trip_of_history(
+        self, authority: Authority, sent: list[object], part_kinds: list[str], stored: list[dict[str, object]]
+    ) -> None:
+        """History keeps the framing a nested call's `ToolReturn.content` reached the model with.
+
+        A `'none'` capability's content is stored as a capability part naming the capability, and an `'operator'`
+        capability's as plain user content, with no capability part. Either way the `run_code` return holds no files
+        while a direct call's return beside it keeps its own, and after a JSON round trip of history, sending it again
+        repeats the same content once rather than twice.
+        """
+        picture = ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+        def fetch_page() -> ToolReturnMsg:
+            """Fetch a page."""
+            return ToolReturnMsg(return_value='ok', content='page text')
+
+        def outer() -> ToolReturnMsg:
+            """Return a picture, with a note."""
+            return ToolReturnMsg(return_value=picture, content='outer text')
+
+        requests: list[list[ModelMessage]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(list(messages))
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            if any(isinstance(part, UserPromptPart) and part.content == 'Fetch the page' for part in last.parts):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('run_code', {'code': 'await fetch_page()'}, tool_call_id='code'),
+                        ToolCallPart('outer', {}, tool_call_id='outer'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        def tool_result_request(messages: list[ModelMessage]) -> ModelRequest:
+            return next(
+                message
+                for message in messages
+                if isinstance(message, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in message.parts)
+            )
+
+        def user_contents(messages: list[ModelMessage]) -> list[object]:
+            return [part.content for part in tool_result_request(messages).parts if isinstance(part, UserPromptPart)]
+
+        def capability_parts(messages: list[ModelMessage]) -> list[CapabilityPart]:
+            return [part for part in tool_result_request(messages).parts if isinstance(part, CapabilityPart)]
+
+        plugin = Capability[object](id='plugin', tools=[fetch_page]).with_authority(authority)
+        agent = Agent(FunctionModel(model_fn), tools=[outer], capabilities=[plugin, CodeMode(tools=['fetch_page'])])
+        result = await agent.run('Fetch the page')
+        assert user_contents(requests[-1]) == sent
+
+        request = tool_result_request(result.all_messages())
+        assert [part.part_kind for part in request.parts] == part_kinds
+        [dumped] = ModelMessagesTypeAdapter.dump_python([request], mode='json')
+        assert [
+            {key: value for key, value in part.items() if key not in ('timestamp', 'record_id')}
+            for part in dumped['parts']
+            if part['part_kind'] == 'capability'
+        ] == stored
+        returns = {part.tool_name: part for part in request.parts if isinstance(part, ToolReturnPart)}
+        assert returns['run_code'].files == []
+        assert returns['outer'].files == [picture]
+
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        assert capability_parts(loaded) == capability_parts(result.all_messages())
+        assert user_contents(loaded) == user_contents(result.all_messages())
+
+        again = await agent.run('Again', message_history=loaded)
+        await agent.run('And again', message_history=again.all_messages())
+        for messages in requests[-2:]:
+            assert user_contents(messages) == sent
+            items = [
+                item
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+                for item in (part.content if isinstance(part.content, list) else [part.content])
+            ]
+            assert sum(item in ('page text', TextContent(content='page text')) for item in items) == 1
 
     # ---------------------------------------------------------------------------
     # OTel / Logfire instrumentation
