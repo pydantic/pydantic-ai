@@ -1329,7 +1329,7 @@ class TestEagerCodeMode:
 
         The abandoned pump never reached its cancellation handler, so the call isn't marked halted.
         """
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0.25)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0)
         started = asyncio.Event()
         release = asyncio.Event()
         done = asyncio.Event()
