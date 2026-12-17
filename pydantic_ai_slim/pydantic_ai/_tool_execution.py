@@ -203,10 +203,7 @@ class NestedCallContent(list[_messages.UserContent]):
     """
 
     segments: tuple[tuple[str | None, str | Sequence[_messages.UserContent]], ...]
-    """Each called tool's `ToolReturn.content`, after the run id of the capability that contributed the tool, if any.
-
-    A called tool that runs other tools in turn returns its own `NestedCallContent` here.
-    """
+    """Each called tool's `ToolReturn.content`, after the run id of the capability that contributed the tool, if any."""
 
     def __init__(self, segments: Sequence[tuple[str | None, str | Sequence[_messages.UserContent]]]) -> None:
         self.segments = tuple(segments)
@@ -217,28 +214,20 @@ class NestedCallContent(list[_messages.UserContent]):
         return self == NestedCallContent(self.segments)
 
     def owned_segments(self) -> Iterator[tuple[tuple[str | None, ...], str | Sequence[_messages.UserContent]]]:
-        """Each called tool's content, after the run ids of the capabilities it passed through, innermost first.
+        """Each called tool's content, after the run id of the capability that contributed the tool, if any.
 
         Content edited in place is one segment, after the run id of every capability that contributed to it, in the
         order the content came, so the edit is held to each of them. Only a capability at `'none'` frames the content
         as data, so the note on the result names the first of them at `'none'`.
         """
         if not self.matches_segments():
-            unedited = NestedCallContent(self.segments).owned_segments()
             contributors = dict.fromkeys(
-                capability_id
-                for capability_ids, _ in unedited
-                for capability_id in capability_ids
-                if capability_id is not None
+                capability_id for capability_id, _ in self.segments if capability_id is not None
             )
             yield tuple(contributors), list(self)
             return
         for capability_id, content in self.segments:
-            if isinstance(content, NestedCallContent):
-                for capability_ids, nested_content in content.owned_segments():
-                    yield (*capability_ids, capability_id), nested_content
-            else:
-                yield (capability_id,), content
+            yield (capability_id,), content
 
 
 def tool_user_parts(
@@ -257,8 +246,7 @@ def tool_user_parts(
     parts: list[_messages.ModelRequestPart] = []
     for run in _nested_content_runs(tool_manager, content):
         if isinstance(run, list):
-            # A lone segment keeps the shape its tool returned, such as a bridged tool's `str`; several join a list.
-            joined = run[0] if len(run) == 1 else list(chain.from_iterable(_user_content_items(each) for each in run))
+            joined = list(chain.from_iterable(_user_content_items(each) for each in run))
             run = _messages.UserPromptPart(content=joined)
         parts.append(_within_capability_ceiling(tool_manager, run, capability_id))
     return parts

@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeAlias
 
 from pydantic_ai import ToolDefinition
-from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
@@ -328,26 +327,13 @@ def _failed_call_outcome(
     return NestedCallOutcome(error=exc, tool_kind=tool_kind)
 
 
-def segment_content(content: str | Sequence[UserContent]) -> str | list[UserContent]:
-    """`ToolReturn.content` as a list, keeping the capability each tool behind a `ToolBridge` call came from.
-
-    A `str` becomes a one-item list, as Code Mode has always stored a nested call's content.
-    """
-    if not isinstance(content, NestedCallContent):
-        return [content] if isinstance(content, str) else list(content)
-    if not content.matches_segments():
-        # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
-        return content
-    return NestedCallContent([(capability_id, segment_content(each)) for capability_id, each in content.segments])
-
-
 def record_nested_call(
     call_part: ToolCallPart,
     outcome: NestedCallOutcome,
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]],
+    user_content: dict[str, tuple[str | None, list[UserContent]]],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
@@ -378,8 +364,8 @@ def record_nested_call(
         )
     )
     # Like core, empty content sends the model nothing.
-    if outcome.user_content:
-        user_content[tool_call_id] = (outcome.capability_id, segment_content(outcome.user_content))
+    if content := outcome.user_content:
+        user_content[tool_call_id] = (outcome.capability_id, [content] if isinstance(content, str) else list(content))
 
 
 def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:
