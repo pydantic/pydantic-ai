@@ -343,6 +343,7 @@ SDK_MODEL_IDS: dict[str, list[str]] = {
             'gpt-6.2-sol-healthcare',
             'gpt-6.3-astra',
             'gpt-6.3-astra-healthcare',
+            'gpt-6.3-astra-law',
             'gpt-audio-mini',
             'gpt-audio-mini-2025-12-15',
             'gpt-daybreak-blue-latest',
