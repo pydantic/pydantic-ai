@@ -1167,7 +1167,11 @@ def is_combined(toolset: object) -> TypeGuard[CombinedToolset[None]]:
 
 
 def test_a_lowered_servers_toolset_is_lowered_once():
-    """`MCP` lowers its server's definitions itself, so collecting a lowered capability's toolset adds no second layer."""
+    """`MCP` lowers its server's definitions itself, so collecting a lowered capability's toolset adds no second layer.
+
+    A unit test of the toolset tree rather than a recorded run: a second layer lowers to the same authority, so the
+    wrapper layering isn't observable in a request.
+    """
     collected = CombinedCapability[None](
         [MCP[None](local=docs_server(), id='docs').with_authority('none')]
     ).get_toolset()
