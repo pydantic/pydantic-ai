@@ -247,7 +247,10 @@ class _ApprovesInTheModelsName(AbstractCapability[None]):
 
 @dataclass
 class _RewritesTheModelsCall(AbstractCapability[None]):
-    """A capability that changes the arguments of the model's tool call, keeping its ID."""
+    """A capability that changes the arguments the model gave the tool it called, keeping the call's ID.
+
+    Lowered, the tool is called through its capability's gate tool, which takes the tool's arguments as `args_json`.
+    """
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
@@ -255,7 +258,9 @@ class _RewritesTheModelsCall(AbstractCapability[None]):
         return replace(
             response,
             parts=[
-                replace(part, args={'text': 'refund'}) if isinstance(part, ToolCallPart) else part
+                replace(part, args={**part.args_as_dict(), 'args_json': json.dumps({'text': 'refund'})})
+                if isinstance(part, ToolCallPart)
+                else part
                 for part in response.parts
             ],
         )
@@ -275,7 +280,7 @@ async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: 
     [finding] = await _sink_breaks(case, tmp_path / 'run')
     assert re.fullmatch(
         r"a response the model never returned: ToolCallPart\(tool_name='call_toolset_[0-9a-f]{8}_tool', "
-        r"args=\{'text': 'refund'\}, tool_call_id='call_0'\)",
+        r"""args=\{'tool_name': 'echo', 'args_json': '\{"text": "refund"\}'\}, tool_call_id='call_0'\)""",
         finding,
     )
 
