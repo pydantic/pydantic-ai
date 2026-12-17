@@ -327,7 +327,7 @@ def test_local_workspace_path_authority_is_deprecated(tmp_path: Path) -> None:
         LocalWorkspace(root, authority={'.': 'none'}, path_authority={'trusted': 'operator'})
 
 
-class _InstructedWorkspace(LocalWorkspace[None]):
+class _InstructedWorkspace(LocalWorkspace[Any]):
     def get_instructions(self) -> str:
         return 'Workspace rules.'
 
