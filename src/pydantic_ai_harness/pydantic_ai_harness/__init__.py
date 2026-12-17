@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from .artifact_scanning import DEFAULT_ARTIFACT_PATTERNS, ArtifactScanner
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
+    from .azure_container_apps_sandbox import AzureContainerAppsSandbox, AzureContainerAppsSandboxBackend
     from .azure_durable_task import AzureDurableTaskDurability
     from .background_tools import BackgroundTools
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
@@ -181,6 +182,8 @@ __all__ = [
     'ArtifactScanner',
     'AskUser',
     'AWSLambdaDurability',
+    'AzureContainerAppsSandbox',
+    'AzureContainerAppsSandboxBackend',
     'AzureDurableTaskDurability',
     'BackgroundTools',
     'BedrockAgentCoreSandbox',
@@ -370,6 +373,8 @@ _LAZY_EXPORTS = {
     'ArtifactScanner': 'artifact_scanning',
     'AskUser': 'ask_user',
     'AWSLambdaDurability': 'aws_lambda',
+    'AzureContainerAppsSandbox': 'azure_container_apps_sandbox',
+    'AzureContainerAppsSandboxBackend': 'azure_container_apps_sandbox',
     'AzureDurableTaskDurability': 'azure_durable_task',
     'BackgroundTools': 'background_tools',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
