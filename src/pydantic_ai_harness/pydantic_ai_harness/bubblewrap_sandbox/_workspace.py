@@ -273,8 +273,8 @@ class BubblewrapWorkspace(WrapperWorkspace):
     containing `$HOME`.
 
     File methods run in the sandbox too, as shell commands, so they see what commands see and can't be
-    tricked into writing outside it through a symlink. Only when the wrapped workspace is read-only (and so
-    runs no commands) do its file methods read the host directly.
+    tricked into writing outside it through a symlink. Only when the wrapped workspace runs no commands, as a
+    read-only one or a `PathPolicyWorkspace` with patterns doesn't, do its file methods go to it directly.
 
     Args:
         wrapped: The workspace whose host runs the sandbox.
@@ -292,7 +292,7 @@ class BubblewrapWorkspace(WrapperWorkspace):
         self._network = network
         self._bwrap_args = tuple(bwrap_args)
         self._sandbox_works = False
-        self._files = wrapped if wrapped.read_only else Workspace(_SandboxedCommands(self))
+        self._files = wrapped if wrapped.refuses_commands else Workspace(_SandboxedCommands(self))
         self._login_guard: tuple[str, ...] | None = None
 
     def durable_policy(self) -> tuple[object, ...]:
