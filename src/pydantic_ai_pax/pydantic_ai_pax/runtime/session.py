@@ -329,7 +329,12 @@ def local_workspace_backend(directory: str | Path) -> LocalBackend:
 
 
 _LIMITED_PROVIDERS = frozenset({'openai', 'openai-codex'})
-"""The providers whose API rejects a string over `ClampOversizedParts.max_part_chars`."""
+"""The providers whose API rejects a string over `ClampOversizedParts.max_part_chars`.
+
+OpenAI documents no such limit; both its APIs answer a longer tool-call argument with a 400, as reported in #18336:
+"string too long. Expected a string with maximum length 1048576", code `string_above_max_length`, on
+`input[N].arguments` (Responses) and `messages[N].tool_calls[0].function.arguments` (Chat Completions).
+"""
 
 
 @dataclass
