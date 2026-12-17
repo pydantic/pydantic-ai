@@ -433,11 +433,10 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
     visible: list[str] = []
     for tool_def in tool_defs:
         name = tool_def.name
-        if tool_def.description_authority != 'operator':
-            namespace, owner = _namespace(tool_def, ctx)
-            if namespace is not None:
-                wording = _wording(owner)
-                name = gate_tool_name(wording.namespace or namespace, wording)
+        namespace, owner = (None, None) if tool_def.description_authority == 'operator' else _namespace(tool_def, ctx)
+        if namespace is not None:
+            wording = _wording(owner)
+            name = gate_tool_name(wording.namespace or namespace, wording)
         if name not in visible:
             visible.append(name)
     return visible
