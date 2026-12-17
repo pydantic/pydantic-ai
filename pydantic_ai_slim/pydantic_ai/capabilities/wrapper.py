@@ -354,14 +354,18 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if type(self).get_state is not WrapperCapability.get_state:
             # What it says can be the wrapped tree's state, so it's stated at no more authority than any capability in
             # that tree has, as a container's override is.
-            authority = self._effective_authority
-            for leaf in collect_leaves(self.wrapped):
-                authority = _lower_authority(authority, leaf._effective_authority)
-            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, authority)]
+            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._state_authority)]
         return [
             replace(source, authority=_lower_authority(source.authority, self._effective_authority))
             for source in await self.wrapped._collect_state(_state_context(ctx, self))
         ]
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for leaf in collect_leaves(self.wrapped):
+            authority = _lower_authority(authority, leaf._state_authority)
+        return authority
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         if type(self).get_instructions is not WrapperCapability.get_instructions:

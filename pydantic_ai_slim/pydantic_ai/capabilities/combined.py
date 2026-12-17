@@ -444,16 +444,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             # A subclass that overrides `get_state` decides what this container says, as one that overrides
             # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
             # than any child has, as a wrapper's is.
-            authority = self._effective_authority
-            for capability in self._dispatch:
-                authority = _lower_authority(authority, capability._effective_authority)
-            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, authority)]
+            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._state_authority)]
         # The composition view, which keeps a nested container that took `get_state` over.
         return [
             source
             for capability in self._ordered_instruction_sources()
             for source in await capability._collect_state(ctx)
         ]
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for capability in self._dispatch:
+            authority = _lower_authority(authority, capability._state_authority)
+        return authority
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:
         """The composition view, in the order the ordering pass settled the leaves into.

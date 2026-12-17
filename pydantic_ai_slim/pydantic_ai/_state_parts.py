@@ -268,6 +268,11 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
 
     `None` when either text has more than `_DIFF_MAX_LINES` lines, or a JSON Patch would be longer than the new value's
     text, for the full value to be stated instead.
+
+    Its output is a compatibility surface: it's stored on each statement as its `change`, and every request recomputes
+    it to check the stored one still holds (`_stored_change_holds`), sending the full value when it doesn't. Changing the
+    diff or patch it produces for the same two values changes the bytes new histories store, and sends the full value,
+    moving the cached prefix, in place of every change already stored. `test_default_change_output_is_pinned` pins it.
     """
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
@@ -606,6 +611,8 @@ def record_state_after_compaction(
     at all, and on `committed`'s from `history`. Separate a shared tail before recording either view when their
     state differs, so the model never sees the persisted value through an alias.
     """
+    if not _may_state(history) and not _may_state(shown):
+        return  # No key was ever stated, so there's none to restate: skip comparing and copying the views.
     # A compacted history ends with the request being answered, and what's sent keeps it.
     sent_tail = sent[-1]
     assert isinstance(sent_tail, ModelRequest)
@@ -717,6 +724,19 @@ def has_state_parts(messages: Sequence[ModelMessage]) -> bool:
     """Whether any request in `messages` holds a `StatePart`."""
     return any(
         isinstance(part, StatePart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
+def _may_state(messages: Sequence[ModelMessage]) -> bool:
+    """Whether `messages` may hold a statement: a `StatePart`, or an unknown capability part that may be one.
+
+    An unknown part may be a statement of a kind this process hasn't imported, which `_revive_unknown_state` reads back.
+    """
+    return any(
+        isinstance(part, StatePart | UnknownCapabilityPart)
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts

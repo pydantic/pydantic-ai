@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal, overload
 
@@ -590,12 +590,30 @@ class Capability(AbstractCapability[AgentDepsT]):
 
         return decorator
 
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+        """The state the functions registered with [`state`][pydantic_ai.capabilities.Capability.state] generate, by key.
+
+        Each function is called with `ctx`, and its value rendered with its `render=`. A function that returns `None`
+        maps its key to `None`, which withdraws it. A subclass or a wrapper that overrides `get_state()` can call this
+        to state these keys with its own.
+
+        Raises:
+            UserError: If a state function is async: only a run can await one, so `get_state()` can't call it.
+        """
+        state: dict[str, Any] = {}
+        for function in self._state.values():
+            state.update(function.get_state(ctx) or {})
+        return state or None
+
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
-        sources = await super()._collect_state(ctx)
         if not self._states_now(ctx):
-            return sources
+            return []
+        if type(self).get_state is not Capability.get_state:
+            # A subclass that overrides `get_state` decides what this capability says, as a wrapper's override does.
+            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._state_authority)]
         # Stated as this capability's, so the history names it as their producer, at no more than its authority.
         attributed = _state_context(ctx, self)
+        sources: list[_StateSource[AgentDepsT]] = []
         for state in self._state.values():
             sources.append(
                 _StateSource(
@@ -606,3 +624,10 @@ class Capability(AbstractCapability[AgentDepsT]):
                 )
             )
         return sources
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for state in self._state.values():
+            authority = _lower_authority(authority, state.authority)
+        return authority

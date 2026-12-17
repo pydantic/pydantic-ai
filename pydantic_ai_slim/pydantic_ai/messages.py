@@ -6433,7 +6433,8 @@ class _RenderedStatePart(StatePart, _register=False):
     """Unregistered: it takes the `kind` of the statement it renders, whichever kind that is."""
 
     form: Literal['full', 'diff', 'json-patch', 'custom'] = 'full'
-    """What the model is sent: the full value, a unified diff or a JSON Patch."""
+    """What the model is sent: the full value, a unified diff, a JSON Patch, or a change a `render_change` override
+    described (`'custom'`)."""
 
     @classmethod
     def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch', 'custom']) -> Self:

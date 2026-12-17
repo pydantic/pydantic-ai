@@ -578,7 +578,7 @@ print(result.output)
 
 _(This example is complete, it can be run "as is")_
 
-[`@capability.state`][pydantic_ai.capabilities.Capability.state] registers a state function on a [`Capability`][pydantic_ai.capabilities.Capability] instead, so the state comes and goes with it, such as with an `id` or when it [defers loading](on-demand.md). Both decorators also take `render=`, a function from the value to a [`StructuredContent`][pydantic_ai.messages.StructuredContent] to render it as text other than compact JSON, and `on_change=` (see the notes below). A capability class states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request. Here's `@agent.state` stating a cart from `deps` over a conversation:
+[`@capability.state`][pydantic_ai.capabilities.Capability.state] registers a state function on a [`Capability`][pydantic_ai.capabilities.Capability] instead, so the state comes and goes with it, such as with an `id` or when it [defers loading](on-demand.md). Both decorators also take `render=`, a function from the value to a [`StructuredContent`][pydantic_ai.messages.StructuredContent] to render it as text other than compact JSON, and `on_change=` (see the notes below). A capability class states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request. A `Capability`'s `get_state()` returns what its `@capability.state` functions state, so a subclass, or a [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] around it, that overrides `get_state()` can call `super().get_state(ctx)` to keep, filter or add to those keys. It can only call a sync state function, and raises `UserError` for an async one, which only a run can await. Here's `@agent.state` stating a cart from `deps` over a conversation:
 
 ```python {title="agent_state_cart.py"}
 from dataclasses import dataclass, field
@@ -713,6 +713,70 @@ print(step.key, step.text)
 ```
 
 _(This example is complete, it can be run "as is")_
+
+A kind can also say how a change to its value reads, in place of a JSON Patch or a unified diff, by overriding [`render_change()`][pydantic_ai.messages.StatePart.render_change]: it gets the statement the change is from, of the same class, so annotate it `previous: Self`, and returns the change as plain text, or `None` to send the full value. As with the built-in formats, the change is sent only when it's shorter than the full value, and the full value is stated again now and then. Here, a basket of items states the items added to it:
+
+```python {title="state_render_change.py"}
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Self
+
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelResponse,
+    OperatorSource,
+    RunContext,
+    StatePart,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+class Basket(StatePart, namespace='shop', tag='basket'):
+    """The items in the basket, one per line."""
+
+    def render_change(self, previous: Self) -> str | None:
+        before, after = (previous.text or '').splitlines(), (self.text or '').splitlines()
+        if any(item not in after for item in before):
+            return None  # (1)!
+        return '\n'.join(f'added {item}' for item in after if item not in before)
+
+
+@dataclass
+class Shop(AbstractCapability[list[str]]):
+    def get_state(self, ctx: RunContext[list[str]]) -> Mapping[str, Any] | None:
+        return {'basket': Basket(content='\n'.join(ctx.deps), source=OperatorSource())}
+
+
+sent: list[UserPromptPart] = []
+
+
+def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    sent.extend(part for part in messages[-1].parts if isinstance(part, UserPromptPart))  # (2)!
+    return ModelResponse(parts=[TextPart('Noted.')])
+
+
+agent = Agent(FunctionModel(model), deps_type=list[str], capabilities=[Shop()])
+basket = ['2 litres of semi-skimmed milk', 'a dozen free-range eggs', 'a loaf of sourdough bread']
+first = agent.run_sync('What is in my basket?', deps=basket)
+agent.run_sync('I added honey.', deps=[*basket, 'a jar of honey'], message_history=first.all_messages())
+print(sent[-1].content)
+"""
+<system><pyai:context_diff id="shop.basket:basket" format="custom">
+added a jar of honey
+</pyai:context_diff></system>
+"""
+```
+
+1. An item was removed, which this format doesn't describe, so the full value is sent instead.
+2. What the model is sent, as each request's text parts: the last is the statement.
+
+_(This example is complete, it can be run "as is")_
+
+The change is stored on the statement as its [`change`][pydantic_ai.messages.StatePart.change], and sent as the `custom` format: at `'operator'` authority as above, and below it in the kind's own frame with the attribute `change="custom"` and a note saying it's a change to the latest value of the key.
 
 This is the part of three kinds of state that the model sees. State a capability only needs while a run lasts (counters, resolved clients) is working memory of the run, never sent to the model and never recorded: it has no API yet. State a capability must keep across runs without showing it to the model is persisted state, which will be the same record as this with rendering off ([#13110](https://github.com/pydantic/pydantic-ai/issues/13110)). `get_state()` is where the other two become what the model sees: it reads them and returns the value to state.
 

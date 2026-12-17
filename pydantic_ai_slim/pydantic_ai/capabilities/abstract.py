@@ -1029,6 +1029,24 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """How the history keeps a changed value of this capability's state: see `StatePart.on_change`."""
         return 'append'
 
+    @property
+    def _unnamed_id(self) -> str | None:
+        """What names this capability in history when it has no `id`, starting with a `:`, or `None` for its class's name.
+
+        See `lowered_block_id`. A capability that has no `id` but states something only it states, such as the one
+        `@agent.state` builds, names itself after that, so its statements name what they're from.
+        """
+        return None
+
+    @property
+    def _state_authority(self) -> Authority:
+        """The lowest authority any state this capability's `get_state` can return is stated at.
+
+        What a wrapper or container that overrides `get_state` says can be this capability's state, so it's stated at
+        no more than this.
+        """
+        return self._effective_authority
+
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         """Return this capability's instructions, each paired with the id to address it by.
 

@@ -111,6 +111,12 @@ class ContextState(AbstractCapability[AgentDepsT]):
     def _state_on_change(self) -> Literal['append', 'rewrite']:
         return self.on_change
 
+    @property
+    def _unnamed_id(self) -> str:
+        # Named after its key, which only it states on its agent, so a note names the state it's from rather than a
+        # name every `@agent.state` function shares. A key's characters are all ones a note can quote.
+        return f':state:{self.key}'
+
     @classmethod
     def get_serialization_name(cls) -> str | None:
         return None  # Not spec-serializable (takes a callable)
