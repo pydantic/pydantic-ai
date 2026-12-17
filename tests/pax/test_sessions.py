@@ -574,9 +574,11 @@ async def test_step_store_registration_skips_locked_writes(tmp_path: Path, caplo
         assert await store.list_runs() == []
 
 
-@pytest.mark.parametrize('override', ['built-in', 'class', 'instance'])
+@pytest.mark.parametrize('override', ['built-in', 'class', 'instance', 'bound-other', 'bound-self'])
 async def test_step_store_keeps_public_registration_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: Literal['built-in', 'class', 'instance']
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    override: Literal['built-in', 'class', 'instance', 'bound-other', 'bound-self'],
 ) -> None:
     calls: list[str] = []
 
@@ -588,7 +590,7 @@ async def test_step_store_keeps_public_registration_overrides(
     database = tmp_path / 'sessions.db'
     store_type = ForwardingStore if override == 'class' else SessionStepStore
     store = store_type(database=database)
-    competing = SqliteStepStore(database=database)
+    competing = SessionStepStore(database=database)
     read = store.get_run
     winner = RunRecord(run_id='shared')
 
@@ -606,6 +608,10 @@ async def test_step_store_keeps_public_registration_overrides(
             await register(record)
 
         monkeypatch.setattr(store, 'register_run', register_override)
+    elif override == 'bound-other':
+        monkeypatch.setattr(store, 'register_run', competing.register_run)
+    elif override == 'bound-self':
+        monkeypatch.setattr(store, 'register_run', store.register_run)
 
     monkeypatch.setattr(store, 'get_run', overlapping_read)
     agent = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='shared')])
@@ -616,7 +622,7 @@ async def test_step_store_keeps_public_registration_overrides(
     else:
         with pytest.raises(sqlite3.IntegrityError):
             await agent.run('register a run')
-        assert calls == ['shared']
+        assert calls == (['shared'] if override in ('class', 'instance') else [])
     assert await read(run_id='shared') == winner
 
 

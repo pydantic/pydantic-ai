@@ -14,6 +14,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from inspect import getattr_static
 from pathlib import Path
 from types import MethodType
 from typing import Literal, Protocol, runtime_checkable
@@ -243,6 +244,8 @@ async def admit_run(store: StepStore, record: RunRecord) -> RunRecord | None:
         if (
             isinstance(store, SqliteStepStore)
             and isinstance(register, MethodType)
+            and register.__self__ is store
+            and register.__func__ is getattr_static(store, 'register_run')
             and register.__func__ is store._sqlite_admission_registrar  # pyright: ignore[reportPrivateUsage]
         ):
             await store._write_run(record, admit=True)  # pyright: ignore[reportPrivateUsage]
