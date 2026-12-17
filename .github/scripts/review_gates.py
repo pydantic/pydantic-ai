@@ -453,7 +453,8 @@ def compliance_lock(
 ) -> Verdict:
     """`Gate: compliance lock`, whose verdict is the locked `compliance_lock.verdict`: this only reads what it needs.
 
-    `files` is the pull request's changed files when the caller has already read them.
+    `files` is the pull request's changed files when the caller has already read them. A review GitHub hasn't recorded
+    as submitted can't approve or withdraw anything, so it isn't passed on.
     """
     decisions = sorted(
         (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
@@ -476,6 +477,7 @@ def compliance_lock(
                 submitted_at=review.submitted_at,
             )
             for review in decisions
+            if review.submitted_at is not None
         ],
         is_maintainer=partial(_has_write_access, github),
         head_pushes=lambda: [

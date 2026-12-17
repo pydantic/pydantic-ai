@@ -3202,7 +3202,7 @@ COMPLIANCE_PUSHED_AT = datetime(2026, 11, 26, 12, tzinfo=UTC)
 
 
 def approval(
-    at: datetime = COMPLIANCE_PUSHED_AT + timedelta(minutes=5),
+    at: datetime | None = COMPLIANCE_PUSHED_AT + timedelta(minutes=5),
     user: review_gates.ReviewUser = MAINTAINER,
     head: str = HEAD,
     state: str = 'APPROVED',
@@ -3264,6 +3264,7 @@ def test_a_maintainers_approval_of_the_head_after_the_push_approves_it():
         pytest.param([], 'read', id='no review'),
         pytest.param([approval(head=OLD_HEAD)], 'read', id='an approval of another commit'),
         pytest.param([approval(state='COMMENTED')], 'read', id='a comment'),
+        pytest.param([approval(None)], 'read', id='an approval GitHub has no submission time for'),
         pytest.param([approval(state='DISMISSED')], 'read', id='a dismissed approval'),
         pytest.param([approval(user=STRANGER)], 'read', id='no write access'),
         pytest.param([approval(user=BOT)], 'read', id='an app'),

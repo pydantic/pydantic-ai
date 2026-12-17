@@ -33,7 +33,7 @@ class Decision:
     reviewer_type: str
     state: str
     commit_id: str
-    submitted_at: datetime | None
+    submitted_at: datetime
 
 
 def verdict(
@@ -73,7 +73,6 @@ def verdict(
         for decision in latest.values()
         if decision.state == 'APPROVED'
         and decision.commit_id == head_sha
-        and decision.submitted_at is not None
         and decision.reviewer != author
         and decision.reviewer_type == 'User'
         and is_maintainer(decision.reviewer)
@@ -84,10 +83,10 @@ def verdict(
     if not pushes:
         return Verdict(failures=[f"{changes}: the repository activity log shows no push of this PR's head."])
     pushed = max([*pushes, *force_pushes()])
-    current = [d for d in approvals if d.submitted_at is not None and d.submitted_at > pushed]
+    current = [d for d in approvals if d.submitted_at > pushed]
     if not current:
         return Verdict(
             failures=[f"{changes}: its approval predates the head's last push; a maintainer approves the head again."]
         )
-    approver = max(current, key=lambda d: d.submitted_at or pushed).reviewer
+    approver = max(current, key=lambda d: d.submitted_at).reviewer
     return Verdict(summary=[f'@{approver} approved the compliance-locked changes on this head.'])
