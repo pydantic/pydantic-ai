@@ -1116,8 +1116,10 @@ class ToolDefinition:
     tool slot or in a system or developer field: the tools of a toolset whose definitions are below it are offered
     through one tool that calls them by name, with their catalog stated as framed data at this authority.
 
-    It only goes down. A wrapper keeps it, and a `prepare` function can't raise it: its result is clamped to the
-    level the definition came in with. Not sent to the model.
+    It only goes down. A wrapper that derives its definitions with `dataclasses.replace` keeps it, as the built-in
+    ones do, and a `prepare` function can't raise it: its result is clamped to the level the definition came in with.
+    A custom wrapper that builds a new `ToolDefinition` from a lowered one isn't clamped: it must copy
+    `description_authority` over, or the text goes out as the operator's. Not sent to the model.
     """
 
     @cached_property
