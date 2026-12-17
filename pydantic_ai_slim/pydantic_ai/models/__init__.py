@@ -6516,8 +6516,9 @@ def _sendable_request_parts(
     """A request's parts as an adapter maps them, with any deprecated `RetryPromptPart` rendered.
 
     See `_legacy_retry_as_sendable`. A request-side `CompactionPart` becomes the user text that frames
-    its summary (see `_conversation_summary_text`). Every other part comes through unchanged, so an
-    index into the request still lines up.
+    its summary (see `_conversation_summary_text`); one only arrives here when `prepare_messages` didn't make it
+    data, on a direct `Model.request` call or a model that sets `_renders_compaction_summary`. Every other part
+    comes through unchanged, so an index into the request still lines up.
     """
     for part in parts:
         if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
@@ -6531,12 +6532,14 @@ def _sendable_request_parts(
 def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
     """A request's parts as the built-in adapters map them, for a [custom model](../../models/overview.md#custom-models).
 
-    Renders a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
+    For a direct `Model.request` call, which skips [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] and
+    so can carry parts it would have translated. Renders a request-side
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], inside the frame that says it's historical context, not new
-    instructions, and the deprecated `RetryPromptPart` a direct `Model.request` call can still carry. Every other part
-    comes through unchanged, so an index into the request still lines up. It only renders: run
-    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] first, as `Agent` does, for its protections, such as
-    breaking chat-template special tokens.
+    instructions, and the deprecated `RetryPromptPart`. Every other part comes through unchanged, so an index into the
+    request still lines up. After `prepare_messages`, as `Agent` runs it, neither part is left: the summary already
+    arrives as a framed `UserPromptPart` followed by a note in the application's voice. It only renders: run
+    `prepare_messages` first for its protections, such as breaking chat-template special tokens.
     """
     return list(_sendable_request_parts(parts))
 
