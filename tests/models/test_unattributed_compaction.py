@@ -1127,6 +1127,16 @@ def test_other_parts_come_through_unchanged():
     assert sendable_request_parts([prompt, tool_return]) == [prompt, tool_return]
 
 
+def test_a_raw_summary_on_a_direct_request_is_rendered_as_framed_user_text():
+    """Direct call on an unprepared history: `sendable_request_parts` still renders the summary as the framed user text."""
+    summary = CompactionPart(content=SUMMARY)
+
+    [rendered] = sendable_request_parts([summary])
+
+    assert isinstance(rendered, UserPromptPart)
+    assert rendered.content == FRAMED
+
+
 async def test_an_instruction_before_a_stored_summary_is_not_replayed_after_it():
     """The summary ends the instruction window before it, so a delta recorded then isn't sent as a current policy.
 
