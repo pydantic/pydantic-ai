@@ -96,6 +96,7 @@ returns `bool` (`True` = allow) or a `GuardrailResult`: `allow()`, `block(messag
 `replace(value)`, `retry(message)`, `approve()`. Any other return value (a `'safe'` label, `None`, a
 `numpy.bool_`) raises `UserError`, since a truthy label read for truthiness would allow the value;
 return an explicit check such as `label == 'safe'`, and `bool(...)` only for boolean scalars.
+A sync guard runs in a worker thread, as a sync tool does, so slow work in it does not block the event loop.
 
 | Verdict | `InputGuardrail` | `OutputGuardrail` | `StreamGuardrail` | `ToolGuardrail.guard` (args) | `ToolGuardrail.result_guard` |
 |---|---|---|---|---|---|
