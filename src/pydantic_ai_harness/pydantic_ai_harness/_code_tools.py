@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeAlias
 
 from pydantic_ai import ToolDefinition
+from pydantic_ai._tool_execution import NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
@@ -333,7 +334,7 @@ def record_nested_call(
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, tuple[str | None, list[UserContent]]],
+    user_content: dict[str, NestedCallSegment | None],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
@@ -365,7 +366,9 @@ def record_nested_call(
     )
     # Like core, empty content sends the model nothing.
     if content := outcome.user_content:
-        user_content[tool_call_id] = (outcome.capability_id, [content] if isinstance(content, str) else list(content))
+        user_content[tool_call_id] = NestedCallSegment(
+            capability_id=outcome.capability_id, content=[content] if isinstance(content, str) else list(content)
+        )
 
 
 def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:

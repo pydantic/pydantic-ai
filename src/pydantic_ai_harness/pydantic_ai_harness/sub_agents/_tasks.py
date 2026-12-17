@@ -516,6 +516,9 @@ class DelegationTasks:
     Outside this opt-in scope, `SubAgents` retains its synchronous delegation contract.
     Use one owner per application session. The caller owns workspace and plugin resources
     until this owner's exit has cancelled and drained all children.
+
+    `directory` saves tasks as files on the machine running the agent, not in the workspace.
+    Without it, tasks are kept in memory only.
     """
 
     def __init__(

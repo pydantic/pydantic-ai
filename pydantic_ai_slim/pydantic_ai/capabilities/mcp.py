@@ -306,7 +306,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         # native MCP tool by models that support it. Local-only inputs that aren't URLs (script
         # paths, `fastmcp.Client` instances, etc.) must be passed as `local=MCPToolset(...)` instead.
         if isinstance(name, str):
-            _require_url(name)
+            _require_url(name, argument='local')
             return self._build_local(name)
         if self.url is None:
             raise UserError(
@@ -458,7 +458,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         runtime values like `fastmcp.Client`, `ClientTransport`, or pre-built `MCPToolset`
         instances can still be passed to `MCP(...)` directly — they just can't roundtrip through
         a spec file.
+
+        `url` and a string `local` must both be `http(s)://` URLs. To run a server from a script,
+        pass `local=MCPToolset(...)` in Python instead.
         """
+        _require_url(url, argument='url')
         return cls(
             url,
             native=native,
@@ -486,11 +490,11 @@ def _without_unless_native(ctx: RunContext[Any], tool_defs: list[ToolDefinition]
     return [replace(tool_def, unless_native=None) for tool_def in tool_defs]
 
 
-def _require_url(value: str) -> None:
+def _require_url(value: str, *, argument: str) -> None:
     parsed = urlparse(value)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
         raise UserError(
-            f'MCP(local={value!r}) must be an `http(s)://` URL. For non-URL local clients (script '
+            f'MCP({argument}={value!r}) must be an `http(s)://` URL. For non-URL local clients (script '
             'paths, `fastmcp.Client`, transports, in-process `FastMCP` servers, etc.), pass '
             '`local=MCPToolset(...)` directly.'
         )

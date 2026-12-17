@@ -26,7 +26,7 @@ from typing_extensions import TypedDict
 
 from .._instructions import lowered_block_id
 from .._run_context import AgentDepsT, RunContext
-from .._tool_call_reservations import ToolCallReservation, reserved_tool_calls
+from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict
 from ..exceptions import (
     ApprovalRequired,
@@ -344,11 +344,12 @@ def _owned_by_called_tool(result: Any, group: GateGroup[Any], tool_name: str) ->
     kept as that of a tool the gate tool called, as `run_code` keeps its calls', and held to its own capability's
     authority rather than to another's.
     """
-    from .._tool_execution import NestedCallContent
+    from .._tool_execution import NestedCallContent, NestedCallSegment
 
     if not isinstance(result, ToolReturn) or not (content := cast(ToolReturn[Any], result).content) or not group.shared:
         return result
-    return replace(result, content=NestedCallContent([(group.tools[tool_name].tool_def.capability_id, content)]))
+    capability_id = group.tools[tool_name].tool_def.capability_id
+    return replace(result, content=NestedCallContent([NestedCallSegment(capability_id=capability_id, content=content)]))
 
 
 def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallReservation | None:

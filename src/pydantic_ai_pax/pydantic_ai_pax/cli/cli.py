@@ -388,13 +388,14 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
-def _restore_acp_config_dir_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
-    """Restore launcher config-directory variables before `pax acp` builds its settings store."""
+def _restore_acp_launcher_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
+    """Restore launcher-only variables before `pax acp` builds its settings store, naming those `.env` had set."""
     if args.command != 'acp' or launcher_env is None:
         return
     from pydantic_ai_pax.cli import config_env
 
-    config_env.restore_config_dir_env(launcher_env)
+    if skipped := config_env.restore_launcher_env(launcher_env):
+        print(f'Ignoring `.env` values `pax acp` takes only from its launcher: {", ".join(skipped)}', file=sys.stderr)
 
 
 def _launch(
@@ -417,7 +418,7 @@ def _launch(
     finally:
         if splash is not None:
             splash.stop()
-    _restore_acp_config_dir_env(args, launcher_env)
+    _restore_acp_launcher_env(args, launcher_env)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.

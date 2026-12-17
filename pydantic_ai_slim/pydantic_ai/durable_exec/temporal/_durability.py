@@ -17,7 +17,7 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
-from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context
+from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -545,6 +545,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         previous_user_id = _run_user.swap_user_id(ctx.user_id)
         try:
             with ExitStack() as stack:
+                stack.enter_context(tool_function_scope())
                 if ctx.deadline is not None:
                     # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
                     # run's deadline from the serialized context instead.
@@ -1010,6 +1011,8 @@ class _TerminalEventPublisher(AbstractCapability[AgentDepsT]):
     the workflow's return value stays the authoritative answer; `stream_agent_events()` documents
     that for consumers.
     """
+
+    _telemetry_internal = True
 
     def __init__(self, durability: TemporalDurability[AgentDepsT]) -> None:
         self._durability = durability
