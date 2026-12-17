@@ -592,16 +592,15 @@ async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monk
     """An all-operator agent's prepare pass, which runs every step, hands on the definitions it got and builds no copies.
 
     The returned objects alone don't show it: a copy made only to compare against is thrown away, so the module's
-    `replace` is counted too.
+    `replace` is recorded too. Its one call rebuilds the tool around the definition, which shows the recording is live.
     """
-    copied: list[ToolDefinition] = []
+    replaced: list[object] = []
 
-    def counting_replace(obj: DataclassT, /, **changes: object) -> DataclassT:
-        if isinstance(obj, ToolDefinition):
-            copied.append(obj)
+    def recording_replace(obj: DataclassT, /, **changes: object) -> DataclassT:
+        replaced.append(obj)
         return replace(obj, **changes)
 
-    monkeypatch.setattr(prepared_module, 'replace', counting_replace)
+    monkeypatch.setattr(prepared_module, 'replace', recording_replace)
     passed: list[ToolDefinition] = []
 
     def keep(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -612,7 +611,7 @@ async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monk
 
     assert [tool.tool_def.name for tool in tools.values()] == ['echo']
     assert all(tool.tool_def is tool_def for tool, tool_def in zip(tools.values(), passed, strict=True))
-    assert copied == []
+    assert [isinstance(obj, ToolsetTool) for obj in replaced] == [True]
 
 
 @dataclass
