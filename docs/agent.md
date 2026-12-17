@@ -1949,8 +1949,38 @@ Note that returning an empty string will result in no instruction message added.
 
 Instructions can also come from [capabilities](capabilities/overview.md) via [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [toolsets](toolsets.md#building-a-custom-toolset) via [`get_instructions()`][pydantic_ai.toolsets.AbstractToolset.get_instructions], or from [template strings](agent-spec.md#template-strings) rendered against the agent's dependencies.
 
-!!! tip "Values go in state, not instructions"
-    A value your code reads at run time rather than writes itself, such as the user's name, the state of a UI or a document's contents, belongs in [state](capabilities/custom.md#state), even when it doesn't change. Register it with [`@agent.state`][pydantic_ai.agent.Agent.state] (`@agent.state(authority='user') def current_user(ctx) -> str: ...`) rather than writing it into an instructions function. Instructions say how the agent should behave; state reaches the model in the conversation, at the authority you give it, and is recorded as a change when it changes. Anything the user wrote or controls, such as their name, is `'user'`.
+### State the model sees {#state}
+
+A value your code reads at run time, such as the user's name, what's in their cart or the document they have open, goes in state rather than in instructions, even when it doesn't change. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state]:
+
+```python {title="agent_state_intro.py"}
+from pydantic_ai import Agent, RunContext, StatePart
+
+agent = Agent('test', deps_type=dict[str, int], instructions='Help the user shop.')
+
+
+@agent.state(authority='user', description="The items in the user's cart.")  # (1)!
+def cart(ctx: RunContext[dict[str, int]]) -> dict[str, int]:
+    return ctx.deps
+
+
+first = agent.run_sync('What is in my cart?', deps={'milk': 1})
+second = agent.run_sync('I added eggs.', deps={'milk': 1, 'eggs': 12}, message_history=first.all_messages())
+current = StatePart.current(second.all_messages(), 'cart')  # (2)!
+assert current is not None
+print(current.text)
+"""
+The items in the user's cart.
+{"milk":1,"eggs":12}
+"""
+```
+
+1. `authority` says whose value it is: the user's cart is the user's. The key is the function's name.
+2. The model is sent the value before each request, and only what changed after that.
+
+_(This example is complete, it can be run "as is")_
+
+Instructions say how the agent should behave; state says what things currently are, in the voice of whoever they came from. See [State the model sees](capabilities/custom.md#state) for descriptions, rendering, state from capabilities and tools, and how it's recorded.
 
 !!! tip "Instructions that change during a conversation"
     By default, an instruction whose text changes rewrites the instruction prefix, so the provider can't reuse the cached conversation behind it. For operator-controlled state that changes as the conversation goes on, such as a todo list, memory, or the app section a user is in, opt into `on_change='append'` so each change is appended to the history instead. See [Appending instruction changes](#appending-instruction-changes), and [keep untrusted text out of instructions](#untrusted-instruction-text).
