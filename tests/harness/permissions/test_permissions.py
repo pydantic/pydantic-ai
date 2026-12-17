@@ -1142,6 +1142,27 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
+    async def test_shared_schema_definitions_are_followed_once(self) -> None:
+        """Each definition refers to the next twice, which would take 2**40 steps if every reference were followed."""
+
+        def lookup(path: str) -> str:
+            raise NotImplementedError
+
+        defs: dict[str, object] = {
+            f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{i + 1}'}, {'$ref': f'#/$defs/D{i + 1}'}]} for i in range(40)
+        }
+        defs['D40'] = {'type': 'integer'}
+        schema = {'type': 'object', 'properties': {'count': {'$ref': '#/$defs/D0'}}, '$defs': defs}
+        agent = Agent[None, str](
+            _calls(),
+            deps_type=type(None),
+            tools=[Tool.from_schema(lookup, 'deep', None, schema)],
+            capabilities=[Permissions(rules=[PermissionRule('deny', tools=['deep'], args={'count': '1*'})])],
+        )
+
+        with pytest.raises(UserError, match='globs `count`, which `deep` takes as something other than a string'):
+            await agent.run('go')
+
     async def test_a_named_tool_the_step_doesnt_offer_isnt_checked(self) -> None:
         """Only tools the step offers are checked, so a hidden `charge` taking `path` as an `int` doesn't raise."""
 

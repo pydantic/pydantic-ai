@@ -743,7 +743,8 @@ def _check_args(rule: PermissionRule[Any], tool_def: ToolDefinition) -> None:
         return
     found = schema.get('$defs')
     defs: dict[str, object] = found if is_str_keyed_dict(found) else {}
-    typed = [name for name in rule.args if name in properties and not _may_be_string(properties[name], defs)]
+    memo: dict[str, bool] = {}
+    typed = [name for name in rule.args if name in properties and not _may_be_string(properties[name], defs, memo)]
     if typed:
         names = ', '.join(f'`{name}`' for name in typed)
         raise UserError(
@@ -753,20 +754,29 @@ def _check_args(rule: PermissionRule[Any], tool_def: ToolDefinition) -> None:
         )
 
 
-def _may_be_string(schema: object, defs: dict[str, object], seen: frozenset[str] = frozenset()) -> bool:
-    """Whether a JSON schema may accept a string, following `$ref`s into `defs`; one without a `type` may."""
+def _may_be_string(schema: object, defs: dict[str, object], memo: dict[str, bool]) -> bool:
+    """Whether a JSON schema may accept a string, following `$ref`s into `defs`; one without a `type` may.
+
+    Each reference is followed once and its answer kept in `memo`, so shared definitions take linear time; one met
+    again while it is still being followed, in a cycle, may be a string.
+    """
     if schema is True:
         return True
     if not is_str_keyed_dict(schema):
         return False
     ref = schema.get('$ref')
-    if isinstance(ref, str) and ref.startswith('#/$defs/') and ref not in seen:
-        target = defs.get(ref.removeprefix('#/$defs/'))
-        if target is not None:
-            return _may_be_string(target, defs, seen | {ref})
+    if (
+        isinstance(ref, str)
+        and ref.startswith('#/$defs/')
+        and (target := defs.get(ref.removeprefix('#/$defs/'))) is not None
+    ):
+        if ref not in memo:
+            memo[ref] = True
+            memo[ref] = _may_be_string(target, defs, memo)
+        return memo[ref]
     variants = [variant for key in ('anyOf', 'oneOf') if is_object_list(found := schema.get(key)) for variant in found]
     if variants:
-        return any(_may_be_string(variant, defs, seen) for variant in variants)
+        return any(_may_be_string(variant, defs, memo) for variant in variants)
     kind = schema.get('type')
     return kind is None or kind == 'string' or (is_object_list(kind) and 'string' in kind)
 
