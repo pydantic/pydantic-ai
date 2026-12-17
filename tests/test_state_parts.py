@@ -1280,7 +1280,12 @@ async def test_what_get_state_enqueues_under_a_lowered_wrapper_is_held_to_the_wr
         async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return await await_maybe(super().get_state(ctx))
 
+    # Unlike with_authority(), a class-level ceiling leaves the wrapped capability's own authority intact.
+    class Restricted(Overriding):
+        authority = 'none'
+
     for capability in (
+        Restricted(wrapped=Enqueuing(id='enqueuing')),
         WrapperCapability(wrapped=Enqueuing(id='enqueuing')).with_authority('none'),
         WrapperCapability(wrapped=CombinedCapability([Enqueuing(id='enqueuing')])).with_authority('none'),
         Overriding(wrapped=Enqueuing(id='enqueuing')).with_authority('none'),

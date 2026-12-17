@@ -852,6 +852,14 @@ async def test_session_reports_the_connected_model_profile() -> None:
     assert model.audio_output_sample_rate == 24000
 
 
+async def test_session_closes_without_a_run_context() -> None:
+    manager = make_tool_manager()
+    manager.ctx = None
+    session = _RealtimeSession(FakeRealtimeConnection([]), tool_manager=manager)
+    assert await collect_events(session) == []
+    assert session.closed
+
+
 async def test_close_ends_views_and_is_idempotent() -> None:
     session = RealtimeSession(BlockingRealtimeConnection([AudioDelta(b'audio')]))
 
