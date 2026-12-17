@@ -2288,9 +2288,13 @@ class TestSafeDownload:
             ('0x7f.example', '0x7f.example2'),
             ('127.example.com', '127.1'),
             ('1.2.3.4.5', '1.2.3.4.6'),
+            ('999.0.0.1', '127.0.0.1'),
+            ('127.0.0.1', '999.0.0.1'),
+            ('example.com:443', '127.0.0.1'),
         ],
     )
     def test_blocked_ip_entry_leaves_other_hosts_alone(self, entry: str, host: str) -> None:
+        """Entries and hosts that are not an IP address, or not a valid one, key as they did before."""
         _check_domain(host, allowed_domains=None, blocked_domains=[entry])
 
     async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
