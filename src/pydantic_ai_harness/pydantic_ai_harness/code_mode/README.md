@@ -310,14 +310,12 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
-`max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
-warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
 [custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
 declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
-override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
+override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
 Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
 as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
@@ -382,6 +380,14 @@ A `sequential=True` tool renders as `async def` and is awaited like every other 
 every mode: when the code calls it, after the calls started before it finish and before any later
 call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so
 each sequential call uses two entries from `max_suspensions`.
+
+A call the code doesn't `await` still runs (in `'sequential'` mode, only if it's a `sequential=True`
+tool's call, or once the code calls a `sequential=True` tool or awaits another call), but the code only
+gets an unresolved future for it. Once the code finishes, Code Mode stops any such call still running,
+and the `run_code` output lists the calls whose results never reached the code, with what each
+returned, or that it was stopped and may already have applied its change, so the model doesn't repeat
+them. A call left unawaited before the code awaits another call isn't listed, because that `await`
+settles it too.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook
 such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a
@@ -639,9 +645,8 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
-`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
-load.
+A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
+`closed_statement_count` and `sandbox_function_name`.
 
 ### Why isn't a call speculating?
 
@@ -778,7 +783,7 @@ agent = Agent(
 ```
 
 Follow the [Pydantic AI Temporal
-guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/) to call the plain
+guide](https://pydantic.dev/docs/ai/harness/temporal/) to call the plain
 agent from a workflow and register its activities with `PydanticAIPlugin` and either
 `__pydantic_ai_agents__` or `AgentPlugin`.
 
@@ -974,6 +979,8 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(), RecordSni
 
 `run_code` calls recorded before `CodeMode` declared this kind load as plain `ToolCallPart`s; `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
 
+A hook on a tool the code calls can read the cell it runs inside with `running_cell(ctx)` (from `pydantic_ai_harness.code_mode`): the `run_code` call's `tool_call_id`, the `code` run so far (with `eager=True`, only the statements the model has written yet), and the cell's `tool_calls` and `tool_returns` so far. It returns `None` outside a cell, including for the calls of another agent run that a cell's call started, such as a delegate's. A call `speculate` launches early sees the cell's code as streamed so far, and only itself among its calls.
+
 ## Filesystem and OS access
 
 Sandboxed code starts with no access to the host's files, environment, or clock; `mount`,
@@ -1031,8 +1038,7 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`. The deprecated positional form,
-`my_os(name, args, kwargs)`, works until the next breaking release.
+The callback takes keyword arguments and may be `async`.
 
 The return value decides the call's fate:
 

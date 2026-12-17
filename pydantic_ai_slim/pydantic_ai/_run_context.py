@@ -489,6 +489,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _run_capabilities_by_id: dict[str, AbstractCapability[Any]] | None = field(default=None, repr=False)
     """Per-run capability instances used for durable recovery, for internal use only."""
 
+    _capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = field(
+        default_factory=lambda: {}, repr=False
+    )
+    """What binding and `for_run` replaced each configured capability with, for the agent run span; internal only."""
+
     _output_submitter: OutputSubmitter | None = field(default=None, repr=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -593,7 +598,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     An always-on capability is active for the whole run, so this reads `True` inside its hooks
     although nothing ever loaded it. A deferred capability has to be loaded before it becomes
-    active, and its hooks are skipped until then — so it reads `True` there too. What it answers is
+    active, and its hooks are skipped until then, except
+    [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools], which runs before the
+    load over a tool listed outside the capability that claims it through `capability_id`, with this set
+    to `False`. What it answers is
     "may this capability act now?", not "was it selected?"; for the latter, look an id up in
     [`loaded_capability_ids`][pydantic_ai.tools.RunContext.loaded_capability_ids].
 

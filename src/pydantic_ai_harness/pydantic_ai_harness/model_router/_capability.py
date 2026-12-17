@@ -24,7 +24,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import ModelSelectionContext
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import limits_before_parent_request
 
 _SPAN_NAME = 'model_router.select'
 _INSTRUCTIONS = 'Which model should take the next step of this conversation?'
@@ -219,7 +219,7 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
             result = await self._router_agent.run(
                 message_history=messages,
                 usage=ctx.usage,
-                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                usage_limits=limits_before_parent_request(ctx.usage_limits),
                 capabilities=parent_instrumentation(ctx),
             )
         except Exception as error:
