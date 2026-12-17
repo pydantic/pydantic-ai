@@ -3723,7 +3723,14 @@ class RealtimeSession:
         # Only once the session owns its context: before `__aenter__` there is no session span to
         # attach the loop to, and teardown has nothing tracking the task.
         if self._entered and self._pump_task is None:
-            self._pump_task = asyncio.create_task(self._pump(self._session_instrumentation.context))
+            # Whichever task first reads or sends starts the pump, and that task may belong to no run, or have another
+            # session's current. The pump and the tool tasks it starts send tool results, whose files the connection
+            # downloads under the current run context's network, so the session's own is made current explicitly.
+            pump_context = contextvars.copy_context()
+            pump_context.run(_CURRENT_RUN_CONTEXT.set, self._run_context)
+            self._pump_task = asyncio.create_task(
+                self._pump(self._session_instrumentation.context), context=pump_context
+            )
 
     def _publish_taps(self, event: RealtimeEvent) -> None:
         if isinstance(event, PartDeltaEvent) and isinstance(delta := event.delta, SpeechPartDelta):
